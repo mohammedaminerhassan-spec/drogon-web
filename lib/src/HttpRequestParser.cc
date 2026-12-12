@@ -1,0 +1,579 @@
+#include "HttpRequestParser.h"
+#include <drogon/HttpTypes.h>
+#include <trantor/utils/Logger.h>
+#include <trantor/utils/MsgBuffer.h>
+#include <algorithm>
+#include <cerrno>
+#include <cctype>
+#include <cstdlib>
+#include <iostream>
+#include <limits>
+#include <string_view>
+#include "HttpAppFrameworkImpl.h"
+#include "HttpRequestImpl.h"
+#include "HttpResponseImpl.h"
+#include "HttpUtils.h"
+
+using namespace trantor;
+using namespace drogon;
+
+static constexpr size_t CRLF_LEN = 2;
+static constexpr size_t METHOD_MAX_LEN = 7;
+static constexpr size_t TRUNK_LEN_MAX_LEN = 16;
+static bool parseChunkSizeLine(std::string_view line, size_t &out)
+{
+    size_t value = 0;
+    size_t i = 0;
+    bool any = false;
+    for (; i < line.size(); ++i)
+    {
+        const char c = line[i];
+        size_t digit;
+        if (c >= '0' && c <= '9')
+            digit = static_cast<size_t>(c - '0');
+        else if (c >= 'a' && c <= 'f')
+            digit = static_cast<size_t>(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F')
+            digit = static_cast<size_t>(c - 'A' + 10);
+        else
+            break;
+        any = true;
+        if (value > ((std::numeric_limits<size_t>::max)() - digit) / 16)
+            return false;
+        value = value * 16 + digit;
+    }
+    if (!any)
+        return false;
+    while (i < line.size() && (line[i] == ' ' || line[i] == '\t'))
+        ++i;
+    if (i < line.size() && line[i] != ';')
+        return false;
+    for (; i < line.size(); ++i)
+    {
+        const unsigned char c = static_cast<unsigned char>(line[i]);
+        if ((c < 0x20 && c != '\t') || c == 0x7F)
+            return false;
+    }
+    out = value;
+    return true;
+}
+
+HttpRequestParser::HttpRequestParser(const trantor::TcpConnectionPtr &connPtr)
+    : status_(HttpRequestParseStatus::kExpectMethod),
+      loop_(connPtr->getLoop()),
+      conn_(connPtr)
+{
+}
+
+bool HttpRequestParser::processRequestLine(const char *begin, const char *end)
+{
+    bool succeed = false;
+    const char *start = begin;
+    const char *space = std::find(start, end, ' ');
+    if (space != end)
+    {
+        const char *slash = std::find(start, space, '/');
+        if (slash != start && slash + 1 < space && *(slash + 1) == '/')
+        {
+            slash = std::find(slash + 2, space, '/');
+        }
+        const char *question = std::find(slash, space, '?');
+        for (const char *p = slash; p != space; ++p)
+        {
+            const unsigned char c = static_cast<unsigned char>(*p);
+            if (c < 0x20 || c == 0x7F)
+                return false;
+        }
+        if (slash != space)
+        {
+            request_->setPath(slash, question);
+        }
+        else
+        {
+            request_->setPath("/");
+        }
+        if (question != space)
+        {
+            request_->setQuery(question + 1, space);
+        }
+        start = space + 1;
+        succeed = end - start == 8 && std::equal(start, end - 1, "HTTP/1.");
+        if (succeed)
+        {
+            if (*(end - 1) == '1')
+            {
+                request_->setVersion(Version::kHttp11);
+            }
+            else if (*(end - 1) == '0')
+            {
+                request_->setVersion(Version::kHttp10);
+            }
+            else
+            {
+                succeed = false;
+            }
+        }
+    }
+    return succeed;
+}
+
+HttpRequestImplPtr HttpRequestParser::makeRequestForPool(HttpRequestImpl *ptr)
+{
+    return std::shared_ptr<HttpRequestImpl>(
+        ptr, [weakPtr = weak_from_this()](HttpRequestImpl *p) {
+            auto thisPtr = weakPtr.lock();
+            if (thisPtr)
+            {
+                if (thisPtr->loop_->isInLoopThread())
+                {
+                    p->reset();
+                    thisPtr->requestsPool_.emplace_back(
+                        thisPtr->makeRequestForPool(p));
+                }
+                else
+                {
+                    auto &loop = thisPtr->loop_;
+                    loop->queueInLoop([thisPtr = std::move(thisPtr), p]() {
+                        p->reset();
+                        thisPtr->requestsPool_.emplace_back(
+                            thisPtr->makeRequestForPool(p));
+                    });
+                }
+            }
+            else
+            {
+                delete p;
+            }
+        });
+}
+
+void HttpRequestParser::reset()
+{
+    assert(loop_->isInLoopThread());
+    pendingStream_.reset();
+    remainContentLength_ = 0;
+    currentChunkLength_ = 0;
+    headerSectionSize_ = 0;
+    headerCount_ = 0;
+    if (requestDeadlineArmed_)
+    {
+        loop_->invalidateTimer(requestDeadlineTimer_);
+        requestDeadlineArmed_ = false;
+        requestDeadlineTimer_ = 0;
+    }
+    ++requestGeneration_;
+    status_ = HttpRequestParseStatus::kExpectMethod;
+    if (requestsPool_.empty())
+    {
+        request_ = makeRequestForPool(new HttpRequestImpl(loop_));
+    }
+    else
+    {
+        auto req = std::move(requestsPool_.back());
+        requestsPool_.pop_back();
+        request_ = std::move(req);
+        request_->setCreationDate(trantor::Date::now());
+    }
+}
+int HttpRequestParser::parseRequest(MsgBuffer *buf)
+{
+    const int result = parseRequestInternal(buf);
+    if (result == 0 || result == 3)
+    {
+        armRequestDeadline();
+    }
+    return result;
+}
+
+void HttpRequestParser::armRequestDeadline()
+{
+    if (requestDeadlineArmed_ || !loop_)
+        return;
+    const size_t timeout =
+        HttpAppFrameworkImpl::instance().getRequestDeadlineTimeout();
+    if (timeout == 0)
+        return;
+    const uint64_t generation = requestGeneration_;
+    requestDeadlineTimer_ =
+        loop_->runAfter(static_cast<double>(timeout),
+                        [weakPtr = weak_from_this(), generation]() {
+                            auto self = weakPtr.lock();
+                            if (!self ||
+                                self->requestGeneration_ != generation ||
+                                !self->requestDeadlineArmed_)
+                            {
+                                return;
+                            }
+                            self->requestDeadlineArmed_ = false;
+                            self->requestDeadlineTimer_ = 0;
+                            LOG_WARN << "request deadline exceeded, "
+                                        "force close connection";
+                            if (auto conn = self->conn_.lock())
+                                conn->forceClose();
+                        });
+    requestDeadlineArmed_ = true;
+}
+
+int HttpRequestParser::parseRequestInternal(MsgBuffer *buf)
+{
+    while (true)
+    {
+        switch (status_)
+        {
+            case (HttpRequestParseStatus::kExpectMethod):
+            {
+                auto *space = std::find(buf->peek(),
+                                        (const char *)buf->beginWrite(),
+                                        ' ');
+                if (space == buf->beginWrite())
+                {
+                    if (buf->readableBytes() > METHOD_MAX_LEN)
+                    {
+                        return -k400BadRequest;
+                    }
+                    return 0;
+                }
+                if (!request_->setMethod(buf->peek(), space))
+                {
+                    return -k405MethodNotAllowed;
+                }
+                status_ = HttpRequestParseStatus::kExpectRequestLine;
+                buf->retrieveUntil(space + 1);
+                continue;
+            }
+            case HttpRequestParseStatus::kExpectRequestLine:
+            {
+                const char *crlf = buf->findCRLF();
+                if (!crlf)
+                {
+                    if (buf->readableBytes() >= 64 * 1024)
+                    {
+                        return -k414RequestURITooLarge;
+                    }
+                    return 0;
+                }
+                if (static_cast<size_t>(crlf - buf->peek()) >= 64 * 1024)
+                {
+                    return -k414RequestURITooLarge;
+                }
+                if (!processRequestLine(buf->peek(), crlf))
+                {
+                    return -k400BadRequest;
+                }
+                buf->retrieveUntil(crlf + CRLF_LEN);
+                status_ = HttpRequestParseStatus::kExpectHeaders;
+                continue;
+            }
+            case HttpRequestParseStatus::kExpectHeaders:
+            {
+                auto maxHeaderSectionSize =
+                    HttpAppFrameworkImpl::instance()
+                        .getClientMaxHeaderSectionSize();
+                if (maxHeaderSectionSize == 0)
+                    maxHeaderSectionSize = 64 * 1024;
+                auto maxHeaderCount =
+                    HttpAppFrameworkImpl::instance().getClientMaxHeaderCount();
+                if (maxHeaderCount == 0)
+                    maxHeaderCount = 100;
+                const char *crlf = buf->findCRLF();
+                if (!crlf)
+                {
+                    if (buf->readableBytes() >= 64 * 1024 ||
+                        headerSectionSize_ > maxHeaderSectionSize ||
+                        buf->readableBytes() >
+                            maxHeaderSectionSize - headerSectionSize_)
+                    {
+                        return -k400BadRequest;
+                    }
+                    return 0;
+                }
+
+                const size_t lineWithCrlf =
+                    static_cast<size_t>(crlf - buf->peek()) + CRLF_LEN;
+                if (static_cast<size_t>(crlf - buf->peek()) >= 64 * 1024 ||
+                    headerSectionSize_ > maxHeaderSectionSize ||
+                    lineWithCrlf >
+                        maxHeaderSectionSize - headerSectionSize_)
+                {
+                    return -k400BadRequest;
+                }
+                const std::string_view line(buf->peek(), crlf - buf->peek());
+                if (!line.empty())
+                {
+                    if (headerCount_ >= maxHeaderCount)
+                        return -k400BadRequest;
+                    if (!request_->addHeader(line))
+                        return -k400BadRequest;
+                    ++headerCount_;
+                }
+                headerSectionSize_ += lineWithCrlf;
+                buf->retrieveUntil(crlf + CRLF_LEN);
+                if (!line.empty())
+                    continue;
+                if (request_->getVersion() == Version::kHttp11 &&
+                    request_->getHeaderBy("host").empty())
+                {
+                    return -k400BadRequest;
+                }
+                auto &len = request_->getHeaderBy("content-length");
+                auto &encode = request_->getHeaderBy("transfer-encoding");
+                if (!len.empty() && !encode.empty())
+                {
+                    return -k400BadRequest;
+                }
+                if (!len.empty())
+                {
+                    size_t contentLength = 0;
+                    if (!parseContentLength(len, contentLength))
+                    {
+                        return -k400BadRequest;
+                    }
+                    remainContentLength_ = contentLength;
+                    request_->contentLengthHeaderValue_ = remainContentLength_;
+                    if (remainContentLength_ == 0)
+                    {
+                        status_ = HttpRequestParseStatus::kGotAll;
+                    }
+                    else
+                    {
+                        status_ = HttpRequestParseStatus::kExpectBody;
+                    }
+                }
+                else
+                {
+                    if (encode.empty())
+                    {
+                        status_ = HttpRequestParseStatus::kGotAll;
+                    }
+                    else if (encode == "chunked")
+                    {
+                        status_ = HttpRequestParseStatus::kExpectChunkLen;
+                    }
+                    else
+                    {
+                        return -k501NotImplemented;
+                    }
+                }
+                if (remainContentLength_ >
+                    HttpAppFrameworkImpl::instance().getClientMaxBodySize())
+                {
+                    return -k413RequestEntityTooLarge;
+                }
+                auto &expect = request_->expect();
+                constexpr std::string_view kContinue{"100-continue"};
+                if (std::equal(expect.begin(),
+                               expect.end(),
+                               kContinue.begin(),
+                               kContinue.end(),
+                               [](char a, char b) {
+                                   return tolower(static_cast<unsigned char>(
+                                              a)) == b;
+                               }) &&
+                    request_->getVersion() >= Version::kHttp11)
+                {
+                    if (remainContentLength_ != 0 ||
+                        status_ == HttpRequestParseStatus::kExpectChunkLen)
+                    {
+                        auto connPtr = conn_.lock();
+                        if (!connPtr)
+                        {
+                            return -1;
+                        }
+                        auto resp = HttpResponse::newHttpResponse();
+                        resp->setStatusCode(k100Continue);
+                        auto httpString =
+                            static_cast<HttpResponseImpl *>(resp.get())
+                                ->renderToBuffer();
+                        connPtr->send(std::move(*httpString));
+                    }
+                }
+                else if (!expect.empty())
+                {
+                    LOG_WARN << "417ExpectationFailed for \"" << expect << "\"";
+                    return -k417ExpectationFailed;
+                }
+
+                assert(status_ == HttpRequestParseStatus::kGotAll ||
+                       status_ == HttpRequestParseStatus::kExpectBody ||
+                       status_ == HttpRequestParseStatus::kExpectChunkLen);
+
+                if (app().isRequestStreamEnabled())
+                {
+                    request_->streamStart();
+                    if (status_ == HttpRequestParseStatus::kGotAll)
+                    {
+                        ++requestsCounter_;
+                        return 2;
+                    }
+                    else
+                    {
+                        return 3;
+                    }
+                }
+                if (remainContentLength_)
+                {
+                    if (!request_->reserveBodySize(remainContentLength_))
+                    {
+                        return -k500InternalServerError;
+                    }
+                }
+                continue;
+            }
+            case HttpRequestParseStatus::kExpectBody:
+            {
+                size_t bytesToConsume =
+                    remainContentLength_ <= buf->readableBytes()
+                        ? remainContentLength_
+                        : buf->readableBytes();
+                if (bytesToConsume)
+                {
+                    if (!request_->appendToBody(buf->peek(), bytesToConsume))
+                    {
+                        return -k500InternalServerError;
+                    }
+                    buf->retrieve(bytesToConsume);
+                    remainContentLength_ -= bytesToConsume;
+                }
+
+                if (remainContentLength_ == 0)
+                {
+                    status_ = HttpRequestParseStatus::kGotAll;
+                    ++requestsCounter_;
+                    return 1;
+                }
+                return 0;
+            }
+            case HttpRequestParseStatus::kExpectChunkLen:
+            {
+                const char *crlf = buf->findCRLF();
+                if (!crlf)
+                {
+                    if (buf->readableBytes() > TRUNK_LEN_MAX_LEN + CRLF_LEN)
+                    {
+                        return -k400BadRequest;
+                    }
+                    return 0;
+                }
+                if (static_cast<size_t>(crlf - buf->peek()) >
+                    TRUNK_LEN_MAX_LEN)
+                {
+                    return -k400BadRequest;
+                }
+                if (!parseChunkSizeLine(
+                        std::string_view(
+                            buf->peek(),
+                            static_cast<size_t>(crlf - buf->peek())),
+                        currentChunkLength_))
+                {
+                    return -k400BadRequest;
+                }
+                if (currentChunkLength_ >
+                    (std::numeric_limits<size_t>::max)() - 2)
+                {
+                    return -k400BadRequest;
+                }
+                if (currentChunkLength_ != 0)
+                {
+                    const size_t maxBody =
+                        HttpAppFrameworkImpl::instance().getClientMaxBodySize();
+                    if (remainContentLength_ > maxBody ||
+                        currentChunkLength_ > maxBody - remainContentLength_)
+                    {
+                        return -k413RequestEntityTooLarge;
+                    }
+                    status_ = HttpRequestParseStatus::kExpectChunkBody;
+                }
+                else
+                {
+                    status_ = HttpRequestParseStatus::kExpectLastEmptyChunk;
+                }
+                buf->retrieveUntil(crlf + CRLF_LEN);
+                continue;
+            }
+            case HttpRequestParseStatus::kExpectChunkBody:
+            {
+                if (buf->readableBytes() < (currentChunkLength_ + CRLF_LEN))
+                {
+                    return 0;
+                }
+                if (*(buf->peek() + currentChunkLength_) != '\r' ||
+                    *(buf->peek() + currentChunkLength_ + 1) != '\n')
+                {
+                    return -k400BadRequest;
+                }
+                if (!request_->appendToBody(buf->peek(),
+                                            currentChunkLength_))
+                {
+                    return -k500InternalServerError;
+                }
+                buf->retrieve(currentChunkLength_ + CRLF_LEN);
+                remainContentLength_ += currentChunkLength_;
+                currentChunkLength_ = 0;
+                status_ = HttpRequestParseStatus::kExpectChunkLen;
+                continue;
+            }
+            case HttpRequestParseStatus::kExpectLastEmptyChunk:
+            {
+                if (buf->readableBytes() < CRLF_LEN)
+                {
+                    return 0;
+                }
+                if (*(buf->peek()) != '\r' || *(buf->peek() + 1) != '\n')
+                {
+                    return -k400BadRequest;
+                }
+                buf->retrieve(CRLF_LEN);
+
+                if (!request_->isStreamMode())
+                {
+                    request_->addHeader("content-length",
+                                        std::to_string(
+                                            request_->realContentLength()));
+                    request_->removeHeaderBy("transfer-encoding");
+                }
+                status_ = HttpRequestParseStatus::kGotAll;
+                ++requestsCounter_;
+                return 1;
+            }
+            case HttpRequestParseStatus::kGotAll:
+            {
+                ++requestsCounter_;
+                return 1;
+            }
+        }
+    }
+    return -1;
+}
+
+void HttpRequestParser::pushRequestToPipelining(const HttpRequestPtr &req,
+                                                bool isHeadMethod)
+{
+    assert(loop_->isInLoopThread());
+    requestPipelining_.push_back({req, {nullptr, isHeadMethod}});
+}
+bool HttpRequestParser::pushResponseToPipelining(const HttpRequestPtr &req,
+                                                 HttpResponsePtr resp)
+{
+    assert(loop_->isInLoopThread());
+    for (size_t i = 0; i != requestPipelining_.size(); ++i)
+    {
+        if (requestPipelining_[i].first == req)
+        {
+            requestPipelining_[i].second.first = std::move(resp);
+            return i == 0;
+        }
+    }
+    assert(false);
+    return false;
+}
+
+void HttpRequestParser::popReadyResponses(
+    std::vector<std::pair<HttpResponsePtr, bool>> &buffer)
+{
+    while (!requestPipelining_.empty() &&
+           requestPipelining_.front().second.first)
+    {
+        buffer.push_back(std::move(requestPipelining_.front().second));
+        requestPipelining_.pop_front();
+    }
+}

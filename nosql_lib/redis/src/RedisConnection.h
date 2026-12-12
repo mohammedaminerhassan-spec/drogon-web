@@ -1,0 +1,251 @@
+#pragma once
+#include <string>
+#include <drogon/nosql/RedisException.h>
+#include <drogon/nosql/RedisResult.h>
+#include <drogon/utils/Utilities.h>
+#include <trantor/utils/NonCopyable.h>
+#include <trantor/net/InetAddress.h>
+#include <trantor/net/EventLoop.h>
+#include <trantor/net/Channel.h>
+#include <trantor/net/Resolver.h>
+#include <hiredis/async.h>
+#include <hiredis/hiredis.h>
+#include <memory>
+#include <queue>
+#include <atomic>
+
+#include "SubscribeContext.h"
+
+namespace drogon
+{
+namespace nosql
+{
+enum class ConnectStatus
+{
+    kNone = 0,
+    kConnecting,
+    kConnected,
+    kEnd
+};
+
+class RedisConnection : public trantor::NonCopyable,
+                        public std::enable_shared_from_this<RedisConnection>
+{
+  public:
+    RedisConnection(const trantor::InetAddress &serverAddress,
+                    const std::string &hostname,
+                    const std::string &username,
+                    const std::string &password,
+                    unsigned int db,
+                    trantor::EventLoop *loop);
+
+    void setConnectCallback(
+        const std::function<void(std::shared_ptr<RedisConnection> &&)>
+            &callback)
+    {
+        connectCallback_ = callback;
+    }
+
+    void setDisconnectCallback(
+        const std::function<void(std::shared_ptr<RedisConnection> &&)>
+            &callback)
+    {
+        disconnectCallback_ = callback;
+    }
+
+    void setIdleCallback(
+        const std::function<void(const std::shared_ptr<RedisConnection> &)>
+            &callback)
+    {
+        idleCallback_ = callback;
+    }
+
+    static std::string getFormattedCommand(const std::string &command,
+                                           va_list ap) noexcept(false)
+    {
+        char *cmd{nullptr};
+        auto len = redisvFormatCommand(&cmd, command.c_str(), ap);
+        if (len == -1)
+        {
+            throw RedisException(RedisErrorCode::kInternalError,
+                                 "Out of memory");
+        }
+        else if (len == -2)
+        {
+            throw RedisException(RedisErrorCode::kInternalError,
+                                 "Invalid format string");
+        }
+        else if (len <= 0)
+        {
+            throw RedisException(RedisErrorCode::kInternalError,
+                                 "Unknown format error");
+        }
+        std::string fullCommand{cmd, static_cast<size_t>(len)};
+        redisFreeCommand(cmd);
+        return fullCommand;
+    }
+
+    void sendFormattedCommand(std::string &&command,
+                              RedisResultCallback &&resultCallback,
+                              RedisExceptionCallback &&exceptionCallback)
+    {
+        if (loop_->isInLoopThread())
+        {
+            sendCommandInLoop(command,
+                              std::move(resultCallback),
+                              std::move(exceptionCallback));
+        }
+        else
+        {
+            auto selfPtr = shared_from_this();
+            loop_->queueInLoop(
+                [this,
+                 selfPtr,
+                 callback = std::move(resultCallback),
+                 exceptionCallback = std::move(exceptionCallback),
+                 command = std::move(command)]() mutable {
+                    (void)selfPtr;
+                    sendCommandInLoop(command,
+                                      std::move(callback),
+                                      std::move(exceptionCallback));
+                });
+        }
+    }
+
+    void sendvCommand(const std::string &command,
+                      RedisResultCallback &&resultCallback,
+                      RedisExceptionCallback &&exceptionCallback,
+                      va_list ap)
+    {
+        LOG_TRACE << "redis command: " << command;
+        try
+        {
+            auto fullCommand = getFormattedCommand(command, ap);
+            if (loop_->isInLoopThread())
+            {
+                sendCommandInLoop(fullCommand,
+                                  std::move(resultCallback),
+                                  std::move(exceptionCallback));
+            }
+            else
+            {
+                auto selfPtr = shared_from_this();
+                loop_->queueInLoop(
+                    [this,
+                     selfPtr,
+                     callback = std::move(resultCallback),
+                     exceptionCallback = std::move(exceptionCallback),
+                     fullCommand = std::move(fullCommand)]() mutable {
+                        (void)selfPtr;
+                        sendCommandInLoop(fullCommand,
+                                          std::move(callback),
+                                          std::move(exceptionCallback));
+                    });
+            }
+        }
+        catch (const RedisException &err)
+        {
+            exceptionCallback(err);
+        }
+    }
+
+    void sendSubscribe(const std::shared_ptr<SubscribeContext> &subCtx);
+    void sendUnsubscribe(const std::shared_ptr<SubscribeContext> &subCtx);
+
+    ~RedisConnection()
+    {
+        LOG_TRACE << (int)status_;
+        if (redisContext_ && status_ != ConnectStatus::kEnd)
+            redisAsyncDisconnect(redisContext_);
+    }
+
+    void disconnect();
+
+    void sendCommand(RedisResultCallback &&resultCallback,
+                     RedisExceptionCallback &&exceptionCallback,
+                     std::string command,
+                     ...)
+    {
+        va_list args;
+        va_start(args, command);
+        sendvCommand(command,
+                     std::move(resultCallback),
+                     std::move(exceptionCallback),
+                     args);
+        va_end(args);
+    }
+
+    trantor::EventLoop *getLoop() const
+    {
+        return loop_;
+    }
+
+    // True while this connection is reserved by an open MULTI
+    // transaction. Set by the clients when a transaction is created
+    // and cleared when EXEC or DISCARD completes on the wire. The
+    // clients must not hand this connection to a queued task while
+    // it is set, or that task would be queued inside the
+    // transaction by the server.
+    void setInTransaction(bool inTransaction)
+    {
+        inTransaction_.store(inTransaction);
+    }
+    bool isInTransaction() const
+    {
+        return inTransaction_.load();
+    }
+
+    // status_ is only mutated on the owning loop thread, so this
+    // must only be called from that thread.
+    bool isConnected() const
+    {
+        return status_ == ConnectStatus::kConnected;
+    }
+
+  private:
+    redisAsyncContext *redisContext_{nullptr};
+    const trantor::InetAddress serverAddr_;
+    const std::string hostname_;
+    std::shared_ptr<trantor::Resolver> resolver_;
+    const std::string username_;
+    const std::string password_;
+    const unsigned int db_;
+    trantor::EventLoop *loop_{nullptr};
+    std::unique_ptr<trantor::Channel> channel_{nullptr};
+    std::function<void(std::shared_ptr<RedisConnection> &&)> connectCallback_;
+    std::function<void(std::shared_ptr<RedisConnection> &&)>
+        disconnectCallback_;
+    std::function<void(const std::shared_ptr<RedisConnection> &)> idleCallback_;
+    std::queue<RedisResultCallback> resultCallbacks_;
+    std::queue<RedisExceptionCallback> exceptionCallbacks_;
+    ConnectStatus status_{ConnectStatus::kNone};
+    bool unhandledErrorLogged_{false};
+    std::atomic<bool> inTransaction_{false};
+    std::atomic<bool> disconnectRequested_{false};
+    std::unordered_map<unsigned long long, std::shared_ptr<SubscribeContext>>
+        subContexts_;
+
+    void startConnectionInLoop();
+    void connectWithResolvedIp(const std::string &ip);
+    static void addWrite(void *userData);
+    static void delWrite(void *userData);
+    static void addRead(void *userData);
+    static void delRead(void *userData);
+    static void cleanup(void *userData);
+    void handleRedisRead();
+    void handleRedisWrite();
+    void handleRedisError();
+    void handleResult(redisReply *result);
+    void sendCommandInLoop(const std::string &command,
+                           RedisResultCallback &&resultCallback,
+                           RedisExceptionCallback &&exceptionCallback);
+    void sendSubscribeInLoop(const std::shared_ptr<SubscribeContext> &subCtx);
+    void sendUnsubscribeInLoop(const std::shared_ptr<SubscribeContext> &subCtx);
+    void handleSubscribeResult(redisReply *result, SubscribeContext *subCtx);
+
+    void handleDisconnect();
+};
+
+using RedisConnectionPtr = std::shared_ptr<RedisConnection>;
+}
+}

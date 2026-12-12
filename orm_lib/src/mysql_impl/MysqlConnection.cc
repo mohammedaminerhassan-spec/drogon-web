@@ -1,0 +1,1658 @@
+#include "MysqlConnection.h"
+#include "MysqlResultImpl.h"
+#include <algorithm>
+#include <cstdio>
+#include <exception>
+#include <optional>
+#include <drogon/orm/DbTypes.h>
+#include <drogon/utils/Utilities.h>
+#include <string_view>
+#include <errmsg.h>
+#ifndef _WIN32
+#include <poll.h>
+#else
+#define POLLIN (1U << 0)
+#define POLLPRI (1U << 1)
+#define POLLOUT (1U << 2)
+#endif
+#include <regex>
+
+using namespace drogon;
+using namespace drogon::orm;
+
+namespace drogon
+{
+namespace orm
+{
+Result makeResult(std::shared_ptr<MYSQL_RES> &&r = nullptr,
+                  Result::SizeType affectedRows = 0,
+                  unsigned long long insertId = 0)
+{
+    return Result{std::make_shared<MysqlResultImpl>(std::move(r),
+                                                    affectedRows,
+                                                    insertId)};
+}
+
+}
+}
+
+namespace
+{
+struct PlaceholderScan
+{
+    std::vector<size_t> positions;
+    size_t quotedQuestionMarks{0};
+};
+
+PlaceholderScan scanPlaceholders(std::string_view sql)
+{
+    PlaceholderScan scan;
+    const size_t n = sql.size();
+    size_t i = 0;
+    auto countQuoted = [&scan, sql](size_t from, size_t to) {
+        for (size_t k = from; k < to; ++k)
+        {
+            if (sql[k] == '?')
+            {
+                ++scan.quotedQuestionMarks;
+            }
+        }
+    };
+    while (i < n)
+    {
+        const char c = sql[i];
+        if (c == '\'' || c == '"')
+        {
+            const size_t start = i;
+            ++i;
+            while (i < n)
+            {
+                if (sql[i] == '\\' && i + 1 < n)
+                {
+                    i += 2;
+                    continue;
+                }
+                if (sql[i] == c)
+                {
+                    if (i + 1 < n && sql[i + 1] == c)
+                    {
+                        i += 2;
+                        continue;
+                    }
+                    ++i;
+                    break;
+                }
+                ++i;
+            }
+            countQuoted(start, i);
+        }
+        else if (c == '`')
+        {
+            const size_t start = i;
+            ++i;
+            while (i < n)
+            {
+                if (sql[i] == '`')
+                {
+                    if (i + 1 < n && sql[i + 1] == '`')
+                    {
+                        i += 2;
+                        continue;
+                    }
+                    ++i;
+                    break;
+                }
+                ++i;
+            }
+            countQuoted(start, i);
+        }
+        else if (c == '#')
+        {
+            const size_t start = i;
+            while (i < n && sql[i] != '\n')
+            {
+                ++i;
+            }
+            countQuoted(start, i);
+        }
+        else if (c == '-' && i + 1 < n && sql[i + 1] == '-' &&
+                 (i + 2 >= n ||
+                  static_cast<unsigned char>(sql[i + 2]) <= ' '))
+        {
+            const size_t start = i;
+            while (i < n && sql[i] != '\n')
+            {
+                ++i;
+            }
+            countQuoted(start, i);
+        }
+        else if (c == '/' && i + 1 < n && sql[i + 1] == '*')
+        {
+            const size_t start = i;
+            i += 2;
+            while (i < n &&
+                   !(sql[i] == '*' && i + 1 < n && sql[i + 1] == '/'))
+            {
+                ++i;
+            }
+            if (i < n)
+            {
+                i += 2;
+            }
+            countQuoted(start, i);
+        }
+        else
+        {
+            if (c == '?')
+            {
+                scan.positions.push_back(i);
+            }
+            ++i;
+        }
+    }
+    return scan;
+}
+void appendFraction(std::string &out,
+                    unsigned long secondPart,
+                    unsigned int decimals)
+{
+    if (decimals == 0)
+    {
+        return;
+    }
+    char frac[16];
+    std::snprintf(frac, sizeof(frac), "%06lu", secondPart);
+    out.push_back('.');
+    out.append(frac, std::min<size_t>(decimals, 6));
+}
+
+std::string formatMysqlDate(const MYSQL_TIME &t)
+{
+    char buffer[32];
+    std::snprintf(buffer,
+                  sizeof(buffer),
+                  "%04u-%02u-%02u",
+                  t.year,
+                  t.month,
+                  t.day);
+    return buffer;
+}
+
+std::string formatMysqlDateTime(const MYSQL_TIME &t, unsigned int decimals)
+{
+    char buffer[64];
+    std::snprintf(buffer,
+                  sizeof(buffer),
+                  "%04u-%02u-%02u %02u:%02u:%02u",
+                  t.year,
+                  t.month,
+                  t.day,
+                  t.hour,
+                  t.minute,
+                  t.second);
+    std::string out = buffer;
+    appendFraction(out, t.second_part, decimals);
+    return out;
+}
+
+std::string formatMysqlTime(const MYSQL_TIME &t, unsigned int decimals)
+{
+    char buffer[64];
+    std::snprintf(buffer,
+                  sizeof(buffer),
+                  "%s%02u:%02u:%02u",
+                  t.neg ? "-" : "",
+                  t.hour,
+                  t.minute,
+                  t.second);
+    std::string out = buffer;
+    appendFraction(out, t.second_part, decimals);
+    return out;
+}
+bool fetchAllStmtRows(
+    MYSQL_STMT *stmt,
+    const std::vector<MysqlResultImpl::FieldInfo> &fields,
+    std::vector<std::vector<std::optional<std::string>>> &rows)
+{
+    enum class ColKind
+    {
+        Null,
+        SignedInt,
+        UnsignedInt,
+        Date,
+        DateTime,
+        Time,
+        Bytes
+    };
+    struct ColumnBuffer
+    {
+        std::vector<char> bytes;
+        long long signedValue{0};
+        unsigned long long unsignedValue{0};
+        MYSQL_TIME timeValue{};
+    };
+    constexpr size_t kChunkSize = 8192;
+    const size_t colCount = fields.size();
+    std::vector<ColumnBuffer> buffers(colCount);
+    std::vector<ColKind> kinds(colCount, ColKind::Bytes);
+    std::vector<unsigned long> lengths(colCount, 0);
+    std::vector<my_bool> isNulls(colCount, 0);
+    std::vector<my_bool> errors(colCount, 0);
+    std::vector<MYSQL_BIND> binds(colCount);
+    for (size_t i = 0; i < colCount; ++i)
+    {
+        const auto &field = fields[i];
+        MYSQL_BIND &bind = binds[i];
+        bind.buffer_length = 0;
+        bind.length = &lengths[i];
+        bind.is_null = &isNulls[i];
+        bind.error = &errors[i];
+        switch (field.type)
+        {
+            case MYSQL_TYPE_TINY:
+            case MYSQL_TYPE_SHORT:
+            case MYSQL_TYPE_INT24:
+            case MYSQL_TYPE_LONG:
+            case MYSQL_TYPE_LONGLONG:
+            case MYSQL_TYPE_YEAR:
+                if (field.flags & UNSIGNED_FLAG)
+                {
+                    kinds[i] = ColKind::UnsignedInt;
+                    bind.buffer_type = MYSQL_TYPE_LONGLONG;
+                    bind.is_unsigned = 1;
+                    bind.buffer = &buffers[i].unsignedValue;
+                    bind.buffer_length = sizeof(buffers[i].unsignedValue);
+                }
+                else
+                {
+                    kinds[i] = ColKind::SignedInt;
+                    bind.buffer_type = MYSQL_TYPE_LONGLONG;
+                    bind.buffer = &buffers[i].signedValue;
+                    bind.buffer_length = sizeof(buffers[i].signedValue);
+                }
+                break;
+            case MYSQL_TYPE_FLOAT:
+            case MYSQL_TYPE_DOUBLE:
+                // String bind on purpose (C6 delta #1 resolved): Connector/C
+                // ps_fetch_float32/ps_fetch_float64 (ma_stmt_codec.c) format
+                // via ma_gcvt/ma_fcvt (ma_dtoa.c, ports of the server's
+                // my_gcvt/my_fcvt) selected by field decimals exactly like
+                // server Field_float/Field_double::val_str, incl. ZEROFILL.
+                // That yields text-protocol formatting, unlike formatting
+                // the binary value ourselves. 64-byte buffer exceeds
+                // MAX_DOUBLE_STRING_REP_LENGTH so the gcvt width cap matches
+                // the server's and no fetch_column continuation is needed.
+                kinds[i] = ColKind::Bytes;
+                bind.buffer_type = MYSQL_TYPE_STRING;
+                buffers[i].bytes.assign(64, 0);
+                bind.buffer = buffers[i].bytes.data();
+                bind.buffer_length = buffers[i].bytes.size();
+                break;
+            case MYSQL_TYPE_DATE:
+                kinds[i] = ColKind::Date;
+                bind.buffer_type = MYSQL_TYPE_DATE;
+                bind.buffer = &buffers[i].timeValue;
+                bind.buffer_length = sizeof(buffers[i].timeValue);
+                break;
+            case MYSQL_TYPE_DATETIME:
+#ifdef MYSQL_TYPE_DATETIME2
+            case MYSQL_TYPE_DATETIME2:
+#endif
+            case MYSQL_TYPE_TIMESTAMP:
+#ifdef MYSQL_TYPE_TIMESTAMP2
+            case MYSQL_TYPE_TIMESTAMP2:
+#endif
+                kinds[i] = ColKind::DateTime;
+#ifdef MYSQL_TYPE_TIMESTAMP2
+                bind.buffer_type =
+                    (field.type == MYSQL_TYPE_TIMESTAMP ||
+                     field.type == MYSQL_TYPE_TIMESTAMP2)
+                        ? MYSQL_TYPE_TIMESTAMP
+                        : MYSQL_TYPE_DATETIME;
+#else
+                bind.buffer_type = field.type == MYSQL_TYPE_TIMESTAMP
+                                       ? MYSQL_TYPE_TIMESTAMP
+                                       : MYSQL_TYPE_DATETIME;
+#endif
+                bind.buffer = &buffers[i].timeValue;
+                bind.buffer_length = sizeof(buffers[i].timeValue);
+                break;
+            case MYSQL_TYPE_TIME:
+#ifdef MYSQL_TYPE_TIME2
+            case MYSQL_TYPE_TIME2:
+#endif
+                kinds[i] = ColKind::Time;
+                bind.buffer_type = MYSQL_TYPE_TIME;
+                bind.buffer = &buffers[i].timeValue;
+                bind.buffer_length = sizeof(buffers[i].timeValue);
+                break;
+            case MYSQL_TYPE_NULL:
+                kinds[i] = ColKind::Null;
+                bind.buffer_type = MYSQL_TYPE_NULL;
+                bind.buffer = nullptr;
+                break;
+            case MYSQL_TYPE_BIT:
+                kinds[i] = ColKind::Bytes;
+                bind.buffer_type = MYSQL_TYPE_BIT;
+                buffers[i].bytes.assign(8, 0);
+                bind.buffer = buffers[i].bytes.data();
+                bind.buffer_length = buffers[i].bytes.size();
+                break;
+            default:
+                kinds[i] = ColKind::Bytes;
+                bind.buffer_type = MYSQL_TYPE_STRING;
+                buffers[i].bytes.assign(
+                    std::min<size_t>(
+                        std::max<unsigned long>(field.length, 1), kChunkSize),
+                    0);
+                bind.buffer = buffers[i].bytes.data();
+                bind.buffer_length = buffers[i].bytes.size();
+                break;
+        }
+    }
+    if (mysql_stmt_bind_result(stmt, binds.data()) != 0)
+    {
+        return false;
+    }
+    rows.clear();
+    while (true)
+    {
+        const int rc = mysql_stmt_fetch(stmt);
+        if (rc == MYSQL_NO_DATA)
+        {
+            break;
+        }
+        if (rc != 0 && rc != MYSQL_DATA_TRUNCATED)
+        {
+            return false;
+        }
+        std::vector<std::optional<std::string>> row;
+        row.reserve(colCount);
+        for (size_t i = 0; i < colCount; ++i)
+        {
+            if (kinds[i] == ColKind::Null || isNulls[i])
+            {
+                row.push_back(std::nullopt);
+                continue;
+            }
+            switch (kinds[i])
+            {
+                case ColKind::SignedInt:
+                    row.push_back(std::to_string(buffers[i].signedValue));
+                    break;
+                case ColKind::UnsignedInt:
+                    row.push_back(std::to_string(buffers[i].unsignedValue));
+                    break;
+                case ColKind::Date:
+                    row.push_back(formatMysqlDate(buffers[i].timeValue));
+                    break;
+                case ColKind::DateTime:
+                    row.push_back(formatMysqlDateTime(
+                        buffers[i].timeValue, fields[i].decimals));
+                    break;
+                case ColKind::Time:
+                    row.push_back(formatMysqlTime(buffers[i].timeValue,
+                                                  fields[i].decimals));
+                    break;
+                case ColKind::Bytes:
+                case ColKind::Null:
+                default:
+                {
+                    std::string value;
+                    unsigned long copied =
+                        std::min(lengths[i],
+                                 static_cast<unsigned long>(
+                                     buffers[i].bytes.size()));
+                    value.append(buffers[i].bytes.data(), copied);
+                    unsigned long offset = copied;
+                    while (errors[i])
+                    {
+                        MYSQL_BIND chunkBind{};
+                        chunkBind.buffer_type = binds[i].buffer_type;
+                        chunkBind.buffer = buffers[i].bytes.data();
+                        chunkBind.buffer_length = buffers[i].bytes.size();
+                        chunkBind.length = &lengths[i];
+                        chunkBind.is_null = &isNulls[i];
+                        chunkBind.error = &errors[i];
+                        const int crc = mysql_stmt_fetch_column(
+                            stmt, &chunkBind, static_cast<unsigned int>(i),
+                            offset);
+                        if (crc != 0 && crc != MYSQL_DATA_TRUNCATED)
+                        {
+                            return false;
+                        }
+                        if (isNulls[i])
+                        {
+                            value.clear();
+                            break;
+                        }
+                        const unsigned long chunkCopied =
+                            std::min(lengths[i], chunkBind.buffer_length);
+                        if (chunkCopied == 0)
+                        {
+                            return false;
+                        }
+                        value.append(buffers[i].bytes.data(), chunkCopied);
+                        offset += chunkCopied;
+                    }
+                    row.push_back(std::move(value));
+                    break;
+                }
+            }
+        }
+        rows.push_back(std::move(row));
+    }
+    return true;
+}
+
+}
+
+MysqlConnection::MysqlConnection(trantor::EventLoop *loop,
+                                 const std::string &connInfo)
+    : DbConnection(loop),
+      mysqlPtr_(std::shared_ptr<MYSQL>(new MYSQL, [](MYSQL *p) {
+          mysql_close(p);
+          delete p;
+      }))
+{
+    static MysqlEnv env;
+    static thread_local MysqlThreadEnv threadEnv;
+    mysql_init(mysqlPtr_.get());
+    mysql_options(mysqlPtr_.get(), MYSQL_OPT_NONBLOCK, nullptr);
+#ifdef HAS_MYSQL_OPTIONSV
+    mysql_optionsv(mysqlPtr_.get(), MYSQL_OPT_RECONNECT, &reconnect_);
+#endif
+    auto connParams = parseConnString(connInfo);
+    for (auto const &kv : connParams)
+    {
+        auto key = kv.first;
+        auto value = kv.second;
+
+        std::transform(key.begin(),
+                       key.end(),
+                       key.begin(),
+                       [](unsigned char c) { return tolower(c); });
+        if (key == "host")
+        {
+            host_ = value;
+        }
+        else if (key == "user")
+        {
+            user_ = value;
+        }
+        else if (key == "dbname")
+        {
+            dbname_ = value;
+        }
+        else if (key == "port")
+        {
+            port_ = value;
+        }
+        else if (key == "password")
+        {
+            passwd_ = value;
+        }
+        else if (key == "client_encoding")
+        {
+            characterSet_ = value;
+        }
+    }
+}
+
+void MysqlConnection::init()
+{
+    std::weak_ptr<MysqlConnection> weakThis = weak_from_this();
+    loop_->queueInLoop([weakThis]() {
+        auto thisPtr = weakThis.lock();
+        if (!thisPtr)
+            return;
+        MYSQL *ret;
+        thisPtr->status_ = ConnectStatus::Connecting;
+        // Defensive: a (re)init must never inherit handles prepared on a
+        // previous server session.
+        thisPtr->closeAllCachedStmts();
+        thisPtr->waitStatus_ = mysql_real_connect_start(
+            &ret,
+            thisPtr->mysqlPtr_.get(),
+            thisPtr->host_.empty() ? nullptr : thisPtr->host_.c_str(),
+            thisPtr->user_.empty() ? nullptr : thisPtr->user_.c_str(),
+            thisPtr->passwd_.empty() ? nullptr : thisPtr->passwd_.c_str(),
+            thisPtr->dbname_.empty() ? nullptr : thisPtr->dbname_.c_str(),
+            thisPtr->port_.empty() ? 3306 : atol(thisPtr->port_.c_str()),
+            nullptr,
+            0);
+        auto fd = mysql_get_socket(thisPtr->mysqlPtr_.get());
+        if (fd < 0)
+        {
+            LOG_ERROR << "Connection with MySQL could not be established";
+            if (thisPtr->closeCallback_)
+            {
+                thisPtr->closeCallback_(thisPtr);
+            }
+            return;
+        }
+        thisPtr->channelPtr_ =
+            std::make_unique<trantor::Channel>(thisPtr->loop_, fd);
+        auto *self = thisPtr.get();
+        thisPtr->channelPtr_->setEventCallback(
+            [self]() { self->handleEvent(); });
+        thisPtr->setChannel();
+    });
+}
+
+void MysqlConnection::setChannel()
+{
+    if ((waitStatus_ & MYSQL_WAIT_READ) || (waitStatus_ & MYSQL_WAIT_EXCEPT))
+    {
+        if (!channelPtr_->isReading())
+            channelPtr_->enableReading();
+    }
+    if (waitStatus_ & MYSQL_WAIT_WRITE)
+    {
+        if (!channelPtr_->isWriting())
+            channelPtr_->enableWriting();
+    }
+    else
+    {
+        if (channelPtr_->isWriting())
+            channelPtr_->disableWriting();
+    }
+    if (waitStatus_ & MYSQL_WAIT_TIMEOUT)
+    {
+        auto timeout = mysql_get_timeout_value(mysqlPtr_.get());
+        auto thisPtr = shared_from_this();
+        loop_->runAfter(timeout, [thisPtr]() { thisPtr->handleTimeout(); });
+    }
+}
+
+void MysqlConnection::handleClosed()
+{
+    loop_->assertInLoopThread();
+    if (status_ == ConnectStatus::Bad)
+        return;
+    status_ = ConnectStatus::Bad;
+    if (stmtPtr_ && !stmtFromCache_)
+    {
+        mysql_stmt_close(stmtPtr_);
+        stmtPtr_ = nullptr;
+    }
+    closeAllCachedStmts();
+    resetStmtState();
+    channelPtr_->disableAll();
+    channelPtr_->remove();
+    assert(closeCallback_);
+    auto thisPtr = shared_from_this();
+    closeCallback_(thisPtr);
+}
+
+void MysqlConnection::disconnect()
+{
+    auto thisPtr = shared_from_this();
+    std::promise<int> pro;
+    auto f = pro.get_future();
+    loop_->runInLoop([thisPtr, &pro]() {
+        thisPtr->status_ = ConnectStatus::Bad;
+        if (thisPtr->channelPtr_)
+        {
+            thisPtr->channelPtr_->disableAll();
+            thisPtr->channelPtr_->remove();
+        }
+        if (thisPtr->stmtPtr_ && !thisPtr->stmtFromCache_)
+        {
+            mysql_stmt_close(thisPtr->stmtPtr_);
+            thisPtr->stmtPtr_ = nullptr;
+        }
+        thisPtr->closeAllCachedStmts();
+        thisPtr->resetStmtState();
+        thisPtr->mysqlPtr_.reset();
+        pro.set_value(1);
+    });
+    f.get();
+}
+
+void MysqlConnection::handleTimeout()
+{
+    int status = 0;
+    status |= MYSQL_WAIT_TIMEOUT;
+    MYSQL *ret;
+    if (status_ == ConnectStatus::Connecting)
+    {
+        waitStatus_ = mysql_real_connect_cont(&ret, mysqlPtr_.get(), status);
+        if (waitStatus_ == 0)
+        {
+            auto errorNo = mysql_errno(mysqlPtr_.get());
+            if (!ret && errorNo)
+            {
+                LOG_ERROR << "Error(" << errorNo << ") \""
+                          << mysql_error(mysqlPtr_.get()) << "\"";
+                LOG_ERROR << "Failed to mysql_real_connect()";
+                handleClosed();
+                return;
+            }
+            if (characterSet_.empty())
+            {
+                status_ = ConnectStatus::Ok;
+                if (okCallback_)
+                {
+                    auto thisPtr = shared_from_this();
+                    okCallback_(thisPtr);
+                }
+            }
+            else
+            {
+                startSetCharacterSet();
+                return;
+            }
+        }
+        setChannel();
+    }
+    else if (status_ == ConnectStatus::SettingCharacterSet)
+    {
+        continueSetCharacterSet(status);
+    }
+    else if (status_ == ConnectStatus::Ok)
+    {
+    }
+}
+
+void MysqlConnection::handleCmd(int status)
+{
+    switch (execStatus_)
+    {
+        case ExecStatus::RealQuery:
+        {
+            int err = 0;
+            waitStatus_ = mysql_real_query_cont(&err, mysqlPtr_.get(), status);
+            LOG_TRACE << "real_query:" << waitStatus_;
+            if (waitStatus_ == 0)
+            {
+                if (err)
+                {
+                    execStatus_ = ExecStatus::None;
+                    LOG_ERROR << "error:" << err << " status:" << status;
+                    outputError();
+                    return;
+                }
+                startStoreResult(false);
+            }
+            setChannel();
+            break;
+        }
+        case ExecStatus::StoreResult:
+        {
+            MYSQL_RES *ret;
+            waitStatus_ =
+                mysql_store_result_cont(&ret, mysqlPtr_.get(), status);
+            LOG_TRACE << "store_result:" << waitStatus_;
+            if (waitStatus_ == 0)
+            {
+                if (!ret && mysql_errno(mysqlPtr_.get()))
+                {
+                    execStatus_ = ExecStatus::None;
+                    LOG_ERROR << "error";
+                    outputError();
+                    return;
+                }
+                getResult(ret);
+            }
+            setChannel();
+            break;
+        }
+        case ExecStatus::NextResult:
+        {
+            int err;
+            waitStatus_ = mysql_next_result_cont(&err, mysqlPtr_.get(), status);
+            if (waitStatus_ == 0)
+            {
+                if (err)
+                {
+                    execStatus_ = ExecStatus::None;
+                    LOG_ERROR << "error:" << err << " status:" << status;
+                    outputError();
+                    return;
+                }
+                startStoreResult(false);
+            }
+            setChannel();
+            break;
+        }
+        case ExecStatus::StmtPrepare:
+        {
+            int err = 0;
+            waitStatus_ = mysql_stmt_prepare_cont(&err, stmtPtr_, status);
+            LOG_TRACE << "stmt_prepare:" << waitStatus_;
+            if (waitStatus_ == 0)
+            {
+                onStmtPrepared(err);
+            }
+            if (status_ != ConnectStatus::Bad)
+            {
+                setChannel();
+            }
+            break;
+        }
+        case ExecStatus::StmtExecute:
+        {
+            int err = 0;
+            waitStatus_ = mysql_stmt_execute_cont(&err, stmtPtr_, status);
+            LOG_TRACE << "stmt_execute:" << waitStatus_;
+            if (waitStatus_ == 0)
+            {
+                onStmtExecuted(err);
+            }
+            if (status_ != ConnectStatus::Bad)
+            {
+                setChannel();
+            }
+            break;
+        }
+        case ExecStatus::StmtStoreResult:
+        {
+            int err = 0;
+            waitStatus_ =
+                mysql_stmt_store_result_cont(&err, stmtPtr_, status);
+            LOG_TRACE << "stmt_store_result:" << waitStatus_;
+            if (waitStatus_ == 0)
+            {
+                onStmtStored(err);
+            }
+            if (status_ != ConnectStatus::Bad)
+            {
+                setChannel();
+            }
+            break;
+        }
+        case ExecStatus::StmtClose:
+        {
+            waitStatus_ =
+                mysql_stmt_close_cont(&stmtCloseRet_, stmtPtr_, status);
+            LOG_TRACE << "stmt_close:" << waitStatus_;
+            if (waitStatus_ == 0)
+            {
+                finishStmtClose();
+            }
+            else if (status_ != ConnectStatus::Bad)
+            {
+                setChannel();
+            }
+            break;
+        }
+        case ExecStatus::None:
+        {
+            if (waitStatus_ == 0)
+                handleClosed();
+            break;
+        }
+        default:
+            return;
+    }
+}
+
+void MysqlConnection::handleEvent()
+{
+    int status = 0;
+    auto revents = channelPtr_->revents();
+    if (revents & POLLIN)
+        status |= MYSQL_WAIT_READ;
+    if (revents & POLLOUT)
+        status |= MYSQL_WAIT_WRITE;
+    if (revents & POLLPRI)
+        status |= MYSQL_WAIT_EXCEPT;
+    status = (status & waitStatus_);
+    MYSQL *ret;
+    if (status_ == ConnectStatus::Connecting)
+    {
+        waitStatus_ = mysql_real_connect_cont(&ret, mysqlPtr_.get(), status);
+        if (waitStatus_ == 0)
+        {
+            auto errorNo = mysql_errno(mysqlPtr_.get());
+            if (!ret && errorNo)
+            {
+                LOG_ERROR << "Error(" << errorNo << ") \""
+                          << mysql_error(mysqlPtr_.get()) << "\"";
+                LOG_ERROR << "Failed to mysql_real_connect()";
+                handleClosed();
+                return;
+            }
+            if (characterSet_.empty())
+            {
+                status_ = ConnectStatus::Ok;
+                if (okCallback_)
+                {
+                    auto thisPtr = shared_from_this();
+                    okCallback_(thisPtr);
+                }
+            }
+            else
+            {
+                startSetCharacterSet();
+                return;
+            }
+        }
+        setChannel();
+    }
+    else if (status_ == ConnectStatus::Ok)
+    {
+        handleCmd(status);
+    }
+    else if (status_ == ConnectStatus::SettingCharacterSet)
+    {
+        continueSetCharacterSet(status);
+    }
+}
+
+void MysqlConnection::continueSetCharacterSet(int status)
+{
+    int err;
+    waitStatus_ = mysql_set_character_set_cont(&err, mysqlPtr_.get(), status);
+    if (waitStatus_ == 0)
+    {
+        if (err)
+        {
+            LOG_ERROR << "Error(" << err << ") \""
+                      << mysql_error(mysqlPtr_.get()) << "\"";
+            LOG_ERROR << "Failed to mysql_set_character_set_cont()";
+            handleClosed();
+            return;
+        }
+        status_ = ConnectStatus::Ok;
+        if (okCallback_)
+        {
+            auto thisPtr = shared_from_this();
+            okCallback_(thisPtr);
+        }
+    }
+    setChannel();
+}
+
+void MysqlConnection::startSetCharacterSet()
+{
+    int err;
+    waitStatus_ = mysql_set_character_set_start(&err,
+                                                mysqlPtr_.get(),
+                                                characterSet_.data());
+    if (waitStatus_ == 0)
+    {
+        if (err)
+        {
+            LOG_ERROR << "Error(" << err << ") \""
+                      << mysql_error(mysqlPtr_.get()) << "\"";
+            LOG_ERROR << "Failed to mysql_set_character_set_start()";
+            handleClosed();
+            return;
+        }
+        status_ = ConnectStatus::Ok;
+        if (okCallback_)
+        {
+            auto thisPtr = shared_from_this();
+            okCallback_(thisPtr);
+        }
+    }
+    else
+    {
+        status_ = ConnectStatus::SettingCharacterSet;
+    }
+    setChannel();
+}
+
+void MysqlConnection::execSqlInLoop(
+    std::string_view &&sql,
+    size_t paraNum,
+    std::vector<const char *> &&parameters,
+    std::vector<int> &&length,
+    std::vector<int> &&format,
+    ResultCallback &&rcb,
+    std::function<void(const std::exception_ptr &)> &&exceptCallback)
+{
+    LOG_TRACE << sql;
+    assert(paraNum == parameters.size());
+    assert(paraNum == length.size());
+    assert(paraNum == format.size());
+    assert(rcb);
+    assert(!isWorking_);
+    assert(!sql.empty());
+    if (status_ != ConnectStatus::Ok)
+    {
+        LOG_ERROR << "Connection is not ready";
+        auto exceptPtr =
+            std::make_exception_ptr(drogon::orm::BrokenConnection());
+        exceptCallback(exceptPtr);
+        return;
+    }
+    callback_ = std::move(rcb);
+    isWorking_ = true;
+    exceptionCallback_ = std::move(exceptCallback);
+    sql_ = std::string(sql.data(), sql.length());
+    auto failValidation = [this](const std::string &message) {
+        LOG_ERROR << message << " sql:" << sql_;
+        auto exceptPtr = std::make_exception_ptr(SqlError(message, sql_));
+        if (exceptionCallback_)
+        {
+            exceptionCallback_(exceptPtr);
+        }
+        exceptionCallback_ = nullptr;
+        callback_ = nullptr;
+        isWorking_ = false;
+        if (idleCb_)
+        {
+            idleCb_();
+        }
+    };
+    if (parameters.size() != paraNum || length.size() != paraNum ||
+        format.size() != paraNum)
+    {
+        failValidation("Parameter vectors size mismatch: paraNum=" +
+                       std::to_string(paraNum) +
+                       " parameters=" + std::to_string(parameters.size()) +
+                       " length=" + std::to_string(length.size()) +
+                       " format=" + std::to_string(format.size()));
+        return;
+    }
+    const auto scan = scanPlaceholders(sql);
+    if (scan.positions.size() != paraNum)
+    {
+        failValidation(
+            "The number of parameters (" + std::to_string(paraNum) +
+            ") does not match the number of placeholders (" +
+            std::to_string(scan.positions.size()) +
+            ")" +
+            (scan.quotedQuestionMarks > 0
+                 ? " ('?' inside string literals or comments is not a "
+                   "placeholder)"
+                 : ""));
+        return;
+    }
+    if (scan.quotedQuestionMarks > 0)
+    {
+        LOG_WARN << "Ignoring " << scan.quotedQuestionMarks
+                 << " '?' inside string literals/comments in sql:" << sql_;
+    }
+    if (paraNum == 0)
+    {
+        startQuery();
+        setChannel();
+        return;
+    }
+    resetStmtState();
+    preparedSql_.reserve(sql.size() + 8 * paraNum);
+    std::vector<int> compactFormats;
+    compactFormats.reserve(paraNum);
+    size_t cursor = 0;
+    for (size_t i = 0; i < paraNum; ++i)
+    {
+        const size_t pos = scan.positions[i];
+        preparedSql_.append(sql.data() + cursor, pos - cursor);
+        cursor = pos + 1;
+        if (format[i] == internal::DrogonDefaultValue)
+        {
+            preparedSql_.append("default");
+            continue;
+        }
+        preparedSql_.push_back('?');
+        switch (format[i])
+        {
+            case internal::MySqlTiny:
+            case internal::MySqlShort:
+            case internal::MySqlLong:
+            case internal::MySqlLongLong:
+            case internal::MySqlUTiny:
+            case internal::MySqlUShort:
+            case internal::MySqlULong:
+            case internal::MySqlULongLong:
+                if (!parameters[i])
+                {
+                    failValidation("Null buffer for numeric parameter " +
+                                   std::to_string(i));
+                    return;
+                }
+                break;
+            case internal::MySqlString:
+                if (length[i] < 0 ||
+                    (!parameters[i] && length[i] > 0))
+                {
+                    failValidation("Invalid string parameter " +
+                                   std::to_string(i));
+                    return;
+                }
+                break;
+            case internal::MySqlNull:
+                break;
+            default:
+                failValidation("MySQL does not recognize the parameter type " +
+                               std::to_string(format[i]));
+                return;
+        }
+        compactFormats.push_back(format[i]);
+        stmtParamPtrs_.push_back(parameters[i]);
+        stmtParamLengths_.push_back(
+            format[i] == internal::MySqlString
+                ? static_cast<unsigned long>(length[i])
+                : 0);
+        stmtParamIsNull_.push_back(format[i] == internal::MySqlNull ? 1 : 0);
+        stmtParamError_.push_back(0);
+    }
+    preparedSql_.append(sql.data() + cursor, sql.size() - cursor);
+    static const char emptyString[] = "";
+    stmtBinds_.reserve(compactFormats.size());
+    for (size_t b = 0; b < compactFormats.size(); ++b)
+    {
+        MYSQL_BIND bind{};
+        bind.length = &stmtParamLengths_[b];
+        bind.is_null = &stmtParamIsNull_[b];
+        bind.error = &stmtParamError_[b];
+        const char *ptr = stmtParamPtrs_[b];
+        switch (compactFormats[b])
+        {
+            case internal::MySqlTiny:
+                bind.buffer_type = MYSQL_TYPE_TINY;
+                bind.buffer = const_cast<char *>(ptr);
+                bind.buffer_length = sizeof(char);
+                break;
+            case internal::MySqlUTiny:
+                bind.buffer_type = MYSQL_TYPE_TINY;
+                bind.is_unsigned = 1;
+                bind.buffer = const_cast<char *>(ptr);
+                bind.buffer_length = sizeof(unsigned char);
+                break;
+            case internal::MySqlShort:
+                bind.buffer_type = MYSQL_TYPE_SHORT;
+                bind.buffer = const_cast<char *>(ptr);
+                bind.buffer_length = sizeof(short);
+                break;
+            case internal::MySqlUShort:
+                bind.buffer_type = MYSQL_TYPE_SHORT;
+                bind.is_unsigned = 1;
+                bind.buffer = const_cast<char *>(ptr);
+                bind.buffer_length = sizeof(unsigned short);
+                break;
+            case internal::MySqlLong:
+                bind.buffer_type = MYSQL_TYPE_LONG;
+                bind.buffer = const_cast<char *>(ptr);
+                bind.buffer_length = sizeof(int32_t);
+                break;
+            case internal::MySqlULong:
+                bind.buffer_type = MYSQL_TYPE_LONG;
+                bind.is_unsigned = 1;
+                bind.buffer = const_cast<char *>(ptr);
+                bind.buffer_length = sizeof(uint32_t);
+                break;
+            case internal::MySqlLongLong:
+                bind.buffer_type = MYSQL_TYPE_LONGLONG;
+                bind.buffer = const_cast<char *>(ptr);
+                bind.buffer_length = sizeof(int64_t);
+                break;
+            case internal::MySqlULongLong:
+                bind.buffer_type = MYSQL_TYPE_LONGLONG;
+                bind.is_unsigned = 1;
+                bind.buffer = const_cast<char *>(ptr);
+                bind.buffer_length = sizeof(uint64_t);
+                break;
+            case internal::MySqlNull:
+                bind.buffer_type = MYSQL_TYPE_NULL;
+                bind.buffer = nullptr;
+                break;
+            case internal::MySqlString:
+            default:
+                bind.buffer_type = MYSQL_TYPE_STRING;
+                bind.buffer = const_cast<char *>(ptr ? ptr : emptyString);
+                bind.buffer_length = stmtParamLengths_[b];
+                break;
+        }
+        if (compactFormats[b] != internal::MySqlString &&
+            compactFormats[b] != internal::MySqlNull)
+        {
+            stmtParamLengths_[b] = bind.buffer_length;
+        }
+        stmtBinds_.push_back(bind);
+    }
+    // Cache lookup by exact preparedSql_ bytes (post-rewrite). On a hit the
+    // handle is already prepared; re-executing it needs no mysql_stmt_reset
+    // (Connector/C mysql_stmt_execute frees/flushes the previous result
+    // internally once fetching reached MYSQL_NO_DATA). onStmtPrepared(0)
+    // revalidates the cached param count, rebinds and executes.
+    auto cacheIt = stmtCache_.find(preparedSql_);
+    if (cacheIt != stmtCache_.end())
+    {
+        stmtPtr_ = cacheIt->second.stmt;
+        stmtFromCache_ = true;
+        activeStmtCacheKey_ = preparedSql_;
+        stmtCacheParamCount_ = cacheIt->second.paramCount;
+        onStmtPrepared(0);
+    }
+    else
+    {
+        stmtFromCache_ = false;
+        activeStmtCacheKey_.clear();
+        stmtCacheParamCount_ = 0;
+        startStmtPrepare();
+    }
+    if (status_ == ConnectStatus::Ok)
+    {
+        setChannel();
+    }
+}
+
+void MysqlConnection::outputError()
+{
+    channelPtr_->disableAll();
+    auto errorNo = mysql_errno(mysqlPtr_.get());
+    LOG_ERROR << "Error(" << errorNo << ") [" << mysql_sqlstate(mysqlPtr_.get())
+              << "] \"" << mysql_error(mysqlPtr_.get()) << "\"";
+    LOG_ERROR << "sql:" << sql_;
+    if (isWorking_)
+    {
+        auto exceptPtr = std::make_exception_ptr(
+            SqlError(mysql_error(mysqlPtr_.get()), sql_, errorNo, 0));
+        exceptionCallback_(exceptPtr);
+        exceptionCallback_ = nullptr;
+
+        callback_ = nullptr;
+        isWorking_ = false;
+        if (errorNo != CR_SERVER_GONE_ERROR && errorNo != CR_SERVER_LOST)
+        {
+            idleCb_();
+        }
+    }
+    if (errorNo == CR_SERVER_GONE_ERROR || errorNo == CR_SERVER_LOST)
+    {
+        handleClosed();
+    }
+}
+
+void MysqlConnection::startQuery()
+{
+    int err;
+    waitStatus_ = mysql_real_query_start(&err,
+                                         mysqlPtr_.get(),
+                                         sql_.c_str(),
+                                         sql_.length());
+    LOG_TRACE << "real_query:" << waitStatus_;
+    execStatus_ = ExecStatus::RealQuery;
+    if (waitStatus_ == 0)
+    {
+        if (err)
+        {
+            LOG_ERROR << "error";
+            loop_->queueInLoop(
+                [thisPtr = shared_from_this()] { thisPtr->outputError(); });
+            return;
+        }
+        startStoreResult(true);
+    }
+}
+
+void MysqlConnection::startStoreResult(bool queueInLoop)
+{
+    MYSQL_RES *ret;
+    execStatus_ = ExecStatus::StoreResult;
+    waitStatus_ = mysql_store_result_start(&ret, mysqlPtr_.get());
+    LOG_TRACE << "store_result:" << waitStatus_;
+    if (waitStatus_ == 0)
+    {
+        execStatus_ = ExecStatus::None;
+        if (!ret && mysql_errno(mysqlPtr_.get()))
+        {
+            if (queueInLoop)
+            {
+                loop_->queueInLoop(
+                    [thisPtr = shared_from_this()] { thisPtr->outputError(); });
+            }
+            else
+            {
+                outputError();
+            }
+            return;
+        }
+        if (queueInLoop)
+        {
+            loop_->queueInLoop([thisPtr = shared_from_this(), ret] {
+                thisPtr->getResult(ret);
+            });
+        }
+        else
+        {
+            getResult(ret);
+        }
+    }
+}
+
+void MysqlConnection::getResult(MYSQL_RES *res)
+{
+    auto resultPtr = std::shared_ptr<MYSQL_RES>(res, [](MYSQL_RES *r) {
+        mysql_free_result(r);
+    });
+    auto Result = makeResult(std::move(resultPtr),
+                             mysql_affected_rows(mysqlPtr_.get()),
+                             mysql_insert_id(mysqlPtr_.get()));
+    if (isWorking_)
+    {
+        callback_(Result);
+        if (!mysql_more_results(mysqlPtr_.get()))
+        {
+            callback_ = nullptr;
+            exceptionCallback_ = nullptr;
+            isWorking_ = false;
+            idleCb_();
+        }
+        else
+        {
+            execStatus_ = ExecStatus::NextResult;
+            int err;
+            waitStatus_ = mysql_next_result_start(&err, mysqlPtr_.get());
+            if (waitStatus_ == 0)
+            {
+                if (err)
+                {
+                    execStatus_ = ExecStatus::None;
+                    LOG_ERROR << "error:" << err;
+                    outputError();
+                    return;
+                }
+                startStoreResult(false);
+            }
+        }
+    }
+}
+void MysqlConnection::resetStmtState()
+{
+    stmtPtr_ = nullptr;
+    stmtFromCache_ = false;
+    activeStmtCacheKey_.clear();
+    stmtCacheParamCount_ = 0;
+    stmtServerGone_ = false;
+    preparedSql_.clear();
+    stmtParamPtrs_.clear();
+    stmtParamLengths_.clear();
+    stmtParamIsNull_.clear();
+    stmtParamError_.clear();
+    stmtBinds_.clear();
+    switch (execStatus_)
+    {
+        case ExecStatus::StmtPrepare:
+        case ExecStatus::StmtExecute:
+        case ExecStatus::StmtStoreResult:
+        case ExecStatus::StmtClose:
+            execStatus_ = ExecStatus::None;
+            break;
+        default:
+            break;
+    }
+}
+
+void MysqlConnection::startStmtPrepare()
+{
+    stmtPtr_ = mysql_stmt_init(mysqlPtr_.get());
+    if (!stmtPtr_)
+    {
+        failStmtExecution();
+        return;
+    }
+    execStatus_ = ExecStatus::StmtPrepare;
+    int err = 0;
+    waitStatus_ = mysql_stmt_prepare_start(&err,
+                                           stmtPtr_,
+                                           preparedSql_.c_str(),
+                                           preparedSql_.length());
+    LOG_TRACE << "stmt_prepare:" << waitStatus_;
+    if (waitStatus_ == 0)
+    {
+        onStmtPrepared(err);
+    }
+}
+
+void MysqlConnection::onStmtPrepared(int err)
+{
+    if (err)
+    {
+        failStmtExecution();
+        return;
+    }
+    const unsigned long serverParams =
+        stmtFromCache_ ? stmtCacheParamCount_
+                       : mysql_stmt_param_count(stmtPtr_);
+    if (serverParams != stmtBinds_.size())
+    {
+        if (stmtFromCache_)
+        {
+            // Cached entry disagrees with this query's binds: never return
+            // it to the cache. Evict and let the close path own the handle.
+            // No execute was dispatched, and we do not retry with a fresh
+            // prepare (count disagreement is deterministic for this key).
+            eraseStmtCacheEntry(activeStmtCacheKey_);
+            stmtFromCache_ = false;
+        }
+        failStmtExecution(
+            "Prepared statement parameter count mismatch: server=" +
+            std::to_string(serverParams) +
+            " bound=" + std::to_string(stmtBinds_.size()));
+        return;
+    }
+    if (!stmtBinds_.empty() &&
+        mysql_stmt_bind_param(stmtPtr_, stmtBinds_.data()) != 0)
+    {
+        failStmtExecution();
+        return;
+    }
+    if (!stmtFromCache_)
+    {
+        insertStmtCache(preparedSql_, stmtPtr_, serverParams);
+        stmtFromCache_ = true;
+        activeStmtCacheKey_ = preparedSql_;
+        stmtCacheParamCount_ = serverParams;
+    }
+    startStmtExecute();
+}
+
+void MysqlConnection::startStmtExecute()
+{
+    execStatus_ = ExecStatus::StmtExecute;
+    int err = 0;
+    waitStatus_ = mysql_stmt_execute_start(&err, stmtPtr_);
+    LOG_TRACE << "stmt_execute:" << waitStatus_;
+    if (waitStatus_ == 0)
+    {
+        onStmtExecuted(err);
+    }
+}
+
+void MysqlConnection::onStmtExecuted(int err)
+{
+    if (err)
+    {
+        failStmtExecution();
+        return;
+    }
+    if (mysql_stmt_field_count(stmtPtr_) > 0)
+    {
+        startStmtStoreResult();
+    }
+    else
+    {
+        finishStmtResult();
+    }
+}
+
+void MysqlConnection::startStmtStoreResult()
+{
+    execStatus_ = ExecStatus::StmtStoreResult;
+    int err = 0;
+    waitStatus_ = mysql_stmt_store_result_start(&err, stmtPtr_);
+    LOG_TRACE << "stmt_store_result:" << waitStatus_;
+    if (waitStatus_ == 0)
+    {
+        onStmtStored(err);
+    }
+}
+
+void MysqlConnection::onStmtStored(int err)
+{
+    if (err)
+    {
+        failStmtExecution();
+        return;
+    }
+    finishStmtResult();
+}
+
+void MysqlConnection::finishStmtResult()
+{
+    std::vector<MysqlResultImpl::FieldInfo> fields;
+    std::vector<std::vector<std::optional<std::string>>> rows;
+    const unsigned long long insertId = mysql_stmt_insert_id(stmtPtr_);
+    unsigned long long affectedRows = mysql_stmt_affected_rows(stmtPtr_);
+    if (mysql_stmt_field_count(stmtPtr_) > 0)
+    {
+        MYSQL_RES *metaRes = mysql_stmt_result_metadata(stmtPtr_);
+        if (!metaRes)
+        {
+            failStmtExecution();
+            return;
+        }
+        const unsigned int fieldCount = mysql_num_fields(metaRes);
+        const MYSQL_FIELD *metaFields = mysql_fetch_fields(metaRes);
+        if (!metaFields && fieldCount > 0)
+        {
+            mysql_free_result(metaRes);
+            failStmtExecution();
+            return;
+        }
+        // Stmt metadata MYSQL_FIELDs come from the same server metadata
+        // packet layout as text-protocol fields (Connector/C
+        // mthd_stmt_get_result_metadata/unpack_fields), so type/flags/
+        // length/decimals below carry the same meanings as the MYSQL_RES
+        // path. Only a live-server A/B can confirm value-for-value parity.
+        fields.reserve(fieldCount);
+        for (unsigned int i = 0; i < fieldCount; ++i)
+        {
+            const MYSQL_FIELD &f = metaFields[i];
+            fields.push_back(MysqlResultImpl::FieldInfo{f.name ? f.name : "",
+                                                        f.type,
+                                                        f.flags,
+                                                        f.length,
+                                                        f.decimals});
+        }
+        mysql_free_result(metaRes);
+        affectedRows = mysql_stmt_num_rows(stmtPtr_);
+        if (!fetchAllStmtRows(stmtPtr_, fields, rows))
+        {
+            failStmtExecution();
+            return;
+        }
+    }
+    if (mysql_stmt_more_results(stmtPtr_))
+    {
+        stmtServerGone_ = true;
+        failStmtExecution(
+            "Multiple result sets from a single prepared statement are "
+            "not supported");
+        return;
+    }
+    Result result{std::make_shared<MysqlResultImpl>(
+        std::move(fields),
+        std::move(rows),
+        static_cast<Result::SizeType>(affectedRows),
+        insertId)};
+    if (isWorking_)
+    {
+        callback_(result);
+        callback_ = nullptr;
+        exceptionCallback_ = nullptr;
+        isWorking_ = false;
+    }
+    startStmtClose();
+}
+
+void MysqlConnection::startStmtClose()
+{
+    if (stmtFromCache_)
+    {
+        // Cache-owned handle: detach only, it stays prepared for reuse.
+        // stmtPtr_ is cleared by finishStmtClose()/resetStmtState().
+        finishStmtClose();
+        return;
+    }
+    if (!stmtPtr_)
+    {
+        finishStmtClose();
+        return;
+    }
+    execStatus_ = ExecStatus::StmtClose;
+    waitStatus_ = mysql_stmt_close_start(&stmtCloseRet_, stmtPtr_);
+    LOG_TRACE << "stmt_close:" << waitStatus_;
+    if (waitStatus_ == 0)
+    {
+        finishStmtClose();
+    }
+}
+
+void MysqlConnection::finishStmtClose()
+{
+    const bool serverGone = stmtServerGone_;
+    execStatus_ = ExecStatus::None;
+    stmtPtr_ = nullptr;
+    resetStmtState();
+    if (serverGone)
+    {
+        handleClosed();
+        return;
+    }
+    if (idleCb_)
+    {
+        idleCb_();
+    }
+}
+
+void MysqlConnection::failStmtExecution(std::string message)
+{
+    const unsigned int errorNo =
+        stmtPtr_ ? mysql_stmt_errno(stmtPtr_) : mysql_errno(mysqlPtr_.get());
+    const char *sqlState =
+        stmtPtr_ ? mysql_stmt_sqlstate(stmtPtr_)
+                 : mysql_sqlstate(mysqlPtr_.get());
+    if (message.empty())
+    {
+        message =
+            stmtPtr_ ? mysql_stmt_error(stmtPtr_) : mysql_error(mysqlPtr_.get());
+    }
+    LOG_ERROR << "Error(" << errorNo << ") [" << (sqlState ? sqlState : "")
+              << "] \"" << message << "\"";
+    LOG_ERROR << "sql:" << sql_;
+    stmtServerGone_ = stmtServerGone_ ||
+                      errorNo == CR_SERVER_GONE_ERROR ||
+                      errorNo == CR_SERVER_LOST;
+    if (stmtFromCache_ && isStmtGoneError(errorNo))
+    {
+        // Server no longer knows this statement (restart, auto-reconnect,
+        // stmt timeout): every cached handle on this session is invalid.
+        // Purge all entries; the active handle downgrades to close-owned.
+        // Failsafe: never retry with a fresh prepare here — execute may
+        // already have been dispatched, and re-executing could apply a
+        // non-idempotent statement twice. Fail loudly instead.
+        purgeStmtCacheOnStmtGone();
+        stmtFromCache_ = false;
+    }
+    if (isWorking_)
+    {
+        auto exceptPtr =
+            std::make_exception_ptr(SqlError(message, sql_, errorNo, 0));
+        if (exceptionCallback_)
+        {
+            exceptionCallback_(exceptPtr);
+        }
+        exceptionCallback_ = nullptr;
+        callback_ = nullptr;
+        isWorking_ = false;
+    }
+    if (stmtServerGone_)
+    {
+        if (stmtFromCache_)
+        {
+            // The blocking close below frees the handle; drop the cache
+            // entry first so closeAllCachedStmts() cannot close it twice.
+            eraseStmtCacheEntry(activeStmtCacheKey_);
+            stmtFromCache_ = false;
+        }
+        if (stmtPtr_)
+        {
+            mysql_stmt_close(stmtPtr_);
+            stmtPtr_ = nullptr;
+        }
+        resetStmtState();
+        execStatus_ = ExecStatus::None;
+        handleClosed();
+        return;
+    }
+    startStmtClose();
+}
+
+bool MysqlConnection::isStmtGoneError(unsigned int errorNo)
+{
+    switch (errorNo)
+    {
+        case 1243:  // ER_UNKNOWN_STMT_HANDLER (mysqld_error.h)
+        case CR_NO_PREPARE_STMT:
+        case CR_NO_STMT_METADATA:
+        case CR_STMT_CLOSED:
+        case CR_NEW_STMT_METADATA:
+        case CR_INVALID_STMT:
+        case CR_STMT_NO_RESULT:
+            return true;
+        default:
+            return false;
+    }
+}
+
+void MysqlConnection::insertStmtCache(const std::string &key,
+                                      MYSQL_STMT *stmt,
+                                      unsigned long paramCount)
+{
+    if (stmtCache_.find(key) != stmtCache_.end())
+    {
+        return;
+    }
+    if (stmtCache_.size() >= kMaxCachedStmts && !stmtCacheOrder_.empty())
+    {
+        const std::string oldest = stmtCacheOrder_.front();
+        stmtCacheOrder_.pop_front();
+        auto it = stmtCache_.find(oldest);
+        if (it != stmtCache_.end())
+        {
+            // Blocking close of an idle cached handle: COM_STMT_CLOSE is a
+            // single fire-and-forget packet (only a full socket write buffer
+            // could block), and wire order on this connection is preserved.
+            mysql_stmt_close(it->second.stmt);
+            stmtCache_.erase(it);
+        }
+    }
+    stmtCacheOrder_.push_back(key);
+    const std::string &stored = stmtCacheOrder_.back();
+    stmtCache_.emplace(std::string_view{stored.data(), stored.size()},
+                       CachedStmt{stmt, paramCount});
+}
+
+void MysqlConnection::eraseStmtCacheEntry(const std::string &key)
+{
+    auto it = stmtCache_.find(key);
+    if (it == stmtCache_.end())
+    {
+        return;
+    }
+    stmtCache_.erase(it);
+    for (auto dit = stmtCacheOrder_.begin(); dit != stmtCacheOrder_.end();
+         ++dit)
+    {
+        if (*dit == key)
+        {
+            stmtCacheOrder_.erase(dit);
+            break;
+        }
+    }
+}
+
+void MysqlConnection::purgeStmtCacheOnStmtGone()
+{
+    // Close every cached handle except the active one (its close is owned
+    // by failStmtExecution's close path), then drop all entries: after a
+    // stmt-gone error no cached server statement id on this session can be
+    // trusted. On a dead connection these closes fail fast and only free
+    // the client handles.
+    for (const auto &kv : stmtCache_)
+    {
+        if (kv.second.stmt != stmtPtr_)
+        {
+            mysql_stmt_close(kv.second.stmt);
+        }
+    }
+    stmtCache_.clear();
+    stmtCacheOrder_.clear();
+}
+
+void MysqlConnection::closeAllCachedStmts()
+{
+    for (const auto &kv : stmtCache_)
+    {
+        mysql_stmt_close(kv.second.stmt);
+    }
+    stmtCache_.clear();
+    stmtCacheOrder_.clear();
+}

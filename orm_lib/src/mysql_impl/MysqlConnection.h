@@ -1,0 +1,208 @@
+#pragma once
+
+#include "../DbConnection.h"
+#include <drogon/orm/DbClient.h>
+#include <trantor/net/EventLoop.h>
+#include <trantor/net/Channel.h>
+#include <trantor/utils/NonCopyable.h>
+#include <deque>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <unordered_map>
+#include <mysql.h>
+#include <string>
+
+namespace drogon
+{
+namespace orm
+{
+class MysqlConnection;
+using MysqlConnectionPtr = std::shared_ptr<MysqlConnection>;
+
+class MysqlConnection : public DbConnection,
+                        public std::enable_shared_from_this<MysqlConnection>
+{
+  public:
+    MysqlConnection(trantor::EventLoop *loop, const std::string &connInfo);
+
+    void init() override;
+
+    ~MysqlConnection()
+    {
+        if (stmtPtr_ && !stmtFromCache_)
+        {
+            mysql_stmt_close(stmtPtr_);
+            stmtPtr_ = nullptr;
+        }
+        closeAllCachedStmts();
+    }
+
+    void execSql(std::string_view &&sql,
+                 size_t paraNum,
+                 std::vector<const char *> &&parameters,
+                 std::vector<int> &&length,
+                 std::vector<int> &&format,
+                 ResultCallback &&rcb,
+                 std::function<void(const std::exception_ptr &)>
+                     &&exceptCallback) override
+    {
+        if (loop_->isInLoopThread())
+        {
+            execSqlInLoop(std::move(sql),
+                          paraNum,
+                          std::move(parameters),
+                          std::move(length),
+                          std::move(format),
+                          std::move(rcb),
+                          std::move(exceptCallback));
+        }
+        else
+        {
+            auto thisPtr = shared_from_this();
+            loop_->queueInLoop(
+                [thisPtr,
+                 sql = std::move(sql),
+                 paraNum,
+                 parameters = std::move(parameters),
+                 length = std::move(length),
+                 format = std::move(format),
+                 rcb = std::move(rcb),
+                 exceptCallback = std::move(exceptCallback)]() mutable {
+                    thisPtr->execSqlInLoop(std::move(sql),
+                                           paraNum,
+                                           std::move(parameters),
+                                           std::move(length),
+                                           std::move(format),
+                                           std::move(rcb),
+                                           std::move(exceptCallback));
+                });
+        }
+    }
+
+    void batchSql(std::deque<std::shared_ptr<SqlCmd>> &&) override
+    {
+        LOG_FATAL << "The mysql library does not support batch mode";
+        exit(1);
+    }
+
+    void disconnect() override;
+
+  private:
+    class MysqlEnv
+    {
+      public:
+        MysqlEnv()
+        {
+            mysql_library_init(0, nullptr, nullptr);
+        }
+
+        ~MysqlEnv()
+        {
+            mysql_library_end();
+        }
+    };
+
+    class MysqlThreadEnv
+    {
+      public:
+        MysqlThreadEnv()
+        {
+            mysql_thread_init();
+        }
+
+        ~MysqlThreadEnv()
+        {
+            mysql_thread_end();
+        }
+    };
+
+    void execSqlInLoop(
+        std::string_view &&sql,
+        size_t paraNum,
+        std::vector<const char *> &&parameters,
+        std::vector<int> &&length,
+        std::vector<int> &&format,
+        ResultCallback &&rcb,
+        std::function<void(const std::exception_ptr &)> &&exceptCallback);
+    void startSetCharacterSet();
+    void continueSetCharacterSet(int status);
+    std::unique_ptr<trantor::Channel> channelPtr_;
+    std::shared_ptr<MYSQL> mysqlPtr_;
+    std::string characterSet_;
+    void handleTimeout();
+    void handleCmd(int status);
+    void handleClosed();
+    void handleEvent();
+    void setChannel();
+    void getResult(MYSQL_RES *res);
+    void startQuery();
+    void startStoreResult(bool queueInLoop);
+    int waitStatus_;
+    unsigned int reconnect_{1};
+    enum class ExecStatus
+    {
+        None = 0,
+        RealQuery,
+        StoreResult,
+        NextResult,
+        StmtPrepare,
+        StmtExecute,
+        StmtStoreResult,
+        StmtClose
+    };
+    ExecStatus execStatus_{ExecStatus::None};
+
+    void outputError();
+    void startStmtPrepare();
+    void onStmtPrepared(int err);
+    void startStmtExecute();
+    void onStmtExecuted(int err);
+    void startStmtStoreResult();
+    void onStmtStored(int err);
+    void finishStmtResult();
+    void startStmtClose();
+    void finishStmtClose();
+    void failStmtExecution(std::string message = {});
+    void resetStmtState();
+    // Per-connection prepared-statement cache (C6 follow-up, TODO#1).
+    // Key: exact preparedSql_ bytes (post-DrogonDefaultValue rewrite).
+    // Bounded FIFO (64 entries/connection: covers the bounded distinct-SQL
+    // set of typical ORM workloads; server-side max_prepared_stmt_count
+    // defaults to 16382 per server, so 64/conn stays well within budget).
+    // Loop-thread only, like everything else in this class.
+    struct CachedStmt
+    {
+        MYSQL_STMT *stmt{nullptr};
+        unsigned long paramCount{0};
+    };
+    static constexpr size_t kMaxCachedStmts = 64;
+    void insertStmtCache(const std::string &key,
+                         MYSQL_STMT *stmt,
+                         unsigned long paramCount);
+    void eraseStmtCacheEntry(const std::string &key);
+    void purgeStmtCacheOnStmtGone();
+    void closeAllCachedStmts();
+    static bool isStmtGoneError(unsigned int errorNo);
+    std::deque<std::string> stmtCacheOrder_;
+    std::unordered_map<std::string_view, CachedStmt> stmtCache_;
+    // Ownership of stmtPtr_: cache-owned handles are detached (not closed)
+    // at StmtClose; fresh handles are closed there.
+    bool stmtFromCache_{false};
+    std::string activeStmtCacheKey_;
+    unsigned long stmtCacheParamCount_{0};
+    MYSQL_STMT *stmtPtr_{nullptr};
+    my_bool stmtCloseRet_{0};
+    bool stmtServerGone_{false};
+    std::string preparedSql_;
+    std::vector<const char *> stmtParamPtrs_;
+    std::vector<unsigned long> stmtParamLengths_;
+    std::vector<my_bool> stmtParamIsNull_;
+    std::vector<my_bool> stmtParamError_;
+    std::vector<MYSQL_BIND> stmtBinds_;
+    std::string sql_;
+    std::string host_, user_, passwd_, dbname_, port_;
+};
+
+}
+}

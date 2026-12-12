@@ -1,0 +1,512 @@
+#include "RedisConnection.h"
+#include "RedisClientLockFree.h"
+#include "RedisSubscriberImpl.h"
+#include "RedisTransactionImpl.h"
+#include "../../lib/src/TaskTimeoutFlag.h"
+using namespace drogon::nosql;
+
+RedisClientLockFree::RedisClientLockFree(
+    const trantor::InetAddress &serverAddress,
+    std::string hostname,
+    size_t numberOfConnections,
+    trantor::EventLoop *loop,
+    std::string username,
+    std::string password,
+    unsigned int db)
+    : loop_(loop),
+      serverAddr_(serverAddress),
+      hostname_(std::move(hostname)),
+      username_(std::move(username)),
+      password_(std::move(password)),
+      db_(db),
+      numberOfConnections_(numberOfConnections)
+{
+    assert(loop_);
+    for (size_t i = 0; i < numberOfConnections_; ++i)
+    {
+        loop_->queueInLoop([this]() { connections_.insert(newConnection()); });
+    }
+}
+
+RedisConnectionPtr RedisClientLockFree::newConnection()
+{
+    loop_->assertInLoopThread();
+    auto conn = std::make_shared<RedisConnection>(
+        serverAddr_, hostname_, username_, password_, db_, loop_);
+    std::weak_ptr<RedisClientLockFree> thisWeakPtr = shared_from_this();
+    conn->setConnectCallback([thisWeakPtr](RedisConnectionPtr &&conn) {
+        auto thisPtr = thisWeakPtr.lock();
+        if (thisPtr)
+        {
+            thisPtr->readyConnections_.push_back(conn);
+            thisPtr->handleNextTask(conn);
+        }
+    });
+    conn->setDisconnectCallback([thisWeakPtr](RedisConnectionPtr &&conn) {
+        auto thisPtr = thisWeakPtr.lock();
+        if (thisPtr)
+        {
+            thisPtr->connections_.erase(conn);
+            for (auto iter = thisPtr->readyConnections_.begin();
+                 iter != thisPtr->readyConnections_.end();
+                 ++iter)
+            {
+                if (*iter == conn)
+                {
+                    thisPtr->readyConnections_.erase(iter);
+                    break;
+                }
+            }
+            thisPtr->loop_->runAfter(2.0, [thisPtr, conn]() {
+                thisPtr->connections_.insert(thisPtr->newConnection());
+            });
+        }
+    });
+    conn->setIdleCallback([thisWeakPtr](const RedisConnectionPtr &connPtr) {
+        auto thisPtr = thisWeakPtr.lock();
+        if (thisPtr)
+        {
+            thisPtr->handleNextTask(connPtr);
+        }
+    });
+    return conn;
+}
+
+RedisConnectionPtr RedisClientLockFree::newSubscribeConnection(
+    const std::shared_ptr<RedisSubscriberImpl> &subscriber)
+{
+    loop_->assertInLoopThread();
+    auto conn = std::make_shared<RedisConnection>(
+        serverAddr_, hostname_, username_, password_, db_, loop_);
+    std::weak_ptr<RedisClientLockFree> weakThis = shared_from_this();
+    std::weak_ptr<RedisSubscriberImpl> weakSub(subscriber);
+    conn->setConnectCallback([weakThis, weakSub](RedisConnectionPtr &&conn) {
+        conn->getLoop()->assertInLoopThread();
+        auto thisPtr = weakThis.lock();
+        if (!thisPtr)
+            return;
+        thisPtr->loop_->assertInLoopThread();
+        auto subPtr = weakSub.lock();
+        if (subPtr)
+        {
+            subPtr->setConnection(conn);
+            subPtr->subscribeAll();
+        }
+        else
+        {
+            thisPtr->connections_.erase(conn);
+        }
+    });
+    conn->setDisconnectCallback([weakThis, weakSub](RedisConnectionPtr &&conn) {
+        auto thisPtr = weakThis.lock();
+        if (!thisPtr)
+            return;
+        thisPtr->connections_.erase(conn);
+        auto subPtr = weakSub.lock();
+        if (!subPtr)
+            return;
+        subPtr->clearConnection();
+
+        thisPtr->loop_->runAfter(2.0, [thisPtr, subPtr]() {
+            thisPtr->connections_.insert(
+                thisPtr->newSubscribeConnection(subPtr));
+        });
+    });
+    conn->setIdleCallback(
+        [weakThis, weakSub](const RedisConnectionPtr &connPtr) {
+            auto thisPtr = weakThis.lock();
+            if (!thisPtr)
+                return;
+            auto subPtr = weakSub.lock();
+            if (!subPtr)
+                return;
+            subPtr->subscribeNext();
+        });
+    return conn;
+}
+
+void RedisClientLockFree::execCommandAsync(
+    RedisResultCallback &&resultCallback,
+    RedisExceptionCallback &&exceptionCallback,
+    std::string command,
+    ...) noexcept
+{
+    loop_->assertInLoopThread();
+    if (timeout_ > 0.0)
+    {
+        va_list args;
+        va_start(args, command);
+        execCommandAsyncWithTimeout(command,
+                                    std::move(resultCallback),
+                                    std::move(exceptionCallback),
+                                    args);
+        va_end(args);
+        return;
+    }
+    RedisConnectionPtr connPtr;
+    {
+        if (!readyConnections_.empty())
+        {
+            if (connectionPos_ >= readyConnections_.size())
+            {
+                connPtr = readyConnections_[0];
+                connectionPos_ = 1;
+            }
+            else
+            {
+                connPtr = readyConnections_[connectionPos_++];
+            }
+        }
+    }
+    if (connPtr)
+    {
+        va_list args;
+        va_start(args, command);
+        connPtr->sendvCommand(command,
+                              std::move(resultCallback),
+                              std::move(exceptionCallback),
+                              args);
+        va_end(args);
+    }
+    else
+    {
+        LOG_TRACE << "no connection available, push command to buffer";
+        std::weak_ptr<RedisClientLockFree> thisWeakPtr = shared_from_this();
+        va_list args;
+        va_start(args, command);
+        auto formattedCmd = RedisConnection::getFormattedCommand(command, args);
+        va_end(args);
+        tasks_.emplace_back(
+            std::make_shared<std::function<void(const RedisConnectionPtr &)>>(
+                [thisWeakPtr,
+                 resultCallback = std::move(resultCallback),
+                 exceptionCallback = std::move(exceptionCallback),
+                 formattedCmd = std::move(formattedCmd)](
+                    const RedisConnectionPtr &connPtr) mutable {
+                    connPtr->sendFormattedCommand(std::move(formattedCmd),
+                                                  std::move(resultCallback),
+                                                  std::move(exceptionCallback));
+                }));
+    }
+}
+
+RedisClientLockFree::~RedisClientLockFree()
+{
+    closeAll();
+}
+
+void RedisClientLockFree::closeAll()
+{
+    for (auto &conn : connections_)
+    {
+        conn->disconnect();
+    }
+    readyConnections_.clear();
+    connections_.clear();
+}
+
+void RedisClientLockFree::newTransactionAsync(
+    const std::function<void(const std::shared_ptr<RedisTransaction> &)>
+        &callback)
+{
+    loop_->assertInLoopThread();
+    RedisConnectionPtr connPtr;
+
+    if (!readyConnections_.empty())
+    {
+        connPtr = readyConnections_[readyConnections_.size() - 1];
+        readyConnections_.resize(readyConnections_.size() - 1);
+    }
+
+    if (connPtr)
+    {
+        callback(makeTransaction(connPtr));
+    }
+    else
+    {
+        if (timeout_ <= 0.0)
+        {
+            std::weak_ptr<RedisClientLockFree> thisWeakPtr = shared_from_this();
+            auto selfTaskPtr =
+                std::make_shared<std::shared_ptr<
+                    std::function<void(const RedisConnectionPtr &)>>>(
+                    std::make_shared<
+                        std::function<void(const RedisConnectionPtr &)>>());
+            auto taskPtr = *selfTaskPtr;
+            *taskPtr = [selfTaskPtr, callback, thisWeakPtr](
+                           const RedisConnectionPtr &connPtr) {
+                auto thisPtr = thisWeakPtr.lock();
+                if (!thisPtr)
+                {
+                    // Break the self-reference cycle of this task.
+                    *selfTaskPtr = nullptr;
+                    return;
+                }
+                if (thisPtr->reserveConnection(connPtr))
+                {
+                    *selfTaskPtr = nullptr;
+                    callback(thisPtr->makeTransaction(connPtr));
+                    return;
+                }
+                // Not reservable (e.g. just EXEC-ed transaction
+                // connection still held by its owner). Keep this
+                // request at the front of the queue.
+                thisPtr->tasks_.push_front(*selfTaskPtr);
+            };
+            tasks_.emplace_back(taskPtr);
+        }
+        else
+        {
+            auto callbackPtr = std::make_shared<
+                std::function<void(const std::shared_ptr<RedisTransaction> &)>>(
+                callback);
+            auto transCbPtr = std::make_shared<std::weak_ptr<
+                std::function<void(const RedisConnectionPtr &)>>>();
+            std::weak_ptr<RedisClientLockFree> thisWeakPtr = shared_from_this();
+            auto selfTaskPtr =
+                std::make_shared<std::shared_ptr<
+                    std::function<void(const RedisConnectionPtr &)>>>(
+                    std::make_shared<
+                        std::function<void(const RedisConnectionPtr &)>>());
+            auto bufferCbPtr = *selfTaskPtr;
+            auto timeoutFlagPtr = std::make_shared<TaskTimeoutFlag>(
+                loop_,
+                std::chrono::duration<double>(timeout_),
+                [callbackPtr, transCbPtr, thisWeakPtr, selfTaskPtr]() {
+                    auto cbPtr = (*transCbPtr).lock();
+                    if (cbPtr)
+                    {
+                        if (auto thisPtr = thisWeakPtr.lock())
+                        {
+                            for (auto iter = thisPtr->tasks_.begin();
+                                 iter != thisPtr->tasks_.end();
+                                 ++iter)
+                            {
+                                if (cbPtr == *iter)
+                                {
+                                    thisPtr->tasks_.erase(iter);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    // Break the self-reference cycle of the task.
+                    *selfTaskPtr = nullptr;
+                    (*callbackPtr)(nullptr);
+                });
+            *bufferCbPtr = [selfTaskPtr,
+                            callbackPtr,
+                            timeoutFlagPtr,
+                            thisWeakPtr](const RedisConnectionPtr &connPtr) {
+                auto thisPtr = thisWeakPtr.lock();
+                if (!thisPtr)
+                {
+                    // The timer callback owns breaking the cycle
+                    // when it fires; resetting here could race it.
+                    return;
+                }
+                if (timeoutFlagPtr->done())
+                {
+                    return;
+                }
+                if (thisPtr->reserveConnection(connPtr))
+                {
+                    *selfTaskPtr = nullptr;
+                    (*callbackPtr)(thisPtr->makeTransaction(connPtr));
+                    return;
+                }
+                thisPtr->tasks_.push_front(*selfTaskPtr);
+            };
+            tasks_.emplace_back(bufferCbPtr);
+
+            (*transCbPtr) = bufferCbPtr;
+            timeoutFlagPtr->runTimer();
+        }
+    }
+}
+
+bool RedisClientLockFree::reserveConnection(
+    const RedisConnectionPtr &connPtr)
+{
+    loop_->assertInLoopThread();
+    for (auto iter = readyConnections_.begin();
+         iter != readyConnections_.end();
+         ++iter)
+    {
+        if (*iter == connPtr)
+        {
+            readyConnections_.erase(iter);
+            return true;
+        }
+    }
+    return false;
+}
+
+std::shared_ptr<RedisTransaction> RedisClientLockFree::makeTransaction(
+    const RedisConnectionPtr &connPtr)
+{
+    std::weak_ptr<RedisClientLockFree> thisWeakPtr = shared_from_this();
+    auto trans = std::shared_ptr<RedisTransactionImpl>(
+        new RedisTransactionImpl(connPtr),
+        [thisWeakPtr, connPtr](RedisTransactionImpl *p) {
+            delete p;
+            auto thisPtr = thisWeakPtr.lock();
+            if (!thisPtr)
+            {
+                return;
+            }
+            // Return the connection on its own loop thread and
+            // only if still connected. The deleter can run on any
+            // thread that releases the last reference; mutating
+            // readyConnections_ there would race with the loop,
+            // and a dead connection must not re-enter the pool
+            // (its disconnect callback may already have run).
+            thisPtr->loop_->queueInLoop([thisPtr, connPtr]() {
+                if (!connPtr->isConnected())
+                {
+                    return;
+                }
+                thisPtr->readyConnections_.push_back(connPtr);
+                thisPtr->handleNextTask(connPtr);
+            });
+        });
+    connPtr->setInTransaction(true);
+    trans->doBegin();
+    return trans;
+}
+
+void RedisClientLockFree::handleNextTask(const RedisConnectionPtr &connPtr)
+{
+    loop_->assertInLoopThread();
+    if (!connPtr || connPtr->isInTransaction())
+    {
+        // Reserved by an open transaction: a drained +QUEUED reply
+        // must not hand this connection to a queued task, which
+        // the server would queue inside the transaction.
+        return;
+    }
+    std::shared_ptr<std::function<void(const RedisConnectionPtr &)>> taskPtr;
+
+    if (!tasks_.empty())
+    {
+        taskPtr = std::move(tasks_.front());
+        tasks_.pop_front();
+    }
+
+    if (taskPtr && (*taskPtr))
+    {
+        (*taskPtr)(connPtr);
+    }
+}
+
+void RedisClientLockFree::execCommandAsyncWithTimeout(
+    const std::string &command,
+    RedisResultCallback &&resultCallback,
+    RedisExceptionCallback &&exceptionCallback,
+    va_list ap)
+{
+    auto expCbPtr =
+        std::make_shared<RedisExceptionCallback>(std::move(exceptionCallback));
+    auto bufferCbPtr = std::make_shared<
+        std::weak_ptr<std::function<void(const RedisConnectionPtr &)>>>();
+    std::weak_ptr<RedisClientLockFree> thisWeakPtr = shared_from_this();
+    auto timeoutFlagPtr = std::make_shared<TaskTimeoutFlag>(
+        loop_,
+        std::chrono::duration<double>(timeout_),
+        [expCbPtr, bufferCbPtr, thisWeakPtr]() {
+            auto bfCbPtr = (*bufferCbPtr).lock();
+            if (bfCbPtr)
+            {
+                if (auto thisPtr = thisWeakPtr.lock())
+                {
+                    for (auto iter = thisPtr->tasks_.begin();
+                         iter != thisPtr->tasks_.end();
+                         ++iter)
+                    {
+                        if (bfCbPtr == *iter)
+                        {
+                            thisPtr->tasks_.erase(iter);
+                            break;
+                        }
+                    }
+                }
+            }
+            if (*expCbPtr)
+            {
+                (*expCbPtr)(RedisException(RedisErrorCode::kTimeout,
+                                           "Command execution timeout"));
+            }
+        });
+    auto newResultCallback = [resultCallback = std::move(resultCallback),
+                              timeoutFlagPtr](const RedisResult &result) {
+        if (timeoutFlagPtr->done())
+        {
+            return;
+        }
+        if (resultCallback)
+        {
+            resultCallback(result);
+        }
+    };
+    auto newExceptionCallback = [expCbPtr,
+                                 timeoutFlagPtr](const RedisException &err) {
+        if (timeoutFlagPtr->done())
+        {
+            return;
+        }
+        if (*expCbPtr)
+        {
+            (*expCbPtr)(err);
+        }
+    };
+    RedisConnectionPtr connPtr;
+    {
+        if (!readyConnections_.empty())
+        {
+            if (connectionPos_ >= readyConnections_.size())
+            {
+                connPtr = readyConnections_[0];
+                connectionPos_ = 1;
+            }
+            else
+            {
+                connPtr = readyConnections_[connectionPos_++];
+            }
+        }
+    }
+    if (connPtr)
+    {
+        connPtr->sendvCommand(command,
+                              std::move(newResultCallback),
+                              std::move(newExceptionCallback),
+                              ap);
+    }
+    else
+    {
+        LOG_TRACE << "no connection available, push command to buffer";
+        auto formattedCmd = RedisConnection::getFormattedCommand(command, ap);
+        auto bfCbPtr =
+            std::make_shared<std::function<void(const RedisConnectionPtr &)>>(
+                [resultCallback = std::move(newResultCallback),
+                 exceptionCallback = std::move(newExceptionCallback),
+                 formattedCmd = std::move(formattedCmd)](
+                    const RedisConnectionPtr &connPtr) mutable {
+                    connPtr->sendFormattedCommand(std::move(formattedCmd),
+                                                  std::move(resultCallback),
+                                                  std::move(exceptionCallback));
+                });
+        (*bufferCbPtr) = bfCbPtr;
+        tasks_.emplace_back(bfCbPtr);
+    }
+    timeoutFlagPtr->runTimer();
+}
+
+std::shared_ptr<RedisSubscriber> RedisClientLockFree::newSubscriber() noexcept
+{
+    auto subscriber = std::make_shared<RedisSubscriberImpl>();
+    loop_->runInLoop([this, subscriber]() {
+        connections_.insert(newSubscribeConnection(subscriber));
+    });
+
+    return subscriber;
+}

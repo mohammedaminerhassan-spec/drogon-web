@@ -1,0 +1,143 @@
+# Development stack: Drogon app behind nginx, with Postgres, MariaDB,
+# Redis and MongoDB for local development.
+#
+# Usage (from the repository root):
+#   docker compose -f docker/dev/compose.yaml up --build
+#
+# The app image (docker/ubuntu/Dockerfile) builds and installs the
+# Drogon library only; it has no CMD. Override `command` below (or in
+# a compose.override.yaml) with your application binary and arguments.
+
+services:
+  app:
+    build:
+      context: ../..
+      dockerfile: docker/ubuntu/Dockerfile
+    image: web-drogon:dev
+    # Replace with your application entrypoint, e.g.
+    #   command: ["/opt/app/server", "-c", "/opt/app/config.json"]
+    # The placeholder keeps the container alive for debugging
+    # (docker compose exec app sh) until an app command is set.
+    command: ["sleep", "infinity"]
+    environment:
+      # Consumed by the application through its config.json; the
+      # service names below are the hostnames on the compose network.
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      MARIADB_HOST: mariadb
+      MARIADB_PORT: "3306"
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      MONGO_HOST: mongo
+      MONGO_PORT: "27017"
+    # Not published to the host: nginx is the only entry point.
+    expose:
+      - "8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mariadb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mongo:
+        condition: service_healthy
+    networks:
+      - devnet
+
+  nginx:
+    image: nginx:1.27-alpine
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      # Uncomment to enable the HTTPS server block in nginx.conf:
+      # - ./certs:/etc/nginx/certs:ro
+    depends_on:
+      - app
+    networks:
+      - devnet
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-postgres}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-postgres} -d $${POSTGRES_DB:-postgres}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    networks:
+      - devnet
+
+  mariadb:
+    image: mariadb:11
+    environment:
+      MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD:-rootpass}
+      MARIADB_DATABASE: ${MARIADB_DATABASE:-drogon}
+      MARIADB_USER: ${MARIADB_USER:-drogon}
+      MARIADB_PASSWORD: ${MARIADB_PASSWORD:-drogonpass}
+    ports:
+      - "127.0.0.1:${MARIADB_PORT:-3306}:3306"
+    volumes:
+      - mariadbdata:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mariadb-admin ping -h localhost -u root -p\"$${MARIADB_ROOT_PASSWORD}\""]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 15s
+    networks:
+      - devnet
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+    networks:
+      - devnet
+
+  mongo:
+    image: mongo:7
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_INITDB_ROOT_USERNAME:-root}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_INITDB_ROOT_PASSWORD:-rootpass}
+    ports:
+      - "127.0.0.1:${MONGO_PORT:-27017}:27017"
+    volumes:
+      - mongodata:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    networks:
+      - devnet
+
+volumes:
+  pgdata:
+  mariadbdata:
+  redisdata:
+  mongodata:
+
+networks:
+  devnet:
+    driver: bridge

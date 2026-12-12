@@ -1,0 +1,249 @@
+#include <drogon/drogon.h>
+#include <trantor/utils/Logger.h>
+#include <drogon/plugins/RealIpResolver.h>
+#include <cstdlib>
+#include <cstring>
+
+using namespace drogon;
+using namespace drogon::plugin;
+
+struct XForwardedForParser : public trantor::NonCopyable
+{
+    explicit XForwardedForParser(std::string value)
+        : value_(std::move(value)), start_(value_.c_str()), len_(value_.size())
+    {
+    }
+
+    std::string getNext()
+    {
+        if (len_ == 0)
+        {
+            return {};
+        }
+        const char *cur;
+        for (cur = start_ + len_ - 1; cur > start_; --cur, --len_)
+        {
+            if (*cur != ' ' && *cur != ',')
+            {
+                break;
+            }
+        }
+        for (; cur > start_; --cur)
+        {
+            if (*cur == ' ' || *cur == ',')
+            {
+                ++cur;
+                break;
+            }
+        }
+        std::string ip{cur, len_ - (cur - start_)};
+        len_ = cur == start_ ? 0 : cur - start_ - 1;
+        return ip;
+    }
+
+  private:
+    std::string value_;
+    const char *start_;
+    size_t len_;
+};
+static trantor::InetAddress parseAddress(const std::string &addr)
+{
+    std::string ip = addr;
+    uint16_t port = 0;
+
+    if (ip.size() >= 2 && ip.front() == '[')
+    {
+        auto close = ip.find(']');
+        if (close == std::string::npos)
+        {
+            return trantor::InetAddress(ip, 0, true);
+        }
+        std::string host = ip.substr(1, close - 1);
+        if (close + 1 < ip.size() && ip[close + 1] == ':')
+        {
+            port = static_cast<uint16_t>(
+                std::strtoul(ip.c_str() + close + 2, nullptr, 10));
+        }
+        return trantor::InetAddress(host, port, true);
+    }
+
+    auto firstColon = ip.find(':');
+    if (firstColon != std::string::npos && firstColon == ip.rfind(':'))
+    {
+        port = static_cast<uint16_t>(
+            std::strtoul(ip.c_str() + firstColon + 1, nullptr, 10));
+        ip.resize(firstColon);
+    }
+    else if (firstColon != std::string::npos)
+    {
+        return trantor::InetAddress(ip, 0, true);
+    }
+    trantor::InetAddress v4(ip, port);
+    if (!v4.isUnspecified())
+    {
+        return v4;
+    }
+    return trantor::InetAddress(ip, port, true);
+}
+
+void RealIpResolver::initAndStart(const Json::Value &config)
+{
+    fromHeader_ = config.get("from_header", "x-forwarded-for").asString();
+    attributeKey_ = config.get("attribute_key", "real-ip").asString();
+
+    std::transform(fromHeader_.begin(),
+                   fromHeader_.end(),
+                   fromHeader_.begin(),
+                   [](unsigned char c) { return tolower(c); });
+    if (fromHeader_ == "x-forwarded-for")
+    {
+        useXForwardedFor_ = true;
+    }
+
+    const Json::Value &trustIps = config["trust_ips"];
+    if (!trustIps.isNull() && !trustIps.isArray())
+    {
+        throw std::runtime_error("Invalid trusted_ips. Should be array.");
+    }
+    for (const auto &ipOrCidr : trustIps)
+    {
+        trustCIDRs_.emplace_back(ipOrCidr.asString());
+    }
+
+    drogon::app().registerPreRoutingAdvice([this](const HttpRequestPtr &req) {
+        const auto &headers = req->headers();
+        auto ipHeaderFind = headers.find(fromHeader_);
+        const trantor::InetAddress &peerAddr = req->getPeerAddr();
+        if (ipHeaderFind == headers.end() || !matchCidr(peerAddr, trustCIDRs_))
+        {
+            req->attributes()->insert(attributeKey_, peerAddr);
+            return;
+        }
+        const std::string &ipHeader = ipHeaderFind->second;
+        if (!useXForwardedFor_)
+        {
+            trantor::InetAddress addr = parseAddress(ipHeader);
+            if (addr.isUnspecified())
+            {
+                req->attributes()->insert(attributeKey_, peerAddr);
+            }
+            else
+            {
+                req->attributes()->insert(attributeKey_, addr);
+            }
+            return;
+        }
+        XForwardedForParser parser(ipHeader);
+        std::string ip;
+        while (!(ip = parser.getNext()).empty())
+        {
+            trantor::InetAddress addr = parseAddress(ip);
+            if (addr.isUnspecified() || matchCidr(addr, trustCIDRs_))
+            {
+                continue;
+            }
+            req->attributes()->insert(attributeKey_, addr);
+            return;
+        }
+        req->attributes()->insert(attributeKey_, peerAddr);
+    });
+}
+
+void RealIpResolver::shutdown()
+{
+}
+
+const trantor::InetAddress &RealIpResolver::GetRealAddr(
+    const HttpRequestPtr &req)
+{
+    auto *plugin = app().getPlugin<drogon::plugin::RealIpResolver>();
+    if (!plugin)
+    {
+        return req->getPeerAddr();
+    }
+    return plugin->getRealAddr(req);
+}
+
+const trantor::InetAddress &RealIpResolver::getRealAddr(
+    const HttpRequestPtr &req) const
+{
+    const std::shared_ptr<Attributes> &attributesPtr = req->getAttributes();
+    if (!attributesPtr->find(attributeKey_))
+    {
+        return req->getPeerAddr();
+    }
+    return attributesPtr->get<trantor::InetAddress>(attributeKey_);
+}
+static bool comparePrefix(const std::string &addr,
+                          const std::string &network,
+                          uint16_t prefixLen)
+{
+    if (addr.size() != network.size())
+    {
+        return false;
+    }
+    const auto fullBytes = static_cast<size_t>(prefixLen / 8);
+    const auto remainingBits = static_cast<uint8_t>(prefixLen % 8);
+    if (fullBytes > 0 &&
+        std::memcmp(addr.data(), network.data(), fullBytes) != 0)
+    {
+        return false;
+    }
+    if (remainingBits == 0)
+    {
+        return true;
+    }
+    const auto mask = static_cast<uint8_t>(0xff << (8 - remainingBits));
+    return (static_cast<uint8_t>(addr[fullBytes]) & mask) ==
+           (static_cast<uint8_t>(network[fullBytes]) & mask);
+}
+
+bool RealIpResolver::matchCidr(const trantor::InetAddress &addr,
+                               const CIDRs &trustCIDRs)
+{
+    const std::string ip = addr.toIpNetEndian();
+    if (ip.empty())
+    {
+        return false;
+    }
+    for (const auto &cidr : trustCIDRs)
+    {
+        if (comparePrefix(ip, cidr.network_, cidr.prefixLen_))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+RealIpResolver::CIDR::CIDR(const std::string &ipOrCidr)
+{
+    auto pos = ipOrCidr.find('/');
+    std::string ip = ipOrCidr;
+    if (pos != std::string::npos)
+    {
+        ip = ipOrCidr.substr(0, pos);
+        prefixLen_ = static_cast<uint16_t>(std::stoi(ipOrCidr.substr(pos + 1)));
+    }
+
+    trantor::InetAddress addr(ip, 0);
+    if (addr.isUnspecified())
+    {
+        addr = trantor::InetAddress(ip, 0, true);
+        if (addr.isUnspecified())
+        {
+            throw std::runtime_error("Bad ip address: " + ip);
+        }
+    }
+
+    if (pos == std::string::npos)
+    {
+        prefixLen_ = addr.isIpV6() ? 128 : 32;
+    }
+    else if (prefixLen_ > (addr.isIpV6() ? 128 : 32))
+    {
+        throw std::runtime_error("Bad CIDR block: " + ipOrCidr);
+    }
+
+    network_ = addr.toIpNetEndian();
+}
