@@ -6,6 +6,7 @@
 #include "WebSocketConnectionImpl.h"
 #include "HttpAppFrameworkImpl.h"
 #include <drogon/utils/Utilities.h>
+#include <cctype>
 #include <drogon/config.h>
 #include <trantor/net/InetAddress.h>
 #include <trantor/utils/Utilities.h>
@@ -343,12 +344,12 @@ WebSocketClientImpl::WebSocketClientImpl(trantor::EventLoop *loop,
                    lowerHost.end(),
                    lowerHost.begin(),
                    [](unsigned char c) { return tolower(c); });
-    if (lowerHost.find("wss://") != std::string::npos)
+    if (lowerHost.compare(0, 6, "wss://") == 0)
     {
         useSSL_ = true;
         lowerHost = lowerHost.substr(6);
     }
-    else if (lowerHost.find("ws://") != std::string::npos)
+    else if (lowerHost.compare(0, 5, "ws://") == 0)
     {
         useSSL_ = false;
         lowerHost = lowerHost.substr(5);
@@ -356,6 +357,17 @@ WebSocketClientImpl::WebSocketClientImpl(trantor::EventLoop *loop,
     else
     {
         return;
+    }
+    {
+        const auto authorityEnd = lowerHost.find('/');
+        const auto atPos = lowerHost.find('@');
+        if (atPos != std::string::npos &&
+            (authorityEnd == std::string::npos || atPos < authorityEnd))
+        {
+            LOG_WARN << "WebSocketClient host string contains unsupported "
+                        "userinfo; rejecting";
+            return;
+        }
     }
     auto pos = lowerHost.find(']');
     if (lowerHost[0] == '[' && pos != std::string::npos)
@@ -432,8 +444,47 @@ void WebSocketClientImpl::sendReq(const trantor::TcpConnectionPtr &connPtr)
     assert(upgradeRequest_);
     auto implPtr = static_cast<HttpRequestImpl *>(upgradeRequest_.get());
     implPtr->appendToBuffer(&buffer);
-    LOG_TRACE << "Send request:"
-              << std::string(buffer.peek(), buffer.readableBytes());
+    {
+        std::string_view buf(buffer.peek(), buffer.readableBytes());
+        std::string redacted;
+        redacted.reserve(buf.size());
+        size_t pos = 0;
+        while (pos < buf.size())
+        {
+            auto eol = buf.find('\n', pos);
+            if (eol == std::string_view::npos)
+                eol = buf.size();
+            const auto line = buf.substr(pos, eol - pos);
+            const auto startsWithCi = [](std::string_view text,
+                                         std::string_view prefix) {
+                if (text.size() < prefix.size())
+                    return false;
+                for (size_t i = 0; i < prefix.size(); ++i)
+                {
+                    if (std::tolower(
+                            static_cast<unsigned char>(text[i])) !=
+                        std::tolower(static_cast<unsigned char>(prefix[i])))
+                        return false;
+                }
+                return true;
+            };
+            if (startsWithCi(line, "authorization:") ||
+                startsWithCi(line, "proxy-authorization:"))
+            {
+                const auto colon = line.find(':');
+                redacted.append(line.substr(0, colon + 1));
+                redacted.append(" ***");
+            }
+            else
+            {
+                redacted.append(line);
+            }
+            if (eol < buf.size())
+                redacted.push_back('\n');
+            pos = eol + 1;
+        }
+        LOG_TRACE << "Send request:" << redacted;
+    }
     connPtr->send(std::move(buffer));
 }
 

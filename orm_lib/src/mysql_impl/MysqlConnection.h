@@ -165,19 +165,13 @@ class MysqlConnection : public DbConnection,
     void finishStmtClose();
     void failStmtExecution(std::string message = {});
     void resetStmtState();
-    // Per-connection prepared-statement cache (C6 follow-up, TODO#1).
-    // Key: exact preparedSql_ bytes (post-DrogonDefaultValue rewrite).
-    // Bounded FIFO (64 entries/connection: covers the bounded distinct-SQL
-    // set of typical ORM workloads; server-side max_prepared_stmt_count
-    // defaults to 16382 per server, so 64/conn stays well within budget).
-    // Loop-thread only, like everything else in this class.
     struct CachedStmt
     {
         MYSQL_STMT *stmt{nullptr};
         unsigned long paramCount{0};
     };
     static constexpr size_t kMaxCachedStmts = 64;
-    void insertStmtCache(const std::string &key,
+    bool insertStmtCache(const std::string &key,
                          MYSQL_STMT *stmt,
                          unsigned long paramCount);
     void eraseStmtCacheEntry(const std::string &key);
@@ -186,8 +180,6 @@ class MysqlConnection : public DbConnection,
     static bool isStmtGoneError(unsigned int errorNo);
     std::deque<std::string> stmtCacheOrder_;
     std::unordered_map<std::string_view, CachedStmt> stmtCache_;
-    // Ownership of stmtPtr_: cache-owned handles are detached (not closed)
-    // at StmtClose; fresh handles are closed there.
     bool stmtFromCache_{false};
     std::string activeStmtCacheKey_;
     unsigned long stmtCacheParamCount_{0};

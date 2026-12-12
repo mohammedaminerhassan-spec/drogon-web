@@ -5,6 +5,7 @@
 #include "SimdJsonBridge.h"
 
 #include <drogon/utils/Utilities.h>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #ifndef _WIN32
@@ -168,12 +169,21 @@ void HttpRequestImpl::parseParameters() const
     input = contentView();
     if (input.empty())
         return;
-    std::string type = getHeaderBy("content-type");
-    std::transform(type.begin(), type.end(), type.begin(), [](unsigned char c) {
-        return tolower(c);
-    });
+    const std::string &contentTypeHeader = getHeaderBy("content-type");
+    char *typeBuffer = static_cast<char *>(
+        arena_.allocate(contentTypeHeader.size()));
+    std::memcpy(typeBuffer,
+                contentTypeHeader.data(),
+                contentTypeHeader.size());
+    for (size_t i = 0; i < contentTypeHeader.size(); ++i)
+    {
+        typeBuffer[i] = static_cast<char>(
+            tolower(static_cast<unsigned char>(typeBuffer[i])));
+    }
+    const std::string_view type(typeBuffer, contentTypeHeader.size());
     if (type.empty() ||
-        type.find("application/x-www-form-urlencoded") != std::string::npos)
+        type.find("application/x-www-form-urlencoded") !=
+            std::string_view::npos)
     {
         std::string_view::size_type pos = 0;
         while (pos < input.length() &&
@@ -322,14 +332,6 @@ void HttpRequestImpl::appendToBuffer(
     if (!passThrough_ && !parameters_.empty() &&
         contentType_ != CT_MULTIPART_FORM_DATA)
     {
-        for (auto const &p : parameters_)
-        {
-            content.append(utils::urlEncodeComponent(p.first));
-            content.append("=");
-            content.append(utils::urlEncodeComponent(p.second));
-            content.append("&");
-        }
-        content.resize(content.length() - 1);
         if (contentType_ != CT_APPLICATION_X_FORM)
         {
             auto ret = std::find(output->peek(),
@@ -346,8 +348,33 @@ void HttpRequestImpl::appendToBuffer(
             {
                 output->append("?");
             }
-            output->append(content);
-            content.clear();
+            bool first = true;
+            for (auto const &p : parameters_)
+            {
+                if (!first)
+                {
+                    output->append("&");
+                }
+                first = false;
+                const std::string_view encKey = arena_.copyString(
+                    utils::urlEncodeComponent(p.first));
+                output->append(encKey.data(), encKey.size());
+                output->append("=");
+                const std::string_view encVal = arena_.copyString(
+                    utils::urlEncodeComponent(p.second));
+                output->append(encVal.data(), encVal.size());
+            }
+        }
+        else
+        {
+            for (auto const &p : parameters_)
+            {
+                content.append(utils::urlEncodeComponent(p.first));
+                content.append("=");
+                content.append(utils::urlEncodeComponent(p.second));
+                content.append("&");
+            }
+            content.resize(content.length() - 1);
         }
     }
 
@@ -678,6 +705,7 @@ void HttpRequestImpl::swap(HttpRequestImpl &that) noexcept
     swap(contentLengthHeaderValue_, that.contentLengthHeaderValue_);
     swap(realContentLength_, that.realContentLength_);
     swap(parameters_, that.parameters_);
+    arena_.swap(that.arena_);
     swap(jsonPtr_, that.jsonPtr_);
     swap(sessionPtr_, that.sessionPtr_);
     swap(attributesPtr_, that.attributesPtr_);
@@ -1284,6 +1312,13 @@ void HttpRequestImpl::setStreamReader(RequestStreamReaderPtr reader)
     if (cacheFilePtr_)
     {
         auto bodyPieceView = cacheFilePtr_->getStringView();
+        if (cacheFilePtr_->hasReadError())
+        {
+            cacheFilePtr_.reset();
+            reader->onStreamFinish(std::make_exception_ptr(std::runtime_error(
+                "failed to read request body spill file")));
+            return;
+        }
         if (!bodyPieceView.empty())
             reader->onStreamData(bodyPieceView.data(), bodyPieceView.length());
         cacheFilePtr_.reset();

@@ -79,10 +79,15 @@ void EpollPoller::poll(int timeoutMs, ChannelList *activeChannels)
     int savedErrno = errno;
     if (numEvents > 0)
     {
+        if (static_cast<size_t>(numEvents) > activeChannels->capacity())
+            activeChannels->reserve(static_cast<size_t>(numEvents));
         fillActiveChannels(numEvents, activeChannels);
-        if (static_cast<size_t>(numEvents) == events_.size())
+        if (static_cast<size_t>(numEvents) == events_.size() &&
+            events_.size() < kMaxEventListSize)
         {
-            events_.resize(events_.size() * 2);
+            const size_t grown = events_.size() * 2;
+            events_.resize(grown < kMaxEventListSize ? grown
+                                                     : kMaxEventListSize);
         }
     }
     else if (numEvents == 0)
@@ -198,6 +203,7 @@ void EpollPoller::removeChannel(Channel *channel, bool fdClosed)
     {
         update(EPOLL_CTL_DEL, channel);
     }
+    registeredEvents_.erase(channel->fd());
     channel->setIndex(kNew);
 }
 void EpollPoller::update(int operation, Channel *channel)
@@ -214,11 +220,25 @@ void EpollPoller::update(int operation, Channel *channel)
 #endif
     event.data.ptr = channel;
     int fd = channel->fd();
+    if (operation == EPOLL_CTL_MOD)
+    {
+        const auto it = registeredEvents_.find(fd);
+        if (it != registeredEvents_.end() &&
+            it->second == static_cast<int>(event.events))
+            return;
+    }
     if (::epoll_ctl(epollfd_, operation, fd, &event) == 0)
+    {
+        if (operation == EPOLL_CTL_DEL)
+            registeredEvents_.erase(fd);
+        else
+            registeredEvents_[fd] = event.events;
         return;
+    }
     const int savedErrno = errno;
     if (operation == EPOLL_CTL_DEL)
     {
+        registeredEvents_.erase(fd);
         if (savedErrno == ENOENT)
         {
             LOG_TRACE << "epoll_ctl(EPOLL_CTL_DEL) fd = " << fd
@@ -235,6 +255,7 @@ void EpollPoller::update(int operation, Channel *channel)
     {
         if (::epoll_ctl(epollfd_, EPOLL_CTL_MOD, fd, &event) == 0)
         {
+            registeredEvents_[fd] = event.events;
             LOG_WARN << "epoll_ctl(EPOLL_CTL_ADD) fd = " << fd
                      << " already registered; recovered with MOD";
             return;
@@ -249,6 +270,7 @@ void EpollPoller::update(int operation, Channel *channel)
                   << " failed: " << std::strerror(savedErrno);
     }
     (void)::epoll_ctl(epollfd_, EPOLL_CTL_DEL, fd, &event);
+    registeredEvents_.erase(fd);
     channel->setIndex(kDeleted);
 }
 #else

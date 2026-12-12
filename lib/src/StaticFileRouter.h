@@ -165,6 +165,8 @@ class StaticFileRouter
     std::string implicitPage_{"index.html"};
     DefaultHandler defaultHandler_ = StaticFileRouter::defaultHandler;
     std::filesystem::path documentRootPath_;
+    std::filesystem::path documentRootCanonicalPath_;
+    std::shared_ptr<int> documentRootFd_;
 
     struct Location
     {
@@ -173,6 +175,8 @@ class StaticFileRouter
         std::string alias_;
         std::string realLocation_;
         std::filesystem::path rootPath_;
+        std::filesystem::path canonicalRootPath_;
+        std::shared_ptr<int> rootFd_;
         bool isCaseSensitive_;
         bool allowAll_;
         bool isRecursive_;

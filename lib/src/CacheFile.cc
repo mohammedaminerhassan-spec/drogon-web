@@ -111,8 +111,10 @@ char *CacheFile::data()
         return nullptr;
     if (!data_)
     {
+        dataFailed_ = false;
         if (fflush(file_) != 0)
         {
+            dataFailed_ = true;
             LOG_SYSERR << "CacheFile flush before mmap:";
             return nullptr;
         }
@@ -122,6 +124,7 @@ char *CacheFile::data()
         auto fd = fileno(file_);
         if (fsync(fd) != 0)
         {
+            dataFailed_ = true;
             LOG_SYSERR << "CacheFile fsync before mmap:";
             return nullptr;
         }
@@ -133,6 +136,7 @@ char *CacheFile::data()
 #endif
         if (rawLen < 0)
         {
+            dataFailed_ = true;
             LOG_SYSERR << "CacheFile ftell:";
             return nullptr;
         }
@@ -142,6 +146,7 @@ char *CacheFile::data()
         if (data_ == MAP_FAILED)
         {
             data_ = nullptr;
+            dataFailed_ = dataLength_ > 0;
             LOG_SYSERR << "CacheFile mmap:";
         }
     }

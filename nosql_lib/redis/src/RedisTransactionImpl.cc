@@ -42,7 +42,7 @@ bool isTransactionEndCommand(const std::string &command)
            commandEqualsIgnoreCase(command, "MULTI") ||
            commandEqualsIgnoreCase(command, "DISCARD");
 }
-}  // namespace
+}
 
 RedisTransactionImpl::RedisTransactionImpl(RedisConnectionPtr connPtr) noexcept
     : connPtr_(std::move(connPtr))
@@ -56,13 +56,6 @@ void RedisTransactionImpl::handleCommandError(const std::string &command,
     if (err.code() == RedisErrorCode::kRedisError &&
         !isTransactionEndCommand(command))
     {
-        // Queue-time rejection: the server has marked the
-        // transaction dirty and EXEC would abort. Cancel locally
-        // on the false-to-true transition only (pipelined commands
-        // may report further queue errors) and clean up the
-        // server-side MULTI state with DISCARD. The connection
-        // stays marked in-transaction until DISCARD completes, so
-        // the clients cannot reuse it mid-transaction.
         if (!isExecutedOrCancelled_.exchange(true))
         {
             sendDiscard();

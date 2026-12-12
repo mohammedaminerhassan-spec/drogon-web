@@ -614,6 +614,7 @@ class HttpAppFrameworkImpl final : public HttpAppFramework
                                         const std::string &username) override;
     nosql::RedisClientPtr getRedisClient(const std::string &name) override;
     nosql::RedisClientPtr getFastRedisClient(const std::string &name) override;
+    bool hasRedisClient(const std::string &name) const override;
     std::vector<trantor::InetAddress> getListeners() const override;
 
     inline static HttpAppFrameworkImpl &instance()
@@ -708,6 +709,12 @@ class HttpAppFrameworkImpl final : public HttpAppFramework
     size_t getHttp2MaxConcurrentStreams() const
     {
         return http2MaxConcurrentStreams_;
+    }
+    HttpAppFramework &setHttp2MaxRetainedBytes(
+        size_t maxRetainedBytes) override;
+    size_t getHttp2MaxRetainedBytes() const
+    {
+        return http2MaxRetainedBytes_;
     }
     HttpAppFramework &setWebSocketPermessageDeflateEnabled(
         bool enabled) override;
@@ -813,6 +820,7 @@ class HttpAppFrameworkImpl final : public HttpAppFramework
     bool enableRequestStream_{false};
     bool http2Enabled_{false};
     size_t http2MaxConcurrentStreams_{100};
+    size_t http2MaxRetainedBytes_{0};
     bool webSocketPermessageDeflateEnabled_{false};
 };
 

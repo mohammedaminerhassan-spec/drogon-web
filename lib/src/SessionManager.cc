@@ -118,7 +118,9 @@ std::string SessionManager::generateSessionId(const std::string &excludeId)
         if (!sessionMapPtr_->find(candidate))
             return candidate;
     }
-    return candidate;
+    LOG_ERROR << "Secure token fallback also failed to produce a "
+                 "usable unique session ID";
+    return std::string{};
 }
 
 SessionPtr SessionManager::getSession(const std::string &sessionID,
@@ -150,17 +152,15 @@ SessionPtr SessionManager::getSession(const std::string &sessionID,
         create = true;
     }
 
+    if (effectiveId.empty())
+    {
+        LOG_ERROR << "No usable session ID available; returning a "
+                     "non-persisted session";
+        return std::shared_ptr<Session>(new Session(effectiveId, false));
+    }
+
     if (create && sessionMapPtr_->size() >= kMaxSessions)
     {
-        // Bound memory even with timeout_ == 0, using the exact map size
-        // (never a callback-maintained counter, which drifts on no-op
-        // insert/erase). Concurrent creators can overshoot the cap by at
-        // most the number of in-flight creations; the bound still holds.
-        // Return a non-persisted ephemeral session instead of nullptr:
-        // it is never inserted into the map, so no later request can find
-        // it and its ID is never issued (needToSet == false), hence the
-        // framework sets no cookie and the client cannot bounce between
-        // IDs. Data stored in it lives only for this request.
         const size_t rejected = rejectedSessionCount_.fetch_add(1) + 1;
         if (rejected == 1 || rejected % 1000 == 0)
         {
@@ -193,6 +193,7 @@ SessionPtr SessionManager::getSession(const std::string &sessionID,
 
 void SessionManager::changeSessionId(const SessionPtr &sessionPtr)
 {
+    std::lock_guard<std::recursive_mutex> rotationLock(rotationMutex_);
     if (!sessionPtr)
     {
         LOG_ERROR << "changeSessionId called with a null session";
@@ -212,9 +213,6 @@ void SessionManager::changeSessionId(const SessionPtr &sessionPtr)
     sessionPtr->setSessionId(newId);
     if (!persisted)
     {
-        // Ephemeral session (created at the session cap): inserting it
-        // would bypass the cap. Rotate only its in-memory ID and clear
-        // the pending cookie so no unused ID is issued to the client.
         sessionPtr->hasSet();
         LOG_WARN << "Session ID rotation requested on a non-persisted "
                     "session; rotation ignored";

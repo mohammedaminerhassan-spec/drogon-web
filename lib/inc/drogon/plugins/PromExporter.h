@@ -4,6 +4,7 @@
 #include <drogon/utils/monitoring/Collector.h>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 namespace drogon
 {
@@ -35,6 +36,8 @@ class DROGON_EXPORT PromExporter
 
     std::shared_ptr<drogon::monitoring::CollectorBase> getCollector(
         const std::string &name) const noexcept(false);
+    std::vector<std::shared_ptr<drogon::monitoring::CollectorBase>>
+    collectors() const;
 
     template <typename T>
     std::shared_ptr<drogon::monitoring::Collector<T>> getCollector(

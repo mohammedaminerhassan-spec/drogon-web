@@ -4,8 +4,16 @@
 #include <trantor/utils/Logger.h>
 #include <atomic>
 #include <chrono>
+#ifndef _WIN32
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_set>
 #include <utility>
 #include "AOPAdvice.h"
 #include "MiddlewaresFunction.h"
@@ -105,6 +113,66 @@ static void handleHttpOptions(
     const std::string &allowMethods,
     std::function<void(const HttpResponsePtr &)> &&callback);
 
+namespace
+{
+std::mutex &rejectedPeersMutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+std::unordered_set<std::string> &rejectedPeers()
+{
+    static std::unordered_set<std::string> peers;
+    return peers;
+}
+std::string rejectedPeerKey(const trantor::InetAddress &local,
+                            const trantor::InetAddress &peer)
+{
+    return local.toIpPort() + "|" + peer.toIpPort();
+}
+bool makeRejectedPeerKeyFromFd(int fd,
+                               const trantor::InetAddress &peer,
+                               std::string &key)
+{
+#ifndef _WIN32
+    sockaddr_storage ss{};
+    socklen_t len = sizeof(ss);
+    if (::getsockname(fd, reinterpret_cast<sockaddr *>(&ss), &len) != 0)
+        return false;
+    trantor::InetAddress local{
+        ss.ss_family == AF_INET
+            ? trantor::InetAddress(
+                  *reinterpret_cast<const sockaddr_in *>(&ss))
+            : trantor::InetAddress(
+                  *reinterpret_cast<const sockaddr_in6 *>(&ss))};
+    if (ss.ss_family != AF_INET && ss.ss_family != AF_INET6)
+        return false;
+    key = rejectedPeerKey(local, peer);
+    return true;
+#else
+    (void)fd;
+    (void)peer;
+    (void)key;
+    return false;
+#endif
+}
+void markRejectedPeer(const std::string &key)
+{
+    std::lock_guard<std::mutex> lock(rejectedPeersMutex());
+    rejectedPeers().insert(key);
+}
+bool isRejectedPeer(const std::string &key)
+{
+    std::lock_guard<std::mutex> lock(rejectedPeersMutex());
+    return rejectedPeers().find(key) != rejectedPeers().end();
+}
+bool consumeRejectedPeer(const std::string &key)
+{
+    std::lock_guard<std::mutex> lock(rejectedPeersMutex());
+    return rejectedPeers().erase(key) > 0;
+}
+}
+
 HttpServer::HttpServer(EventLoop *loop,
                        const InetAddress &listenAddr,
                        std::string name)
@@ -120,6 +188,22 @@ HttpServer::HttpServer(EventLoop *loop,
             if (connectionCallback_)
                 connectionCallback_(conn);
         });
+    server_.setAcceptCallback([](int fd, const trantor::InetAddress &peer) {
+        if (!HttpConnectionLimit::instance().tryAddAcceptedConnection(
+                peer.toIp()))
+        {
+            std::string key;
+            if (makeRejectedPeerKeyFromFd(fd, peer, key))
+                markRejectedPeer(key);
+#ifndef _WIN32
+            ::shutdown(fd, SHUT_RDWR);
+#else
+            ::shutdown(fd, SD_BOTH);
+#endif
+        }
+    });
+    server_.setTlsHandshakeTimeout(
+        HttpAppFrameworkImpl::instance().getIdleConnectionTimeout());
     server_.setRecvMessageCallback(onMessage);
     server_.kickoffIdleConnections(
         HttpAppFrameworkImpl::instance().getIdleConnectionTimeout());
@@ -131,13 +215,6 @@ void HttpServer::enableSSL(trantor::TLSPolicyPtr policy)
 {
     if (policy && HttpAppFrameworkImpl::instance().isHttp2Enabled())
     {
-        // Offer HTTP/2 via ALPN. Trantor contract (verified in
-        // OpenSSLProvider.cc): a non-empty server ALPN list installs
-        // SSL_CTX_set_alpn_select_cb, and the negotiated protocol is
-        // exposed per connection via TcpConnection::applicationProtocol().
-        // No trantor provider change is needed for this hook.
-        // getAlpnProtocols() only hands out a const ref (TLSPolicy.h), so
-        // copy, amend and set back.
         auto protocols = policy->getAlpnProtocols();
         if (std::find(protocols.begin(), protocols.end(), "h2") ==
             protocols.end())
@@ -188,21 +265,85 @@ void HttpServer::drainRequests(EventLoop *loop, std::function<void()> drained)
                    });
 }
 
+namespace
+{
+void disarmProbeTimer(const std::shared_ptr<HttpConnectionContext> &context,
+                      trantor::EventLoop *loop)
+{
+    if (context && context->probeTimerArmed)
+    {
+        if (loop)
+        {
+            loop->invalidateTimer(context->probeTimerId);
+        }
+        context->probeTimerArmed = false;
+        context->probeTimerId = trantor::InvalidTimerId;
+    }
+}
+
+void armProbeDeadline(const trantor::TcpConnectionPtr &conn,
+                      const std::shared_ptr<HttpConnectionContext> &context)
+{
+    if (!HttpAppFrameworkImpl::instance().isHttp2Enabled())
+    {
+        return;
+    }
+    const size_t timeout =
+        HttpAppFrameworkImpl::instance().getRequestDeadlineTimeout();
+    if (timeout == 0)
+    {
+        return;
+    }
+    context->probeTimerId = conn->getLoop()->runAfter(
+        static_cast<double>(timeout),
+        [weakConn = std::weak_ptr<trantor::TcpConnection>(conn)]() {
+            auto connPtr = weakConn.lock();
+            if (!connPtr)
+            {
+                return;
+            }
+            auto context = connPtr->getContext<HttpConnectionContext>();
+            if (!context || context->http2Decided ||
+                context->http2Session)
+            {
+                return;
+            }
+            LOG_WARN << "HTTP/2 preface deadline exceeded, closing "
+                        "undecided connection";
+            connPtr->forceClose();
+        });
+    context->probeTimerArmed = true;
+}
+}
+
 void HttpServer::onConnection(const TcpConnectionPtr &conn)
 {
     if (conn->connected())
     {
+        if (isRejectedPeer(rejectedPeerKey(conn->localAddr(),
+                                           conn->peerAddr())))
+        {
+            conn->forceClose();
+            return;
+        }
         auto context = std::make_shared<HttpConnectionContext>();
         auto parser = std::make_shared<HttpRequestParser>(conn);
         parser->reset();
         context->parser = parser;
+        context->acceptedAt = std::chrono::steady_clock::now();
+        context->acceptedPending = true;
         conn->setContext(context);
-        if (!HttpConnectionLimit::instance().tryAddConnection(conn))
+        armProbeDeadline(conn, context);
+        bool transferredFromAccept = false;
+        if (!HttpConnectionLimit::instance().tryAddConnection(
+                conn, &transferredFromAccept))
         {
             LOG_ERROR << "too much connections!force close!";
             conn->forceClose();
             return;
         }
+        if (transferredFromAccept)
+            context->acceptedPending = false;
         conn->setHighWaterMarkCallback(
             [weakConn = std::weak_ptr<TcpConnection>(conn)](
                 const TcpConnectionPtr &, size_t queuedBytes) {
@@ -223,10 +364,17 @@ void HttpServer::onConnection(const TcpConnectionPtr &conn)
     {
         LOG_TRACE << "conn disconnected!";
         auto context = conn->getContext<HttpConnectionContext>();
+        disarmProbeTimer(context, conn->getLoop());
         if (context && context->http2Session)
         {
             context->http2Session->onDisconnect();
             HttpConnectionLimit::instance().releaseConnection(conn);
+            if (context->acceptedPending)
+            {
+                HttpConnectionLimit::instance().releaseAcceptedConnection(
+                    conn->peerAddr().toIp());
+                context->acceptedPending = false;
+            }
             context->http2Session.reset();
             conn->clearContext();
             return;
@@ -235,6 +383,12 @@ void HttpServer::onConnection(const TcpConnectionPtr &conn)
         if (requestParser)
         {
             HttpConnectionLimit::instance().releaseConnection(conn);
+            if (context->acceptedPending)
+            {
+                HttpConnectionLimit::instance().releaseAcceptedConnection(
+                    conn->peerAddr().toIp());
+                context->acceptedPending = false;
+            }
             if (requestParser->webSocketConn())
             {
                 requestParser->webSocketConn()->onClose();
@@ -249,6 +403,15 @@ void HttpServer::onConnection(const TcpConnectionPtr &conn)
                 requestParser->setPendingStream(nullptr);
             }
             conn->clearContext();
+        }
+        else
+        {
+            if (!consumeRejectedPeer(rejectedPeerKey(conn->localAddr(),
+                                                     conn->peerAddr())))
+            {
+                HttpConnectionLimit::instance().releaseAcceptedConnection(
+                    conn->peerAddr().toIp());
+            }
         }
     }
 }
@@ -277,12 +440,6 @@ void HttpServer::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf)
     if (!context->http2Decided &&
         HttpAppFrameworkImpl::instance().isHttp2Enabled())
     {
-        // Classify the connection exactly once, on its first bytes. An ALPN
-        // result of "h2" (TLS) decides immediately; otherwise the cleartext
-        // client preface decides. A strict prefix of the preface waits for
-        // more bytes (Trantor retains the unread MsgBuffer contents, and a
-        // stalled peer stays subject to the idle-connection kickoff). Any
-        // divergence decides HTTP/1.1 permanently for this connection.
         const bool alpnHttp2 = conn->applicationProtocol() == "h2";
         const auto probe =
             alpnHttp2
@@ -299,6 +456,7 @@ void HttpServer::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf)
             {
                 context->http2Session = http2Session;
                 context->http2Decided = true;
+                disarmProbeTimer(context, conn->getLoop());
                 http2Session->onMessage(buf);
                 return;
             }
@@ -306,17 +464,18 @@ void HttpServer::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf)
             {
                 LOG_ERROR << "ALPN negotiated h2 but HTTP/2 session "
                              "creation failed, closing connection";
+                disarmProbeTimer(context, conn->getLoop());
                 buf->retrieveAll();
                 conn->shutdown();
                 return;
             }
-            // libnghttp2 not compiled in: the stub already logged once, and
-            // the preface bytes now take the HTTP/1.1 path (and fail there).
             context->http2Decided = true;
+            disarmProbeTimer(context, conn->getLoop());
         }
         else
         {
             context->http2Decided = true;
+            disarmProbeTimer(context, conn->getLoop());
         }
     }
 
@@ -402,6 +561,55 @@ void HttpServer::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf)
         conn->shutdown();
     }
 }
+template <typename T>
+struct ThreadLocalPoolAllocator
+{
+    using value_type = T;
+    ThreadLocalPoolAllocator() = default;
+    template <typename U>
+    ThreadLocalPoolAllocator(const ThreadLocalPoolAllocator<U> &) noexcept
+    {
+    }
+    static std::vector<void *> &pool()
+    {
+        thread_local std::vector<void *> p;
+        return p;
+    }
+    T *allocate(std::size_t n)
+    {
+        auto &p = pool();
+        if (!p.empty())
+        {
+            void *mem = p.back();
+            p.pop_back();
+            return static_cast<T *>(mem);
+        }
+        return static_cast<T *>(::operator new(n * sizeof(T)));
+    }
+    void deallocate(T *ptr, std::size_t)
+    {
+        auto &p = pool();
+        if (p.size() < 8)
+            p.push_back(ptr);
+        else
+            ::operator delete(ptr);
+    }
+    template <typename U>
+    struct rebind
+    {
+        using other = ThreadLocalPoolAllocator<U>;
+    };
+    template <typename U>
+    bool operator==(const ThreadLocalPoolAllocator<U> &) const noexcept
+    {
+        return true;
+    }
+    template <typename U>
+    bool operator!=(const ThreadLocalPoolAllocator<U> &) const noexcept
+    {
+        return false;
+    }
+};
 
 struct CallbackParamPack
 {
@@ -424,6 +632,7 @@ struct CallbackParamPack
     std::shared_ptr<HttpRequestParser> requestParser_;
     bool isHeadMethod_;
     PendingResponse response_;
+    bool *respReadyPtr_{nullptr};
 };
 
 void HttpServer::onRequests(
@@ -503,7 +712,8 @@ void HttpServer::onRequests(
     {
         return;
     }
-    auto loopFlagPtr = std::make_shared<bool>(true);
+    auto loopFlagPtr = std::allocate_shared<bool>(
+        ThreadLocalPoolAllocator<bool>{}, true);
 
     for (auto &req : requests)
     {
@@ -528,8 +738,14 @@ void HttpServer::onRequests(
             continue;
         }
         bool respReady{false};
-        auto paramPack = std::make_shared<CallbackParamPack>(
-            conn, req, loopFlagPtr, requestParser, isHeadMethod);
+        auto paramPack = std::allocate_shared<CallbackParamPack>(
+            ThreadLocalPoolAllocator<CallbackParamPack>{},
+            conn,
+            req,
+            loopFlagPtr,
+            requestParser,
+            isHeadMethod);
+        paramPack->respReadyPtr_ = &respReady;
 
         if (req == requestParser->requestImpl() &&
             req->streamStatus() == ReqStreamStatus::Open)
@@ -541,16 +757,16 @@ void HttpServer::onRequests(
         auto errResp = tryDecompressRequest(req);
         if (errResp)
         {
-            handleResponse(errResp, paramPack, &respReady);
+            handleResponse(errResp, paramPack);
         }
         else
         {
-            onHttpRequest(req,
-                          [respReadyPtr = &respReady,
-                           paramPack = std::move(paramPack)](
-                              const HttpResponsePtr &response) {
-                              handleResponse(response, paramPack, respReadyPtr);
-                          });
+            onHttpRequest(
+                req,
+                [paramPack = std::move(paramPack)](
+                    const HttpResponsePtr &response) {
+                    handleResponse(response, paramPack);
+                });
         }
         if (!reqPipelined && !respReady)
         {
@@ -820,30 +1036,40 @@ void HttpServer::httpRequestHandling(
             cachedResp.reset();
         }
     }
+    struct CacheInterceptState
+    {
+        HttpRequestImplPtr req;
+        std::shared_ptr<ControllerBinderBase> binderPtr;
+        std::function<void(const HttpResponsePtr &)> callback;
+    };
+    auto state = std::allocate_shared<CacheInterceptState>(
+        ThreadLocalPoolAllocator<CacheInterceptState>{});
+    state->req = req;
+    state->binderPtr = binderPtr;
+    state->callback = std::move(callback);
 
     auto &binderRef = *binderPtr;
     binderRef.handleRequest(
         req,
-        [req, binderPtr = std::move(binderPtr), callback = std::move(callback)](
-            const HttpResponsePtr &resp) mutable {
+        [state](const HttpResponsePtr &resp) {
             if (resp->expiredTime() >= 0 && resp->statusCode() != k404NotFound)
             {
                 static_cast<HttpResponseImpl *>(resp.get())->makeHeaderString();
-                auto loop = req->getLoop();
+                auto loop = state->req->getLoop();
                 if (loop->isInLoopThread())
                 {
-                    binderPtr->responseCache_.setThreadData(resp);
+                    state->binderPtr->responseCache_.setThreadData(resp);
                 }
                 else
                 {
                     loop->queueInLoop(
-                        [binderPtr = std::move(binderPtr), resp]() {
+                        [binderPtr = state->binderPtr, resp]() {
                             binderPtr->responseCache_.setThreadData(resp);
                         });
                 }
             }
-            AopAdvice::instance().passPostHandlingAdvices(req, resp);
-            callback(resp);
+            AopAdvice::instance().passPostHandlingAdvices(state->req, resp);
+            state->callback(resp);
         });
 }
 
@@ -935,8 +1161,7 @@ void HttpServer::websocketRequestHandling(
 
 void HttpServer::handleResponse(
     const HttpResponsePtr &response,
-    const std::shared_ptr<CallbackParamPack> &paramPack,
-    bool *respReadyPtr)
+    const std::shared_ptr<CallbackParamPack> &paramPack)
 {
     auto &conn = paramPack->conn_;
     auto &req = paramPack->req_;
@@ -972,7 +1197,8 @@ void HttpServer::handleResponse(
         if (requestParser->emptyPipelining())
         {
             assert(*loopFlagPtr);
-            *respReadyPtr = true;
+            if (paramPack->respReadyPtr_)
+                *paramPack->respReadyPtr_ = true;
             requestParser->getResponseBuffer().emplace_back(std::move(newResp),
                                                             isHeadMethod);
             return;
@@ -1002,9 +1228,10 @@ void HttpServer::handleResponse(
                 if (requestParser->pushResponseToPipelining(paramPack->req_,
                                                             std::move(newResp)))
                 {
-                    std::vector<std::pair<HttpResponsePtr, bool>> responses;
-                    requestParser->popReadyResponses(responses);
-                    sendResponses(conn, responses, requestParser->getBuffer());
+                    auto &responseBuffer = requestParser->getResponseBuffer();
+                    requestParser->popReadyResponses(responseBuffer);
+                    sendResponses(conn, responseBuffer, requestParser->getBuffer());
+                    responseBuffer.clear();
                 }
             });
     }
@@ -1179,11 +1406,6 @@ void HttpServer::sendResponses(
             !respImplPtr->streamCallback() &&
             respImplPtr->sendfileName().empty())
         {
-            // Plain fresh response: render directly into the reused
-            // per-connection buffer instead of allocating a new
-            // MsgBuffer per request (sendResponse path). Byte-identical
-            // output for this case (see renderToBuffer overloads);
-            // all other cases keep delegating to sendResponse.
             respImplPtr->renderToBuffer(buffer);
             conn->send(buffer);
             buffer.retrieveAll();
@@ -1337,10 +1559,6 @@ static inline HttpResponsePtr tryDecompressRequest(
     }
     return resp;
 }
-
-// Mirrors the isCanonical scan in canonicalizePath (HttpUtils.cc,
-// Linux branch): true iff canonicalizePath would return the path
-// unchanged. Lets the common case skip its std::string copy entirely.
 static inline bool isCanonicalPath(std::string_view path)
 {
     if (path.empty() || path[0] != '/')
@@ -1508,15 +1726,6 @@ static inline HttpResponsePtr getCompressedResponse(
     }
     return response;
 }
-
-// HTTP/2 counterpart of the per-request part of onRequests(): identical
-// sync-advice, decompression, session and compression steps, identical
-// onHttpRequest routing below them, but no HttpRequestParser, no pipelining
-// queues and no applyConnectionDecision (HTTP/2 connections have no
-// per-response close semantics). The PendingHttpRequest guard keeps
-// drainRequests() accounting identical to the HTTP/1.1 path; interim 1xx
-// responses pass through without consuming it (and without session or
-// pre-sending advices, which only make sense for the final response).
 void HttpServer::onHttp2Request(
     const HttpRequestImplPtr &req,
     std::function<void(const HttpResponsePtr &)> &&callback)

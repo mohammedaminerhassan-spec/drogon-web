@@ -341,16 +341,6 @@ namespace trantor
 {
 struct SSLContext
 {
-    // All client contexts share ONE partition of the global
-    // SessionManager cache, so a validated session can be resumed
-    // by a fresh TcpClient/TcpConnection (new SSL_CTX) to the same
-    // peer. The partition id itself carries no security meaning:
-    // binding is by (hostname, peer IP:port) inside the cache key.
-    // This matters because OpenSSL session resumption skips fresh
-    // certificate verification — the cache key IS the host binding
-    // that prevents offering a session established for one host to
-    // another. Server contexts keep unique ids (unused on the
-    // server side, but harmless).
     static constexpr uint64_t kSharedClientSessionCacheId = 0;
 
     SSLContext(
@@ -696,17 +686,6 @@ int acceptUnverifiedPeerCertificate(int, X509_STORE_CTX *storeCtx)
     return 1;
 }
 }
-
-// Global client session cache, shared across all client SSL_CTXs.
-// Key = (partition id, hostname length + hostname, peer IP:port) —
-// see toKey(). SECURITY: OpenSSL resumes sessions without re-running
-// certificate verification, so this key is the binding that stops a
-// session validated for host A being offered to host B. Stores are
-// gated at the call sites to validated sessions only (validate=true
-// and !allowBrokenChain): an unchecked session must never enter the
-// shared cache where a strict client could later resume it.
-// Holds one up-ref per entry (SSL_SESSION_up_ref on store/get,
-// SSL_SESSION_free on evict/replace/remove), bounded FIFO with TTL.
 class SessionManager
 {
     struct SessionData
@@ -1197,12 +1176,6 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
             if (!contextPtr_->isServer)
             {
                 SSL_SESSION *session = SSL_get0_session(ssl_);
-                // Shared-cache store gate (see SessionManager): only
-                // sessions whose peer chain was fully validated under
-                // this policy may be offered later to other clients.
-                // Reaching here means validatePeerCertificate passed
-                // when needCert was set; exclude the opted-out and
-                // broken-chain modes explicitly.
                 if (canCacheSessionAfterHandshake(session) &&
                     SSL_session_reused(ssl_) == 0 &&
                     contextPtr_->validate &&
@@ -1282,9 +1255,6 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
     {
         auto provider = static_cast<OpenSSLProvider *>(
             SSL_get_ex_data(ssl, providerIndex()));
-        // sessionCacheReady_ is only set after post-handshake
-        // validation passed; apply the same shared-cache store gate
-        // as the TLS 1.2 store site above.
         if (provider != nullptr && provider->sessionCacheReady_ &&
             !provider->contextPtr_->isServer &&
             provider->contextPtr_->validate &&

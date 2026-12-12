@@ -7,6 +7,7 @@
 #include <iostream>
 #include <algorithm>
 #include <filesystem>
+#include <vector>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -108,7 +109,7 @@ int HttpFileImpl::save(const std::string &path) const noexcept
         return -1;
     }
 
-    return saveTo(fsSaveToPath);
+    return saveToPinned(fsUploadDir, fsSaveToPath);
 }
 
 int HttpFileImpl::saveAs(const std::string &fileName) const noexcept
@@ -162,7 +163,7 @@ int HttpFileImpl::saveAs(const std::string &fileName) const noexcept
             return -1;
         }
     }
-    return saveTo(fsFileName);
+    return saveToPinned(fsUploadPath, fsFileName);
 }
 
 int HttpFileImpl::saveTo(
@@ -182,13 +183,6 @@ int HttpFileImpl::saveTo(
         LOG_ERROR << "save failed: no file name in path";
         return -1;
     }
-    constexpr int kOpenFlags =
-        O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC;
-    int fd = -1;
-    // Keep the parent dirfd alive for the whole call: on any failure
-    // after the leaf has been created/truncated by this call, the
-    // partial file is unlinked through it (N7) so it cannot masquerade
-    // as a complete upload. AT_FDCWD covers the bare-filename case.
     int dirFd = AT_FDCWD;
     const auto parent = fsPath.parent_path();
     if (!parent.empty())
@@ -201,23 +195,29 @@ int HttpFileImpl::saveTo(
             return -1;
         }
     }
-    fd = ::openat(dirFd, leaf.native().c_str(), kOpenFlags, 0600);
-    if (fd < 0)
-    {
-        const int openErrno = errno;
+    return saveToFd(dirFd, leaf.native());
+}
+
+int HttpFileImpl::saveToFd(int dirFd, const std::string &leaf) const noexcept
+{
+    constexpr int kOpenFlags =
+        O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC;
+    const auto closeDir = [&dirFd]() {
         if (dirFd != AT_FDCWD)
         {
             ::close(dirFd);
         }
+    };
+    int fd = ::openat(dirFd, leaf.c_str(), kOpenFlags, 0600);
+    if (fd < 0)
+    {
+        const int openErrno = errno;
+        closeDir();
         LOG_ERROR << "save failed: " << std::strerror(openErrno);
         return -1;
     }
-    // N7: from here on this call created or truncated (O_TRUNC) the
-    // leaf. If it pre-existed, its old contents are already gone, so
-    // unlinking on failure matches "no partial corrupt file" semantics
-    // instead of leaving a truncated husk under the upload name.
     const auto unlinkLeaf = [&dirFd, &leaf]() {
-        if (::unlinkat(dirFd, leaf.native().c_str(), 0) != 0)
+        if (::unlinkat(dirFd, leaf.c_str(), 0) != 0)
         {
             LOG_ERROR << "save failed: could not remove partial file: "
                       << std::strerror(errno);
@@ -238,10 +238,7 @@ int HttpFileImpl::saveTo(
             LOG_ERROR << "save failed: " << std::strerror(errno);
             ::close(fd);
             unlinkLeaf();
-            if (dirFd != AT_FDCWD)
-            {
-                ::close(dirFd);
-            }
+            closeDir();
             return -1;
         }
         if (written == 0)
@@ -249,10 +246,7 @@ int HttpFileImpl::saveTo(
             LOG_ERROR << "save failed: short write";
             ::close(fd);
             unlinkLeaf();
-            if (dirFd != AT_FDCWD)
-            {
-                ::close(dirFd);
-            }
+            closeDir();
             return -1;
         }
         offset += static_cast<size_t>(written);
@@ -275,11 +269,83 @@ int HttpFileImpl::saveTo(
     {
         unlinkLeaf();
     }
-    if (dirFd != AT_FDCWD)
-    {
-        ::close(dirFd);
-    }
+    closeDir();
     return result;
+}
+
+int HttpFileImpl::saveToPinned(
+    const std::filesystem::path &root,
+    const std::filesystem::path &target) const noexcept
+{
+    LOG_TRACE << "save uploaded file:" << target;
+    const auto nativeRoot = utils::toNativePath(root.native());
+    const auto nativeTarget = utils::toNativePath(target.native());
+    if (hasNulOrControl(nativeRoot) || hasNulOrControl(nativeTarget))
+    {
+        LOG_ERROR << "save failed: control character in path";
+        return -1;
+    }
+    std::vector<std::string> comps;
+    auto tgtIt = target.begin();
+    for (auto rootIt = root.begin(); rootIt != root.end();
+         ++rootIt, ++tgtIt)
+    {
+        if (tgtIt == target.end() || *tgtIt != *rootIt)
+        {
+            LOG_ERROR << "save failed: target outside root: " << target;
+            return -1;
+        }
+    }
+    for (; tgtIt != target.end(); ++tgtIt)
+    {
+        comps.push_back(tgtIt->string());
+    }
+    if (comps.empty())
+    {
+        LOG_ERROR << "save failed: no file name in path";
+        return -1;
+    }
+    const std::string leaf = comps.back();
+    if (leaf.empty() || leaf == "." || leaf == "..")
+    {
+        LOG_ERROR << "save failed: no file name in path";
+        return -1;
+    }
+    int dirFd = ::open(nativeRoot.c_str(),
+                       O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirFd < 0)
+    {
+        LOG_ERROR << "save failed: " << std::strerror(errno);
+        return -1;
+    }
+    for (size_t i = 0; i + 1 < comps.size(); ++i)
+    {
+        const std::string &comp = comps[i];
+        if (comp.empty() || comp == ".")
+        {
+            continue;
+        }
+        if (comp == "..")
+        {
+            ::close(dirFd);
+            LOG_ERROR << "save failed: parent component escapes root";
+            return -1;
+        }
+        int next = ::openat(dirFd,
+                            comp.c_str(),
+                            O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
+                                O_CLOEXEC);
+        if (next < 0)
+        {
+            const int openErrno = errno;
+            ::close(dirFd);
+            LOG_ERROR << "save failed: " << std::strerror(openErrno);
+            return -1;
+        }
+        ::close(dirFd);
+        dirFd = next;
+    }
+    return saveToFd(dirFd, leaf);
 }
 
 std::string HttpFileImpl::getMd5() const noexcept

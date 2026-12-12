@@ -892,6 +892,12 @@ nosql::RedisClientPtr HttpAppFrameworkImpl::getFastRedisClient(
 {
     return redisClientManagerPtr_->getFastRedisClient(name);
 }
+
+bool HttpAppFrameworkImpl::hasRedisClient(const std::string &name) const
+{
+    return redisClientManagerPtr_->hasRedisClient(name);
+}
+
 HttpAppFramework &HttpAppFrameworkImpl::createDbClient(
     const std::string &dbType,
     const std::string &host,
@@ -1270,6 +1276,13 @@ HttpAppFramework &HttpAppFrameworkImpl::setHttp2MaxConcurrentStreams(
     size_t maxStreams)
 {
     http2MaxConcurrentStreams_ = maxStreams;
+    return *this;
+}
+
+HttpAppFramework &HttpAppFrameworkImpl::setHttp2MaxRetainedBytes(
+    size_t maxRetainedBytes)
+{
+    http2MaxRetainedBytes_ = maxRetainedBytes;
     return *this;
 }
 

@@ -13,6 +13,11 @@
 #include <cstdio>
 #include <string>
 #include <sys/stat.h>
+#ifndef _WIN32
+#include <unistd.h>
+#include <fcntl.h>
+#include <cerrno>
+#endif
 #include <trantor/utils/Logger.h>
 
 using namespace trantor;
@@ -128,13 +133,6 @@ void HttpResponseImpl::generateBodyFromJson() const
         return;
     }
     flagForSerializingJson_ = true;
-    // Fast path: detail::writeJsonFast is byte-identical to
-    // Json::FastWriter with default settings. It reproduces the
-    // StreamWriterBuilder configuration below only when Unicode
-    // escaping is in use (builder emitUTF8 stays off, the FastWriter
-    // default) and no custom float precision is set. In every other
-    // configuration keep the builder. Note the fast output ends with
-    // the FastWriter trailing newline; the builder output does not.
     if (app().isUnicodeEscapingUsedInJson() &&
         app().getFloatPrecisionInJson().first == 0)
     {
@@ -396,6 +394,150 @@ HttpResponsePtr HttpResponse::newFileResponse(
     }
     AopAdvice::instance().passResponseCreationAdvices(resp);
     return resp;
+}
+
+HttpResponsePtr HttpResponse::newFileResponseFromFd(
+    int fd,
+    size_t offset,
+    size_t length,
+    bool setContentRange,
+    const std::string &attachmentFileName,
+    ContentType type,
+    const std::string &typeString,
+    const HttpRequestPtr &req)
+{
+#ifndef _WIN32
+    LOG_TRACE << "send http file from fd:" << fd << " offset " << offset
+              << " length " << length;
+    struct stat fileStat {};
+    if (fd < 0 || fstat(fd, &fileStat) != 0 || !S_ISREG(fileStat.st_mode))
+    {
+        if (fd >= 0)
+            close(fd);
+        return HttpResponse::newNotFoundResponse(req);
+    }
+    const size_t filesize = static_cast<size_t>(fileStat.st_size);
+    if (offset > filesize || length > filesize ||
+        offset + length > filesize)
+    {
+        close(fd);
+        auto resp = std::make_shared<HttpResponseImpl>();
+        resp->setStatusCode(k416RequestedRangeNotSatisfiable);
+        if (setContentRange)
+        {
+            char buf[64];
+            snprintf(buf, sizeof(buf), "bytes */%zu", filesize);
+            resp->addHeader("Content-Range", std::string(buf));
+        }
+        return resp;
+    }
+    if (length == 0)
+    {
+        length = filesize - offset;
+    }
+    auto resp = std::make_shared<HttpResponseImpl>();
+    if (HttpAppFrameworkImpl::instance().useSendfile() && length > 1024 * 200)
+    {
+        resp->setSendfileFd(fd);
+        resp->setSendfileRange(offset, length);
+    }
+    else
+    {
+        std::string str;
+        str.resize(length);
+        size_t done = 0;
+        while (done < length)
+        {
+            auto n = pread(fd,
+                           &str[done],
+                           length - done,
+                           static_cast<off_t>(offset + done));
+            if (n > 0)
+            {
+                done += static_cast<size_t>(n);
+                continue;
+            }
+            if (n < 0 && errno == EINTR)
+                continue;
+            break;
+        }
+        close(fd);
+        str.resize(done);
+        length = done;
+        resp->setBody(std::move(str));
+        resp->setSendfileRange(offset, length);
+    }
+    if (length < filesize)
+    {
+        resp->setStatusCode(k206PartialContent);
+    }
+    else
+    {
+        resp->setStatusCode(k200OK);
+    }
+    if (type == CT_NONE)
+    {
+        if (!typeString.empty())
+        {
+            auto r = static_cast<HttpResponse *>(resp.get());
+            type = parseContentType(typeString);
+            if (type == CT_NONE)
+                type = CT_CUSTOM;
+            r->setContentTypeCodeAndCustomString(type, typeString);
+        }
+        else if (!attachmentFileName.empty())
+        {
+            resp->setContentTypeCode(
+                drogon::getContentType(attachmentFileName));
+        }
+        else
+        {
+            resp->setContentTypeCode(CT_APPLICATION_OCTET_STREAM);
+        }
+    }
+    else
+    {
+        if (typeString.empty())
+            resp->setContentTypeCode(type);
+        else
+        {
+            auto r = static_cast<HttpResponse *>(resp.get());
+            if (type == CT_NONE)
+                type = parseContentType(typeString);
+            if (type == CT_NONE)
+                type = CT_CUSTOM;
+            r->setContentTypeCodeAndCustomString(type, typeString);
+        }
+    }
+    if (!attachmentFileName.empty())
+    {
+        if (auto disposition =
+                contentDispositionAttachment(attachmentFileName))
+            resp->addHeader("Content-Disposition", *disposition);
+    }
+    if (setContentRange && length > 0)
+    {
+        char buf[128];
+        snprintf(buf,
+                 sizeof(buf),
+                 "bytes %zu-%zu/%zu",
+                 offset,
+                 offset + length - 1,
+                 filesize);
+        resp->addHeader("Content-Range", std::string(buf));
+    }
+    AopAdvice::instance().passResponseCreationAdvices(resp);
+    return resp;
+#else
+    (void)fd;
+    (void)offset;
+    (void)length;
+    (void)setContentRange;
+    (void)attachmentFileName;
+    (void)type;
+    (void)typeString;
+    return HttpResponse::newNotFoundResponse(req);
+#endif
 }
 
 HttpResponsePtr HttpResponse::newStreamResponse(
@@ -1060,6 +1202,7 @@ void HttpResponseImpl::swap(HttpResponseImpl &that) noexcept
     bodyPtr_.swap(that.bodyPtr_);
     swap(expriedTime_, that.expriedTime_);
     swap(sendfileName_, that.sendfileName_);
+    swap(sendfileFd_, that.sendfileFd_);
     swap(sendfileRange_, that.sendfileRange_);
     swap(streamCallback_, that.streamCallback_);
     swap(asyncStreamCallback_, that.asyncStreamCallback_);
@@ -1080,6 +1223,144 @@ void HttpResponseImpl::swap(HttpResponseImpl &that) noexcept
     swap(allowCompression_, that.allowCompression_);
 }
 
+HttpResponseImpl::~HttpResponseImpl()
+{
+    closeSendfileFd();
+}
+HttpResponseImpl::HttpResponseImpl(const HttpResponseImpl &other)
+    : HttpResponse(other),
+      allowCompression_(other.allowCompression_),
+      headers_(other.headers_),
+      cookies_(other.cookies_),
+      customStatusCode_(other.customStatusCode_),
+      statusCode_(other.statusCode_),
+      statusMessage_(other.statusMessage_),
+      creationDate_(other.creationDate_),
+      version_(other.version_),
+      closeConnection_(other.closeConnection_),
+      closeConnectionSetByUser_(other.closeConnectionSetByUser_),
+      bodyPtr_(other.bodyPtr_),
+      expriedTime_(other.expriedTime_),
+      sendfileName_(other.sendfileName_),
+      sendfileFd_(-1),
+      sendfileRange_(other.sendfileRange_),
+      streamCallback_(other.streamCallback_),
+      asyncStreamCallback_(other.asyncStreamCallback_),
+      asyncStreamDisableKickoff_(other.asyncStreamDisableKickoff_),
+      jsonPtr_(other.jsonPtr_),
+      fullHeaderString_(other.fullHeaderString_),
+      peerCertificate_(other.peerCertificate_),
+      httpString_(other.httpString_),
+      datePos_(other.datePos_),
+      httpStringDate_(other.httpStringDate_),
+      flagForParsingJson_(other.flagForParsingJson_),
+      flagForSerializingJson_(other.flagForSerializingJson_),
+      contentType_(other.contentType_),
+      flagForParsingContentType_(other.flagForParsingContentType_),
+      jsonParsingErrorPtr_(other.jsonParsingErrorPtr_),
+      contentTypeString_(other.contentTypeString_),
+      passThrough_(other.passThrough_)
+{
+    dupSendfileFdFrom(other);
+}
+
+HttpResponseImpl &HttpResponseImpl::operator=(const HttpResponseImpl &other)
+{
+    if (this == &other)
+    {
+        return *this;
+    }
+    closeSendfileFd();
+    allowCompression_ = other.allowCompression_;
+    headers_ = other.headers_;
+    cookies_ = other.cookies_;
+    customStatusCode_ = other.customStatusCode_;
+    statusCode_ = other.statusCode_;
+    statusMessage_ = other.statusMessage_;
+    creationDate_ = other.creationDate_;
+    version_ = other.version_;
+    closeConnection_ = other.closeConnection_;
+    closeConnectionSetByUser_ = other.closeConnectionSetByUser_;
+    bodyPtr_ = other.bodyPtr_;
+    expriedTime_ = other.expriedTime_;
+    sendfileName_ = other.sendfileName_;
+    sendfileRange_ = other.sendfileRange_;
+    streamCallback_ = other.streamCallback_;
+    asyncStreamCallback_ = other.asyncStreamCallback_;
+    asyncStreamDisableKickoff_ = other.asyncStreamDisableKickoff_;
+    jsonPtr_ = other.jsonPtr_;
+    fullHeaderString_ = other.fullHeaderString_;
+    peerCertificate_ = other.peerCertificate_;
+    httpString_ = other.httpString_;
+    datePos_ = other.datePos_;
+    httpStringDate_ = other.httpStringDate_;
+    flagForParsingJson_ = other.flagForParsingJson_;
+    flagForSerializingJson_ = other.flagForSerializingJson_;
+    contentType_ = other.contentType_;
+    flagForParsingContentType_ = other.flagForParsingContentType_;
+    jsonParsingErrorPtr_ = other.jsonParsingErrorPtr_;
+    contentTypeString_ = other.contentTypeString_;
+    passThrough_ = other.passThrough_;
+    dupSendfileFdFrom(other);
+    return *this;
+}
+
+void HttpResponseImpl::dupSendfileFdFrom(const HttpResponseImpl &other)
+{
+#ifndef _WIN32
+    if (other.sendfileFd_ < 0)
+    {
+        return;
+    }
+    int dupFd = ::fcntl(other.sendfileFd_, F_DUPFD_CLOEXEC, 0);
+    if (dupFd < 0)
+    {
+        LOG_ERROR << "HttpResponseImpl copy: dup of sendfile fd failed "
+                     "(errno="
+                  << errno << "); sendfile cleared on the copy";
+        sendfileName_.clear();
+        sendfileRange_ = SendfileRange{0, 0};
+        sendfileFd_ = -1;
+        return;
+    }
+    sendfileFd_ = dupFd;
+    sendfileName_ = "/proc/self/fd/" + std::to_string(dupFd);
+#else
+    (void)other;
+    sendfileFd_ = -1;
+    sendfileName_.clear();
+    sendfileRange_ = SendfileRange{0, 0};
+#endif
+}
+
+void HttpResponseImpl::closeSendfileFd()
+{
+#ifndef _WIN32
+    if (sendfileFd_ >= 0)
+    {
+        close(sendfileFd_);
+        sendfileFd_ = -1;
+    }
+#endif
+}
+
+void HttpResponseImpl::setSendfile(const std::string &filename)
+{
+    closeSendfileFd();
+    sendfileName_ = filename;
+}
+
+void HttpResponseImpl::setSendfileFd(int fd)
+{
+    closeSendfileFd();
+    sendfileFd_ = fd;
+#ifndef _WIN32
+    sendfileName_ = "/proc/self/fd/" + std::to_string(fd);
+#else
+    sendfileName_.clear();
+#endif
+}
+
 void HttpResponseImpl::clear()
 {
     statusCode_ = kUnknown;
@@ -1089,6 +1370,7 @@ void HttpResponseImpl::clear()
     closeConnectionSetByUser_ = false;
     invalidateRenderCache();
     jsonParsingErrorPtr_.reset();
+    closeSendfileFd();
     sendfileName_.clear();
     if (streamCallback_)
     {

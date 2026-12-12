@@ -40,6 +40,29 @@ EventLoop *EventLoopThreadPool::getLoop(size_t id)
         return loopThreadVector_[id]->getLoop();
     return nullptr;
 }
+void EventLoopThreadPool::setCpuAffinity(bool enable)
+{
+    cpuAffinityEnabled_.store(enable, std::memory_order_relaxed);
+    std::shared_ptr<const std::vector<int>> mask;
+    {
+        std::lock_guard<std::mutex> lk(cpuAffinityMutex_);
+        mask = cpuAffinityMask_;
+    }
+    setEventLoopThreadAffinityConfig(enable, mask);
+}
+
+void EventLoopThreadPool::setCpuAffinityMask(std::vector<int> cpus)
+{
+    auto mask =
+        std::make_shared<const std::vector<int>>(std::move(cpus));
+    {
+        std::lock_guard<std::mutex> lk(cpuAffinityMutex_);
+        cpuAffinityMask_ = mask;
+    }
+    setEventLoopThreadAffinityConfig(
+        cpuAffinityEnabled_.load(std::memory_order_relaxed), std::move(mask));
+}
+
 std::vector<EventLoop *> EventLoopThreadPool::getLoops() const
 {
     std::vector<EventLoop *> ret;

@@ -19,10 +19,6 @@ bool isPowerOfTwo(size_t value) noexcept
 {
     return value != 0 && (value & (value - 1)) == 0;
 }
-
-/// Padding needed to align ptr up to alignment (power of two, >= 1).
-/// Pure address arithmetic; forming the aligned pointer is the
-/// caller's job once the padding is known to fit.
 size_t paddingFor(const void *ptr, size_t alignment) noexcept
 {
     const auto address = reinterpret_cast<std::uintptr_t>(ptr);
@@ -75,7 +71,7 @@ size_t normalizeBlockAlignment(size_t alignment) noexcept
     return alignment < minimum ? minimum : alignment;
 }
 
-}  // namespace
+}
 
 Arena::Arena(const ArenaOptions &options) : options_(options)
 {
@@ -224,21 +220,11 @@ void *Arena::allocate(size_t bytes, size_t alignment)
     {
         throw std::bad_alloc();
     }
-    // Worst-case footprint of this request inside one fresh block:
-    // payload plus the largest padding a misaligned bump pointer can
-    // need. Requests whose worst case exceeds maxBlock go large.
     const size_t worstCase = effectiveBytes + (alignment - 1);
     if (worstCase > options_.maxBlock)
     {
         return allocateLarge(effectiveBytes, alignment);
     }
-
-    // Fast path, then forward scan over owned blocks. Blocks behind
-    // the bump frontier are full this cycle; blocks ahead of it are
-    // untouched since reset() except for slots the scan already
-    // passed over as too small once (they stay unused this cycle -
-    // wasteful bytes, never incorrect bytes, because the fit check
-    // below is written against each block's used counter).
     Block *block = current_ != nullptr ? current_ : head_;
     for (; block != nullptr; block = block->next)
     {
@@ -255,11 +241,6 @@ void *Arena::allocate(size_t bytes, size_t alignment)
             return result;
         }
     }
-
-    // No owned block fits: grow. The new block is at least the
-    // growth size and at least this request's worst case, and never
-    // above maxBlock (worstCase <= maxBlock was checked above, and
-    // nextBlockSize_ never exceeds maxBlock).
     size_t blockSize = nextBlockSize_;
     if (blockSize < worstCase)
     {
@@ -278,8 +259,6 @@ void *Arena::allocate(size_t bytes, size_t alignment)
                 ? options_.maxBlock
                 : nextBlockSize_ * 2;
     }
-    // capacity >= worstCase >= padding + effectiveBytes, because
-    // padding < alignment by construction.
     const size_t padding = paddingFor(fresh->payload, alignment);
     char *result = fresh->payload + padding;
     fresh->used = padding + effectiveBytes;
@@ -326,9 +305,6 @@ void Arena::reset() noexcept
 
 void Arena::runTrackedDestructors() noexcept
 {
-    // Reverse registration order: destruction mirrors construction,
-    // so a tracked object may rely on objects registered before it
-    // still being alive inside its own destructor.
     for (size_t index = tracked_.size(); index > 0; --index)
     {
         const TrackedDtor &entry = tracked_[index - 1];
@@ -338,8 +314,6 @@ void Arena::runTrackedDestructors() noexcept
         }
         catch (...)
         {
-            // Documented on reset(): one throwing destructor must not
-            // skip the remaining destructors or abort teardown.
         }
     }
     tracked_.clear();
@@ -362,10 +336,6 @@ void Arena::freeLargeAllocations() noexcept
 
 void Arena::pruneRetainedBlocks() noexcept
 {
-    // Keep the newest prefix whose combined payload capacity fits
-    // the retention ceiling; everything older goes back to the OS.
-    // retained <= maxRetainedBytes holds throughout, so the
-    // subtraction below cannot underflow.
     size_t retained = 0;
     Block *previous = nullptr;
     Block *block = head_;
@@ -428,7 +398,6 @@ std::string_view Arena::copyString(const char *data, size_t length)
     {
         throw std::bad_alloc();
     }
-    // +1 for the NUL terminator documented on the declaration.
     char *dst =
         static_cast<char *>(allocate(length + 1, alignof(char)));
     if (length > 0)
@@ -449,5 +418,5 @@ std::string_view Arena::createString(std::string_view src)
     return copyString(src);
 }
 
-}  // namespace utils
-}  // namespace drogon
+}
+}

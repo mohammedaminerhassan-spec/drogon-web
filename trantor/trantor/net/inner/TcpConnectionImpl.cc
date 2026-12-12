@@ -3,6 +3,7 @@
 #include "Channel.h"
 #include <trantor/utils/Utilities.h>
 #include <algorithm>
+#include <limits>
 #ifdef __linux__
 #include <sys/sendfile.h>
 #include <poll.h>
@@ -46,16 +47,51 @@ static inline bool isEAGAIN()
         return false;
     }
 }
+namespace
+{
+constexpr size_t kMaxPooledMemBufferNodes = 4;
+std::vector<BufferNodePtr> &memBufferNodePool()
+{
+    thread_local std::vector<BufferNodePtr> pool;
+    return pool;
+}
+BufferNodePtr acquireMemBufferNode()
+{
+    auto &pool = memBufferNodePool();
+    if (!pool.empty())
+    {
+        auto node = std::move(pool.back());
+        pool.pop_back();
+        return node;
+    }
+    return BufferNode::newMemBufferNode();
+}
+void releaseMemBufferNode(BufferNodePtr &&node)
+{
+    auto &pool = memBufferNodePool();
+    if (pool.size() >= kMaxPooledMemBufferNodes)
+        return;
+    node->retrieve((std::numeric_limits<size_t>::max)());
+    node->prepareForReuse();
+    pool.push_back(std::move(node));
+}
+bool isMemBufferNode(const BufferNodePtr &node)
+{
+    return !node->isFile() && !node->isStream() && !node->isAsync();
+}
+}
 
 TcpConnectionImpl::TcpConnectionImpl(EventLoop *loop,
                                      int socketfd,
                                      const InetAddress &localAddr,
                                      const InetAddress &peerAddr,
                                      TLSPolicyPtr policy,
-                                     SSLContextPtr ctx)
+                                     SSLContextPtr ctx,
+                                     size_t readBufferInitCap)
     : loop_(loop),
       ioChannelPtr_(new Channel(loop, socketfd)),
       socketPtr_(new Socket(socketfd)),
+      readBuffer_(readBufferInitCap),
       localAddr_(localAddr),
       peerAddr_(peerAddr)
 {
@@ -66,9 +102,6 @@ TcpConnectionImpl::TcpConnectionImpl(EventLoop *loop,
     ioChannelPtr_->setCloseCallback([this]() { handleClose(); });
     ioChannelPtr_->setErrorCallback([this]() { handleError(); });
     socketPtr_->setKeepAlive(true);
-    // Connection name is built lazily in handleError() (its only use)
-    // instead of allocating a heap string per connection here.
-
     if (policy != nullptr)
     {
         tlsHandshakePending_ = true;
@@ -210,7 +243,10 @@ void TcpConnectionImpl::writeCallback()
             {
                 if (!nodePtr->isAsync() || !nodePtr->available())
                 {
+                    auto drained = std::move(writeBufferList_.front());
                     writeBufferList_.pop_front();
+                    if (isMemBufferNode(drained))
+                        releaseMemBufferNode(std::move(drained));
                 }
                 else
                 {
@@ -269,7 +305,10 @@ void TcpConnectionImpl::connectEstablished()
         thisPtr->status_ = ConnStatus::Connected;
 
         if (thisPtr->tlsProviderPtr_)
+        {
+            thisPtr->armTlsHandshakeTimer();
             thisPtr->tlsProviderPtr_->startEncryption();
+        }
         else if (thisPtr->connectionCallback_)
             thisPtr->connectionCallback_(thisPtr);
     });
@@ -284,6 +323,7 @@ void TcpConnectionImpl::handleClose()
         LOG_TRACE << writeBufferList_.front()->isStream();
     }
     loop_->assertInLoopThread();
+    disarmTlsHandshakeTimer();
     status_ = ConnStatus::Disconnected;
     ioChannelPtr_->disableAll();
     auto guardThis = shared_from_this();
@@ -348,6 +388,7 @@ void TcpConnectionImpl::setTcpNoDelay(bool on)
 void TcpConnectionImpl::connectDestroyed()
 {
     loop_->assertInLoopThread();
+    disarmTlsHandshakeTimer();
     if (status_ == ConnStatus::Connected)
     {
         status_ = ConnStatus::Disconnected;
@@ -405,6 +446,67 @@ void TcpConnectionImpl::forceClose()
         }
     });
 }
+
+void TcpConnectionImpl::deferForceClose()
+{
+    if (forceCloseDeferred_)
+        return;
+    forceCloseDeferred_ = true;
+    auto thisPtr = shared_from_this();
+    loop_->queueInLoop([thisPtr]() {
+        thisPtr->forceCloseDeferred_ = false;
+        thisPtr->forceClose();
+    });
+}
+size_t TcpConnectionImpl::queuedMemBytes() const
+{
+    size_t total = 0;
+    const auto addList = [&total](const std::list<BufferNodePtr> &list) {
+        for (const auto &node : list)
+        {
+            if (node->isFile())
+                continue;
+            if (node->isStream() && !node->isAsync())
+                continue;
+            const long long remaining = node->remainingBytes();
+            if (remaining > 0)
+                total += static_cast<size_t>(remaining);
+        }
+    };
+    addList(writeBufferList_);
+    addList(pendingTlsWriteBufferList_);
+    if (tlsProviderPtr_)
+    {
+        total += tlsProviderPtr_->getBufferedData().readableBytes();
+    }
+    return total;
+}
+size_t TcpConnectionImpl::tlsBufferCapacity() const
+{
+    if (!tlsProviderPtr_)
+        return 0;
+    const auto &recv = tlsProviderPtr_->getRecvBuffer();
+    const auto &write = tlsProviderPtr_->getBufferedData();
+    return recv.readableBytes() + recv.writableBytes() +
+           write.readableBytes() + write.writableBytes();
+}
+bool TcpConnectionImpl::checkQueuedWriteHardCap()
+{
+    if (!highWaterMarkCallback_)
+        return false;
+    const size_t queued = queuedMemBytes();
+    if (queued > highWaterMarkLen_)
+    {
+        highWaterMarkCallback_(shared_from_this(), queued);
+    }
+    if (highWaterMarkLen_ > 0 && queued > kMaxQueuedMemWriteBytes)
+    {
+        LOG_ERROR << "queued write bytes exceed hard cap, force close";
+        deferForceClose();
+        return true;
+    }
+    return false;
+}
 #ifndef _WIN32
 void TcpConnectionImpl::sendInLoop(const void *buffer, size_t length)
 #else
@@ -423,20 +525,12 @@ void TcpConnectionImpl::sendInLoop(const char *buffer, size_t length)
             pendingTlsWriteBufferList_.back()->isFile() ||
             pendingTlsWriteBufferList_.back()->isStream())
         {
-            pendingTlsWriteBufferList_.push_back(
-                BufferNode::newMemBufferNode());
+            pendingTlsWriteBufferList_.push_back(acquireMemBufferNode());
         }
         pendingTlsWriteBufferList_.back()->append(static_cast<const char *>(
                                                       buffer),
                                                   length);
-        if (highWaterMarkCallback_ &&
-            pendingTlsWriteBufferList_.back()->remainingBytes() >
-                static_cast<long long>(highWaterMarkLen_))
-        {
-            highWaterMarkCallback_(
-                shared_from_this(),
-                pendingTlsWriteBufferList_.back()->remainingBytes());
-        }
+        checkQueuedWriteHardCap();
         return;
     }
     ssize_t sendLen = 0;
@@ -455,35 +549,13 @@ void TcpConnectionImpl::sendInLoop(const char *buffer, size_t length)
         if (writeBufferList_.empty() || writeBufferList_.back()->isFile() ||
             writeBufferList_.back()->isStream())
         {
-            writeBufferList_.push_back(BufferNode::newMemBufferNode());
+            writeBufferList_.push_back(acquireMemBufferNode());
         }
         writeBufferList_.back()->append(static_cast<const char *>(buffer) +
                                             sendLen,
                                         length);
-        if (highWaterMarkCallback_ &&
-            writeBufferList_.back()->remainingBytes() >
-                static_cast<long long>(highWaterMarkLen_))
-        {
-            highWaterMarkCallback_(shared_from_this(),
-                                   writeBufferList_.back()->remainingBytes());
-        }
-        if (highWaterMarkCallback_ &&
-            highWaterMarkLen_ > 0 &&
-            writeBufferList_.back()->remainingBytes() >
-                static_cast<long long>(kMaxQueuedMemWriteBytes))
-        {
-            LOG_ERROR << "queued write bytes exceed hard cap, force close";
-            forceClose();
+        if (checkQueuedWriteHardCap())
             return;
-        }
-        if (highWaterMarkCallback_ && tlsProviderPtr_ &&
-            tlsProviderPtr_->getBufferedData().readableBytes() >
-                highWaterMarkLen_)
-        {
-            highWaterMarkCallback_(
-                shared_from_this(),
-                tlsProviderPtr_->getBufferedData().readableBytes());
-        }
     }
 }
 void TcpConnectionImpl::send(const std::shared_ptr<std::string> &msgPtr)
@@ -946,16 +1018,53 @@ void TcpConnectionImpl::startPendingEncryption()
     tlsProviderPtr_->setMessageCallback(onSslMessage);
     tlsProviderPtr_->setCloseCallback(onSslCloseAlert);
     upgradeCallback_ = std::move(upgradeCallback);
+    armTlsHandshakeTimer();
     tlsProviderPtr_->startEncryption();
 
     if (readBuffer_.readableBytes() != 0)
         tlsProviderPtr_->recvData(&readBuffer_);
 }
 
+void TcpConnectionImpl::armTlsHandshakeTimer()
+{
+    if (tlsHandshakeTimeout_ == 0 || tlsHandshakeTimerArmed_ || !loop_)
+        return;
+    const uint64_t generation = ++tlsHandshakeGeneration_;
+    std::weak_ptr<TcpConnectionImpl> weakPtr = shared_from_this();
+    tlsHandshakeTimer_ =
+        loop_->runAfter(static_cast<double>(tlsHandshakeTimeout_),
+                        [weakPtr, generation]() mutable {
+                            auto self = weakPtr.lock();
+                            if (!self ||
+                                self->tlsHandshakeGeneration_ != generation ||
+                                !self->tlsHandshakeTimerArmed_)
+                            {
+                                return;
+                            }
+                            self->tlsHandshakeTimerArmed_ = false;
+                            self->tlsHandshakeTimer_ = 0;
+                            LOG_WARN << "TLS handshake timeout, "
+                                        "close connection";
+                            self->deferForceClose();
+                        });
+    tlsHandshakeTimerArmed_ = true;
+}
+void TcpConnectionImpl::disarmTlsHandshakeTimer()
+{
+    ++tlsHandshakeGeneration_;
+    if (tlsHandshakeTimerArmed_)
+    {
+        loop_->invalidateTimer(tlsHandshakeTimer_);
+        tlsHandshakeTimerArmed_ = false;
+        tlsHandshakeTimer_ = 0;
+    }
+}
+
 void TcpConnectionImpl::finishEncryptionHandshake()
 {
     if (!tlsHandshakePending_)
         return;
+    disarmTlsHandshakeTimer();
     tlsHandshakePending_ = false;
     writeBufferList_.splice(writeBufferList_.end(), pendingTlsWriteBufferList_);
     if (!writeBufferList_.empty() && !ioChannelPtr_->isWriting())
@@ -966,7 +1075,7 @@ void TcpConnectionImpl::onSslError(TcpConnection *self, SSLError err)
 {
     if (self->sslErrorCallback_)
         self->sslErrorCallback_(err);
-    self->forceClose();
+    static_cast<TcpConnectionImpl *>(self)->deferForceClose();
 }
 void TcpConnectionImpl::onHandshakeFinished(TcpConnection *self)
 {
@@ -1150,11 +1259,13 @@ void TcpConnectionImpl::sendAsyncDataInLoop(const BufferNodePtr &node,
                 if (static_cast<size_t>(nWritten) < len)
                 {
                     node->append(data + nWritten, len - nWritten);
+                    checkQueuedWriteHardCap();
                 }
             }
             else
             {
                 node->append(data, len);
+                checkQueuedWriteHardCap();
             }
         }
     }

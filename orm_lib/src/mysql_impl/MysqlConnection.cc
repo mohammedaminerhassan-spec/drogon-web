@@ -273,15 +273,6 @@ bool fetchAllStmtRows(
                 break;
             case MYSQL_TYPE_FLOAT:
             case MYSQL_TYPE_DOUBLE:
-                // String bind on purpose (C6 delta #1 resolved): Connector/C
-                // ps_fetch_float32/ps_fetch_float64 (ma_stmt_codec.c) format
-                // via ma_gcvt/ma_fcvt (ma_dtoa.c, ports of the server's
-                // my_gcvt/my_fcvt) selected by field decimals exactly like
-                // server Field_float/Field_double::val_str, incl. ZEROFILL.
-                // That yields text-protocol formatting, unlike formatting
-                // the binary value ourselves. 64-byte buffer exceeds
-                // MAX_DOUBLE_STRING_REP_LENGTH so the gcvt width cap matches
-                // the server's and no fetch_column continuation is needed.
                 kinds[i] = ColKind::Bytes;
                 bind.buffer_type = MYSQL_TYPE_STRING;
                 buffers[i].bytes.assign(64, 0);
@@ -508,8 +499,6 @@ void MysqlConnection::init()
             return;
         MYSQL *ret;
         thisPtr->status_ = ConnectStatus::Connecting;
-        // Defensive: a (re)init must never inherit handles prepared on a
-        // previous server session.
         thisPtr->closeAllCachedStmts();
         thisPtr->waitStatus_ = mysql_real_connect_start(
             &ret,
@@ -1105,11 +1094,6 @@ void MysqlConnection::execSqlInLoop(
         }
         stmtBinds_.push_back(bind);
     }
-    // Cache lookup by exact preparedSql_ bytes (post-rewrite). On a hit the
-    // handle is already prepared; re-executing it needs no mysql_stmt_reset
-    // (Connector/C mysql_stmt_execute frees/flushes the previous result
-    // internally once fetching reached MYSQL_NO_DATA). onStmtPrepared(0)
-    // revalidates the cached param count, rebinds and executes.
     auto cacheIt = stmtCache_.find(preparedSql_);
     if (cacheIt != stmtCache_.end())
     {
@@ -1314,10 +1298,6 @@ void MysqlConnection::onStmtPrepared(int err)
     {
         if (stmtFromCache_)
         {
-            // Cached entry disagrees with this query's binds: never return
-            // it to the cache. Evict and let the close path own the handle.
-            // No execute was dispatched, and we do not retry with a fresh
-            // prepare (count disagreement is deterministic for this key).
             eraseStmtCacheEntry(activeStmtCacheKey_);
             stmtFromCache_ = false;
         }
@@ -1335,10 +1315,12 @@ void MysqlConnection::onStmtPrepared(int err)
     }
     if (!stmtFromCache_)
     {
-        insertStmtCache(preparedSql_, stmtPtr_, serverParams);
-        stmtFromCache_ = true;
-        activeStmtCacheKey_ = preparedSql_;
-        stmtCacheParamCount_ = serverParams;
+        stmtFromCache_ = insertStmtCache(preparedSql_, stmtPtr_, serverParams);
+        if (stmtFromCache_)
+        {
+            activeStmtCacheKey_ = preparedSql_;
+            stmtCacheParamCount_ = serverParams;
+        }
     }
     startStmtExecute();
 }
@@ -1416,11 +1398,6 @@ void MysqlConnection::finishStmtResult()
             failStmtExecution();
             return;
         }
-        // Stmt metadata MYSQL_FIELDs come from the same server metadata
-        // packet layout as text-protocol fields (Connector/C
-        // mthd_stmt_get_result_metadata/unpack_fields), so type/flags/
-        // length/decimals below carry the same meanings as the MYSQL_RES
-        // path. Only a live-server A/B can confirm value-for-value parity.
         fields.reserve(fieldCount);
         for (unsigned int i = 0; i < fieldCount; ++i)
         {
@@ -1466,8 +1443,6 @@ void MysqlConnection::startStmtClose()
 {
     if (stmtFromCache_)
     {
-        // Cache-owned handle: detach only, it stays prepared for reuse.
-        // stmtPtr_ is cleared by finishStmtClose()/resetStmtState().
         finishStmtClose();
         return;
     }
@@ -1522,12 +1497,6 @@ void MysqlConnection::failStmtExecution(std::string message)
                       errorNo == CR_SERVER_LOST;
     if (stmtFromCache_ && isStmtGoneError(errorNo))
     {
-        // Server no longer knows this statement (restart, auto-reconnect,
-        // stmt timeout): every cached handle on this session is invalid.
-        // Purge all entries; the active handle downgrades to close-owned.
-        // Failsafe: never retry with a fresh prepare here — execute may
-        // already have been dispatched, and re-executing could apply a
-        // non-idempotent statement twice. Fail loudly instead.
         purgeStmtCacheOnStmtGone();
         stmtFromCache_ = false;
     }
@@ -1547,8 +1516,6 @@ void MysqlConnection::failStmtExecution(std::string message)
     {
         if (stmtFromCache_)
         {
-            // The blocking close below frees the handle; drop the cache
-            // entry first so closeAllCachedStmts() cannot close it twice.
             eraseStmtCacheEntry(activeStmtCacheKey_);
             stmtFromCache_ = false;
         }
@@ -1569,26 +1536,28 @@ bool MysqlConnection::isStmtGoneError(unsigned int errorNo)
 {
     switch (errorNo)
     {
-        case 1243:  // ER_UNKNOWN_STMT_HANDLER (mysqld_error.h)
+        case 1243:
         case CR_NO_PREPARE_STMT:
         case CR_NO_STMT_METADATA:
         case CR_STMT_CLOSED:
         case CR_NEW_STMT_METADATA:
         case CR_INVALID_STMT:
+#ifdef CR_STMT_NO_RESULT
         case CR_STMT_NO_RESULT:
+#endif
             return true;
         default:
             return false;
     }
 }
 
-void MysqlConnection::insertStmtCache(const std::string &key,
+bool MysqlConnection::insertStmtCache(const std::string &key,
                                       MYSQL_STMT *stmt,
                                       unsigned long paramCount)
 {
     if (stmtCache_.find(key) != stmtCache_.end())
     {
-        return;
+        return false;
     }
     if (stmtCache_.size() >= kMaxCachedStmts && !stmtCacheOrder_.empty())
     {
@@ -1597,9 +1566,6 @@ void MysqlConnection::insertStmtCache(const std::string &key,
         auto it = stmtCache_.find(oldest);
         if (it != stmtCache_.end())
         {
-            // Blocking close of an idle cached handle: COM_STMT_CLOSE is a
-            // single fire-and-forget packet (only a full socket write buffer
-            // could block), and wire order on this connection is preserved.
             mysql_stmt_close(it->second.stmt);
             stmtCache_.erase(it);
         }
@@ -1608,6 +1574,7 @@ void MysqlConnection::insertStmtCache(const std::string &key,
     const std::string &stored = stmtCacheOrder_.back();
     stmtCache_.emplace(std::string_view{stored.data(), stored.size()},
                        CachedStmt{stmt, paramCount});
+    return true;
 }
 
 void MysqlConnection::eraseStmtCacheEntry(const std::string &key)
@@ -1631,11 +1598,6 @@ void MysqlConnection::eraseStmtCacheEntry(const std::string &key)
 
 void MysqlConnection::purgeStmtCacheOnStmtGone()
 {
-    // Close every cached handle except the active one (its close is owned
-    // by failStmtExecution's close path), then drop all entries: after a
-    // stmt-gone error no cached server statement id on this session can be
-    // trusted. On a dead connection these closes fail fast and only free
-    // the client handles.
     for (const auto &kv : stmtCache_)
     {
         if (kv.second.stmt != stmtPtr_)

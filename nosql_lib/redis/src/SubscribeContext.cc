@@ -100,9 +100,6 @@ SubscribeContext::SubscribeContext(std::weak_ptr<RedisSubscriber> &&weakSub,
 void SubscribeContext::onMessage(const std::string &channel,
                                  const std::string &message)
 {
-    // Snapshot the callbacks and invoke them without holding
-    // mutex_: a callback that (un)subscribes locks the same mutex
-    // in disable() or addMessageCallback() and would deadlock.
     std::list<RedisMessageCallback> callbacks;
     {
         std::lock_guard<std::mutex> lock(mutex_);

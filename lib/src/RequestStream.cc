@@ -87,12 +87,18 @@ class DefaultStreamReader : public RequestStreamReader
 
     void onStreamData(const char *data, size_t length) override
     {
-        dataCb_(data, length);
+        if (dataCb_)
+        {
+            dataCb_(data, length);
+        }
     }
 
     void onStreamFinish(std::exception_ptr ex) override
     {
-        finishCb_(std::move(ex));
+        if (finishCb_)
+        {
+            finishCb_(std::move(ex));
+        }
     }
 
   private:
@@ -140,6 +146,10 @@ class MultipartStreamReader : public RequestStreamReader
             return;
         }
         parser_.parse(data, length, headerCb_, dataCb_);
+        if (!finishCb_)
+        {
+            return;
+        }
         if (!parser_.isValid())
         {
             finishCb_(std::make_exception_ptr(
@@ -153,7 +163,7 @@ class MultipartStreamReader : public RequestStreamReader
 
     void onStreamFinish(std::exception_ptr ex) override
     {
-        if (!parser_.isValid() || parser_.isFinished())
+        if (!finishCb_ || !parser_.isValid() || parser_.isFinished())
         {
             return;
         }

@@ -89,10 +89,35 @@ inline bool isValidSqlIdentifier(const std::string &identifier)
     {
         return false;
     }
+    const auto isAlpha = [](unsigned char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    };
+    const auto isAlnum = [&isAlpha](unsigned char c) {
+        return isAlpha(c) || (c >= '0' && c <= '9');
+    };
+    const unsigned char first =
+        static_cast<unsigned char>(identifier.front());
+    if (!isAlpha(first) && first != '_')
+    {
+        return false;
+    }
+    if (identifier.back() == '.')
+    {
+        return false;
+    }
+    bool prevDot = false;
     for (auto c : identifier)
     {
-        if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' &&
-            c != '.')
+        const auto uc = static_cast<unsigned char>(c);
+        if (uc == '.')
+        {
+            if (prevDot)
+                return false;
+            prevDot = true;
+            continue;
+        }
+        prevDot = false;
+        if (!isAlnum(uc) && uc != '_')
         {
             return false;
         }

@@ -36,6 +36,8 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
           contentTypeString_(contentTypeToMime(type))
     {
     }
+    HttpResponseImpl(const HttpResponseImpl &other);
+    HttpResponseImpl &operator=(const HttpResponseImpl &other);
 
     void setPassThrough(bool flag) override
     {
@@ -342,9 +344,13 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
         peerCertificate_ = cert;
     }
 
-    void setSendfile(const std::string &filename)
+    void setSendfile(const std::string &filename);
+    void setSendfileFd(int fd);
+    void closeSendfileFd();
+    void dupSendfileFdFrom(const HttpResponseImpl &other);
+    int sendfileFd() const
     {
-        sendfileName_ = filename;
+        return sendfileFd_;
     }
 
     void setSendfileRange(size_t offset, size_t len)
@@ -444,7 +450,7 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
         }
     }
 #endif
-    ~HttpResponseImpl() override = default;
+    ~HttpResponseImpl() override;
 
   protected:
     void makeHeaderString(trantor::MsgBuffer &headerString);
@@ -547,6 +553,7 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
     mutable std::shared_ptr<HttpMessageBody> bodyPtr_;
     ssize_t expriedTime_{-1};
     std::string sendfileName_;
+    int sendfileFd_{-1};
     SendfileRange sendfileRange_{0, 0};
     std::function<std::size_t(char *, std::size_t)> streamCallback_;
     std::function<void(ResponseStreamPtr)> asyncStreamCallback_;

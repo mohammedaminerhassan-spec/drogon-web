@@ -27,10 +27,28 @@ class FileBufferNode : public BufferNode
             isDone_ = true;
             return;
         }
-        struct stat filestat;
-        if (stat(fileName, &filestat) < 0)
+        initFromFd(offset, length);
+    }
+    FileBufferNode(int fd, long long offset, long long length)
+        : sendFd_(fd)
+    {
+        assert(offset >= 0);
+        if (offset < 0)
         {
-            LOG_SYSERR << fileName << " stat error";
+            LOG_ERROR << "offset must be greater than or equal to 0";
+            isDone_ = true;
+            return;
+        }
+        initFromFd(offset, length);
+    }
+
+  private:
+    void initFromFd(long long offset, long long length)
+    {
+        struct stat filestat;
+        if (fstat(sendFd_, &filestat) < 0)
+        {
+            LOG_SYSERR << "FileBufferNode fstat error";
             close(sendFd_);
             sendFd_ = -1;
             isDone_ = true;
@@ -66,6 +84,8 @@ class FileBufferNode : public BufferNode
         }
         lseek(sendFd_, offset, SEEK_SET);
     }
+
+  public:
     bool isFile() const override
     {
         return true;
@@ -147,5 +167,12 @@ BufferNodePtr BufferNode::newFileBufferNode(const char *fileName,
                                             long long length)
 {
     return std::make_shared<FileBufferNode>(fileName, offset, length);
+}
+
+BufferNodePtr BufferNode::newFileBufferNodeFd(int fd,
+                                              long long offset,
+                                              long long length)
+{
+    return std::make_shared<FileBufferNode>(fd, offset, length);
 }
 }

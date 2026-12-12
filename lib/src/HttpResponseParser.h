@@ -53,12 +53,16 @@ class HttpResponseParser : public trantor::NonCopyable
     {
         return responsePtr_;
     }
+    size_t bufferedBodyBytes() const;
+    size_t bufferedHeaderCount() const;
+    size_t retainedBytesEstimate() const;
 
   private:
     static constexpr size_t kDefaultMaxHeaderSize = 64 * 1024;
     static constexpr size_t kMaxHeaderCount = 100;
     static constexpr size_t kMaxTrailerCount = 100;
     static constexpr size_t kMaxTrailerSize = 64 * 1024;
+    static constexpr size_t kMaxChunkLenLineSize = 8 * 1024;
 
     bool processResponseLine(const char *begin, const char *end);
     bool appendBody(const char *data, size_t len);

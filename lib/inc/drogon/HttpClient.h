@@ -121,103 +121,20 @@ class DROGON_EXPORT HttpClient : public trantor::NonCopyable
     virtual void addSSLConfigs(
         const std::vector<std::pair<std::string, std::string>>
             &sslConfCmds) = 0;
-
-    /// Callback invoked with each downloaded body chunk while a
-    /// response is streaming in. See setStreamCallback().
     using StreamCallback =
         std::function<void(const char *data, size_t length)>;
-
-    /**
-     * @brief Enable incremental streaming download for responses.
-     *
-     * When set, each response body chunk (as parsed: de-chunked for
-     * chunked encoding, content-length framed otherwise) is delivered
-     * to the callback on the client's event loop as soon as it is
-     * parsed, instead of being buffered whole. Delivered bytes are
-     * drained from the parser, so memory stays bounded by roughly one
-     * receive batch regardless of body size. The final completion
-     * callback still fires with the full headers/status, but with an
-     * empty body (everything was streamed) and without content
-     * decoding: gzip/brotli/zstd bodies are delivered still-encoded.
-     * Errors after streaming has started are reported through the
-     * completion callback; already-delivered bytes are not retracted.
-     * The callback runs on the loop thread and there is no read
-     * backpressure signal: keep it fast or hand off to your own queue.
-     * Passing an empty callback restores buffered delivery.
-     */
     virtual void setStreamCallback(StreamCallback callback) = 0;
-
-    /**
-     * @brief Connection pool sizing (per HttpClient instance).
-     *
-     * Connections are pooled per endpoint identity (resolved
-     * host/IP, port, TLS on/off, proxy target). A connection returns
-     * to the pool only after its response was fully consumed and the
-     * response permits reuse (not `Connection: close`, not HTTP/1.0
-     * without keep-alive). Reuse also reuses the established TLS
-     * session, avoiding a fresh handshake.
-     * @param maxIdle Idle connections retained per endpoint key.
-     * Default 4. 0 closes every connection after its response.
-     */
     virtual void setMaxIdleConnections(size_t maxIdle) = 0;
-    /**
-     * @brief Hard cap on pooled + active connections per instance.
-     * Bounds pool growth; requests beyond the cap wait in the
-     * existing internal queue. Default 8. Values < 1 are clamped to 1.
-     */
     virtual void setMaxPooledConnections(size_t maxTotal) = 0;
-    /**
-     * @brief Idle pooled connections are closed after this duration.
-     * Default 60s. 0 disables idle retention (same as
-     * setMaxIdleConnections(0)).
-     */
     virtual void setPoolIdleTimeout(std::chrono::seconds timeout) = 0;
-
-    /**
-     * @brief Automatic retry for failed requests (default 0 = off,
-     * preserving historical behavior).
-     *
-     * A request is retried only when ALL of the following hold:
-     * the failure happened before any response bytes were received
-     * (connect/DNS/TLS handshake failure, or connection loss before
-     * the response started), the result is retryable
-     * (BadServerAddress, HandshakeError or NetworkFailure), and the
-     * method is idempotent (GET/HEAD/PUT/DELETE/OPTIONS) unless
-     * setRetryNonIdempotent(true) was called. Retries never happen
-     * after response start, on BadResponse, InvalidCertificate,
-     * EncryptionFailure or Timeout. Backoff is exponential
-     * (200ms doubling, capped at 5s) with equal jitter, scheduled on
-     * the event loop (never sleeping the loop). A per-request
-     * `timeout` passed to sendRequest() spans all attempts.
-     * Independently of this setting, a request sent on a reused
-     * pooled connection that dies before any response bytes arrive
-     * is resent once on a fresh connection for idempotent methods:
-     * the pooled connection was already dead, so the request never
-     * reached the server (stale-connection recovery).
-     */
+    virtual void setMaxPooledBytes(size_t maxBytes) = 0;
     virtual void setMaxRetries(size_t maxRetries) = 0;
-    /// Allow configured retries for non-idempotent methods too.
-    /// Default false.
     virtual void setRetryNonIdempotent(bool allow) = 0;
-
-    /**
-     * @brief TTL (seconds) of the resolver DNS cache used by this
-     * client. Both trantor resolvers cache positive results globally
-     * with this TTL (0 = cache forever). Default 600 (unchanged
-     * historical behavior). Applies from the next resolution after
-     * the call.
-     */
     virtual void setDnsCacheTimeout(size_t seconds) = 0;
-
-    /**
-     * @brief Maximum simultaneously outstanding requests for this
-     * client (its single endpoint). Default 0 = unlimited
-     * (historical behavior: excess requests queue internally).
-     * When limited, a request submitted at the limit fails fast:
-     * its callback is invoked immediately on the loop with
-     * ReqResult::NetworkFailure and no request is sent.
-     */
     virtual void setMaxInFlightRequests(size_t limit) = 0;
+    virtual void setMaxResponseBodySize(size_t maxBytes) = 0;
+    virtual void setHttp2Enabled(bool enabled = true) = 0;
+    virtual bool isHttp2Enabled() const = 0;
     static HttpClientPtr newHttpClient(const std::string &hostString,
                                        trantor::EventLoop *loop = nullptr,
                                        bool validateCert = true);

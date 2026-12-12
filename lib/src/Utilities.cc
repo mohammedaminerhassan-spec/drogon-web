@@ -1494,8 +1494,6 @@ std::string secureRandomString(size_t size)
 
 namespace
 {
-// Upper bound for token helpers: far above any sane token size
-// (32-64 bytes), low enough to catch accidental huge allocations.
 constexpr size_t kMaxSecureTokenBytes = 1024;
 
 std::string makeSecureRandomBytes(size_t byteCount, const char *context)
@@ -1508,7 +1506,7 @@ std::string makeSecureRandomBytes(size_t byteCount, const char *context)
     }
     return bytes;
 }
-}  // namespace
+}
 
 std::string getSecureTokenHex(size_t byteCount)
 {
@@ -1610,8 +1608,6 @@ bool constantTimeEqual(std::string_view a, std::string_view b)
         diff |= static_cast<int>(x ^ y);
     }
 #endif
-    // Fold the length difference in branchlessly so unequal lengths
-    // still take the mismatch result (lengths themselves are exposed).
     const size_t sizeDiff = a.size() ^ b.size();
     for (size_t i = 0; i < sizeof(size_t); ++i)
     {

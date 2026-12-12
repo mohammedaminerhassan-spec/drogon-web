@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <functional>
 #include <future>
+#include <deque>
 #include <list>
 #include <mutex>
 #include <optional>
@@ -17,6 +18,8 @@
 #include <utility>
 #include <vector>
 #include <chrono>
+#include <unordered_map>
+#include "http2/Http2Client.h"
 #include "impl_forwards.h"
 
 namespace drogon
@@ -123,6 +126,13 @@ class HttpClientImpl final : public HttpClient,
     void setRetryNonIdempotent(bool allow) override;
     void setDnsCacheTimeout(size_t seconds) override;
     void setMaxInFlightRequests(size_t limit) override;
+    void setMaxPooledBytes(size_t maxBytes) override;
+    void setMaxResponseBodySize(size_t maxBytes) override;
+    void setHttp2Enabled(bool enabled) override;
+    bool isHttp2Enabled() const override
+    {
+        return http2Enabled_.load(std::memory_order_relaxed);
+    }
 
     void setSockOptCallback(std::function<void(int)> cb) override
     {
@@ -144,11 +154,15 @@ class HttpClientImpl final : public HttpClient,
         HttpRequestPtr req;
         HttpReqCallback callback;
         size_t retriesUsed{0};
+        double timeout{0};
     };
 
-    void enqueueRequest(const HttpRequestPtr &req, HttpReqCallback callback)
+    void enqueueRequest(const HttpRequestPtr &req,
+                        HttpReqCallback callback,
+                        double timeout = 0)
     {
-        requestsBuffer_.push_back(PendingRequest{req, std::move(callback), 0});
+        requestsBuffer_.push_back(
+            PendingRequest{req, std::move(callback), 0, timeout});
         requestsBufferSize_.fetch_add(1, std::memory_order_relaxed);
     }
 
@@ -161,7 +175,7 @@ class HttpClientImpl final : public HttpClient,
         }
     }
 
-    using RequestBufferIter = std::list<PendingRequest>::iterator;
+    using RequestBufferIter = std::deque<PendingRequest>::iterator;
 
     void eraseRequest(RequestBufferIter iter)
     {
@@ -193,9 +207,6 @@ class HttpClientImpl final : public HttpClient,
     {
         return proxy_ ? proxy_->address : serverAddr_;
     }
-
-    // A request already sent on a connection, awaiting its response.
-    // Responses on one connection complete in FIFO order.
     struct InflightRequest
     {
         HttpRequestPtr req;
@@ -204,21 +215,23 @@ class HttpClientImpl final : public HttpClient,
         size_t streamedBytes{0};
         bool responseStarted{false};
         bool sentOnReusedConnection{false};
+        double timeout{0};
     };
-
-    // One pooled/active TCP(+TLS) connection and its in-flight queue.
-    // All fields are touched only on loop_ (callbacks fire there);
-    // connection identity is `key` (see connectionKey()).
     struct Connection
     {
         std::shared_ptr<trantor::TcpClient> tcpClient;
         std::queue<InflightRequest> inflight;
+        std::unordered_map<int32_t, InflightRequest> http2Inflight;
+        std::shared_ptr<Http2ClientSession> http2Session;
+        bool http2Capable{false};
+        bool http2CleartextCandidate{false};
         std::string key;
-        bool closing{false};      // peer asked to close / shutting down
-        bool established{false};  // TCP up, response parser installed
-        bool tunnelReady{false};  // proxy CONNECT + TLS upgrade done
-        bool fromPool{false};     // checked out of the idle pool
+        bool closing{false};
+        bool established{false};
+        bool tunnelReady{false};
+        bool fromPool{false};
         std::chrono::steady_clock::time_point idleSince{};
+        size_t retainedBytes{0};
     };
     using ConnectionPtr = std::shared_ptr<Connection>;
 
@@ -230,10 +243,36 @@ class HttpClientImpl final : public HttpClient,
     void sendReq(const trantor::TcpConnectionPtr &connPtr,
                  const HttpRequestPtr &req);
     void sendRequestInLoop(const HttpRequestPtr &req,
-                           HttpReqCallback &&callback);
-    void sendRequestInLoop(const HttpRequestPtr &req,
                            HttpReqCallback &&callback,
-                           double timeout);
+                           double timeout = 0);
+    bool installHttp2Session(const ConnectionPtr &conn,
+                             const trantor::TcpConnectionPtr &connPtr);
+    void teardownHttp2Connection(const ConnectionPtr &conn);
+    std::pair<std::shared_ptr<HttpClientImpl>, ConnectionPtr>
+    resolveTrackedConnection(const std::weak_ptr<Connection> &weakConn);
+    ConnectionPtr findHttp2Connection(bool &full);
+    void sendHttp2Request(const ConnectionPtr &conn,
+                          const trantor::TcpConnectionPtr &connPtr,
+                          PendingRequest &&pending,
+                          bool fromPool);
+    void completeHttp2Request(const ConnectionPtr &conn,
+                              const trantor::TcpConnectionPtr &connPtr,
+                              InflightRequest &&entry,
+                              ReqResult result,
+                              const HttpResponseImplPtr &resp,
+                              bool responseStarted,
+                              size_t streamedBytes);
+    void drainHttp2Entries(
+        const ConnectionPtr &conn,
+        const trantor::TcpConnectionPtr &connPtr,
+        std::vector<Http2ClientSession::DrainedStream> &&drained,
+        std::unordered_map<int32_t, InflightRequest> &&entries,
+        ReqResult fallback);
+    bool prepareClientResponse(const HttpResponseImplPtr &resp,
+                               size_t streamedBytes);
+    static size_t samplePooledConnectionBytes(const ConnectionPtr &conn);
+    size_t idlePooledBytesEstimate() const;
+    void evictIdleByBytes();
     void handleCookies(const HttpResponseImplPtr &resp);
     bool handleResponse(const HttpResponseImplPtr &resp,
                         InflightRequest &&entry,
@@ -256,7 +295,7 @@ class HttpClientImpl final : public HttpClient,
     void sweepIdleConnections();
     void schedulePoolTimer();
     void trimIdlePool();
-    std::list<PendingRequest> requestsBuffer_;
+    std::deque<PendingRequest> requestsBuffer_;
     std::vector<ConnectionPtr> activeConns_;
     std::vector<ConnectionPtr> idleConns_;
     trantor::TimerId poolTimerId_{trantor::InvalidTimerId};
@@ -280,11 +319,6 @@ class HttpClientImpl final : public HttpClient,
     std::string clientCertPath_;
     std::string clientKeyPath_;
     std::function<void(int)> sockOptCallback_;
-
-    // Pool/retry/stream configuration. Written by setters (following
-    // the existing unsynchronised-setter pattern, configure before
-    // use), scalars are atomic so loop-thread reads never race a
-    // stray setter call. streamCallback_ follows sockOptCallback_.
     StreamCallback streamCallback_;
     std::atomic<size_t> maxIdleConnections_{4};
     std::atomic<size_t> maxPooledConnections_{8};
@@ -293,6 +327,9 @@ class HttpClientImpl final : public HttpClient,
     std::atomic<bool> retryNonIdempotent_{false};
     std::atomic<size_t> dnsCacheTimeout_{600};
     std::atomic<size_t> maxInFlightRequests_{0};
+    std::atomic<size_t> maxPooledBytes_{4 * 1024 * 1024};
+    std::atomic<size_t> maxResponseBodySize_{64 * 1024 * 1024};
+    std::atomic<bool> http2Enabled_{false};
 };
 
 using HttpClientImplPtr = std::shared_ptr<HttpClientImpl>;

@@ -39,10 +39,6 @@ class RedisClientImpl final
 
     RedisTransactionPtr newTransaction() noexcept(false) override
     {
-        // Fast path: reserve a ready connection without blocking.
-        // This also keeps the synchronous call usable on an event
-        // loop thread when a connection is already available,
-        // because newTransactionAsync completes synchronously then.
         RedisConnectionPtr connPtr;
         {
             std::lock_guard<std::mutex> lock(connectionsMutex_);
@@ -58,9 +54,6 @@ class RedisClientImpl final
         }
         if (trantor::EventLoop::getEventLoopOfCurrentThread() != nullptr)
         {
-            // Blocking here would stall the calling loop and, on one
-            // of this client's own Redis loops, deadlock: the queued
-            // allocation can only complete on a loop that is blocked.
             throw RedisException(
                 RedisErrorCode::kNoConnectionAvailable,
                 "newTransaction(): no connection available and blocking "
@@ -117,9 +110,6 @@ class RedisClientImpl final
 
     std::shared_ptr<RedisTransaction> makeTransaction(
         const RedisConnectionPtr &connPtr);
-    // Removes connPtr from the ready list if present. Used by queued
-    // transaction requests so they reserve the connection that
-    // triggered them instead of re-running the allocation race.
     bool reserveConnection(const RedisConnectionPtr &connPtr);
     void handleNextTask(const RedisConnectionPtr &connPtr);
     void execCommandAsyncWithTimeout(const std::string &command,

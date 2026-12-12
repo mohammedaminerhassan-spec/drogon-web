@@ -1,5 +1,6 @@
 #include <trantor/utils/MsgBuffer.h>
 #include <trantor/utils/Funcs.h>
+#include <limits>
 #include <string.h>
 #include <sys/uio.h>
 #include <netinet/in.h>
@@ -10,6 +11,7 @@ using namespace trantor;
 namespace trantor
 {
 static constexpr size_t kBufferOffset{8};
+static constexpr size_t kShrinkMinBufferSize{64 * 1024};
 }
 
 MsgBuffer::MsgBuffer(size_t len)
@@ -43,7 +45,6 @@ void MsgBuffer::swap(MsgBuffer &buf) noexcept
     buffer_.swap(buf.buffer_);
     std::swap(head_, buf.head_);
     std::swap(tail_, buf.tail_);
-    std::swap(initCap_, buf.initCap_);
 }
 void MsgBuffer::append(const MsgBuffer &buf)
 {
@@ -119,9 +120,14 @@ void MsgBuffer::retrieve(size_t len)
 }
 void MsgBuffer::retrieveAll()
 {
-    if (buffer_.size() > (initCap_ * 2))
+    const size_t shrinkThreshold =
+        initCap_ > ((std::numeric_limits<size_t>::max)() / 8)
+            ? (std::numeric_limits<size_t>::max)()
+            : std::max(initCap_ * 8, kShrinkMinBufferSize);
+    if (buffer_.size() > shrinkThreshold)
     {
-        buffer_.resize(initCap_ + kBufferOffset);
+        std::vector<char> smaller(initCap_ + kBufferOffset);
+        buffer_.swap(smaller);
     }
     tail_ = head_ = kBufferOffset;
 }

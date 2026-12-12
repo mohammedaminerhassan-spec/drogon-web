@@ -208,6 +208,10 @@ class TRANTOR_EXPORT LogStream : NonCopyable
     void resetBuffer()
     {
         buffer_.reset();
+        if (exBuffer_.capacity() > 64 * 1024)
+        {
+            std::string().swap(exBuffer_);
+        }
         exBuffer_.clear();
     }
 

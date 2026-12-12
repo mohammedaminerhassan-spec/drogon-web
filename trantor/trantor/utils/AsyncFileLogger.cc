@@ -2,6 +2,8 @@
 #include <trantor/utils/Utilities.h>
 #if !defined(_WIN32) || defined(__MINGW32__)
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/uio.h>
 #include <dirent.h>
 #include <sys/stat.h>
 #ifdef __linux__
@@ -20,6 +22,7 @@ namespace trantor
 {
 static constexpr std::chrono::seconds kLogFlushTimeout{1};
 static constexpr size_t kMemBufferSize{4 * 1024 * 1024};
+static constexpr size_t kFreeBufferCap{4};
 extern const char *strerror_tl(int savedErrno);
 }
 
@@ -44,13 +47,18 @@ AsyncFileLogger::~AsyncFileLogger()
         std::lock_guard<std::mutex> guard_(mutex_);
         if (logBufferPtr_->length() > 0)
         {
+            queuedBytes_ += logBufferPtr_->length();
             writeBuffers_.push(logBufferPtr_);
         }
+        std::vector<StringPtr> batch;
         while (!writeBuffers_.empty())
         {
-            StringPtr tmpPtr = (StringPtr &&)writeBuffers_.front();
+            batch.push_back(std::move(writeBuffers_.front()));
             writeBuffers_.pop();
-            writeLogToFile(tmpPtr);
+        }
+        if (!batch.empty())
+        {
+            writeLogToFile(batch);
         }
     }
 }
@@ -59,7 +67,11 @@ void AsyncFileLogger::output(const char *msg, const uint64_t len)
 {
     std::lock_guard<std::mutex> guard_(mutex_);
     if (len > kMemBufferSize)
+    {
+        ++lostCounter_;
+        droppedBytes_.fetch_add(len, std::memory_order_relaxed);
         return;
+    }
     if (!logBufferPtr_)
     {
         logBufferPtr_ = std::make_shared<std::string>();
@@ -73,6 +85,7 @@ void AsyncFileLogger::output(const char *msg, const uint64_t len)
     if (writeBuffers_.size() > 25)
     {
         ++lostCounter_;
+        droppedBytes_.fetch_add(len, std::memory_order_relaxed);
         return;
     }
 
@@ -100,8 +113,12 @@ void AsyncFileLogger::flush()
     }
 }
 
-void AsyncFileLogger::writeLogToFile(const StringPtr buf)
+void AsyncFileLogger::writeLogToFile(const std::vector<StringPtr> &bufs)
 {
+    if (bufs.empty())
+    {
+        return;
+    }
     if (!loggerFilePtr_)
     {
         loggerFilePtr_ =
@@ -109,9 +126,10 @@ void AsyncFileLogger::writeLogToFile(const StringPtr buf)
                                                        fileBaseName_,
                                                        fileExtName_,
                                                        switchOnLimitOnly_,
-                                                       maxFiles_));
+                                                       maxFiles_,
+                                                       syncOnFlush_));
     }
-    loggerFilePtr_->writeLog(buf);
+    loggerFilePtr_->writeBatch(bufs);
     if (loggerFilePtr_->getLength() > sizeLimit_)
     {
         loggerFilePtr_->switchLog(true);
@@ -140,17 +158,31 @@ void AsyncFileLogger::logThreadFunc()
                 }
             }
             tmpBuffers_.swap(writeBuffers_);
+            queuedBytes_ = 0;
         }
 
+        std::vector<StringPtr> batch;
+        batch.reserve(tmpBuffers_.size());
         while (!tmpBuffers_.empty())
         {
-            StringPtr tmpPtr = (StringPtr &&)tmpBuffers_.front();
+            batch.push_back(std::move(tmpBuffers_.front()));
             tmpBuffers_.pop();
-            writeLogToFile(tmpPtr);
-            tmpPtr->clear();
+        }
+        writeLogToFile(batch);
+        if (!batch.empty())
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (auto &buf : batch)
             {
-                std::unique_lock<std::mutex> lock(mutex_);
-                nextBufferPtr_ = tmpPtr;
+                buf->clear();
+                if (!nextBufferPtr_)
+                {
+                    nextBufferPtr_ = buf;
+                }
+                else if (freeBuffers_.size() < kFreeBufferCap)
+                {
+                    freeBuffers_.push_back(buf);
+                }
             }
         }
         if (loggerFilePtr_)
@@ -168,8 +200,9 @@ AsyncFileLogger::LoggerFile::LoggerFile(const std::string &filePath,
                                         const std::string &fileBaseName,
                                         const std::string &fileExtName,
                                         bool switchOnLimitOnly,
-                                        size_t maxFiles)
-    : creationDate_(Date::date()),
+                                        size_t maxFiles,
+                                        bool syncOnFlush)
+    : syncOnFlush_(syncOnFlush), creationDate_(Date::date()),
       filePath_(filePath),
       fileBaseName_(fileBaseName),
       fileExtName_(fileExtName),
@@ -183,50 +216,186 @@ AsyncFileLogger::LoggerFile::LoggerFile(const std::string &filePath,
         initFilenameQueue();
     }
 }
+void AsyncFileLogger::LoggerFile::closeFile()
+{
+#if !defined(_WIN32) || defined(__MINGW32__)
+    if (fd_ >= 0)
+    {
+        ::close(fd_);
+        fd_ = -1;
+    }
+    fileSize_ = 0;
+#else
+    if (fp_)
+    {
+        fclose(fp_);
+        fp_ = nullptr;
+    }
+#endif
+}
+
 void AsyncFileLogger::LoggerFile::open()
 {
     fileFullName_ = filePath_ + fileBaseName_ + fileExtName_;
-#ifndef _MSC_VER
-    fp_ = fopen(fileFullName_.c_str(), "a");
+#if !defined(_WIN32) || defined(__MINGW32__)
+    fd_ = ::open(fileFullName_.c_str(),
+                 O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC,
+                 0644);
+    if (fd_ < 0)
+    {
+        std::cout << strerror_tl(errno) << std::endl;
+        fileSize_ = 0;
+    }
+    else
+    {
+        struct stat st {};
+        fileSize_ = (::fstat(fd_, &st) == 0)
+                        ? static_cast<uint64_t>(st.st_size)
+                        : 0;
+    }
 #else
     auto wFullName{utils::toNativePath(fileFullName_)};
     fp_ = _wfsopen(wFullName.c_str(), L"a+", _SH_DENYWR);
-#endif
     if (fp_ == nullptr)
     {
         std::cout << strerror_tl(errno) << std::endl;
     }
+#endif
 }
 
 uint64_t AsyncFileLogger::LoggerFile::fileSeq_{0};
 void AsyncFileLogger::LoggerFile::writeLog(const StringPtr buf)
 {
+#if !defined(_WIN32) || defined(__MINGW32__)
+    if (fd_ >= 0)
+    {
+        size_t off = 0;
+        while (off < buf->length())
+        {
+            auto n = ::write(fd_, buf->data() + off, buf->length() - off);
+            if (n < 0)
+            {
+                if (errno == EINTR)
+                    continue;
+                break;
+            }
+            off += static_cast<size_t>(n);
+            fileSize_ += static_cast<uint64_t>(n);
+        }
+    }
+#else
     if (fp_)
     {
         fwrite(buf->c_str(), 1, buf->length(), fp_);
     }
+#endif
+}
+
+void AsyncFileLogger::LoggerFile::writeBatch(
+    const std::vector<StringPtr> &bufs)
+{
+#if !defined(_WIN32) || defined(__MINGW32__)
+    if (fd_ < 0)
+    {
+        return;
+    }
+    size_t bufIdx = 0;
+    size_t bufOff = 0;
+    while (bufIdx < bufs.size())
+    {
+        if (bufs[bufIdx]->empty())
+        {
+            ++bufIdx;
+            continue;
+        }
+        struct iovec iov[256];
+        size_t cnt = 0;
+        for (size_t i = bufIdx; i < bufs.size() && cnt < 256; ++i)
+        {
+            const std::string &s = *bufs[i];
+            size_t start = (i == bufIdx) ? bufOff : 0;
+            if (start >= s.size())
+            {
+                continue;
+            }
+            iov[cnt].iov_base = const_cast<char *>(s.data() + start);
+            iov[cnt].iov_len = s.size() - start;
+            ++cnt;
+        }
+        if (cnt == 0)
+        {
+            break;
+        }
+        auto n = ::writev(fd_, iov, static_cast<int>(cnt));
+        if (n < 0)
+        {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        fileSize_ += static_cast<uint64_t>(n);
+        while (n > 0 && bufIdx < bufs.size())
+        {
+            size_t avail = bufs[bufIdx]->size() - bufOff;
+            if (static_cast<size_t>(n) < avail)
+            {
+                bufOff += static_cast<size_t>(n);
+                n = 0;
+            }
+            else
+            {
+                n -= static_cast<ssize_t>(avail);
+                ++bufIdx;
+                bufOff = 0;
+            }
+        }
+    }
+#else
+    for (const auto &buf : bufs)
+    {
+        writeLog(buf);
+    }
+#endif
 }
 
 void AsyncFileLogger::LoggerFile::flush()
 {
+#if !defined(_WIN32) || defined(__MINGW32__)
+    if (syncOnFlush_ && fd_ >= 0)
+    {
+        int r;
+        do
+        {
+            r = ::fdatasync(fd_);
+        } while (r != 0 && errno == EINTR);
+    }
+#else
     if (fp_)
     {
         fflush(fp_);
     }
+#endif
 }
 
 uint64_t AsyncFileLogger::LoggerFile::getLength()
 {
+#if !defined(_WIN32) || defined(__MINGW32__)
+    return fileSize_;
+#else
     if (fp_)
         return ftell(fp_);
     return 0;
+#endif
 }
 void AsyncFileLogger::LoggerFile::switchLog(bool openNewOne)
 {
+#if !defined(_WIN32) || defined(__MINGW32__)
+    if (fd_ >= 0)
+#else
     if (fp_)
+#endif
     {
-        fclose(fp_);
-        fp_ = nullptr;
+        closeFile();
 
         char seq[12];
         snprintf(seq,
@@ -262,8 +431,7 @@ AsyncFileLogger::LoggerFile::~LoggerFile()
 {
     if (!switchOnLimitOnly_)
         switchLog(false);
-    if (fp_)
-        fclose(fp_);
+    closeFile();
 }
 
 void AsyncFileLogger::LoggerFile::initFilenameQueue()
@@ -356,11 +524,31 @@ void AsyncFileLogger::LoggerFile::deleteOldFiles()
 
 void AsyncFileLogger::swapBuffer()
 {
+    queuedBytes_ += logBufferPtr_->length();
     writeBuffers_.push(logBufferPtr_);
+    while (queuedBytes_ > queueSizeLimit_ && !writeBuffers_.empty())
+    {
+        auto dropped = writeBuffers_.front();
+        writeBuffers_.pop();
+        queuedBytes_ -= dropped->length();
+        droppedBytes_.fetch_add(dropped->length(),
+                                std::memory_order_relaxed);
+        dropped->clear();
+        if (freeBuffers_.size() < kFreeBufferCap)
+        {
+            freeBuffers_.push_back(std::move(dropped));
+        }
+    }
     if (nextBufferPtr_)
     {
         logBufferPtr_ = nextBufferPtr_;
         nextBufferPtr_.reset();
+        logBufferPtr_->clear();
+    }
+    else if (!freeBuffers_.empty())
+    {
+        logBufferPtr_ = freeBuffers_.front();
+        freeBuffers_.pop_front();
         logBufferPtr_->clear();
     }
     else

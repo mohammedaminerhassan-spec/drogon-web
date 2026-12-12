@@ -54,7 +54,8 @@ class TcpConnectionImpl : public TcpConnection,
                       const InetAddress &localAddr,
                       const InetAddress &peerAddr,
                       TLSPolicyPtr policy = nullptr,
-                      SSLContextPtr ctx = nullptr);
+                      SSLContextPtr ctx = nullptr,
+                      size_t readBufferInitCap = 512);
     ~TcpConnectionImpl() override;
     void send(const char *msg, size_t len) override;
     void send(const void *msg, size_t len) override;
@@ -128,6 +129,15 @@ class TcpConnectionImpl : public TcpConnection,
     {
         return bytesReceived_;
     }
+    size_t readBufferCapacity() const override
+    {
+        return readBuffer_.readableBytes() + readBuffer_.writableBytes();
+    }
+    size_t tlsBufferCapacity() const override;
+    size_t outputBufferBytesQueued() const override
+    {
+        return queuedMemBytes();
+    }
 
     bool isSSLConnection() const override
     {
@@ -196,6 +206,10 @@ class TcpConnectionImpl : public TcpConnection,
         if (tlsProviderPtr_)
             tlsProviderPtr_->recvData(buffer);
     }
+    void setTlsHandshakeTimeout(size_t timeoutSeconds)
+    {
+        tlsHandshakeTimeout_ = timeoutSeconds;
+    }
 
   private:
     std::weak_ptr<KickoffEntry> kickoffEntry_;
@@ -224,6 +238,8 @@ class TcpConnectionImpl : public TcpConnection,
     void writeCallback();
     void startPendingEncryption();
     void finishEncryptionHandshake();
+    void armTlsHandshakeTimer();
+    void disarmTlsHandshakeTimer();
     InetAddress localAddr_, peerAddr_;
     ConnStatus status_{ConnStatus::Connecting};
     void handleClose();
@@ -232,6 +248,10 @@ class TcpConnectionImpl : public TcpConnection,
                              const char *data,
                              size_t len);
     ssize_t sendNodeInLoop(const BufferNodePtr &node);
+    size_t queuedMemBytes() const;
+    bool checkQueuedWriteHardCap();
+    void deferForceClose();
+    bool forceCloseDeferred_{false};
 #ifndef _WIN32
     void sendInLoop(const void *buffer, size_t length);
     ssize_t writeRaw(const void *buffer, size_t length);
@@ -255,6 +275,10 @@ class TcpConnectionImpl : public TcpConnection,
     bool pendingTlsIsServer_{false};
     bool encryptionPending_{false};
     bool tlsHandshakePending_{false};
+    size_t tlsHandshakeTimeout_{0};
+    uint64_t tlsHandshakeGeneration_{0};
+    bool tlsHandshakeTimerArmed_{false};
+    TimerId tlsHandshakeTimer_{0};
 
     bool closeOnEmpty_{false};
 

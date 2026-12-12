@@ -363,10 +363,6 @@ void RedisConnection::sendCommandInLoop(
     if (!redisContext_ || status_ == ConnectStatus::kEnd ||
         status_ == ConnectStatus::kNone)
     {
-        // The connection is already gone (e.g. a queued task was
-        // assigned after a disconnect raced with it). Fail the
-        // command here instead of queueing callbacks that hiredis
-        // will never invoke on a dead context.
         if (exceptionCallback)
         {
             exceptionCallback(RedisException(
@@ -433,9 +429,6 @@ void RedisConnection::handleResult(redisReply *result)
 
 void RedisConnection::disconnect()
 {
-    // A RedisConnection object is never reused after a disconnect
-    // (reconnects create a new object), so disconnecting it twice
-    // would call redisAsyncDisconnect on an already freed context.
     if (disconnectRequested_.exchange(true))
     {
         return;

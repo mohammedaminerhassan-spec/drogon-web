@@ -1,7 +1,9 @@
 #pragma once
 
+#include <trantor/net/EventLoop.h>
 #include <trantor/net/TcpServer.h>
 #include <trantor/utils/NonCopyable.h>
+#include <chrono>
 #include <functional>
 #include <string>
 #include <vector>
@@ -13,17 +15,15 @@ namespace drogon
 {
 struct ControllerBinderBase;
 class Http2Session;
-
-// Per-connection context stored in the TcpConnection. Holds the HTTP/1.1
-// parser (created for every connection, as before) plus, once the
-// connection is classified as HTTP/2, the nghttp2-backed session.
-// http2Decided becomes true as soon as the classification is made either
-// way, so the preface probe runs only on the first bytes of a connection.
 struct HttpConnectionContext
 {
     std::shared_ptr<HttpRequestParser> parser;
     std::shared_ptr<Http2Session> http2Session;
     bool http2Decided{false};
+    bool acceptedPending{false};
+    std::chrono::steady_clock::time_point acceptedAt{};
+    trantor::TimerId probeTimerId{trantor::InvalidTimerId};
+    bool probeTimerArmed{false};
 };
 
 class HttpServer : trantor::NonCopyable
@@ -97,9 +97,6 @@ class HttpServer : trantor::NonCopyable
     };
     static void onHttpRequest(const HttpRequestImplPtr &,
                               std::function<void(const HttpResponsePtr &)> &&);
-    // HTTP/2 entry point: same per-request pipeline as onRequests (sync
-    // advices, decompression, session handling, compression) minus the
-    // HTTP/1.1 parser/pipelining machinery, then onHttpRequest routing.
     static void onHttp2Request(
         const HttpRequestImplPtr &req,
         std::function<void(const HttpResponsePtr &)> &&callback);
@@ -132,8 +129,7 @@ class HttpServer : trantor::NonCopyable
     static void requestPreHandling(const HttpRequestImplPtr &req, Pack &&pack);
     static void handleResponse(
         const HttpResponsePtr &response,
-        const std::shared_ptr<CallbackParamPack> &paramPack,
-        bool *respReadyPtr);
+        const std::shared_ptr<CallbackParamPack> &paramPack);
     static void sendResponse(const trantor::TcpConnectionPtr &,
                              const HttpResponsePtr &,
                              bool isHeadMethod);

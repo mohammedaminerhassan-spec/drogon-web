@@ -1,6 +1,7 @@
 #include "Date.h"
 #include "Funcs.h"
 #include <cstdlib>
+#include <limits>
 #include <iostream>
 #include <string.h>
 #ifdef _WIN32
@@ -181,9 +182,40 @@ struct tm Date::tmStruct() const
 }
 std::string Date::toFormattedString(bool showMicroseconds) const
 {
+    const int64_t epochSeconds =
+        microSecondsSinceEpoch_ / MICRO_SECONDS_PER_SEC;
+    if (!showMicroseconds)
+    {
+        static thread_local int64_t cachedSeconds =
+            (std::numeric_limits<int64_t>::min)();
+        static thread_local char cachedBuf[32] = {0};
+        if (cachedSeconds == epochSeconds)
+        {
+            return std::string(cachedBuf);
+        }
+        char buf[128] = {0};
+        time_t seconds = static_cast<time_t>(epochSeconds);
+        struct tm tm_time;
+#ifdef _WIN32
+        gmtime_s(&tm_time, &seconds);
+#else
+        gmtime_r(&seconds, &tm_time);
+#endif
+        snprintf(buf,
+                 sizeof(buf),
+                 "%4d%02d%02d %02d:%02d:%02d",
+                 tm_time.tm_year + 1900,
+                 tm_time.tm_mon + 1,
+                 tm_time.tm_mday,
+                 tm_time.tm_hour,
+                 tm_time.tm_min,
+                 tm_time.tm_sec);
+        memcpy(cachedBuf, buf, sizeof(cachedBuf));
+        cachedSeconds = epochSeconds;
+        return std::string(buf);
+    }
     char buf[128] = {0};
-    time_t seconds =
-        static_cast<time_t>(microSecondsSinceEpoch_ / MICRO_SECONDS_PER_SEC);
+    time_t seconds = static_cast<time_t>(epochSeconds);
     struct tm tm_time;
 #ifdef _WIN32
     gmtime_s(&tm_time, &seconds);
@@ -223,6 +255,32 @@ std::string Date::toFormattedString(bool showMicroseconds) const
 std::string Date::toCustomFormattedString(const std::string &fmtStr,
                                           bool showMicroseconds) const
 {
+    if (!showMicroseconds)
+    {
+        static thread_local int64_t cachedSeconds =
+            (std::numeric_limits<int64_t>::min)();
+        static thread_local std::string cachedFmt;
+        static thread_local char cachedBuf[256] = {0};
+        const int64_t epochSeconds =
+            microSecondsSinceEpoch_ / MICRO_SECONDS_PER_SEC;
+        if (cachedSeconds == epochSeconds && cachedFmt == fmtStr)
+        {
+            return std::string(cachedBuf);
+        }
+        char buf[256] = {0};
+        time_t seconds = static_cast<time_t>(epochSeconds);
+        struct tm tm_time;
+#ifdef _WIN32
+        gmtime_s(&tm_time, &seconds);
+#else
+        gmtime_r(&seconds, &tm_time);
+#endif
+        strftime(buf, sizeof(buf), fmtStr.c_str(), &tm_time);
+        memcpy(cachedBuf, buf, sizeof(cachedBuf));
+        cachedFmt = fmtStr;
+        cachedSeconds = epochSeconds;
+        return std::string(buf);
+    }
     char buf[256] = {0};
     time_t seconds =
         static_cast<time_t>(microSecondsSinceEpoch_ / MICRO_SECONDS_PER_SEC);
@@ -257,9 +315,40 @@ void Date::toCustomFormattedString(const std::string &fmtStr,
 }
 std::string Date::toFormattedStringLocal(bool showMicroseconds) const
 {
+    const int64_t epochSeconds =
+        microSecondsSinceEpoch_ / MICRO_SECONDS_PER_SEC;
+    if (!showMicroseconds)
+    {
+        static thread_local int64_t cachedSeconds =
+            (std::numeric_limits<int64_t>::min)();
+        static thread_local char cachedBuf[32] = {0};
+        if (cachedSeconds == epochSeconds)
+        {
+            return std::string(cachedBuf);
+        }
+        char buf[128] = {0};
+        time_t seconds = static_cast<time_t>(epochSeconds);
+        struct tm tm_time;
+#ifdef _WIN32
+        localtime_s(&tm_time, &seconds);
+#else
+        localtime_r(&seconds, &tm_time);
+#endif
+        snprintf(buf,
+                 sizeof(buf),
+                 "%4d%02d%02d %02d:%02d:%02d",
+                 tm_time.tm_year + 1900,
+                 tm_time.tm_mon + 1,
+                 tm_time.tm_mday,
+                 tm_time.tm_hour,
+                 tm_time.tm_min,
+                 tm_time.tm_sec);
+        memcpy(cachedBuf, buf, sizeof(cachedBuf));
+        cachedSeconds = epochSeconds;
+        return std::string(buf);
+    }
     char buf[128] = {0};
-    time_t seconds =
-        static_cast<time_t>(microSecondsSinceEpoch_ / MICRO_SECONDS_PER_SEC);
+    time_t seconds = static_cast<time_t>(epochSeconds);
     struct tm tm_time;
 #ifdef _WIN32
     localtime_s(&tm_time, &seconds);

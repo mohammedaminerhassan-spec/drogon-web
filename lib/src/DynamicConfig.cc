@@ -41,8 +41,6 @@ constexpr auto kWatchMask = static_cast<uint32_t>(
 
 std::string errnoText(int errorNumber)
 {
-    // std::strerror returns a pointer to a static/TLS buffer on glibc;
-    // copy it into a std::string immediately.
     return std::strerror(errorNumber);
 }
 
@@ -63,10 +61,6 @@ struct FdGuard
 
     int fd_;
 };
-
-// stat fingerprint used by the safety poll to detect changes that
-// inotify may have missed (queue overflow, symlinked targets edited in
-// a different directory, ...). Follows symlinks, like open().
 struct FileSig
 {
     ino_t ino = 0;
@@ -172,12 +166,6 @@ bool readConfigFile(const std::string &path, std::string &out,
     }
     return true;
 }
-
-// Parse policy identical to JsonConfigAdapter::getJson: simdjson fast
-// path first, jsoncpp CharReader fallback second with
-// collectComments=false. Fallback-only inputs (e.g. files containing
-// // or /* */ comments, which simdjson rejects) therefore still load.
-// The root must be a JSON object; anything else is a load failure.
 bool parseConfigJson(const std::string &content, Json::Value &out,
                      std::string &error)
 {
@@ -209,7 +197,7 @@ bool parseConfigJson(const std::string &content, Json::Value &out,
         error = "root JSON value must be an object";
         return false;
     }
-    error.clear();  // drop the stale simdjson error from the fast path
+    error.clear();
     return true;
 }
 
@@ -246,11 +234,6 @@ const Json::Value *findDottedPath(const Json::Value &root,
         begin = dot + 1;
     }
 }
-
-// Drains all pending inotify events (non-blocking fd) and reports
-// whether any of them concerns baseName, a watched-directory
-// self-event, or a queue overflow. Uses memcpy for event headers so
-// the byte buffer needs no alignment assumptions.
 bool drainInotifyEvents(int fd, const std::string &baseName)
 {
     bool relevant = false;
@@ -264,7 +247,7 @@ bool drainInotifyEvents(int fd, const std::string &baseName)
             {
                 continue;
             }
-            break;  // EAGAIN: drained. Other errors: retry next poll.
+            break;
         }
         if (count == 0)
         {
@@ -280,7 +263,7 @@ bool drainInotifyEvents(int fd, const std::string &baseName)
                 sizeof(struct inotify_event) + event.len;
             if (offset + eventLen > total)
             {
-                break;  // truncated tail; cannot happen with this buffer
+                break;
             }
             if ((event.mask & IN_Q_OVERFLOW) != 0 ||
                 (event.mask & IN_IGNORED) != 0)
@@ -305,7 +288,7 @@ bool drainInotifyEvents(int fd, const std::string &baseName)
             }
             else if ((event.mask & (IN_DELETE_SELF | IN_MOVE_SELF)) != 0)
             {
-                relevant = true;  // the watched directory itself changed
+                relevant = true;
             }
             offset += eventLen;
         }
@@ -313,7 +296,7 @@ bool drainInotifyEvents(int fd, const std::string &baseName)
     return relevant;
 }
 
-}  // namespace
+}
 
 DynamicConfig::DynamicConfig(std::string filePath)
     : filePath_(std::move(filePath))
@@ -415,7 +398,7 @@ bool DynamicConfig::reloadFromDisk()
     }
     if (!changed)
     {
-        return false;  // unchanged content: success, nothing to install
+        return false;
     }
     notifySubscribers(changed);
     return true;
@@ -526,7 +509,6 @@ int64_t DynamicConfig::getInt(std::string_view dottedPath,
     if (value->isDouble())
     {
         const double doubleValue = value->asDouble();
-        // 2^63 exactly: the smallest double above INT64_MAX.
         if (std::isfinite(doubleValue) &&
             doubleValue >= -9223372036854775808.0 &&
             doubleValue < 9223372036854775808.0)
@@ -567,7 +549,6 @@ uint64_t DynamicConfig::getUInt(std::string_view dottedPath,
     if (value->isDouble())
     {
         const double doubleValue = value->asDouble();
-        // 2^64 exactly: the smallest double above UINT64_MAX.
         if (std::isfinite(doubleValue) && doubleValue >= 0.0 &&
             doubleValue < 18446744073709551616.0)
         {
@@ -669,17 +650,10 @@ void DynamicConfig::stop()
 
 void DynamicConfig::watcherLoop()
 {
-    // The inotify fd is owned by this thread for its whole lifetime;
-    // stop() only flips stopRequested_ and joins, so no cross-thread fd
-    // handling is needed. Poll slices of 100 ms bound stop() latency.
     int inotifyFd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     int watchDesc = -1;
     if (inotifyFd >= 0)
     {
-        // Watch the containing directory, not the file: an atomic
-        // replace (write temp + rename) swaps the file's inode, which a
-        // file watch would silently lose, while the directory watch sees
-        // IN_MOVED_TO for the new file and every reload re-opens by path.
         watchDesc = ::inotify_add_watch(inotifyFd, dirPath_.c_str(), kWatchMask);
         if (watchDesc < 0)
         {
@@ -698,10 +672,6 @@ void DynamicConfig::watcherLoop()
                  << errnoText(savedErrno) << " (errno " << savedErrno
                  << "); falling back to stat polling";
     }
-
-    // Capture the fingerprint after arming the watch: events queued
-    // from now on are still processed (and reload re-reads by path),
-    // while the safety poll compares against this baseline.
     FileSig lastSig{};
     (void)captureFileSig(filePath_, lastSig);
     auto lastSafetyCheck = std::chrono::steady_clock::now();
@@ -743,9 +713,6 @@ void DynamicConfig::watcherLoop()
 
             if (eventPending && !stopRequested_.load())
             {
-                // Debounce: wait for a 50 ms quiet period, draining
-                // further events, capped at 1 s so a continuously
-                // written file cannot starve the reload forever.
                 const auto firstSeen = std::chrono::steady_clock::now();
                 auto deadline = firstSeen + kDebounceQuiet;
                 while (!stopRequested_.load() &&
@@ -808,9 +775,6 @@ void DynamicConfig::watcherLoop()
                         lastSig = current;
                     }
                 }
-                // stat failed (file missing): keep the stale signature
-                // so reappearance is detected; do not reload here, which
-                // would only log-spam once per second.
             }
         }
         catch (const std::exception &ex)

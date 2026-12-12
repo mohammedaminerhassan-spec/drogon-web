@@ -92,7 +92,6 @@ class TRANTOR_EXPORT MsgBuffer
     }
     const char *findCRLF() const
     {
-        // memchr is SIMD-optimized in libc; this runs per header line.
         const char *p = peek();
         const char *end = beginWrite();
         while (p < end)

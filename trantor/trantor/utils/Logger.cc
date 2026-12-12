@@ -89,10 +89,11 @@ void Logger::formatTime()
     uint64_t microSec =
         static_cast<uint64_t>(date_.microSecondsSinceEpoch() -
                               date_.roundSecond().microSecondsSinceEpoch());
+    const bool showLocalTime = displayLocalTime_();
     if (now != lastSecond_)
     {
         lastSecond_ = now;
-        if (displayLocalTime_())
+        if (showLocalTime)
         {
 #ifndef _MSC_VER
             strncpy(lastTimeString_,
@@ -120,21 +121,28 @@ void Logger::formatTime()
         }
     }
     logStream_ << T(lastTimeString_, 17);
-    char tmp[32];
-    if (displayLocalTime_())
+    char tmp[12];
+    tmp[0] = '.';
     {
-        snprintf(tmp,
-                 sizeof(tmp),
-                 ".%06llu ",
-                 static_cast<long long unsigned int>(microSec));
+        uint64_t rem = microSec;
+        for (int i = 6; i >= 1; --i)
+        {
+            tmp[i] = static_cast<char>('0' + (rem % 10));
+            rem /= 10;
+        }
+    }
+    if (showLocalTime)
+    {
+        tmp[7] = ' ';
         logStream_ << T(tmp, 8);
     }
     else
     {
-        snprintf(tmp,
-                 sizeof(tmp),
-                 ".%06llu UTC ",
-                 static_cast<long long unsigned int>(microSec));
+        tmp[7] = ' ';
+        tmp[8] = 'U';
+        tmp[9] = 'T';
+        tmp[10] = 'C';
+        tmp[11] = ' ';
         logStream_ << T(tmp, 12);
     }
 #ifdef __linux__

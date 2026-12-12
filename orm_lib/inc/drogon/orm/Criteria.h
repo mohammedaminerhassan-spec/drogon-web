@@ -32,15 +32,6 @@ enum class CompareOperator
     IsNull,
     IsNotNull
 };
-/**
- * @brief Raw SQL fragment for Criteria. @p content is inserted into the
- * generated SQL verbatim.
- *
- * @warning Never build @p content from untrusted input: it is neither
- * escaped nor validated. Pass user-supplied values as Criteria
- * constructor arguments instead, where they are bound as parameters
- * ($? placeholders).
- */
 struct CustomSql
 {
     explicit CustomSql(std::string content) : content_(std::move(content))

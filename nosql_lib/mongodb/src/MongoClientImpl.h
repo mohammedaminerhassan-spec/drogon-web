@@ -17,15 +17,6 @@ namespace drogon
 {
 namespace nosql
 {
-// Threading/lifetime invariant: every operation runs on its own
-// detached worker thread holding a shared_ptr to this impl (so the
-// pool cannot be destroyed under an in-flight operation), pops a
-// mongoc_client_t from the thread-safe pool for the duration of the
-// call, pushes it back, and only then invokes the user callback.
-// mongoc_init() is called exactly once (process lifetime, never
-// mongoc_cleanup() -- see MongoClientImpl.cc). The do* bodies are
-// member functions so they may fill MongoResult through its
-// friend-only setters.
 class MongoClientImpl final
     : public MongoClient,
       public trantor::NonCopyable,
@@ -130,10 +121,7 @@ class MongoClientImpl final
                          bool many);
 
     mongoc_client_pool_t *pool_{nullptr};
-    // Kept alive for the pool's lifetime and destroyed after it,
-    // matching libmongoc's own pool example (safe whether or not
-    // mongoc_client_pool_new() copies the URI internally).
     mongoc_uri_t *uri_{nullptr};
 };
-}  // namespace nosql
-}  // namespace drogon
+}
+}

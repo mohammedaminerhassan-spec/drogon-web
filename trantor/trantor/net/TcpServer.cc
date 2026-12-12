@@ -47,28 +47,39 @@ void TcpServer::newConnection(int sockfd, const InetAddress &peer)
     LOG_TRACE << "new connection:fd=" << sockfd
               << " address=" << peer.toIpPort();
     loop_->assertInLoopThread();
+    if (acceptCallback_)
+        acceptCallback_(sockfd, peer);
     EventLoop *ioLoop = ioLoops_[nextLoopIdx_];
     if (++nextLoopIdx_ >= numIoLoops_)
     {
         nextLoopIdx_ = 0;
     }
-    TcpConnectionPtr newPtr;
+    TcpConnectionImplPtr newImplPtr;
     if (policyPtr_)
     {
         assert(sslContextPtr_);
-        newPtr = std::make_shared<TcpConnectionImpl>(
+        newImplPtr = std::make_shared<TcpConnectionImpl>(
             ioLoop,
             sockfd,
             InetAddress(Socket::getLocalAddr(sockfd)),
             peer,
             policyPtr_,
-            sslContextPtr_);
+            sslContextPtr_,
+            readBufferInitCap_);
+        newImplPtr->setTlsHandshakeTimeout(tlsHandshakeTimeout_);
     }
     else
     {
-        newPtr = std::make_shared<TcpConnectionImpl>(
-            ioLoop, sockfd, InetAddress(Socket::getLocalAddr(sockfd)), peer);
+        newImplPtr = std::make_shared<TcpConnectionImpl>(
+            ioLoop,
+            sockfd,
+            InetAddress(Socket::getLocalAddr(sockfd)),
+            peer,
+            nullptr,
+            nullptr,
+            readBufferInitCap_);
     }
+    TcpConnectionPtr newPtr = newImplPtr;
 
     if (idleTimeout_ > 0)
     {

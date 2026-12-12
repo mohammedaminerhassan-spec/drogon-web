@@ -10,6 +10,9 @@
 #include <sstream>
 #include <memory>
 #include <queue>
+#include <vector>
+#include <atomic>
+#include <deque>
 
 namespace trantor
 {
@@ -33,6 +36,23 @@ class TRANTOR_EXPORT AsyncFileLogger : NonCopyable
     {
         switchOnLimitOnly_ = flag;
     }
+    void setSyncOnFlush(bool flag = true)
+    {
+        syncOnFlush_ = flag;
+    }
+    void setQueueSizeLimit(uint64_t bytes)
+    {
+        queueSizeLimit_ = bytes;
+    }
+    uint64_t droppedBytes() const
+    {
+        return droppedBytes_.load(std::memory_order_relaxed);
+    }
+    uint64_t queuedBytes() const
+    {
+        std::lock_guard<std::mutex> guard(mutex_);
+        return queuedBytes_;
+    }
     void setFileName(const std::string &baseName,
                      const std::string &extName = ".log",
                      const std::string &path = "./")
@@ -50,13 +70,16 @@ class TRANTOR_EXPORT AsyncFileLogger : NonCopyable
     AsyncFileLogger();
 
   protected:
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::condition_variable cond_;
     StringPtr logBufferPtr_;
     StringPtr nextBufferPtr_;
     StringPtrQueue writeBuffers_;
     StringPtrQueue tmpBuffers_;
-    void writeLogToFile(const StringPtr buf);
+    std::deque<StringPtr> freeBuffers_;
+    uint64_t queuedBytes_{0};
+    std::atomic<uint64_t> droppedBytes_{0};
+    void writeLogToFile(const std::vector<StringPtr> &bufs);
     std::unique_ptr<std::thread> threadPtr_;
     bool stopFlag_{false};
     void logThreadFunc();
@@ -65,6 +88,8 @@ class TRANTOR_EXPORT AsyncFileLogger : NonCopyable
     std::string fileExtName_{".log"};
     uint64_t sizeLimit_{20 * 1024 * 1024};
     bool switchOnLimitOnly_{false};
+    bool syncOnFlush_{false};
+    uint64_t queueSizeLimit_{100ull * 1024 * 1024};
     size_t maxFiles_{0};
 
     class LoggerFile : NonCopyable
@@ -74,23 +99,33 @@ class TRANTOR_EXPORT AsyncFileLogger : NonCopyable
                    const std::string &fileBaseName,
                    const std::string &fileExtName,
                    bool switchOnLimitOnly = false,
-                   size_t maxFiles = 0);
+                   size_t maxFiles = 0,
+                   bool syncOnFlush = false);
         ~LoggerFile();
         void writeLog(const StringPtr buf);
+        void writeBatch(const std::vector<StringPtr> &bufs);
         void open();
         void switchLog(bool openNewOne);
         uint64_t getLength();
         explicit operator bool() const
         {
+#if !defined(_WIN32) || defined(__MINGW32__)
+            return fd_ >= 0;
+#else
             return fp_ != nullptr;
+#endif
         }
         void flush();
 
       protected:
         void initFilenameQueue();
         void deleteOldFiles();
+        void closeFile();
 
         FILE *fp_{nullptr};
+        int fd_{-1};
+        uint64_t fileSize_{0};
+        bool syncOnFlush_{false};
         Date creationDate_;
         std::string fileFullName_;
         std::string filePath_;

@@ -19,6 +19,17 @@
 #include <sys/stat.h>
 #include <filesystem>
 #include <iterator>
+#include <deque>
+#include <optional>
+#include <vector>
+#ifndef _WIN32
+#include <unistd.h>
+#include <sys/syscall.h>
+#include <atomic>
+#include <cerrno>
+#include <cstring>
+#include <limits.h>
+#endif
 
 using namespace drogon;
 static std::filesystem::path normalizedRoot(const std::string &dir)
@@ -106,11 +117,43 @@ static bool isInSubdirectory(const std::string &relativePath)
                           .relative_path();
     return std::distance(normalized.begin(), normalized.end()) > 1;
 }
+static std::filesystem::path canonicalOrSelf(const std::filesystem::path &p)
+{
+    std::error_code err;
+    auto canonical = std::filesystem::canonical(p, err);
+    return err ? p : canonical;
+}
+static std::shared_ptr<int> openRootDirFd(const std::filesystem::path &p)
+{
+#ifndef _WIN32
+    if (p.empty())
+    {
+        return nullptr;
+    }
+    int fd = ::open(p.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0)
+    {
+        return nullptr;
+    }
+    return std::shared_ptr<int>(new int(fd), [](int *raw) {
+        if (raw)
+        {
+            ::close(*raw);
+            delete raw;
+        }
+    });
+#else
+    (void)p;
+    return nullptr;
+#endif
+}
 
 void StaticFileRouter::init(const std::vector<trantor::EventLoop *> &ioLoops)
 {
     documentRootPath_ =
         normalizedRoot(HttpAppFrameworkImpl::instance().getDocumentRoot());
+    documentRootCanonicalPath_ = canonicalOrSelf(documentRootPath_);
+    documentRootFd_ = openRootDirFd(documentRootCanonicalPath_);
     staticFilesCacheMap_ = std::make_unique<
         IOThreadStorage<std::unique_ptr<CacheMap<std::string, char>>>>();
     staticFilesCacheMap_->init(
@@ -142,6 +185,8 @@ void StaticFileRouter::reset()
     ioLocationsPtr_.reset();
     locations_.clear();
     documentRootPath_.clear();
+    documentRootCanonicalPath_.clear();
+    documentRootFd_.reset();
 }
 
 void StaticFileRouter::route(
@@ -186,6 +231,9 @@ void StaticFileRouter::route(
                 location.realLocation_.append(1, '/');
             }
             location.rootPath_ = normalizedRoot(location.realLocation_);
+            location.canonicalRootPath_ =
+                canonicalOrSelf(location.rootPath_);
+            location.rootFd_ = openRootDirFd(location.canonicalRootPath_);
             if (!location.isCaseSensitive_)
             {
                 std::transform(URI.begin(),
@@ -372,6 +420,32 @@ struct FileStat
     std::uint64_t ino_{0};
     std::uint64_t dev_{0};
 };
+template <typename StatT>
+static void fillFileStat(const StatT &fileStat, FileStat &myStat)
+{
+    LOG_TRACE << "last modify time:" << fileStat.st_mtime;
+#ifdef _WIN32
+    gmtime_s(&myStat.modifiedTime_, &fileStat.st_mtime);
+#else
+    gmtime_r(&fileStat.st_mtime, &myStat.modifiedTime_);
+#endif
+    std::string &timeStr = myStat.modifiedTimeStr_;
+    timeStr.resize(64);
+    size_t len = strftime((char *)timeStr.data(),
+                          timeStr.size(),
+                          "%a, %d %b %Y %H:%M:%S GMT",
+                          &myStat.modifiedTime_);
+    timeStr.resize(len);
+
+    myStat.fileSize_ = fileStat.st_size;
+    myStat.mtimeSec_ = static_cast<std::int64_t>(fileStat.st_mtime);
+#ifndef _WIN32
+    myStat.mtimeNsec_ = fileStat.st_mtim.tv_nsec;
+#endif
+    myStat.ino_ = static_cast<std::uint64_t>(fileStat.st_ino);
+    myStat.dev_ = static_cast<std::uint64_t>(fileStat.st_dev);
+}
+
 static bool getFileStat(const std::string &filePath, FileStat &myStat)
 {
 #if defined(_WIN32) && !defined(__MINGW32__)
@@ -382,31 +456,394 @@ static bool getFileStat(const std::string &filePath, FileStat &myStat)
     if (stat(utils::toNativePath(filePath).c_str(), &fileStat) == 0 &&
         S_ISREG(fileStat.st_mode))
     {
-        LOG_TRACE << "last modify time:" << fileStat.st_mtime;
-#ifdef _WIN32
-        gmtime_s(&myStat.modifiedTime_, &fileStat.st_mtime);
-#else
-        gmtime_r(&fileStat.st_mtime, &myStat.modifiedTime_);
-#endif
-        std::string &timeStr = myStat.modifiedTimeStr_;
-        timeStr.resize(64);
-        size_t len = strftime((char *)timeStr.data(),
-                              timeStr.size(),
-                              "%a, %d %b %Y %H:%M:%S GMT",
-                              &myStat.modifiedTime_);
-        timeStr.resize(len);
-
-        myStat.fileSize_ = fileStat.st_size;
-        myStat.mtimeSec_ = static_cast<std::int64_t>(fileStat.st_mtime);
-#ifndef _WIN32
-        myStat.mtimeNsec_ = fileStat.st_mtim.tv_nsec;
-#endif
-        myStat.ino_ = static_cast<std::uint64_t>(fileStat.st_ino);
-        myStat.dev_ = static_cast<std::uint64_t>(fileStat.st_dev);
+        fillFileStat(fileStat, myStat);
         return true;
     }
 
     return false;
+}
+struct RootInfo
+{
+    int fd{-1};
+    std::string canonicalRoot;
+    std::filesystem::path lexicalRoot;
+    std::shared_ptr<int> keepAlive;
+};
+
+enum class WalkStatus
+{
+    kOk,
+    kNotFound,
+    kEscape,
+    kError
+};
+
+struct PinnedOpen
+{
+    WalkStatus status{WalkStatus::kError};
+    int fd{-1};
+    FileStat stat;
+};
+
+static std::deque<std::string> splitComponents(const std::string &rel)
+{
+    std::deque<std::string> comps;
+    size_t start = 0;
+    while (start <= rel.size())
+    {
+        auto slash = rel.find('/', start);
+        auto comp = rel.substr(start, slash == std::string::npos
+                                          ? std::string::npos
+                                          : slash - start);
+        if (!comp.empty())
+        {
+            comps.push_back(std::move(comp));
+        }
+        if (slash == std::string::npos)
+        {
+            break;
+        }
+        start = slash + 1;
+    }
+    return comps;
+}
+
+static std::optional<std::vector<std::string>> relativeComponents(
+    const std::filesystem::path &root,
+    const std::filesystem::path &candidate)
+{
+    std::vector<std::string> comps;
+    auto it = candidate.begin();
+    for (const auto &rootElem : root)
+    {
+        if (it == candidate.end() || *it != rootElem)
+        {
+            return std::nullopt;
+        }
+        ++it;
+    }
+    for (; it != candidate.end(); ++it)
+    {
+        comps.push_back(it->string());
+    }
+    return comps;
+}
+
+static std::optional<std::vector<std::string>> pathComponentsUnderRoot(
+    const RootInfo &root, const std::string &absPath)
+{
+    auto candidate = std::filesystem::path(utils::toNativePath(absPath));
+    if (auto rel = relativeComponents(root.lexicalRoot, candidate))
+    {
+        return rel;
+    }
+    std::error_code err;
+    auto canon = std::filesystem::canonical(candidate, err);
+    if (err)
+    {
+        return std::nullopt;
+    }
+    return relativeComponents(std::filesystem::path(root.canonicalRoot),
+                              canon);
+}
+
+#ifndef _WIN32
+struct SfrOpenHow
+{
+    unsigned long long flags;
+    unsigned long long mode;
+    unsigned long long resolve;
+};
+static std::atomic<int> sfrOpenAt2State{-1};
+
+static WalkStatus tryOpenAt2(int rootFd,
+                             const std::string &rel,
+                             int &outFd,
+                             bool &unavailable)
+{
+    unavailable = false;
+    outFd = -1;
+    if (sfrOpenAt2State.load(std::memory_order_relaxed) == 0)
+    {
+        unavailable = true;
+        return WalkStatus::kError;
+    }
+#ifdef __NR_openat2
+    SfrOpenHow how{};
+    how.flags = O_RDONLY | O_CLOEXEC;
+    how.mode = 0;
+    how.resolve = 0x08 | 0x02;
+    long r = ::syscall(__NR_openat2, rootFd, rel.c_str(), &how, sizeof(how));
+    if (r >= 0)
+    {
+        sfrOpenAt2State.store(1, std::memory_order_relaxed);
+        outFd = static_cast<int>(r);
+        return WalkStatus::kOk;
+    }
+    int e = errno;
+    if (e == ENOSYS || e == EINVAL)
+    {
+        sfrOpenAt2State.store(0, std::memory_order_relaxed);
+        unavailable = true;
+        return WalkStatus::kError;
+    }
+    sfrOpenAt2State.store(1, std::memory_order_relaxed);
+    switch (e)
+    {
+        case EXDEV:
+            return WalkStatus::kEscape;
+        case ENOENT:
+        case ENOTDIR:
+        case ELOOP:
+            return WalkStatus::kNotFound;
+        default:
+            return WalkStatus::kError;
+    }
+#else
+    unavailable = true;
+    return WalkStatus::kError;
+#endif
+}
+static WalkStatus openViaWalk(int rootFd,
+                              const std::string &canonicalRoot,
+                              std::deque<std::string> pending,
+                              int &outFd)
+{
+    outFd = -1;
+    int expansions = 0;
+    while (true)
+    {
+        if (pending.empty())
+        {
+            outFd = ::dup(rootFd);
+            return outFd >= 0 ? WalkStatus::kOk : WalkStatus::kError;
+        }
+        std::vector<int> stack;
+        int rootDup = ::dup(rootFd);
+        if (rootDup < 0)
+        {
+            return WalkStatus::kError;
+        }
+        stack.push_back(rootDup);
+        WalkStatus result = WalkStatus::kError;
+        bool restart = false;
+        while (!pending.empty())
+        {
+            std::string comp = std::move(pending.front());
+            pending.pop_front();
+            if (comp.empty() || comp == ".")
+            {
+                continue;
+            }
+            if (comp == "..")
+            {
+                if (stack.size() <= 1)
+                {
+                    result = WalkStatus::kEscape;
+                    break;
+                }
+                ::close(stack.back());
+                stack.pop_back();
+                continue;
+            }
+            int fd = ::openat(stack.back(),
+                              comp.c_str(),
+                              O_RDONLY | O_NONBLOCK | O_NOFOLLOW |
+                                  O_CLOEXEC);
+            if (fd < 0)
+            {
+                if (errno == ELOOP)
+                {
+                    char targetBuf[PATH_MAX];
+                    auto n = ::readlinkat(stack.back(),
+                                          comp.c_str(),
+                                          targetBuf,
+                                          sizeof(targetBuf) - 1);
+                    if (n < 0 ||
+                        static_cast<size_t>(n) >= sizeof(targetBuf) - 1)
+                    {
+                        result = WalkStatus::kNotFound;
+                        break;
+                    }
+                    targetBuf[n] = '\0';
+                    std::string target(targetBuf, static_cast<size_t>(n));
+                    if (!target.empty() && target.front() == '/')
+                    {
+                        std::error_code err;
+                        auto canon =
+                            std::filesystem::canonical(target, err);
+                        if (err)
+                        {
+                            result = WalkStatus::kNotFound;
+                            break;
+                        }
+                        auto rootPath =
+                            std::filesystem::path(canonicalRoot);
+                        if (!hasPathPrefix(rootPath, canon))
+                        {
+                            result = WalkStatus::kEscape;
+                            break;
+                        }
+                        auto rel = relativeComponents(rootPath, canon);
+                        if (!rel)
+                        {
+                            result = WalkStatus::kEscape;
+                            break;
+                        }
+                        std::deque<std::string> np(rel->begin(), rel->end());
+                        np.insert(np.end(), pending.begin(), pending.end());
+                        pending = std::move(np);
+                        restart = true;
+                        break;
+                    }
+                    auto tcomps = splitComponents(target);
+                    pending.insert(pending.begin(),
+                                   tcomps.begin(),
+                                   tcomps.end());
+                    if (++expansions > 40)
+                    {
+                        result = WalkStatus::kNotFound;
+                        break;
+                    }
+                    continue;
+                }
+                result = (errno == ENOENT || errno == ENOTDIR)
+                             ? WalkStatus::kNotFound
+                             : WalkStatus::kError;
+                break;
+            }
+            struct stat st {};
+            if (::fstat(fd, &st) != 0)
+            {
+                ::close(fd);
+                result = WalkStatus::kError;
+                break;
+            }
+            if (S_ISDIR(st.st_mode))
+            {
+                if (pending.empty())
+                {
+                    outFd = fd;
+                    result = WalkStatus::kOk;
+                    break;
+                }
+                stack.push_back(fd);
+                continue;
+            }
+            if (!pending.empty())
+            {
+                ::close(fd);
+                result = WalkStatus::kNotFound;
+                break;
+            }
+            outFd = fd;
+            result = WalkStatus::kOk;
+            break;
+        }
+        for (int dirFd : stack)
+        {
+            ::close(dirFd);
+        }
+        if (!restart)
+        {
+            return result;
+        }
+        if (++expansions > 40)
+        {
+            return WalkStatus::kNotFound;
+        }
+    }
+}
+#endif
+static PinnedOpen openPinnedUnderRoot(const RootInfo &root,
+                                      const std::string &absPath)
+{
+    PinnedOpen out;
+#ifndef _WIN32
+    if (root.fd < 0 || root.canonicalRoot.empty())
+    {
+        out.status = WalkStatus::kError;
+        return out;
+    }
+    auto compsOpt = pathComponentsUnderRoot(root, absPath);
+    if (!compsOpt)
+    {
+        out.status = WalkStatus::kEscape;
+        return out;
+    }
+    std::string rel;
+    for (const auto &comp : *compsOpt)
+    {
+        if (!rel.empty())
+        {
+            rel += '/';
+        }
+        rel += comp;
+    }
+    if (rel.empty())
+    {
+        rel = ".";
+    }
+    int fd = -1;
+    bool unavailable = false;
+    auto status = tryOpenAt2(root.fd, rel, fd, unavailable);
+    if (unavailable)
+    {
+        status = openViaWalk(root.fd,
+                             root.canonicalRoot,
+                             std::deque<std::string>(compsOpt->begin(),
+                                                     compsOpt->end()),
+                             fd);
+    }
+    if (status != WalkStatus::kOk)
+    {
+        out.status = status;
+        return out;
+    }
+    struct stat fst {};
+    if (::fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode))
+    {
+        ::close(fd);
+        out.status = WalkStatus::kNotFound;
+        return out;
+    }
+    fillFileStat(fst, out.stat);
+    out.status = WalkStatus::kOk;
+    out.fd = fd;
+    return out;
+#else
+    (void)root;
+    (void)absPath;
+    out.status = WalkStatus::kError;
+    return out;
+#endif
+}
+static std::optional<FileStat> statPinnedUnderRoot(const RootInfo &root,
+                                                   const std::string &absPath)
+{
+    auto pinned = openPinnedUnderRoot(root, absPath);
+    if (pinned.status != WalkStatus::kOk)
+    {
+        return std::nullopt;
+    }
+    auto stat = pinned.stat;
+#ifndef _WIN32
+    ::close(pinned.fd);
+#endif
+    return stat;
+}
+
+static void closePinned(PinnedOpen &pinned)
+{
+#ifndef _WIN32
+    if (pinned.fd >= 0)
+    {
+        ::close(pinned.fd);
+        pinned.fd = -1;
+    }
+#else
+    (void)pinned;
+#endif
 }
 
 void StaticFileRouter::sendStaticFileResponse(
@@ -491,6 +928,110 @@ void StaticFileRouter::sendStaticFileResponse(
             std::filesystem::canonical(utils::toNativePath(path), err);
         return err ? path : canonical.string();
     };
+    const auto resolveRootInfo = [&]() {
+        RootInfo info;
+        const auto fillFrom = [&](const std::filesystem::path &lexical,
+                                  const std::filesystem::path &canonical,
+                                  const std::shared_ptr<int> &fdPtr) {
+            info.lexicalRoot = lexical;
+            info.canonicalRoot = canonical.string();
+            info.keepAlive = fdPtr;
+            info.fd = fdPtr ? *fdPtr : -1;
+        };
+        const auto tempInfo = [&](const std::filesystem::path &lexical) {
+            auto canon = canonicalOrSelf(lexical);
+            fillFrom(lexical, canon, openRootDirFd(canon));
+        };
+        const auto docrootInfo = [&]() {
+            fillFrom(documentRootPath_,
+                     documentRootCanonicalPath_,
+                     documentRootFd_);
+            if (info.fd < 0)
+            {
+                tempInfo(documentRootPath_);
+            }
+        };
+        if (!rootPath.empty())
+        {
+            if (rootPath == documentRootPath_)
+            {
+                docrootInfo();
+                return info;
+            }
+            if (ioLocationsPtr_)
+            {
+                for (const auto &location : **ioLocationsPtr_)
+                {
+                    if (!location.rootPath_.empty() &&
+                        location.rootPath_ == rootPath)
+                    {
+                        fillFrom(location.rootPath_,
+                                 location.canonicalRootPath_,
+                                 location.rootFd_);
+                        if (info.fd < 0)
+                        {
+                            tempInfo(location.rootPath_);
+                        }
+                        return info;
+                    }
+                }
+            }
+            tempInfo(rootPath);
+            return info;
+        }
+        if (!documentRootPath_.empty() &&
+            isUnderCanonicalRoot(documentRootPath_,
+                                 std::filesystem::path(
+                                     utils::toNativePath(filePath))))
+        {
+            docrootInfo();
+            return info;
+        }
+        if (ioLocationsPtr_)
+        {
+            for (const auto &location : **ioLocationsPtr_)
+            {
+                if (!location.rootPath_.empty() &&
+                    isUnderCanonicalRoot(location.rootPath_,
+                                         std::filesystem::path(
+                                             utils::toNativePath(filePath))))
+                {
+                    fillFrom(location.rootPath_,
+                             location.canonicalRootPath_,
+                             location.rootFd_);
+                    if (info.fd < 0)
+                    {
+                        tempInfo(location.rootPath_);
+                    }
+                    return info;
+                }
+            }
+        }
+        return info;
+    };
+    const RootInfo rootInfo = resolveRootInfo();
+    const bool walkUsable = rootInfo.fd >= 0;
+#ifndef _WIN32
+    if (!walkUsable)
+    {
+        defaultHandler_(req, std::move(callback));
+        return;
+    }
+#endif
+    const auto statForServing =
+        [&rootInfo, walkUsable](const std::string &path)
+        -> std::optional<FileStat> {
+        if (walkUsable)
+        {
+            return statPinnedUnderRoot(rootInfo, path);
+        }
+        FileStat st;
+        if (getFileStat(path, st))
+        {
+            return st;
+        }
+        return std::nullopt;
+    };
 
     const auto addVary = [this](const HttpResponsePtr &response) {
         for (const auto &header : headers_)
@@ -520,10 +1061,26 @@ void StaticFileRouter::sendStaticFileResponse(
 
     FileStat fileStat;
     bool fileExists = false;
+    std::optional<PinnedOpen> rangePinned;
     const std::string &rangeStr = req->getHeaderBy("range");
     if (enableRange_ && !rangeStr.empty())
     {
-        if (!getFileStat(filePath, fileStat))
+        if (walkUsable)
+        {
+            rangePinned = openPinnedUnderRoot(rootInfo, filePath);
+            if (rangePinned->status == WalkStatus::kEscape)
+            {
+                callback(app().getCustomErrorHandler()(k403Forbidden, req));
+                return;
+            }
+            if (rangePinned->status != WalkStatus::kOk)
+            {
+                defaultHandler_(req, std::move(callback));
+                return;
+            }
+            fileStat = rangePinned->stat;
+        }
+        else if (!getFileStat(filePath, fileStat))
         {
             defaultHandler_(req, std::move(callback));
             return;
@@ -533,6 +1090,10 @@ void StaticFileRouter::sendStaticFileResponse(
         if (enableLastModify_ && modiStr == fileStat.modifiedTimeStr_)
         {
             LOG_TRACE << "Not modified!";
+            if (rangePinned)
+            {
+                closePinned(*rangePinned);
+            }
             std::shared_ptr<HttpResponseImpl> resp =
                 std::make_shared<HttpResponseImpl>();
             resp->setStatusCode(k304NotModified);
@@ -552,16 +1113,33 @@ void StaticFileRouter::sendStaticFileResponse(
                 {
                     auto firstRange = ranges.front();
                     auto ct = fileNameToContentTypeAndMime(filePath);
-                    auto resp =
-                        HttpResponse::newFileResponse(canonicalForOpen(filePath),
-                                                      firstRange.start,
-                                                      firstRange.end -
-                                                          firstRange.start,
-                                                      true,
-                                                      "",
-                                                      ct.first,
-                                                      std::string(ct.second),
-                                                      req);
+                    HttpResponsePtr resp;
+                    if (rangePinned)
+                    {
+                        int fd = rangePinned->fd;
+                        rangePinned->fd = -1;
+                        resp = HttpResponse::newFileResponseFromFd(
+                            fd,
+                            firstRange.start,
+                            firstRange.end - firstRange.start,
+                            true,
+                            "",
+                            ct.first,
+                            std::string(ct.second),
+                            req);
+                    }
+                    else
+                    {
+                        resp = HttpResponse::newFileResponse(
+                            canonicalForOpen(filePath),
+                            firstRange.start,
+                            firstRange.end - firstRange.start,
+                            true,
+                            "",
+                            ct.first,
+                            std::string(ct.second),
+                            req);
+                    }
                     if (!fileStat.modifiedTimeStr_.empty())
                     {
                         resp->addHeader("Last-Modified",
@@ -590,6 +1168,10 @@ void StaticFileRouter::sendStaticFileResponse(
                 }
                 case FileRangeParseResult::NotSatisfiable:
                 {
+                    if (rangePinned)
+                    {
+                        closePinned(*rangePinned);
+                    }
                     auto resp = HttpResponse::newHttpResponse();
                     resp->setStatusCode(k416RequestedRangeNotSatisfiable);
                     char buf[64];
@@ -605,6 +1187,11 @@ void StaticFileRouter::sendStaticFileResponse(
                     break;
             }
         }
+    }
+
+    if (rangePinned)
+    {
+        closePinned(*rangePinned);
     }
 
     auto selectedFilePath = filePath;
@@ -641,9 +1228,9 @@ void StaticFileRouter::sendStaticFileResponse(
         auto compressedFilePath = filePath + extension;
         if (findCachedResponse(encoding))
         {
-            FileStat servedStat;
-            if (getFileStat(compressedFilePath, servedStat) &&
-                fingerprintMatches(servedStat, cachedFingerprint))
+            auto servedStat = statForServing(compressedFilePath);
+            if (servedStat &&
+                fingerprintMatches(*servedStat, cachedFingerprint))
             {
                 contentEncoding = encoding;
                 selectedFilePath = std::move(compressedFilePath);
@@ -651,9 +1238,7 @@ void StaticFileRouter::sendStaticFileResponse(
             }
             dropCachedResponse(encoding);
         }
-        std::error_code err;
-        if (!std::filesystem::is_regular_file(
-                utils::toNativePath(compressedFilePath), err))
+        if (!statForServing(compressedFilePath))
         {
             return false;
         }
@@ -666,9 +1251,9 @@ void StaticFileRouter::sendStaticFileResponse(
     {
         if (findCachedResponse(""))
         {
-            FileStat servedStat;
-            if (!getFileStat(filePath, servedStat) ||
-                !fingerprintMatches(servedStat, cachedFingerprint))
+            auto servedStat = statForServing(filePath);
+            if (!servedStat ||
+                !fingerprintMatches(*servedStat, cachedFingerprint))
             {
                 dropCachedResponse("");
             }
@@ -705,10 +1290,15 @@ void StaticFileRouter::sendStaticFileResponse(
         else
         {
             LOG_TRACE << "enabled LastModify";
-            if (!fileExists && !getFileStat(filePath, fileStat))
+            if (!fileExists)
             {
-                defaultHandler_(req, std::move(callback));
-                return;
+                auto st = statForServing(filePath);
+                if (!st)
+                {
+                    defaultHandler_(req, std::move(callback));
+                    return;
+                }
+                fileStat = *st;
             }
             fileExists = true;
             const std::string &modiStr = req->getHeaderBy("if-modified-since");
@@ -731,7 +1321,22 @@ void StaticFileRouter::sendStaticFileResponse(
         callback(cachedResp);
         return;
     }
-    if (!fileExists)
+    std::optional<PinnedOpen> pinned;
+    if (walkUsable)
+    {
+        pinned = openPinnedUnderRoot(rootInfo, selectedFilePath);
+        if (pinned->status == WalkStatus::kEscape)
+        {
+            callback(app().getCustomErrorHandler()(k403Forbidden, req));
+            return;
+        }
+        if (pinned->status != WalkStatus::kOk)
+        {
+            defaultHandler_(req, std::move(callback));
+            return;
+        }
+    }
+    else if (!fileExists)
     {
         std::filesystem::path fsFilePath(utils::toNativePath(filePath));
         std::error_code err;
@@ -744,11 +1349,35 @@ void StaticFileRouter::sendStaticFileResponse(
     }
 
     auto ct = fileNameToContentTypeAndMime(filePath);
-    auto resp = HttpResponse::newFileResponse(canonicalForOpen(selectedFilePath),
-                                              "",
-                                              ct.first,
-                                              std::string(ct.second),
-                                              req);
+    CachedFileStat servedFingerprint;
+    HttpResponsePtr resp;
+    if (pinned)
+    {
+        servedFingerprint = fingerprintOf(pinned->stat);
+        int fd = pinned->fd;
+        pinned->fd = -1;
+        resp = HttpResponse::newFileResponseFromFd(fd,
+                                                   0,
+                                                   0,
+                                                   false,
+                                                   "",
+                                                   ct.first,
+                                                   std::string(ct.second),
+                                                   req);
+    }
+    else
+    {
+        FileStat servedStat;
+        if (getFileStat(selectedFilePath, servedStat))
+        {
+            servedFingerprint = fingerprintOf(servedStat);
+        }
+        resp = HttpResponse::newFileResponse(canonicalForOpen(selectedFilePath),
+                                             "",
+                                             ct.first,
+                                             std::string(ct.second),
+                                             req);
+    }
     if (!contentEncoding.empty())
     {
         resp->addHeader("Content-Encoding", contentEncoding);
@@ -801,11 +1430,7 @@ void StaticFileRouter::sendStaticFileResponse(
             resp->setExpiredTime(staticFilesCacheTime_);
             CachedStaticResponse cached;
             cached.response_ = resp;
-            FileStat servedStat;
-            if (getFileStat(selectedFilePath, servedStat))
-            {
-                cached.stat_ = fingerprintOf(servedStat);
-            }
+            cached.stat_ = servedFingerprint;
             staticFilesCache_->getThreadData()[cacheKey] = std::move(cached);
             staticFilesCacheMap_->getThreadData()->insert(
                 cacheKey, 0, staticFilesCacheTime_, [this, cacheKey]() {

@@ -12,7 +12,6 @@ using namespace drogon;
 
 namespace
 {
-// Unaligned-safe 32-bit load/store for word-wise masking.
 inline uint32_t load32(const char *p)
 {
     uint32_t v;
@@ -23,12 +22,6 @@ inline void store32(char *p, uint32_t v)
 {
     std::memcpy(p, &v, sizeof(v));
 }
-
-// RFC 7693 permessage-deflate compression of one message with a
-// fresh raw-deflate stream (no context takeover): Z_SYNC_FLUSH,
-// then strip the trailing 00 00 FF FF empty-block marker. Level 1
-// (best speed): per-message stream setup dominates for typical
-// sizes, and this extension is opt-in (default off) — see header.
 bool compressPermessage(const char *data, size_t len, std::string &out)
 {
     if (len > (std::numeric_limits<uInt>::max)())
@@ -71,11 +64,6 @@ bool compressPermessage(const char *data, size_t len, std::string &out)
     out.resize(produced - 4);
     return true;
 }
-
-// Inverse of compressPermessage: re-append the stripped flush
-// marker and inflate raw. Output is capped at maxOutput (the same
-// configured message-size cap as the wire-side B7 limit) so a
-// zip-bomb payload cannot expand without bound.
 bool decompressPermessage(const std::string &compressed,
                           std::string &out,
                           size_t maxOutput)
@@ -99,9 +87,6 @@ bool decompressPermessage(const std::string &compressed,
         const size_t produced = sizeof(chunk) - zs.avail_out;
         if (produced > 0)
         {
-            // Invariant out.size() <= maxOutput is maintained by this
-            // check, so the remaining-budget subtraction cannot
-            // underflow.
             if (produced > maxOutput - out.size())
             {
                 ok = false;
@@ -109,7 +94,8 @@ bool decompressPermessage(const std::string &compressed,
             }
             out.append(chunk, produced);
         }
-        if (ret == Z_STREAM_END || zs.avail_in == 0)
+        if (ret == Z_STREAM_END ||
+            (zs.avail_in == 0 && ret == Z_OK))
         {
             ok = true;
             break;
@@ -123,7 +109,7 @@ bool decompressPermessage(const std::string &compressed,
     inflateEnd(&zs);
     return ok;
 }
-}  // namespace
+}
 
 WebSocketConnectionImpl::WebSocketConnectionImpl(
     const trantor::TcpConnectionPtr &conn,
@@ -178,10 +164,6 @@ void WebSocketConnectionImpl::sendWsData(const char *msg,
                                          unsigned char opcode)
 {
     LOG_TRACE << "send " << len << " bytes";
-
-    // Permessage-deflate (RFC 7693), only when negotiated: fresh
-    // stream per message, no context takeover; fall back to plain
-    // framing when compression does not shrink the payload.
     std::string compressed;
     const char *payload = msg;
     uint64_t payloadLen = len;
@@ -238,8 +220,6 @@ void WebSocketConnectionImpl::sendWsData(const char *msg,
         }
         return random;
     };
-
-    // Frame prefix: [FIN|RSV1|opcode][len][ext len][mask].
     char prefix[14];
     size_t prefixLen = 0;
     prefix[prefixLen++] =
@@ -272,9 +252,6 @@ void WebSocketConnectionImpl::sendWsData(const char *msg,
 
     if (total <= 512)
     {
-        // Small-frame fast path (control frames, typical small
-        // messages): build on the stack, no heap allocation and no
-        // zero-filling beyond the frame itself.
         char stackBuf[512];
         std::memcpy(stackBuf, prefix, prefixLen);
         char *out = stackBuf + prefixLen;
@@ -293,12 +270,6 @@ void WebSocketConnectionImpl::sendWsData(const char *msg,
         tcpConnectionPtr_->send(stackBuf, total);
         return;
     }
-
-    // Large frames: one exact reservation, append-only (the previous
-    // resize()-based construction zero-filled the whole frame before
-    // overwriting it). Masked payloads are XORed in 4 KiB chunks
-    // (chunk size is a multiple of the mask period, so word-wise
-    // XOR stays in phase across chunk boundaries).
     std::string frame;
     frame.reserve(total);
     frame.append(prefix, prefixLen);
@@ -482,14 +453,16 @@ bool WebSocketMessageParser::parse(trantor::MsgBuffer *buffer, bool isServer)
         }
         if (rsv1)
         {
-            // RFC 7693: RSV1 only on the first frame of a data
-            // message, never on control or continuation frames.
             if (isControlFrame || (opcode != 1 && opcode != 2))
             {
                 LOG_ERROR << "Bad frame: RSV1 on non-first data frame";
                 return false;
             }
             compressedMessage_ = true;
+        }
+        else if (opcode == 1 || opcode == 2)
+        {
+            compressedMessage_ = false;
         }
         if (!isControlFrame && ((opcode == 0) != fragmented_))
         {
@@ -601,10 +574,6 @@ bool WebSocketMessageParser::parse(trantor::MsgBuffer *buffer, bool isServer)
         {
             auto masks = buffer->peek() + indexFirstMask;
             auto oldLen = payload.length();
-            // Reserve-aware growth: avoids reallocation copies on
-            // fragmented messages when capacity is already sufficient
-            // (std::string growth is amortized either way, this just
-            // makes the common single-frame case exact-sized).
             if (payload.capacity() < oldLen + length)
                 payload.reserve(oldLen + length);
             payload.resize(oldLen + length);

@@ -59,6 +59,18 @@ class TRANTOR_EXPORT TcpConnection
     virtual void resumeReading()
     {
     }
+    virtual size_t readBufferCapacity() const
+    {
+        return 0;
+    }
+    virtual size_t tlsBufferCapacity() const
+    {
+        return 0;
+    }
+    virtual size_t outputBufferBytesQueued() const
+    {
+        return 0;
+    }
     virtual void setTcpNoDelay(bool on) = 0;
     virtual void shutdown() = 0;
     virtual void forceClose() = 0;

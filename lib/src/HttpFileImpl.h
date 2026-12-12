@@ -111,6 +111,10 @@ class HttpFileImpl
     }
 
   private:
+    int saveToPinned(const std::filesystem::path &root,
+                     const std::filesystem::path &target) const noexcept;
+    int saveToFd(int dirFd, const std::string &leaf) const noexcept;
+
     std::string fileName_;
     std::string itemName_;
     std::string transferEncoding_;

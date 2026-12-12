@@ -255,6 +255,15 @@ class DROGON_EXPORT HttpResponse
         const std::string &attachmentFileName = "",
         ContentType type = CT_NONE,
         const std::string &typeString = "");
+    static HttpResponsePtr newFileResponseFromFd(
+        int fd,
+        size_t offset,
+        size_t length,
+        bool setContentRange = true,
+        const std::string &attachmentFileName = "",
+        ContentType type = CT_NONE,
+        const std::string &typeString = "",
+        const HttpRequestPtr &req = HttpRequestPtr());
     static HttpResponsePtr newStreamResponse(
         const std::function<std::size_t(char *, std::size_t)> &callback,
         const std::string &attachmentFileName = "",

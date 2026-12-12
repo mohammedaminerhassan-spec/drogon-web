@@ -24,7 +24,9 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -812,9 +814,33 @@ SSLContextPtr trantor::newSSLContext(const TLSPolicy &policy, bool server)
         throw std::runtime_error(
             "TLS client certificate validation requires a hostname "
             "or IP address in the TLSPolicy");
-    auto sessionRng = std::make_shared<Botan::AutoSeeded_RNG>();
-    ctx->sessionManager =
-        std::make_shared<Botan::TLS::Session_Manager_In_Memory>(sessionRng);
+    if (!server)
+    {
+        static std::mutex sharedManagersMutex;
+        static std::map<std::pair<bool, bool>,
+                        std::shared_ptr<Botan::TLS::Session_Manager_In_Memory>>
+            sharedClientSessionManagers;
+        const auto policyKey =
+            std::make_pair(ctx->validate, ctx->allowBrokenChain);
+        std::lock_guard<std::mutex> lock(sharedManagersMutex);
+        auto iter = sharedClientSessionManagers.find(policyKey);
+        if (iter == sharedClientSessionManagers.end())
+        {
+            iter = sharedClientSessionManagers
+                       .emplace(policyKey,
+                                std::make_shared<
+                                    Botan::TLS::Session_Manager_In_Memory>(
+                                    std::make_shared<Botan::AutoSeeded_RNG>()))
+                       .first;
+        }
+        ctx->sessionManager = iter->second;
+    }
+    else
+    {
+        auto sessionRng = std::make_shared<Botan::AutoSeeded_RNG>();
+        ctx->sessionManager =
+            std::make_shared<Botan::TLS::Session_Manager_In_Memory>(sessionRng);
+    }
 
     if (!policy.getCertificatePem().empty())
     {

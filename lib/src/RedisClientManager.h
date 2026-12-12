@@ -29,6 +29,10 @@ class RedisClientManager : public trantor::NonCopyable
         assert(iter != redisFastClientsMap_.end());
         return iter->second.getThreadData();
     }
+    bool hasRedisClient(const std::string &name) const noexcept
+    {
+        return redisClientsMap_.find(name) != redisClientsMap_.end();
+    }
 
     void createRedisClient(const std::string &name,
                            const std::string &host,

@@ -472,6 +472,7 @@ class DROGON_EXPORT HttpAppFramework : public trantor::NonCopyable
         const std::string &name = "default") = 0;
     virtual nosql::RedisClientPtr getFastRedisClient(
         const std::string &name = "default") = 0;
+    virtual bool hasRedisClient(const std::string &name = "default") const = 0;
     virtual HttpAppFramework &setJsonParserStackLimit(
         size_t limit) noexcept = 0;
     virtual size_t getJsonParserStackLimit() const noexcept = 0;
@@ -533,26 +534,12 @@ class DROGON_EXPORT HttpAppFramework : public trantor::NonCopyable
 
     virtual HttpAppFramework &enableRequestStream(bool enable = true) = 0;
     virtual bool isRequestStreamEnabled() const = 0;
-
-    // HTTP/2 server support (libnghttp2, compiled only with USE_HTTP2).
-    // Disabled by default: connections keep the HTTP/1.1 path untouched.
-    // When enabled, a cleartext connection whose first bytes are the HTTP/2
-    // client preface (h2c prior knowledge) and a TLS connection whose
-    // negotiated ALPN protocol is "h2" are handed to an nghttp2 server
-    // session; every other connection stays on HTTP/1.1. Call before run()
-    // so the ALPN offer ("h2", "http/1.1") is installed on TLS listeners.
-    // Without libnghttp2 in the build this is a logged no-op at runtime.
     virtual HttpAppFramework &setHttp2Enabled(bool enabled = true) = 0;
     virtual bool isHttp2Enabled() const = 0;
-    // Server-advertised SETTINGS_MAX_CONCURRENT_STREAMS (default 100).
     virtual HttpAppFramework &setHttp2MaxConcurrentStreams(
         size_t maxStreams) = 0;
-
-    // WebSocket permessage-deflate (RFC 7693) server negotiation.
-    // Disabled by default: the server ignores the extension offer and
-    // connections stay uncompressed. When enabled, a client offering
-    // permessage-deflate is answered with the extension and the
-    // connection negotiates compressed frames (no context takeover).
+    virtual HttpAppFramework &setHttp2MaxRetainedBytes(
+        size_t maxRetainedBytes) = 0;
     virtual HttpAppFramework &setWebSocketPermessageDeflateEnabled(
         bool enabled = true) = 0;
     virtual bool isWebSocketPermessageDeflateEnabled() const = 0;

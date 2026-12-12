@@ -16,6 +16,11 @@
 #include <string_view>
 #include <unordered_map>
 #include <type_traits>
+#include <array>
+#include <cstddef>
+#include <iterator>
+#include <new>
+#include <stdexcept>
 #ifdef _WIN32
 #include <time.h>
 DROGON_EXPORT char *strptime(const char *s, const char *f, struct tm *tm);
@@ -317,45 +322,30 @@ inline std::string urlDecodePath(const std::string_view &szToDecode)
 DROGON_EXPORT std::string urlEncode(const std::string &);
 DROGON_EXPORT std::string urlEncodePath(const std::string &);
 DROGON_EXPORT std::string urlEncodeComponent(const std::string &);
-/** @warning Fast digest (integrity checksums only): never hash passwords
- * with this. Use drogon::utils::hashPassword() (Argon2id, PasswordHash.h)
- * for credentials. */
 DROGON_EXPORT std::string getMd5(const char *data, const size_t dataLen);
 
 inline std::string getMd5(const std::string &originalString)
 {
     return getMd5(originalString.data(), originalString.length());
 }
-/** @warning Fast digest (integrity checksums only): never hash passwords
- * with this. Use drogon::utils::hashPassword() (Argon2id, PasswordHash.h)
- * for credentials. */
 DROGON_EXPORT std::string getSha1(const char *data, const size_t dataLen);
 
 inline std::string getSha1(const std::string &originalString)
 {
     return getSha1(originalString.data(), originalString.length());
 }
-/** @warning Fast digest (integrity checksums only): never hash passwords
- * with this. Use drogon::utils::hashPassword() (Argon2id, PasswordHash.h)
- * for credentials. */
 DROGON_EXPORT std::string getSha256(const char *data, const size_t dataLen);
 
 inline std::string getSha256(const std::string &originalString)
 {
     return getSha256(originalString.data(), originalString.length());
 }
-/** @warning Fast digest (integrity checksums only): never hash passwords
- * with this. Use drogon::utils::hashPassword() (Argon2id, PasswordHash.h)
- * for credentials. */
 DROGON_EXPORT std::string getSha3(const char *data, const size_t dataLen);
 
 inline std::string getSha3(const std::string &originalString)
 {
     return getSha3(originalString.data(), originalString.length());
 }
-/** @warning Fast digest (integrity checksums only): never hash passwords
- * with this. Use drogon::utils::hashPassword() (Argon2id, PasswordHash.h)
- * for credentials. */
 DROGON_EXPORT std::string getBlake2b(const char *data, const size_t dataLen);
 
 inline std::string getBlake2b(const std::string &originalString)
@@ -423,53 +413,12 @@ DROGON_EXPORT void replaceAll(std::string &s,
                               const std::string &to);
 DROGON_EXPORT bool secureRandomBytes(void *ptr, size_t size);
 DROGON_EXPORT std::string secureRandomString(size_t size);
-
-/**
- * @brief Cryptographically secure random token as lowercase hex.
- *
- * Returns @p byteCount CSPRNG bytes hex-encoded (2 * byteCount chars);
- * byteCount == 0 returns an empty string. Throws std::invalid_argument
- * for byteCount > 1024 and std::runtime_error if the CSPRNG fails.
- * Suitable for API keys, CSRF tokens and similar bearer secrets.
- * Treat the result as a secret: never log it.
- */
 DROGON_EXPORT std::string getSecureTokenHex(size_t byteCount);
-
-/**
- * @brief Cryptographically secure random token as base64url, no padding.
- *
- * Same contract as getSecureTokenHex(), encoded for URLs/headers.
- * Treat the result as a secret: never log it.
- */
 DROGON_EXPORT std::string getSecureTokenBase64Url(size_t byteCount);
-
-/**
- * @brief HMAC-SHA256 of @p data under @p key, raw bytes (32 bytes).
- *
- * For signing payloads/webhooks and deriving per-purpose keys.
- * Requires OpenSSL 3 (EVP_MAC) at build time; throws
- * std::runtime_error otherwise or on any OpenSSL failure.
- * Never log @p key or values derived from it in a reversible form;
- * do not use a fast HMAC/hash as a password hash (use Argon2id).
- */
 DROGON_EXPORT std::string hmacSha256(std::string_view key,
                                      std::string_view data);
-
-/**
- * @brief HMAC-SHA256 of @p data under @p key, lowercase hex (64 chars).
- * Convenience wrapper over hmacSha256(). Never log @p key.
- */
 DROGON_EXPORT std::string hmacSha256Hex(std::string_view key,
                                         std::string_view data);
-
-/**
- * @brief Constant-time equality for secrets (signatures, MACs, tokens).
- *
- * Compares the common prefix with CRYPTO_memcmp (or an equivalent
- * branchless loop) regardless of the result, and folds the length
- * difference in without early-exiting on content. Operand *lengths*
- * are not hidden. Use instead of ==/memcmp on secrets.
- */
 DROGON_EXPORT bool constantTimeEqual(std::string_view a, std::string_view b);
 
 template <typename T>
@@ -577,10 +526,439 @@ struct SafeStringHash
 };
 }
 }
-
 template <typename T>
-using SafeStringMap =
-    std::unordered_map<std::string, T, utils::internal::SafeStringHash>;
+class SafeStringMap
+{
+  public:
+    using key_type = std::string;
+    using mapped_type = T;
+    using value_type = std::pair<const std::string, T>;
+    using size_type = std::size_t;
+    using difference_type = std::ptrdiff_t;
+
+  private:
+    using Entry = value_type;
+    static constexpr size_t kBlockSize = 8;
+    static constexpr size_t kInlinePtrs = 16;
+    static constexpr size_type npos = static_cast<size_type>(-1);
+    struct Block
+    {
+        Entry entries[kBlockSize];
+    };
+    using Index = std::unordered_map<std::string,
+                                     std::pair<Entry *, size_type>,
+                                     utils::internal::SafeStringHash>;
+
+  public:
+    template <bool IsConst>
+    class Iterator
+    {
+        using MapType =
+            std::conditional_t<IsConst, const SafeStringMap, SafeStringMap>;
+        MapType *map_{nullptr};
+        size_type index_{0};
+        friend class SafeStringMap;
+        template <bool>
+        friend class Iterator;
+
+      public:
+        using iterator_category = std::forward_iterator_tag;
+        using value_type = std::pair<const std::string, T>;
+        using difference_type = std::ptrdiff_t;
+        using reference = std::conditional_t<IsConst,
+                                             const value_type &,
+                                             value_type &>;
+        using pointer = std::conditional_t<IsConst,
+                                           const value_type *,
+                                           value_type *>;
+        Iterator() = default;
+        Iterator(MapType *map, size_type index)
+            : map_(map), index_(index)
+        {
+        }
+        template <bool B, std::enable_if_t<IsConst && !B, int> = 0>
+        Iterator(const Iterator<B> &other)
+            : map_(other.map_), index_(other.index_)
+        {
+        }
+        reference operator*() const
+        {
+            Entry *entry = map_->ptrs_[index_];
+            return static_cast<reference>(*entry);
+        }
+        pointer operator->() const
+        {
+            return &operator*();
+        }
+        Iterator &operator++()
+        {
+            ++index_;
+            return *this;
+        }
+        Iterator operator++(int)
+        {
+            Iterator tmp(*this);
+            ++index_;
+            return tmp;
+        }
+        template <bool B>
+        bool operator==(const Iterator<B> &other) const
+        {
+            return map_ == other.map_ && index_ == other.index_;
+        }
+        template <bool B>
+        bool operator!=(const Iterator<B> &other) const
+        {
+            return !(*this == other);
+        }
+    };
+    using iterator = Iterator<false>;
+    using const_iterator = Iterator<true>;
+
+    SafeStringMap() = default;
+    SafeStringMap(const SafeStringMap &other)
+    {
+        for (size_type i = 0; i < other.size_; ++i)
+            appendEntry(*other.ptrs_[i]);
+    }
+    SafeStringMap(SafeStringMap &&other) noexcept
+    {
+        moveFrom(other);
+    }
+    SafeStringMap &operator=(const SafeStringMap &other)
+    {
+        if (this != &other)
+        {
+            SafeStringMap tmp(other);
+            swap(tmp);
+        }
+        return *this;
+    }
+    SafeStringMap &operator=(SafeStringMap &&other) noexcept
+    {
+        if (this != &other)
+        {
+            destroyBlocks();
+            if (ptrs_ != inlinePtrs_.data())
+                delete[] ptrs_;
+            moveFrom(other);
+        }
+        return *this;
+    }
+    ~SafeStringMap()
+    {
+        destroyBlocks();
+        if (ptrs_ != inlinePtrs_.data())
+            delete[] ptrs_;
+    }
+
+    iterator begin() noexcept
+    {
+        return iterator{this, 0};
+    }
+    const_iterator begin() const noexcept
+    {
+        return const_iterator{this, 0};
+    }
+    const_iterator cbegin() const noexcept
+    {
+        return begin();
+    }
+    iterator end() noexcept
+    {
+        return iterator{this, size_};
+    }
+    const_iterator end() const noexcept
+    {
+        return const_iterator{this, size_};
+    }
+    const_iterator cend() const noexcept
+    {
+        return end();
+    }
+
+    iterator find(const key_type &key)
+    {
+        const size_type idx = findIndex(key);
+        return idx == npos ? end() : iterator{this, idx};
+    }
+    const_iterator find(const key_type &key) const
+    {
+        const size_type idx = findIndex(key);
+        return idx == npos ? end() : const_iterator{this, idx};
+    }
+    size_type count(const key_type &key) const
+    {
+        return findIndex(key) == npos ? 0 : 1;
+    }
+    mapped_type &at(const key_type &key)
+    {
+        const size_type idx = findIndex(key);
+        if (idx == npos)
+            throw std::out_of_range("SafeStringMap::at");
+        return ptrs_[idx]->second;
+    }
+    const mapped_type &at(const key_type &key) const
+    {
+        const size_type idx = findIndex(key);
+        if (idx == npos)
+            throw std::out_of_range("SafeStringMap::at");
+        return ptrs_[idx]->second;
+    }
+    mapped_type &operator[](const key_type &key)
+    {
+        const size_type idx = findIndex(key);
+        if (idx != npos)
+            return ptrs_[idx]->second;
+        return appendEntry(Entry(key, mapped_type{}))->second;
+    }
+    mapped_type &operator[](key_type &&key)
+    {
+        const size_type idx = findIndex(key);
+        if (idx != npos)
+            return ptrs_[idx]->second;
+        return appendEntry(Entry(std::move(key), mapped_type{}))->second;
+    }
+    template <typename... Args>
+    std::pair<iterator, bool> emplace(Args &&...args)
+    {
+        Entry candidate(std::forward<Args>(args)...);
+        const size_type idx = findIndex(candidate.first);
+        if (idx != npos)
+            return {iterator{this, idx}, false};
+        appendEntry(std::move(candidate));
+        return {iterator{this, size_ - 1}, true};
+    }
+    std::pair<iterator, bool> insert(const value_type &value)
+    {
+        return emplace(value);
+    }
+    std::pair<iterator, bool> insert(value_type &&value)
+    {
+        return emplace(std::move(value));
+    }
+    size_type erase(const key_type &key)
+    {
+        const size_type idx = findIndex(key);
+        if (idx == npos)
+            return 0;
+        removeAt(idx);
+        return 1;
+    }
+    iterator erase(const_iterator position)
+    {
+        if (position.index_ >= size_)
+            return end();
+        const size_type idx = position.index_;
+        removeAt(idx);
+        return iterator{this, idx};
+    }
+    void clear()
+    {
+        for (size_type i = 0; i < size_; ++i)
+            freeList_.push_back(ptrs_[i]);
+        size_ = 0;
+        index_.clear();
+    }
+    bool empty() const noexcept
+    {
+        return size_ == 0;
+    }
+    size_type size() const noexcept
+    {
+        return size_;
+    }
+    void reserve(size_type n)
+    {
+        ensurePtrCapacity(n);
+        while (blocks_.size() * kBlockSize - size_ < n)
+            blocks_.push_back(new Block);
+        if (hashed_)
+            index_.reserve(n);
+    }
+    void swap(SafeStringMap &other) noexcept
+    {
+        Entry **heapMine =
+            ptrCapacity_ > kInlinePtrs ? ptrs_ : nullptr;
+        Entry **heapOther =
+            other.ptrCapacity_ > kInlinePtrs ? other.ptrs_ : nullptr;
+        inlinePtrs_.swap(other.inlinePtrs_);
+        std::swap(heapMine, heapOther);
+        ptrs_ = heapMine != nullptr ? heapMine : inlinePtrs_.data();
+        other.ptrs_ =
+            heapOther != nullptr ? heapOther : other.inlinePtrs_.data();
+        std::swap(ptrCapacity_, other.ptrCapacity_);
+        std::swap(size_, other.size_);
+        std::swap(hashed_, other.hashed_);
+        blocks_.swap(other.blocks_);
+        std::swap(fillBlock_, other.fillBlock_);
+        std::swap(blockUsed_, other.blockUsed_);
+        freeList_.swap(other.freeList_);
+        index_.swap(other.index_);
+    }
+    bool operator==(const SafeStringMap &other) const
+    {
+        if (size_ != other.size_)
+            return false;
+        for (size_type i = 0; i < size_; ++i)
+        {
+            const size_type idx = other.findIndex(ptrs_[i]->first);
+            if (idx == npos || !(other.ptrs_[idx]->second == ptrs_[i]->second))
+                return false;
+        }
+        return true;
+    }
+    bool operator!=(const SafeStringMap &other) const
+    {
+        return !(*this == other);
+    }
+
+  private:
+    std::vector<Block *> blocks_;
+    size_type fillBlock_{0};
+    size_type blockUsed_{0};
+    std::array<Entry *, kInlinePtrs> inlinePtrs_{};
+    Entry **ptrs_{inlinePtrs_.data()};
+    size_type ptrCapacity_{kInlinePtrs};
+    size_type size_{0};
+    std::vector<Entry *> freeList_;
+    Index index_;
+    bool hashed_{false};
+
+    void destroyBlocks()
+    {
+        for (Block *block : blocks_)
+        {
+            for (size_t i = 0; i < kBlockSize; ++i)
+                block->entries[i].~Entry();
+            delete block;
+        }
+        blocks_.clear();
+        fillBlock_ = 0;
+        blockUsed_ = 0;
+    }
+    Entry *freshSlot()
+    {
+        if (!freeList_.empty())
+        {
+            Entry *entry = freeList_.back();
+            freeList_.pop_back();
+            return entry;
+        }
+        if (fillBlock_ >= blocks_.size())
+            blocks_.push_back(new Block);
+        if (blockUsed_ == kBlockSize)
+        {
+            ++fillBlock_;
+            blockUsed_ = 0;
+            if (fillBlock_ >= blocks_.size())
+                blocks_.push_back(new Block);
+        }
+        return &blocks_[fillBlock_]->entries[blockUsed_++];
+    }
+    void ensurePtrCapacity(size_type need)
+    {
+        if (need <= ptrCapacity_)
+            return;
+        size_type newCapacity = ptrCapacity_ * 2;
+        while (newCapacity < need)
+            newCapacity *= 2;
+        Entry **newPtrs = new Entry *[newCapacity];
+        for (size_type i = 0; i < size_; ++i)
+            newPtrs[i] = ptrs_[i];
+        if (ptrs_ != inlinePtrs_.data())
+            delete[] ptrs_;
+        ptrs_ = newPtrs;
+        ptrCapacity_ = newCapacity;
+    }
+    void promote()
+    {
+        index_.reserve(size_ * 2 + 1);
+        for (size_type i = 0; i < size_; ++i)
+        {
+            index_.emplace(ptrs_[i]->first,
+                           std::make_pair(ptrs_[i], i));
+        }
+        hashed_ = true;
+    }
+    template <typename U>
+    Entry *appendEntry(U &&candidate)
+    {
+        ensurePtrCapacity(size_ + 1);
+        Entry *slot = freshSlot();
+        slot->~Entry();
+        new (slot) Entry(std::forward<U>(candidate));
+        ptrs_[size_] = slot;
+        if (hashed_)
+            index_.emplace(slot->first, std::make_pair(slot, size_));
+        ++size_;
+        if (!hashed_ && size_ > kInlinePtrs)
+            promote();
+        return slot;
+    }
+    size_type findIndex(const key_type &key) const
+    {
+        if (hashed_)
+        {
+            auto it = index_.find(key);
+            return it == index_.end() ? npos
+                                       : it->second.second;
+        }
+        for (size_type i = 0; i < size_; ++i)
+        {
+            if (ptrs_[i]->first == key)
+                return i;
+        }
+        return npos;
+    }
+    void removeAt(size_type idx)
+    {
+        Entry *removed = ptrs_[idx];
+        if (hashed_)
+            index_.erase(removed->first);
+        --size_;
+        if (idx != size_)
+        {
+            ptrs_[idx] = ptrs_[size_];
+            if (hashed_)
+                index_[ptrs_[idx]->first].second = idx;
+        }
+        freeList_.push_back(removed);
+    }
+    void resetAfterMove() noexcept
+    {
+        blocks_.clear();
+        fillBlock_ = 0;
+        blockUsed_ = 0;
+        ptrs_ = inlinePtrs_.data();
+        ptrCapacity_ = kInlinePtrs;
+        size_ = 0;
+        hashed_ = false;
+        freeList_.clear();
+        index_.clear();
+    }
+    void moveFrom(SafeStringMap &other) noexcept
+    {
+        blocks_ = std::move(other.blocks_);
+        fillBlock_ = other.fillBlock_;
+        blockUsed_ = other.blockUsed_;
+        if (other.ptrs_ == other.inlinePtrs_.data())
+        {
+            inlinePtrs_ = other.inlinePtrs_;
+            ptrs_ = inlinePtrs_.data();
+        }
+        else
+        {
+            ptrs_ = other.ptrs_;
+        }
+        ptrCapacity_ = other.ptrCapacity_;
+        size_ = other.size_;
+        hashed_ = other.hashed_;
+        freeList_ = std::move(other.freeList_);
+        index_ = std::move(other.index_);
+        other.resetAfterMove();
+    }
+};
 }
 
 namespace trantor

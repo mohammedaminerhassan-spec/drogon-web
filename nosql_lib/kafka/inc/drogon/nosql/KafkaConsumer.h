@@ -1,0 +1,59 @@
+#pragma once
+
+#include <drogon/exports.h>
+#include <drogon/nosql/KafkaException.h>
+#include <drogon/nosql/KafkaResult.h>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace trantor
+{
+class EventLoop;
+}
+
+namespace drogon
+{
+namespace nosql
+{
+struct KafkaConsumerConfig
+{
+    std::string brokers;
+    std::string clientId{"drogon-kafka-consumer"};
+    std::string groupId;
+    bool autoCommit{false};
+    std::string autoOffsetReset{"latest"};
+    bool enablePartitionEof{false};
+    int pollTimeoutMs{100};
+    std::map<std::string, std::string> extra;
+};
+class DROGON_EXPORT KafkaConsumer
+{
+  public:
+    static std::shared_ptr<KafkaConsumer> newKafkaConsumer(
+        const KafkaConsumerConfig &config,
+        trantor::EventLoop *loop = nullptr);
+    virtual void subscribe(const std::vector<std::string> &topics) = 0;
+    virtual void start(KafkaMessageCallback &&callback) = 0;
+    virtual void stop() = 0;
+    virtual void commit() = 0;
+    virtual void commit(const KafkaMessage &message) = 0;
+    virtual void asyncCommit() = 0;
+    virtual void seek(const std::string &topic,
+                      int32_t partition,
+                      int64_t offset,
+                      int timeoutMs = 5000) = 0;
+    virtual void pause(const std::string &topic, int32_t partition) = 0;
+    virtual void resume(const std::string &topic, int32_t partition) = 0;
+    virtual void setRebalanceCallback(
+        KafkaRebalanceCallback callback) = 0;
+    virtual void setErrorCallback(KafkaExceptionCallback callback) = 0;
+
+    virtual ~KafkaConsumer() = default;
+};
+
+using KafkaConsumerPtr = std::shared_ptr<KafkaConsumer>;
+}
+}

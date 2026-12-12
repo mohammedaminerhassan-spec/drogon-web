@@ -54,6 +54,10 @@ class BufferNode : public NonCopyable
     {
         isDone_ = true;
     }
+    void prepareForReuse()
+    {
+        isDone_ = false;
+    }
     static BufferNodePtr newMemBufferNode();
 
     static BufferNodePtr newStreamBufferNode(StreamCallback &&cb);
@@ -65,6 +69,9 @@ class BufferNode : public NonCopyable
     static BufferNodePtr newFileBufferNode(const char *fileName,
                                            long long offset,
                                            long long length);
+    static BufferNodePtr newFileBufferNodeFd(int fd,
+                                             long long offset,
+                                             long long length);
 #endif
     static BufferNodePtr newAsyncStreamBufferNode();
 

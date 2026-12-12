@@ -12,11 +12,8 @@ void HttpConnectionLimit::setMaxConnectionNumPerIP(size_t num)
 {
     maxConnectionNumPerIP_ = num;
 }
-
-bool HttpConnectionLimit::tryAddConnection(
-    const trantor::TcpConnectionPtr &conn)
+bool HttpConnectionLimit::incrementCountersLocked(const std::string &peerIp)
 {
-    assert(conn->connected());
     const size_t oldCount =
         connectionNum_.fetch_add(1, std::memory_order_relaxed);
     if (oldCount >= maxConnectionNum_)
@@ -24,16 +21,12 @@ bool HttpConnectionLimit::tryAddConnection(
         connectionNum_.fetch_sub(1, std::memory_order_relaxed);
         return false;
     }
-    std::string ip;
     if (maxConnectionNumPerIP_ > 0)
     {
-        ip = conn->peerAddr().toIp();
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (++ipConnectionsMap_[ip] > maxConnectionNumPerIP_)
+        if (++ipConnectionsMap_[peerIp] > maxConnectionNumPerIP_)
         {
-            auto iter = ipConnectionsMap_.find(ip);
-            if (iter != ipConnectionsMap_.end() &&
-                --iter->second == 0)
+            auto iter = ipConnectionsMap_.find(peerIp);
+            if (iter != ipConnectionsMap_.end() && --iter->second == 0)
             {
                 ipConnectionsMap_.erase(iter);
             }
@@ -41,10 +34,67 @@ bool HttpConnectionLimit::tryAddConnection(
             return false;
         }
     }
+    return true;
+}
+
+void HttpConnectionLimit::decrementCountersLocked(const std::string &peerIp)
+{
+    connectionNum_.fetch_sub(1, std::memory_order_relaxed);
+    if (!peerIp.empty())
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        admittedConnections_[conn] = ip;
+        auto iter = ipConnectionsMap_.find(peerIp);
+        if (iter != ipConnectionsMap_.end() && --iter->second == 0)
+        {
+            ipConnectionsMap_.erase(iter);
+        }
     }
+}
+
+bool HttpConnectionLimit::tryAddAcceptedConnection(const std::string &peerIp)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!incrementCountersLocked(peerIp))
+        return false;
+    ++acceptedPending_[peerIp];
+    return true;
+}
+
+void HttpConnectionLimit::releaseAcceptedConnection(const std::string &peerIp)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto iter = acceptedPending_.find(peerIp);
+    if (iter == acceptedPending_.end() || iter->second == 0)
+        return;
+    if (--iter->second == 0)
+        acceptedPending_.erase(iter);
+    decrementCountersLocked(peerIp);
+}
+
+bool HttpConnectionLimit::tryAddConnection(
+    const trantor::TcpConnectionPtr &conn, bool *transferredFromAccept)
+{
+    assert(conn->connected());
+    if (transferredFromAccept)
+        *transferredFromAccept = false;
+    const std::string peerIp = conn->peerAddr().toIp();
+    std::lock_guard<std::mutex> lock(mutex_);
+    {
+        auto iter = acceptedPending_.find(peerIp);
+        if (iter != acceptedPending_.end() && iter->second > 0)
+        {
+            if (--iter->second == 0)
+                acceptedPending_.erase(iter);
+            admittedConnections_[conn] =
+                maxConnectionNumPerIP_ > 0 ? peerIp : std::string{};
+            if (transferredFromAccept)
+                *transferredFromAccept = true;
+            return true;
+        }
+    }
+    if (!incrementCountersLocked(peerIp))
+        return false;
+    admittedConnections_[conn] =
+        maxConnectionNumPerIP_ > 0 ? peerIp : std::string{};
     return true;
 }
 
@@ -52,25 +102,13 @@ void HttpConnectionLimit::releaseConnection(
     const trantor::TcpConnectionPtr &conn)
 {
     assert(!conn->connected());
-    std::string ip;
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto admitted = admittedConnections_.find(conn);
+    if (admitted == admittedConnections_.end())
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        auto admitted = admittedConnections_.find(conn);
-        if (admitted == admittedConnections_.end())
-        {
-            return;
-        }
-        ip = std::move(admitted->second);
-        admittedConnections_.erase(admitted);
+        return;
     }
-    connectionNum_.fetch_sub(1, std::memory_order_relaxed);
-    if (!ip.empty())
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        auto iter = ipConnectionsMap_.find(ip);
-        if (iter != ipConnectionsMap_.end() && --iter->second == 0)
-        {
-            ipConnectionsMap_.erase(iter);
-        }
-    }
+    std::string ip = std::move(admitted->second);
+    admittedConnections_.erase(admitted);
+    decrementCountersLocked(ip);
 }

@@ -40,8 +40,6 @@ int64_t wallNowMs()
                std::chrono::system_clock::now().time_since_epoch())
         .count();
 }
-
-// Wall-clock deadline now + ttl, saturated instead of overflowing.
 int64_t expiryFromNow(std::chrono::milliseconds ttl)
 {
     const int64_t now = wallNowMs();
@@ -82,31 +80,15 @@ std::string redisFenceKey(const std::string &key)
     result.append("}:fence");
     return result;
 }
-
-// Atomic acquire: SET NX PX, then INCR the fence counter, in one Lua
-// script so the two steps cannot be interleaved with lease expiry and
-// a competing acquire. Returns the fence value, or -1 when the lock
-// key already exists. KEYS[1] is the lock key, KEYS[2] the fence key
-// (same hash tag, hence same Cluster slot). ARGV[1] owner token,
-// ARGV[2] PX milliseconds.
 constexpr const char *kRedisAcquireScript =
     "if redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', ARGV[2]) then "
     "return redis.call('INCR', KEYS[2]) else return -1 end";
-
-// Atomic compare-and-delete release. Returns 1 when deleted.
 constexpr const char *kRedisUnlockScript =
     "if redis.call('GET', KEYS[1]) == ARGV[1] then "
     "return redis.call('DEL', KEYS[1]) else return 0 end";
-
-// Atomic compare-and-pexpire renewal. Returns 1 when renewed.
 constexpr const char *kRedisExtendScript =
     "if redis.call('GET', KEYS[1]) == ARGV[1] then "
     "return redis.call('PEXPIRE', KEYS[1], ARGV[2]) else return 0 end";
-
-// Shared reply handling for the integer-returning scripts above. A
-// nil reply is mapped to -1 (not acquired / not renewed); anything
-// else unexpected is a backend error and throws RedisException, which
-// execCommandSync surfaces to the caller.
 int64_t redisScriptReplyToInt(const nosql::RedisResult &result)
 {
     if (result.isNil())
@@ -123,16 +105,9 @@ int64_t redisScriptReplyToInt(const nosql::RedisResult &result)
                                 std::move(message));
 }
 
-#endif  // USE_REDIS
-
-// Fixed seed for hashtextextended. It namespaces this module away
-// from other advisory-lock users that hash with seed 0.
+#endif
 constexpr int64_t kPgHashSeed = 20261212;
 constexpr const char *kPgFenceSequence = "drogon_dist_lock_fence";
-
-// The logical key is always sent as the $1 text parameter; the seed
-// is a compile-time constant embedded in the SQL text. No user input
-// is ever concatenated into these statements.
 std::string pgTryLockSql()
 {
     std::string sql{"SELECT pg_try_advisory_lock(hashtextextended($1, "};
@@ -148,14 +123,6 @@ std::string pgUnlockSql()
     sql.append(")) AS unlocked");
     return sql;
 }
-
-// Session liveness probe for one logical key. For the single-bigint
-// advisory form PostgreSQL displays the high 32 bits of the key in
-// pg_locks.classid and the low 32 bits in pg_locks.objid, so the
-// count below matches exactly the locks the current backend holds
-// under hashtextextended(key, seed). objsubid is deliberately not
-// filtered: it only distinguishes the bigint form from the two-int
-// form, and this module never mixes the forms.
 std::string pgLivenessSql()
 {
     std::string sql{
@@ -182,7 +149,7 @@ const char *pgCreateFenceSequenceSql()
            "AS bigint START WITH 1 INCREMENT BY 1 NO CYCLE CACHE 1";
 }
 
-}  // namespace
+}
 
 std::optional<LockToken> DistLock::acquire(
     const std::string &key,
@@ -220,11 +187,6 @@ std::optional<LockToken> DistLock::acquire(
         backoff = (std::min)(backoff * 2, kMaxBackoff);
     }
 }
-
-// ---------------------------------------------------------------------
-// RedisDistLock
-// ---------------------------------------------------------------------
-
 RedisDistLock::RedisDistLock(nosql::RedisClientPtr client)
     : client_(std::move(client))
 {
@@ -245,17 +207,10 @@ std::optional<LockToken> RedisDistLock::tryLock(
     (void)ttl;
     throwRedisUnavailable();
 #else
-    // getSecureTokenHex throws std::runtime_error when the CSPRNG
-    // fails; that propagates to the caller as-is.
     const std::string ownerToken = getSecureTokenHex(16);
     const std::string lockKey = redisLockKey(key);
     const std::string fenceKey = redisFenceKey(key);
     const std::string ttlMs = std::to_string(ttl.count());
-
-    // hiredis format: %b takes (char *, size_t) and is binary safe,
-    // so keys and tokens never need escaping. execCommandSync blocks
-    // until the reply arrives (the RedisClient runs its own loop
-    // threads); backend failures surface as RedisException.
     const int64_t fence = client_->execCommandSync(
         &redisScriptReplyToInt,
         "EVAL %b %d %b %b %b %b",
@@ -425,11 +380,6 @@ bool RedisDistLock::isHeld(const LockToken &token)
     }
 #endif
 }
-
-// ---------------------------------------------------------------------
-// PgDistLock
-// ---------------------------------------------------------------------
-
 PgDistLock::PgDistLock(std::string connInfo)
 {
 #if USE_POSTGRESQL
@@ -438,9 +388,6 @@ PgDistLock::PgDistLock(std::string connInfo)
         throw std::invalid_argument(
             "PgDistLock: connection info string is empty");
     }
-    // connNum 1 is load-bearing: session advisory locks belong to one
-    // backend session, so this instance must own exactly one physical
-    // connection and use it for nothing else.
     client_ = orm::DbClient::newPgClient(connInfo, 1);
 #else
     (void)connInfo;
@@ -456,16 +403,11 @@ PgDistLock::~PgDistLock()
     {
         if (client_)
         {
-            // Ending the session releases every session advisory lock
-            // it holds; per-key unlock round trips are unnecessary
-            // during teardown.
             client_->closeAll();
         }
     }
     catch (...)
     {
-        // Destructor must not throw; the session still ends with the
-        // client, releasing the locks server-side.
     }
 }
 
@@ -493,10 +435,6 @@ void PgDistLock::ensureFencingSequenceLocked()
     }
     catch (const orm::DrogonDbException &)
     {
-        // CREATE SEQUENCE IF NOT EXISTS can lose a race against a
-        // concurrent creator (duplicate-object error). Absorb exactly
-        // that case: if the sequence exists now, setup is done;
-        // otherwise rethrow the original error.
         std::string checkSql{"SELECT to_regclass('"};
         checkSql.append(kPgFenceSequence);
         checkSql.append("') AS reg");
@@ -523,8 +461,6 @@ int64_t PgDistLock::currentBackendPidLocked()
 
 void PgDistLock::forgetSessionEverywhereLocked()
 {
-    // A new backend session holds none of the advisory locks taken by
-    // the previous one. Local bookkeeping must not claim otherwise.
     held_.clear();
 }
 
@@ -547,8 +483,6 @@ bool PgDistLock::sessionStillHoldsLocked(const std::string &key, bool &lost)
             (it == held_.end() ? backendPid_ : it->second.backendPid);
         if (expectedPid != 0 && pid != expectedPid)
         {
-            // The connection was re-established: the old session and
-            // all of its advisory locks are gone.
             LOG_ERROR << "PgDistLock: backend session changed (pid "
                       << expectedPid << " -> " << pid
                       << "); all session advisory locks were lost";
@@ -571,8 +505,6 @@ bool PgDistLock::sessionStillHoldsLocked(const std::string &key, bool &lost)
     }
     catch (const orm::DrogonDbException &e)
     {
-        // Transient/unknown failure: report not-held (fail closed)
-        // but keep the bookkeeping; a later definitive probe decides.
         LOG_ERROR << "PgDistLock: liveness probe failed for key '" << key
                   << "': " << e.base().what();
         return false;
@@ -602,13 +534,8 @@ std::optional<LockToken> PgDistLock::tryLock(const std::string &key,
     }
     if (!lockResult[0]["locked"].as<bool>())
     {
-        // Held by another session. No fence value is consumed.
         return std::nullopt;
     }
-
-    // From here on this session holds the advisory lock. Any failure
-    // must release it again before propagating, otherwise the session
-    // would leak a lock for which no token was ever issued.
     uint64_t fence = 0;
     int64_t pid = 0;
     try
@@ -638,15 +565,12 @@ std::optional<LockToken> PgDistLock::tryLock(const std::string &key,
         }
         catch (...)
         {
-            // Best effort rollback; the original exception wins.
         }
         throw;
     }
 
     if (backendPid_ != 0 && pid != backendPid_)
     {
-        // Reconnected since earlier acquisitions: those session locks
-        // are gone even though the local map still lists them.
         LOG_ERROR << "PgDistLock: backend session changed (pid "
                   << backendPid_ << " -> " << pid
                   << "); earlier session advisory locks were lost";
@@ -715,8 +639,6 @@ bool PgDistLock::unlock(const LockToken &token)
     }
     if (!unlocked)
     {
-        // The server session does not hold this lock (for example the
-        // connection was re-established). The lock is lost, not held.
         LOG_ERROR << "PgDistLock::unlock: pg_advisory_unlock reported "
                      "the lock is not held by this session for key '"
                   << token.key << "'; the lock was lost";
@@ -753,10 +675,6 @@ bool PgDistLock::extend(LockToken &token, std::chrono::milliseconds ttl)
                  << token.key << "'";
         return false;
     }
-    // PostgreSQL session advisory locks do not expire, so extend is a
-    // pure liveness check on the same session (see header). Calling
-    // pg_try_advisory_lock again here would wrongly succeed
-    // reentrantly and change the hold count, masking a lost session.
     bool lost = false;
     if (!sessionStillHoldsLocked(token.key, lost))
     {
@@ -794,5 +712,5 @@ bool PgDistLock::isHeld(const LockToken &token)
     return sessionStillHoldsLocked(token.key, lost);
 }
 
-}  // namespace utils
-}  // namespace drogon
+}
+}

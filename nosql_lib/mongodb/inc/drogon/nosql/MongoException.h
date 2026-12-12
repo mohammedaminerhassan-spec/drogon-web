@@ -20,10 +20,6 @@ enum class MongoErrorCode
     kConversionError,
     kInternalError
 };
-
-// Mirrors RedisException: a final std::exception carrying an enum code
-// plus a formatted message. libmongoc domain/code numbers, when
-// available, are folded into the message text by the implementation.
 class MongoException final : public std::exception
 {
   public:
@@ -55,5 +51,5 @@ class MongoException final : public std::exception
 };
 
 using MongoExceptionCallback = std::function<void(const MongoException &)>;
-}  // namespace nosql
-}  // namespace drogon
+}
+}

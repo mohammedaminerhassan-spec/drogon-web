@@ -143,6 +143,12 @@ void PgConnection::handleClosed()
         return;
     status_ = ConnectStatus::Bad;
     removeChannel(channel_);
+    if (!batchCommandsForWaitingResults_.empty() ||
+        !batchSqlCommands_.empty())
+    {
+        isWorking_ = false;
+        handleFatalError(true);
+    }
     assert(closeCallback_);
     auto thisPtr = shared_from_this();
     closeCallback_(thisPtr);
@@ -221,6 +227,11 @@ void PgConnection::execSqlInLoop(
     std::function<void(const std::exception_ptr &)> &&exceptCallback)
 {
     LOG_TRACE << sql;
+    loop_->assertInLoopThread();
+    assert(paraNum == parameters.size());
+    assert(paraNum == length.size());
+    assert(paraNum == format.size());
+    assert(rcb);
     if (status_ != ConnectStatus::Ok)
     {
         LOG_ERROR << "Connection is not ready";
@@ -623,6 +634,11 @@ void PgConnection::handleFatalError(bool clearAll,
                                         ? detail::makePgError(result, cmd->sql_)
                                         : exceptPtr;
                 cmd->exceptionCallback_(commandError);
+            }
+            if (result && !isAbortPipeline && cmd->preparingStatement_.empty() &&
+                detail::pgResultIsMissingPreparedStatement(result))
+            {
+                evictPreparedStatement(cmd->sql_);
             }
             batchCommandsForWaitingResults_.pop_front();
         }

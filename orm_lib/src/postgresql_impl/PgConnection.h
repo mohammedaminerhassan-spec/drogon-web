@@ -95,6 +95,13 @@ inline std::exception_ptr makePgError(PGresult *result, std::string_view query)
     return std::make_exception_ptr(
         SqlError(errorMessage, queryString, sqlState));
 }
+inline bool pgResultIsMissingPreparedStatement(PGresult *result)
+{
+    if (result == nullptr)
+        return false;
+    const char *state = PQresultErrorField(result, PG_DIAG_SQLSTATE);
+    return state != nullptr && std::string_view{state} == "26000";
+}
 }
 
 class PgConnection;
@@ -298,6 +305,16 @@ class PgConnection : public DbConnection,
                                                 r.first->length()}] =
             PreparedStatementInfo{std::move(name), isChanging, lruIt, r.first};
         return toDeallocate;
+    }
+    void evictPreparedStatement(std::string_view sql)
+    {
+        auto it = preparedStatementsMap_.find(sql);
+        if (it == preparedStatementsMap_.end())
+            return;
+        auto setIt = it->second.setIt;
+        preparedStatementsLru_.erase(it->second.lruIt);
+        preparedStatementsMap_.erase(it);
+        preparedStatements_.erase(setIt);
     }
 
     std::string evictLruPreparedStatement()

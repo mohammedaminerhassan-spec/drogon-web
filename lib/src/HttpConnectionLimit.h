@@ -25,10 +25,16 @@ class HttpConnectionLimit
     void setMaxConnectionNum(size_t num);
     void setMaxConnectionNumPerIP(size_t num);
 
-    bool tryAddConnection(const trantor::TcpConnectionPtr &conn);
+    bool tryAddConnection(const trantor::TcpConnectionPtr &conn,
+                          bool *transferredFromAccept = nullptr);
     void releaseConnection(const trantor::TcpConnectionPtr &conn);
+    bool tryAddAcceptedConnection(const std::string &peerIp);
+    void releaseAcceptedConnection(const std::string &peerIp);
 
   private:
+    bool incrementCountersLocked(const std::string &peerIp);
+    void decrementCountersLocked(const std::string &peerIp);
+
     std::mutex mutex_;
 
     size_t maxConnectionNum_{100000};
@@ -38,5 +44,6 @@ class HttpConnectionLimit
     std::unordered_map<std::string, size_t> ipConnectionsMap_;
     std::unordered_map<trantor::TcpConnectionPtr, std::string>
         admittedConnections_;
+    std::unordered_map<std::string, size_t> acceptedPending_;
 };
 }

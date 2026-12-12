@@ -23,7 +23,9 @@ void SqlBinder::exec()
         for (size_t i = 0; i < parameters_.size(); ++i)
         {
             if (formats_[i] == 0 && parameters_[i] != nullptr &&
-                std::memchr(parameters_[i], '\0', lengths_[i]) != nullptr)
+                lengths_[i] > 0 &&
+                std::memchr(parameters_[i], '\0',
+                            static_cast<size_t>(lengths_[i])) != nullptr)
             {
                 SqlError error("Text parameter contains a NUL byte",
                                std::string(sqlViewPtr_, sqlViewLength_));

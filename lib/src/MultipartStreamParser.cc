@@ -47,6 +47,11 @@ void drogon::MultipartStreamParser::parse(
     {
         return;
     }
+    if (!headerCb || !dataCb)
+    {
+        isValid_ = false;
+        return;
+    }
     if (data == nullptr && length > 0)
     {
         isValid_ = false;

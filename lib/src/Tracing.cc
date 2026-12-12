@@ -3,18 +3,21 @@
 #include <drogon/HttpAppFramework.h>
 #include <drogon/utils/Utilities.h>
 #include <trantor/utils/Logger.h>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <deque>
+#include <mutex>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 
 namespace
 {
-// W3C tracestate SHOULD NOT exceed 512 bytes; larger values are
-// dropped on ingress (the traceparent itself stays valid).
 constexpr std::size_t kMaxTracestateSize = 512;
-// Minimal baggage round: bounded verbatim storage; larger values
-// are dropped on ingress rather than truncated mid-entry.
 constexpr std::size_t kMaxBaggageSize = 1024;
 constexpr int kRandomAttempts = 8;
 
@@ -30,10 +33,6 @@ bool allZero(const uint8_t *ptr, std::size_t len)
     }
     return true;
 }
-
-// CSPRNG bytes that are not all zero (all-zero ids are invalid).
-// Returns false when the CSPRNG itself keeps failing; callers must
-// drop propagation instead of falling back to a weak identifier.
 bool randomNonZeroBytes(uint8_t *ptr, std::size_t len)
 {
     for (int attempt = 0; attempt < kRandomAttempts; ++attempt)
@@ -46,8 +45,6 @@ bool randomNonZeroBytes(uint8_t *ptr, std::size_t len)
     }
     return false;
 }
-
-// Strict lowercase hex nibble; uppercase is rejected by design.
 int hexNibble(char c)
 {
     if (c >= '0' && c <= '9')
@@ -92,17 +89,11 @@ bool containsForbiddenCtl(std::string_view value)
     }
     return false;
 }
-
-// Tracestate is kept verbatim; only the size cap and the control
-// character ban are enforced (a control would also make
-// HttpRequestImpl::appendToBuffer drop the whole request).
 bool isUsableTracestate(std::string_view value)
 {
     return !value.empty() && value.size() <= kMaxTracestateSize &&
            !containsForbiddenCtl(value);
 }
-
-// RFC 7230 token characters, required for baggage keys/properties.
 bool isTokenChar(char c)
 {
     if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
@@ -144,10 +135,6 @@ bool isToken(std::string_view value)
     }
     return true;
 }
-
-// Minimal W3C Baggage validation: a comma list of key=value members
-// with optional ;property segments. The value is stored verbatim
-// when valid; no per-entry mutation API is offered this round.
 bool isUsableBaggage(std::string_view value)
 {
     if (value.empty() || value.size() > kMaxBaggageSize ||
@@ -177,7 +164,6 @@ bool isUsableBaggage(std::string_view value)
         for (const char ch : entryValue)
         {
             const auto byte = static_cast<unsigned char>(ch);
-            // Visible ASCII except the structural characters.
             if (byte < 0x21 || byte > 0x7e || ch == '"' || ch == '\\')
                 return false;
         }
@@ -222,11 +208,182 @@ bool isUsableBaggage(std::string_view value)
     }
     return true;
 }
+constexpr std::size_t kMaxSpanNameSize = 256;
+constexpr std::size_t kMaxInFlightSpans = 65536;
+constexpr const char *kInFlightServerSpanKey = "drogon.inFlightServerSpan";
+struct ClockStamp
+{
+    int64_t unixNano{0};
+    std::chrono::steady_clock::time_point steady{};
+};
 
-// Clears the thread-local slot only when it still holds the
-// context stored for @p req. A response completing late for an
-// earlier request must not clear a newer request context that
-// this thread now carries.
+ClockStamp stampNow()
+{
+    const auto sys = std::chrono::system_clock::now();
+    ClockStamp stamp;
+    stamp.unixNano = std::chrono::duration_cast<
+                         std::chrono::nanoseconds>(sys.time_since_epoch())
+                         .count();
+    stamp.steady = std::chrono::steady_clock::now();
+    return stamp;
+}
+
+int64_t finishedUnixNano(const ClockStamp &stamp)
+{
+    const auto elapsed = std::chrono::duration_cast<
+        std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
+                                  stamp.steady)
+                             .count();
+    return stamp.unixNano + elapsed;
+}
+std::atomic<bool> &spanRecordingFlag()
+{
+    static std::atomic<bool> enabled{false};
+    return enabled;
+}
+struct FinishedSpanRing
+{
+    std::mutex mutex;
+    std::deque<drogon::utils::SpanRecord> spans;
+    size_t capacity{4096};
+    std::atomic<size_t> dropped{0};
+};
+
+FinishedSpanRing &spanRing()
+{
+    static FinishedSpanRing ring;
+    return ring;
+}
+
+void pushFinishedSpan(drogon::utils::SpanRecord record)
+{
+    if (allZero(record.traceId.data(), record.traceId.size()) ||
+        allZero(record.spanId.data(), record.spanId.size()))
+    {
+        return;
+    }
+    if (record.name.size() > kMaxSpanNameSize)
+        record.name.resize(kMaxSpanNameSize);
+    auto &ring = spanRing();
+    std::lock_guard<std::mutex> lock(ring.mutex);
+    while (ring.spans.size() >= ring.capacity && !ring.spans.empty())
+    {
+        ring.spans.pop_front();
+        ring.dropped.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (ring.spans.size() < ring.capacity)
+        ring.spans.push_back(std::move(record));
+    else
+        ring.dropped.fetch_add(1, std::memory_order_relaxed);
+}
+struct SpanIdHash
+{
+    size_t operator()(const std::array<uint8_t, 8> &id) const noexcept
+    {
+        uint64_t value = 0;
+        std::memcpy(&value, id.data(), sizeof(value));
+        return static_cast<size_t>(value ^ (value >> 32));
+    }
+};
+
+struct InFlightSpan
+{
+    drogon::utils::TraceContext ctx;
+    drogon::utils::TraceContext parent;
+    bool hasThreadParent{false};
+    bool hasParentSpan{false};
+    std::string name;
+    drogon::utils::SpanKind kind{drogon::utils::SpanKind::Internal};
+    ClockStamp stamp;
+};
+
+std::mutex &inFlightMutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::unordered_map<std::array<uint8_t, 8>, InFlightSpan, SpanIdHash> &
+inFlightSpans()
+{
+    static std::unordered_map<std::array<uint8_t, 8>, InFlightSpan, SpanIdHash>
+        spans;
+    return spans;
+}
+
+bool registerInFlightSpan(std::string name,
+                          drogon::utils::SpanKind kind,
+                          const drogon::utils::TraceContext &child,
+                          const drogon::utils::TraceContext &parent,
+                          bool hasThreadParent)
+{
+    auto &spans = inFlightSpans();
+    std::lock_guard<std::mutex> lock(inFlightMutex());
+    if (spans.size() >= kMaxInFlightSpans)
+    {
+        spanRing().dropped.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    InFlightSpan entry;
+    entry.ctx = child;
+    entry.parent = parent;
+    entry.hasThreadParent = hasThreadParent;
+    entry.hasParentSpan = parent.isValid();
+    entry.name = std::move(name);
+    entry.kind = kind;
+    entry.stamp = stampNow();
+    spans[child.spanId] = std::move(entry);
+    return true;
+}
+bool finishRegisteredSpan(const drogon::utils::TraceContext &ctx,
+                          bool clientOnly,
+                          uint16_t httpStatus = 0)
+{
+    InFlightSpan entry;
+    {
+        auto &spans = inFlightSpans();
+        std::lock_guard<std::mutex> lock(inFlightMutex());
+        auto iter = spans.find(ctx.spanId);
+        if (iter == spans.end() ||
+            (clientOnly && iter->second.kind !=
+                               drogon::utils::SpanKind::Client))
+        {
+            return false;
+        }
+        entry = std::move(iter->second);
+        spans.erase(iter);
+    }
+    drogon::utils::SpanRecord record;
+    record.traceId = entry.ctx.traceId;
+    record.spanId = entry.ctx.spanId;
+    if (entry.hasParentSpan)
+    {
+        record.parentSpanId = entry.parent.spanId;
+        record.hasParent = true;
+    }
+    record.kind = entry.kind;
+    record.name = std::move(entry.name);
+    record.startUnixNano = entry.stamp.unixNano;
+    record.endUnixNano = finishedUnixNano(entry.stamp);
+    record.sampled = entry.ctx.sampled;
+    record.httpStatus = httpStatus;
+    pushFinishedSpan(std::move(record));
+    const auto *current = drogon::utils::getCurrentTraceContext();
+    if (current && current->traceId == entry.ctx.traceId &&
+        current->spanId == entry.ctx.spanId)
+    {
+        if (entry.hasThreadParent)
+            drogon::utils::setCurrentTraceContext(entry.parent);
+        else
+            drogon::utils::clearCurrentTraceContext();
+    }
+    return true;
+}
+struct InFlightServerSpan
+{
+    drogon::utils::SpanRecord record;
+    ClockStamp stamp;
+};
 void clearMatchedCurrentContext(const drogon::HttpRequestPtr &req)
 {
     if (!req)
@@ -245,7 +402,7 @@ void clearMatchedCurrentContext(const drogon::HttpRequestPtr &req)
         drogon::utils::clearCurrentTraceContext();
     }
 }
-}  // namespace
+}
 
 namespace drogon
 {
@@ -262,7 +419,6 @@ bool parseTraceparent(std::string_view traceparent, TraceContext &out)
 {
     out = TraceContext{};
     const auto value = trim(traceparent);
-    // Version 00 layout: 2 + 1 + 32 + 1 + 16 + 1 + 2 = 55 chars.
     if (value.size() != 55 || value[0] != '0' || value[1] != '0' ||
         value[2] != '-' || value[35] != '-' || value[52] != '-')
     {
@@ -341,7 +497,6 @@ const TraceContext *getCurrentTraceContext()
 void setCurrentTraceContext(const TraceContext &ctx)
 {
     currentTraceContext = ctx;
-    // flags is authoritative; keep the sampled mirror in sync.
     currentTraceContext.sampled = (ctx.flags & 0x01) != 0;
     hasCurrentTraceContext = true;
 }
@@ -352,7 +507,155 @@ void clearCurrentTraceContext()
     hasCurrentTraceContext = false;
 }
 
-}  // namespace utils
+SpanScope::SpanScope(std::string name, SpanKind kind)
+{
+    if (!spanRecordingEnabled())
+        return;
+    const TraceContext *current = getCurrentTraceContext();
+    TraceContext child;
+    TraceContext parent;
+    bool hasThreadParent = current != nullptr;
+    if (current && current->isValid())
+    {
+        parent = *current;
+        if (!makeChildTraceContext(parent, child))
+            return;
+    }
+    else
+    {
+        if (current)
+            parent = *current;
+        if (!makeRootTraceContext(child, true))
+            return;
+    }
+    context_ = child;
+    parent_ = parent;
+    hasThreadParent_ = hasThreadParent;
+    live_ = true;
+    setCurrentTraceContext(child);
+    if (child.sampled)
+    {
+        registerInFlightSpan(std::move(name),
+                             kind,
+                             child,
+                             parent,
+                             hasThreadParent);
+    }
+}
+
+SpanScope::SpanScope(SpanScope &&other) noexcept
+    : context_(std::move(other.context_)),
+      parent_(std::move(other.parent_)),
+      hasThreadParent_(other.hasThreadParent_),
+      live_(other.live_),
+      finished_(other.finished_)
+{
+    other.live_ = false;
+    other.finished_ = true;
+}
+
+SpanScope &SpanScope::operator=(SpanScope &&other) noexcept
+{
+    if (this != &other)
+    {
+        finish();
+        context_ = std::move(other.context_);
+        parent_ = std::move(other.parent_);
+        hasThreadParent_ = other.hasThreadParent_;
+        live_ = other.live_;
+        finished_ = other.finished_;
+        other.live_ = false;
+        other.finished_ = true;
+    }
+    return *this;
+}
+
+SpanScope::~SpanScope()
+{
+    finish();
+}
+
+void SpanScope::finish(uint16_t httpStatus)
+{
+    if (!live_ || finished_)
+        return;
+    finished_ = true;
+    if (context_.isValid() &&
+        finishRegisteredSpan(context_, false, httpStatus))
+    {
+        return;
+    }
+    const TraceContext *current = getCurrentTraceContext();
+    if (current && current->traceId == context_.traceId &&
+        current->spanId == context_.spanId)
+    {
+        if (hasThreadParent_)
+            setCurrentTraceContext(parent_);
+        else
+            clearCurrentTraceContext();
+    }
+}
+
+SpanScope recordClientSpanStart(std::string name)
+{
+    return SpanScope(std::move(name), SpanKind::Client);
+}
+
+void finishClientSpan(const TraceContext &ctx, uint16_t httpStatus)
+{
+    if (ctx.isValid())
+        finishRegisteredSpan(ctx, true, httpStatus);
+}
+
+size_t drainFinishedSpans(size_t maxN, std::vector<SpanRecord> &out)
+{
+    auto &ring = spanRing();
+    std::lock_guard<std::mutex> lock(ring.mutex);
+    const size_t take = std::min(maxN, ring.spans.size());
+    out.reserve(out.size() + take);
+    for (size_t i = 0; i < take; ++i)
+    {
+        out.push_back(std::move(ring.spans.front()));
+        ring.spans.pop_front();
+    }
+    return take;
+}
+
+size_t pendingFinishedSpans()
+{
+    auto &ring = spanRing();
+    std::lock_guard<std::mutex> lock(ring.mutex);
+    return ring.spans.size();
+}
+
+size_t droppedFinishedSpans()
+{
+    return spanRing().dropped.load(std::memory_order_relaxed);
+}
+
+bool spanRecordingEnabled()
+{
+    return spanRecordingFlag().load(std::memory_order_relaxed);
+}
+
+void setSpanRecordingEnabled(bool enabled)
+{
+    spanRecordingFlag().store(enabled, std::memory_order_relaxed);
+}
+
+void setSpanBufferCapacity(size_t capacity)
+{
+    auto &ring = spanRing();
+    std::lock_guard<std::mutex> lock(ring.mutex);
+    ring.capacity = capacity;
+    while (ring.spans.size() > ring.capacity)
+    {
+        ring.spans.pop_front();
+        ring.dropped.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+}
 
 namespace plugin
 {
@@ -363,11 +666,29 @@ void Tracing::initAndStart(const Json::Value &config)
     rootSampled_ = config.get("root_sampled", true).asBool();
     propagateResponse_ = config.get("propagate_response", true).asBool();
     propagateBaggage_ = config.get("propagate_baggage", true).asBool();
+    recordSpans_ = config.get("record_spans", false).asBool();
+    {
+        int64_t configured = 4096;
+        if (config.isMember("span_buffer_size"))
+        {
+            const auto &value = config["span_buffer_size"];
+            if (value.isIntegral() || value.isUInt())
+                configured = value.asInt64();
+            else
+                LOG_ERROR << "Tracing: span_buffer_size must be an "
+                             "integer; using default 4096";
+        }
+        if (configured < 64)
+            spanBufferSize_ = 64;
+        else if (configured > 1048576)
+            spanBufferSize_ = 1048576;
+        else
+            spanBufferSize_ = static_cast<size_t>(configured);
+    }
+    utils::setSpanBufferCapacity(spanBufferSize_);
+    utils::setSpanRecordingEnabled(recordSpans_);
 
     std::weak_ptr<Tracing> weakPtr = shared_from_this();
-    // Observer form: runs before routing on the accepting IO
-    // thread for every HTTP and WebSocket-upgrade request, and
-    // cannot short-circuit the chain.
     drogon::app().registerPreRoutingAdvice(
         [weakPtr](const drogon::HttpRequestPtr &req) {
             auto thisPtr = weakPtr.lock();
@@ -393,6 +714,7 @@ void Tracing::initAndStart(const Json::Value &config)
 
 void Tracing::shutdown()
 {
+    utils::setSpanRecordingEnabled(false);
     LOG_TRACE << "Tracing plugin is shutdown!";
 }
 
@@ -400,8 +722,12 @@ void Tracing::onRequest(const drogon::HttpRequestPtr &req)
 {
     utils::TraceContext parent;
     utils::TraceContext ctx;
+    utils::TraceContext parentSpan;
+    bool hasParentSpan = false;
     if (utils::parseTraceparent(req->getHeader("traceparent"), parent))
     {
+        parentSpan = parent;
+        hasParentSpan = true;
         const auto tracestate =
             utils::trim(std::string_view(req->getHeader("tracestate")));
         if (isUsableTracestate(tracestate))
@@ -422,8 +748,6 @@ void Tracing::onRequest(const drogon::HttpRequestPtr &req)
     }
     else if (generateRootContext_)
     {
-        // No valid parent: tracestate/baggage are discarded with
-        // the parent per the W3C propagation rules.
         if (!utils::makeRootTraceContext(ctx, rootSampled_))
         {
             LOG_ERROR << "Tracing: CSPRNG failure, dropping context";
@@ -440,16 +764,33 @@ void Tracing::onRequest(const drogon::HttpRequestPtr &req)
     if (auto attrs = req->attributes())
     {
         attrs->insert(traceContextAttributeKey(), ctx);
+        if (utils::spanRecordingEnabled() && ctx.sampled)
+        {
+            InFlightServerSpan inFlight;
+            inFlight.record.traceId = ctx.traceId;
+            inFlight.record.spanId = ctx.spanId;
+            if (hasParentSpan)
+            {
+                inFlight.record.parentSpanId = parentSpan.spanId;
+                inFlight.record.hasParent = true;
+            }
+            inFlight.record.kind = utils::SpanKind::Server;
+            const char *method = req->methodString();
+            inFlight.record.httpMethod = method != nullptr ? method : "";
+            inFlight.record.name = inFlight.record.httpMethod + " " +
+                                   req->path();
+            inFlight.record.sampled = true;
+            inFlight.stamp = stampNow();
+            inFlight.record.startUnixNano = inFlight.stamp.unixNano;
+            attrs->insert(kInFlightServerSpanKey, std::move(inFlight));
+        }
     }
 }
 
 void Tracing::onPreSending(const drogon::HttpRequestPtr &req,
                            const drogon::HttpResponsePtr &resp)
 {
-    // Echo from the per-request attribute, never from the
-    // thread-local slot: a sync-advice or OPTIONS("*") response
-    // reaches this advice without an attribute (no pre-routing
-    // observer ran) and must not inherit a stale context.
+    finishServerSpan(req, resp);
     if (resp && propagateResponse_ &&
         resp->getHeader("traceparent").empty())
     {
@@ -471,5 +812,34 @@ void Tracing::onPreSending(const drogon::HttpRequestPtr &req,
     clearMatchedCurrentContext(req);
 }
 
-}  // namespace plugin
-}  // namespace drogon
+void Tracing::finishServerSpan(const drogon::HttpRequestPtr &req,
+                               const drogon::HttpResponsePtr &resp)
+{
+    if (!utils::spanRecordingEnabled() || !req)
+        return;
+    auto attrs = req->attributes();
+    if (!attrs || !attrs->find(kInFlightServerSpanKey))
+        return;
+    auto inFlight = attrs->get<InFlightServerSpan>(kInFlightServerSpanKey);
+    auto &record = inFlight.record;
+    record.endUnixNano = finishedUnixNano(inFlight.stamp);
+    if (resp)
+        record.httpStatus =
+            static_cast<uint16_t>(resp->getStatusCode());
+    const char *method = req->methodString();
+    if (method != nullptr)
+        record.httpMethod = method;
+    static const std::string kRoutePatternKey = "drogon.routePattern";
+    if (attrs->find(kRoutePatternKey))
+    {
+        const auto &route = attrs->get<std::string>(kRoutePatternKey);
+        if (!route.empty())
+            record.route = route;
+    }
+    record.name = record.httpMethod + " " +
+                  (record.route.empty() ? req->path() : record.route);
+    pushFinishedSpan(std::move(record));
+}
+
+}
+}

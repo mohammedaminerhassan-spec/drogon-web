@@ -24,6 +24,10 @@ class CacheFile : public trantor::NonCopyable
     {
         return file_ != nullptr;
     }
+    bool hasReadError() const
+    {
+        return dataFailed_;
+    }
 
     std::string_view getStringView()
     {
@@ -40,5 +44,6 @@ class CacheFile : public trantor::NonCopyable
     std::string path_;
     char *data_{nullptr};
     size_t dataLength_{0};
+    bool dataFailed_{false};
 };
 }

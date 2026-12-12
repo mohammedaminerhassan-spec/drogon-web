@@ -206,3 +206,14 @@ std::shared_ptr<drogon::monitoring::CollectorBase> PromExporter::getCollector(
         throw std::runtime_error("Can't find the collector named " + name);
     }
 }
+
+std::vector<std::shared_ptr<drogon::monitoring::CollectorBase>>
+PromExporter::collectors() const
+{
+    std::lock_guard<std::mutex> guard(mutex_);
+    std::vector<std::shared_ptr<drogon::monitoring::CollectorBase>> result;
+    result.reserve(collectors_.size());
+    for (auto const &kv : collectors_)
+        result.push_back(kv.second);
+    return result;
+}

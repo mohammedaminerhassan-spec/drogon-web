@@ -75,6 +75,24 @@ class TRANTOR_EXPORT TcpServer : NonCopyable
     {
         writeCompleteCallback_ = std::move(cb);
     }
+    using AcceptCallback =
+        std::function<void(int sockfd, const InetAddress &peer)>;
+    void setAcceptCallback(const AcceptCallback &cb)
+    {
+        acceptCallback_ = cb;
+    }
+    void setAcceptCallback(AcceptCallback &&cb)
+    {
+        acceptCallback_ = std::move(cb);
+    }
+    void setTlsHandshakeTimeout(size_t timeoutSeconds)
+    {
+        tlsHandshakeTimeout_ = timeoutSeconds;
+    }
+    void setConnectionReadBufferInitCap(size_t capBytes)
+    {
+        readBufferInitCap_ = capBytes;
+    }
     void setBeforeListenSockOptCallback(SockOptCallback cb);
     void setAfterAcceptSockOptCallback(SockOptCallback cb);
     const std::string &name() const
@@ -124,6 +142,9 @@ class TRANTOR_EXPORT TcpServer : NonCopyable
     RecvMessageCallback recvMessageCallback_;
     ConnectionCallback connectionCallback_;
     WriteCompleteCallback writeCompleteCallback_;
+    AcceptCallback acceptCallback_;
+    size_t tlsHandshakeTimeout_{0};
+    size_t readBufferInitCap_{512};
 
     size_t idleTimeout_{0};
     std::map<EventLoop *, std::shared_ptr<TimingWheel>> timingWheelMap_;

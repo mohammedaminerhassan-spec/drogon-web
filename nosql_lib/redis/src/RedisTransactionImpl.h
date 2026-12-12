@@ -50,14 +50,6 @@ class RedisTransactionImpl final
     ~RedisTransactionImpl() override;
 
   private:
-    // Handles the exception paths of execCommandAsync. A Redis error
-    // reply for a queued (non EXEC/MULTI/DISCARD) command means the
-    // server rejected the command at queue time and has marked the
-    // transaction dirty: EXEC will abort with EXECABORT. The
-    // transaction is cancelled and DISCARD is sent so the dedicated
-    // connection is not returned to the pool still inside MULTI.
-    // Every other error cancels the transaction and clears the
-    // in-transaction reservation on the connection.
     void handleCommandError(const std::string &command,
                             const RedisException &err);
     void sendDiscard();

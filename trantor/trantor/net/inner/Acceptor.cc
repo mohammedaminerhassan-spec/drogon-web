@@ -56,27 +56,33 @@ void Acceptor::disableAccepting()
 
 void Acceptor::readCallback()
 {
-    InetAddress peer;
-    int newsock = sock_.accept(&peer);
-    if (newsock >= 0)
+    static constexpr int kMaxAcceptsPerEvent = 256;
+    for (int accepted = 0; accepted < kMaxAcceptsPerEvent; ++accepted)
     {
-        if (afterAcceptSetSockOptCallback_)
-            afterAcceptSetSockOptCallback_(newsock);
-        if (newConnectionCallback_)
+        InetAddress peer;
+        int newsock = sock_.accept(&peer);
+        if (newsock >= 0)
         {
-            newConnectionCallback_(newsock, peer);
-        }
-        else
-        {
+            if (afterAcceptSetSockOptCallback_)
+                afterAcceptSetSockOptCallback_(newsock);
+            if (newConnectionCallback_)
+            {
+                newConnectionCallback_(newsock, peer);
+            }
+            else
+            {
 #ifndef _WIN32
-            ::close(newsock);
+                ::close(newsock);
 #else
-            closesocket(newsock);
+                closesocket(newsock);
 #endif
+            }
+            continue;
         }
-    }
-    else
-    {
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
+        {
+            break;
+        }
         LOG_SYSERR << "Acceptor::readCallback";
 #ifndef _WIN32
         if (errno == EMFILE)
@@ -87,5 +93,6 @@ void Acceptor::readCallback()
             idleFd_ = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
         }
 #endif
+        break;
     }
 }

@@ -1,0 +1,819 @@
+#include "RabbitProducerImpl.h"
+
+#include <trantor/utils/Logger.h>
+#include <sys/time.h>
+#include <ctime>
+#include <utility>
+
+namespace drogon
+{
+namespace nosql
+{
+using namespace rabbit_internal;
+
+std::shared_ptr<RabbitProducer> RabbitProducer::newRabbitProducer(
+    const RabbitProducerConfig &config)
+{
+    auto impl = std::make_shared<RabbitProducerImpl>(config);
+    impl->startIoThread();
+    return impl;
+}
+
+RabbitProducerImpl::RabbitProducerImpl(const RabbitProducerConfig &config)
+    : config_(config)
+{
+    if (config.ioPollTimeoutMs <= 0)
+    {
+        throw RabbitException(
+            RabbitErrorCode::kInvalidArgument,
+            "rabbitmq producer ioPollTimeoutMs must be > 0");
+    }
+    if (config.confirmTimeoutMs < 0 || config.shutdownConfirmWaitMs < 0)
+    {
+        throw RabbitException(
+            RabbitErrorCode::kInvalidArgument,
+            "rabbitmq producer confirm/shutdown timeouts must be >= 0");
+    }
+    RabbitConnection conn = openConnection(config.connection);
+    openChannel(conn.get(), kPublishChannel);
+    if (config.publisherConfirms)
+    {
+        checkOkResult(amqp_confirm_select(conn.get(), kPublishChannel),
+                      conn.get(), "amqp_confirm_select");
+    }
+    conn_ = std::move(conn);
+}
+
+void RabbitProducerImpl::startIoThread()
+{
+    if (ioThread_.joinable())
+    {
+        return;
+    }
+    try
+    {
+        auto stopFlag = stopIo_;
+        ioThread_ = std::thread(
+            [weak = weak_from_this(), stopFlag]() {
+                while (!stopFlag->load())
+                {
+                    auto self = weak.lock();
+                    if (!self)
+                    {
+                        break;
+                    }
+                    if (!self->ioTick())
+                    {
+                        break;
+                    }
+                }
+            });
+    }
+    catch (const std::exception &e)
+    {
+        throw RabbitException(
+            RabbitErrorCode::kInternalError,
+            std::string("failed to start rabbitmq producer io thread: ") +
+                e.what());
+    }
+}
+
+RabbitProducerImpl::~RabbitProducerImpl()
+{
+    close();
+}
+
+void RabbitProducerImpl::close()
+{
+    const bool onIoThread = ioThread_.joinable() &&
+                            ioThread_.get_id() == std::this_thread::get_id();
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        if (closeRequested_)
+        {
+            if (onIoThread)
+            {
+                return;
+            }
+        }
+        else
+        {
+            closeRequested_ = true;
+            const int64_t nowMs = std::chrono::duration_cast<
+                                      std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now()
+                                          .time_since_epoch())
+                                      .count();
+            shutdownDeadlineMs_.store(
+                nowMs + config_.shutdownConfirmWaitMs,
+                std::memory_order_relaxed);
+        }
+    }
+    closed_.store(true, std::memory_order_relaxed);
+    queueCv_.notify_all();
+    if (ioThread_.joinable())
+    {
+        if (onIoThread)
+        {
+            ioThread_.detach();
+            return;
+        }
+        ioThread_.join();
+    }
+}
+
+void RabbitProducerImpl::publish(const std::string &exchange,
+                                 const std::string &routingKey,
+                                 std::string_view body,
+                                 const RabbitPublishProperties &properties,
+                                 RabbitPublishResultCallback &&resultCallback,
+                                 RabbitExceptionCallback &&exceptionCallback)
+{
+    auto failSync = [&exceptionCallback](const RabbitException &error) {
+        if (exceptionCallback)
+        {
+            exceptionCallback(error);
+        }
+    };
+    if (properties.priority < -1 || properties.priority > 9)
+    {
+        failSync(RabbitException(
+            RabbitErrorCode::kInvalidArgument,
+            "rabbitmq publish priority must be -1 (absent) or 0..9"));
+        return;
+    }
+    auto job = std::make_shared<PublishJob>();
+    job->exchange = exchange;
+    job->routingKey = routingKey;
+    job->body.assign(body.data(), body.size());
+    job->properties = properties;
+    if (!job->properties.messageId && config_.autoMessageId)
+    {
+        job->properties.messageId = makeAutoId("drogon-msg");
+    }
+    if (!job->properties.correlationId && config_.autoCorrelationId)
+    {
+        job->properties.correlationId = makeAutoId("drogon-corr");
+    }
+    job->resultCallback = std::move(resultCallback);
+    job->exceptionCallback = std::move(exceptionCallback);
+    std::optional<RabbitException> syncError;
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        if (dead_.load(std::memory_order_relaxed))
+        {
+            syncError = RabbitException(
+                RabbitErrorCode::kConnection,
+                "rabbitmq producer connection is dead; create a new "
+                "RabbitProducer (round-1 no-auto-reconnect)",
+                true);
+        }
+        else if (closeRequested_)
+        {
+            syncError = RabbitException(RabbitErrorCode::kInternalError,
+                                        "rabbitmq producer is closed");
+        }
+        else if (config_.maxInFlight > 0 &&
+                 inFlight_.load(std::memory_order_relaxed) >=
+                     static_cast<int64_t>(config_.maxInFlight))
+        {
+            syncError = RabbitException(
+                RabbitErrorCode::kQueueFull,
+                "rabbitmq producer maxInFlight reached", true);
+        }
+        else
+        {
+            inFlight_.fetch_add(1, std::memory_order_relaxed);
+            jobQueue_.push(job);
+        }
+    }
+    if (syncError)
+    {
+        failSync(*syncError);
+        return;
+    }
+    queueCv_.notify_one();
+}
+
+bool RabbitProducerImpl::ioTick()
+{
+    bool alive = drainJobQueue();
+    if (alive)
+    {
+        alive = pollConfirmFrame();
+    }
+    if (alive)
+    {
+        expireConfirms();
+    }
+    bool closeRequested = false;
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        closeRequested = closeRequested_;
+    }
+    if (closeRequested)
+    {
+        bool queueEmpty = false;
+        {
+            std::lock_guard<std::mutex> lock(queueMutex_);
+            queueEmpty = jobQueue_.empty();
+        }
+        const int64_t nowMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        const int64_t deadline =
+            shutdownDeadlineMs_.load(std::memory_order_relaxed);
+        if (queueEmpty && pending_.empty())
+        {
+            closeChannelAndConnection(conn_.get(), kPublishChannel);
+            return false;
+        }
+        if (nowMs >= deadline)
+        {
+            failQueuedJobs(RabbitException(
+                RabbitErrorCode::kConnection,
+                "rabbitmq producer closed before the publish was "
+                "written",
+                true));
+            failAllPending(RabbitException(
+                RabbitErrorCode::kConfirmTimeout,
+                "rabbitmq producer closed with a publisher-confirm "
+                "outstanding (the message may already be routed; a "
+                "retry can duplicate it)",
+                true));
+            closeChannelAndConnection(conn_.get(), kPublishChannel);
+            return false;
+        }
+    }
+    return alive;
+}
+
+bool RabbitProducerImpl::drainJobQueue()
+{
+    std::vector<PublishJobPtr> jobs;
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        while (!jobQueue_.empty())
+        {
+            jobs.push_back(jobQueue_.front());
+            jobQueue_.pop();
+        }
+    }
+    bool alive = true;
+    for (const auto &job : jobs)
+    {
+        if (dead_.load(std::memory_order_relaxed))
+        {
+            completeWithError(
+                job,
+                RabbitException(
+                    RabbitErrorCode::kConnection,
+                    "rabbitmq producer connection died before the "
+                    "publish was written",
+                    true));
+            alive = false;
+            continue;
+        }
+        if (!writeJob(job))
+        {
+            alive = false;
+        }
+    }
+    return alive;
+}
+
+bool RabbitProducerImpl::writeJob(const PublishJobPtr &job)
+{
+    std::vector<amqp_table_entry_t> headerEntries;
+    amqp_basic_properties_t props{};
+    amqp_flags_t flags = 0;
+    if (job->properties.contentType)
+    {
+        flags |= AMQP_BASIC_CONTENT_TYPE_FLAG;
+        props.content_type = bytesFromView(*job->properties.contentType);
+    }
+    flags |= AMQP_BASIC_DELIVERY_MODE_FLAG;
+    props.delivery_mode = job->properties.persistent ? 2 : 1;
+    if (!job->properties.headers.empty())
+    {
+        flags |= AMQP_BASIC_HEADERS_FLAG;
+        props.headers =
+            buildTable(job->properties.headers, headerEntries);
+    }
+    if (job->properties.correlationId)
+    {
+        flags |= AMQP_BASIC_CORRELATION_ID_FLAG;
+        props.correlation_id =
+            bytesFromView(*job->properties.correlationId);
+    }
+    if (job->properties.replyTo)
+    {
+        flags |= AMQP_BASIC_REPLY_TO_FLAG;
+        props.reply_to = bytesFromView(*job->properties.replyTo);
+    }
+    if (job->properties.expiration)
+    {
+        flags |= AMQP_BASIC_EXPIRATION_FLAG;
+        props.expiration = bytesFromView(*job->properties.expiration);
+    }
+    if (job->properties.messageId)
+    {
+        flags |= AMQP_BASIC_MESSAGE_ID_FLAG;
+        props.message_id = bytesFromView(*job->properties.messageId);
+    }
+    if (job->properties.setTimestamp)
+    {
+        flags |= AMQP_BASIC_TIMESTAMP_FLAG;
+        props.timestamp = static_cast<uint64_t>(std::time(nullptr));
+    }
+    if (job->properties.type)
+    {
+        flags |= AMQP_BASIC_TYPE_FLAG;
+        props.type = bytesFromView(*job->properties.type);
+    }
+    if (job->properties.userId)
+    {
+        flags |= AMQP_BASIC_USER_ID_FLAG;
+        props.user_id = bytesFromView(*job->properties.userId);
+    }
+    if (job->properties.appId)
+    {
+        flags |= AMQP_BASIC_APP_ID_FLAG;
+        props.app_id = bytesFromView(*job->properties.appId);
+    }
+    if (job->properties.priority >= 0)
+    {
+        flags |= AMQP_BASIC_PRIORITY_FLAG;
+        props.priority =
+            static_cast<uint8_t>(job->properties.priority);
+    }
+    props._flags = flags;
+
+    int status = amqp_basic_publish(
+        conn_.get(), kPublishChannel, bytesFromView(job->exchange),
+        bytesFromView(job->routingKey), config_.mandatory ? 1 : 0, 0,
+        &props, bytesFromView(job->body));
+    if (status != AMQP_STATUS_OK)
+    {
+        auto error =
+            makeRabbitExceptionFromStatus(status, "amqp_basic_publish");
+        completeWithError(job, error);
+        markDead();
+        failAllPending(error);
+        return false;
+    }
+    if (!config_.publisherConfirms)
+    {
+        completeWithResult(job, false);
+        return true;
+    }
+    job->sequenceNo = nextSeqNo_++;
+    job->writtenAt = std::chrono::steady_clock::now();
+    pending_.emplace(job->sequenceNo, job);
+    return true;
+}
+
+bool RabbitProducerImpl::pollConfirmFrame()
+{
+    if (!config_.publisherConfirms && !config_.mandatory)
+    {
+        return true;
+    }
+    struct timeval tv;
+    tv.tv_sec = config_.ioPollTimeoutMs / 1000;
+    tv.tv_usec = (config_.ioPollTimeoutMs % 1000) * 1000;
+    amqp_frame_t frame{};
+    int status = amqp_simple_wait_frame_noblock(conn_.get(), &frame, &tv);
+    if (status == AMQP_STATUS_TIMEOUT)
+    {
+        return true;
+    }
+    if (status != AMQP_STATUS_OK)
+    {
+        auto error =
+            makeRabbitExceptionFromStatus(status, "wait for confirm");
+        amqp_rpc_reply_t reply = amqp_get_rpc_reply(conn_.get());
+        if (reply.reply_type != AMQP_RESPONSE_NORMAL)
+        {
+            error = makeRabbitExceptionFromReply(reply, "wait for confirm");
+        }
+        LOG_ERROR << error.what();
+        markDead();
+        failAllPending(error);
+        return false;
+    }
+    bool alive = true;
+    if (frame.frame_type == AMQP_FRAME_METHOD)
+    {
+        switch (frame.payload.method.id)
+        {
+            case AMQP_BASIC_ACK_METHOD:
+                handleAckFrame(
+                    static_cast<amqp_basic_ack_t *>(
+                        frame.payload.method.decoded));
+                break;
+            case AMQP_BASIC_NACK_METHOD:
+                handleNackFrame(
+                    static_cast<amqp_basic_nack_t *>(
+                        frame.payload.method.decoded));
+                break;
+            case AMQP_BASIC_RETURN_METHOD:
+                handleReturnFrame(static_cast<amqp_basic_return_t *>(
+                    frame.payload.method.decoded));
+                break;
+            case AMQP_CHANNEL_CLOSE_METHOD:
+            case AMQP_CONNECTION_CLOSE_METHOD:
+            {
+                const bool isChannel =
+                    frame.payload.method.id == AMQP_CHANNEL_CLOSE_METHOD;
+                const auto *decoded =
+                    static_cast<const amqp_channel_close_t *>(
+                        frame.payload.method.decoded);
+                auto error = makeRabbitExceptionFromReplyCode(
+                    decoded->reply_code,
+                    bytesToString(decoded->reply_text),
+                    isChannel ? "broker closed channel"
+                              : "broker closed connection");
+                LOG_ERROR << error.what();
+                markDead();
+                failAllPending(error);
+                return false;
+            }
+            default:
+                LOG_DEBUG << "rabbitmq producer: unexpected method id "
+                          << frame.payload.method.id
+                          << " on publish channel (ignored)";
+                break;
+        }
+    }
+    else
+    {
+    }
+    return alive;
+}
+
+void RabbitProducerImpl::handleAckFrame(const amqp_basic_ack_t *ack)
+{
+    const uint64_t tag = ack->delivery_tag;
+    const bool multiple = ack->multiple != 0;
+    std::vector<PublishJobPtr> completedJobs;
+    for (auto it = pending_.begin();
+         it != pending_.end() && it->first <= tag;)
+    {
+        if (!multiple && it->first != tag)
+        {
+            break;
+        }
+        completedJobs.push_back(it->second);
+        it = pending_.erase(it);
+        if (!multiple)
+        {
+            break;
+        }
+    }
+    if (completedJobs.empty())
+    {
+        LOG_WARN << "rabbitmq producer: basic.ack for unknown/late "
+                    "sequence "
+                 << tag << " (ignored)";
+        return;
+    }
+    for (const auto &job : completedJobs)
+    {
+        if (job->returned)
+        {
+            completeWithError(
+                job,
+                RabbitException(
+                    RabbitErrorCode::kReturned,
+                    "rabbitmq mandatory publish returned unroutable: "
+                    "reply_code=" +
+                        std::to_string(job->returnReplyCode) + " " +
+                        job->returnReplyText + " exchange=" +
+                        job->returnExchange +
+                        " routingKey=" + job->returnRoutingKey));
+        }
+        else
+        {
+            completeWithResult(job, true);
+        }
+    }
+}
+
+void RabbitProducerImpl::handleNackFrame(const amqp_basic_nack_t *nack)
+{
+    const uint64_t tag = nack->delivery_tag;
+    const bool multiple = nack->multiple != 0;
+    std::vector<PublishJobPtr> completedJobs;
+    for (auto it = pending_.begin();
+         it != pending_.end() && it->first <= tag;)
+    {
+        if (!multiple && it->first != tag)
+        {
+            break;
+        }
+        completedJobs.push_back(it->second);
+        it = pending_.erase(it);
+        if (!multiple)
+        {
+            break;
+        }
+    }
+    if (completedJobs.empty())
+    {
+        LOG_WARN << "rabbitmq producer: basic.nack for unknown/late "
+                    "sequence "
+                 << tag << " (ignored)";
+        return;
+    }
+    for (const auto &job : completedJobs)
+    {
+        completeWithError(
+            job,
+            RabbitException(
+                RabbitErrorCode::kNacked,
+                "rabbitmq broker nacked publish sequence " +
+                    std::to_string(job->sequenceNo) +
+                    (job->returned ? " (after basic.return)" : ""),
+                true));
+    }
+}
+
+void RabbitProducerImpl::handleReturnFrame(const amqp_basic_return_t *ret)
+{
+    for (auto &[seqNo, job] : pending_)
+    {
+        (void)seqNo;
+        if (!job->returned)
+        {
+            job->returned = true;
+            job->returnReplyCode = ret->reply_code;
+            job->returnReplyText = bytesToString(ret->reply_text);
+            job->returnExchange = bytesToString(ret->exchange);
+            job->returnRoutingKey = bytesToString(ret->routing_key);
+            return;
+        }
+    }
+    LOG_WARN << "rabbitmq producer: basic.return (reply_code="
+             << ret->reply_code << ") with no outstanding publish "
+             << "to attribute it to (ignored; content frames "
+             << "discarded)";
+}
+
+void RabbitProducerImpl::expireConfirms()
+{
+    if (config_.confirmTimeoutMs <= 0 || pending_.empty())
+    {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const auto timeout =
+        std::chrono::milliseconds(config_.confirmTimeoutMs);
+    std::vector<PublishJobPtr> expiredJobs;
+    for (auto it = pending_.begin(); it != pending_.end();)
+    {
+        if (now - it->second->writtenAt > timeout)
+        {
+            expiredJobs.push_back(it->second);
+            it = pending_.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+    for (const auto &job : expiredJobs)
+    {
+        completeWithError(
+            job,
+            RabbitException(
+                RabbitErrorCode::kConfirmTimeout,
+                "rabbitmq publisher-confirm timed out for sequence " +
+                    std::to_string(job->sequenceNo) +
+                    " (the message may already be routed; a retry "
+                    "can duplicate it)",
+                true));
+    }
+}
+
+void RabbitProducerImpl::failAllPending(const RabbitException &error)
+{
+    std::vector<PublishJobPtr> jobs;
+    jobs.reserve(pending_.size());
+    for (auto &[seqNo, job] : pending_)
+    {
+        (void)seqNo;
+        jobs.push_back(job);
+    }
+    pending_.clear();
+    for (const auto &job : jobs)
+    {
+        completeWithError(job, error);
+    }
+}
+
+void RabbitProducerImpl::failQueuedJobs(const RabbitException &error)
+{
+    std::vector<PublishJobPtr> jobs;
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        while (!jobQueue_.empty())
+        {
+            jobs.push_back(jobQueue_.front());
+            jobQueue_.pop();
+        }
+    }
+    for (const auto &job : jobs)
+    {
+        completeWithError(job, error);
+    }
+}
+
+void RabbitProducerImpl::completeWithResult(const PublishJobPtr &job,
+                                            bool confirmed)
+{
+    inFlight_.fetch_sub(1, std::memory_order_relaxed);
+    if (!job->resultCallback)
+    {
+        return;
+    }
+    RabbitPublishResult result;
+    result.confirmed = confirmed;
+    result.returned = job->returned;
+    result.sequenceNo = job->sequenceNo;
+    result.exchange = job->exchange;
+    result.routingKey = job->routingKey;
+    result.messageId = job->properties.messageId.value_or("");
+    result.correlationId = job->properties.correlationId.value_or("");
+    try
+    {
+        job->resultCallback(result);
+    }
+    catch (const std::exception &e)
+    {
+        LOG_ERROR << "rabbitmq publish result callback threw: " << e.what();
+    }
+    catch (...)
+    {
+        LOG_ERROR << "rabbitmq publish result callback threw unknown "
+                     "exception";
+    }
+}
+
+void RabbitProducerImpl::completeWithError(const PublishJobPtr &job,
+                                           const RabbitException &error)
+{
+    inFlight_.fetch_sub(1, std::memory_order_relaxed);
+    if (job->exceptionCallback)
+    {
+        try
+        {
+            job->exceptionCallback(error);
+        }
+        catch (const std::exception &e)
+        {
+            LOG_ERROR << "rabbitmq publish exception callback threw: "
+                      << e.what();
+        }
+        catch (...)
+        {
+            LOG_ERROR << "rabbitmq publish exception callback threw "
+                         "unknown exception";
+        }
+    }
+    else
+    {
+        LOG_ERROR << error.what();
+    }
+}
+
+void RabbitProducerImpl::markDead()
+{
+    dead_.store(true, std::memory_order_relaxed);
+    queueCv_.notify_all();
+}
+RabbitQueueDeclareResponse RabbitProducerImpl::declareQueueOnAdminConnection(
+    const std::string &name,
+    bool durable,
+    bool exclusive,
+    bool autoDelete,
+    const std::map<std::string, RabbitHeaderValue> &arguments)
+{
+    if (name.empty())
+    {
+        throw RabbitException(RabbitErrorCode::kInvalidArgument,
+                              "rabbitmq queue name must be non-empty");
+    }
+    RabbitConnection conn = openConnection(config_.connection);
+    openChannel(conn.get(), kPublishChannel);
+    std::vector<amqp_table_entry_t> argEntries;
+    amqp_table_t args = buildTable(arguments, argEntries);
+    amqp_queue_declare_ok_t *ok = amqp_queue_declare(
+        conn.get(), kPublishChannel, bytesFromView(name),
+        0, durable ? 1 : 0, exclusive ? 1 : 0,
+        autoDelete ? 1 : 0, args);
+    if (!ok)
+    {
+        throw makeRabbitExceptionFromReply(amqp_get_rpc_reply(conn.get()),
+                                           "amqp_queue_declare");
+    }
+    RabbitQueueDeclareResponse result;
+    result.name = bytesToString(ok->queue);
+    result.messageCount = ok->message_count;
+    result.consumerCount = ok->consumer_count;
+    closeChannelAndConnection(conn.get(), kPublishChannel);
+    return result;
+}
+
+void RabbitProducerImpl::declareExchangeOnAdminConnection(
+    const std::string &name,
+    const std::string &type,
+    bool durable,
+    bool autoDelete,
+    bool internal)
+{
+    if (name.empty())
+    {
+        throw RabbitException(RabbitErrorCode::kInvalidArgument,
+                              "rabbitmq exchange name must be non-empty");
+    }
+    if (!isValidExchangeTypeName(type))
+    {
+        throw RabbitException(
+            RabbitErrorCode::kInvalidArgument,
+            "rabbitmq exchange type must be direct|fanout|topic|"
+            "headers|x-consistent-hash|x-message-deduplication, got: " +
+                type);
+    }
+    RabbitConnection conn = openConnection(config_.connection);
+    openChannel(conn.get(), kPublishChannel);
+    checkOkResult(
+        amqp_exchange_declare(conn.get(), kPublishChannel,
+                              bytesFromView(name), bytesFromView(type),
+                              0, durable ? 1 : 0, autoDelete ? 1 : 0,
+                              internal ? 1 : 0, emptyTable()),
+        conn.get(), "amqp_exchange_declare");
+    closeChannelAndConnection(conn.get(), kPublishChannel);
+}
+
+void RabbitProducerImpl::bindQueueOnAdminConnection(
+    const std::string &queue,
+    const std::string &exchange,
+    const std::string &routingKey)
+{
+    if (queue.empty() || exchange.empty())
+    {
+        throw RabbitException(
+            RabbitErrorCode::kInvalidArgument,
+            "rabbitmq bindQueue requires non-empty queue and exchange");
+    }
+    RabbitConnection conn = openConnection(config_.connection);
+    openChannel(conn.get(), kPublishChannel);
+    checkOkResult(amqp_queue_bind(conn.get(), kPublishChannel,
+                                  bytesFromView(queue),
+                                  bytesFromView(exchange),
+                                  bytesFromView(routingKey), emptyTable()),
+                  conn.get(), "amqp_queue_bind");
+    closeChannelAndConnection(conn.get(), kPublishChannel);
+}
+
+RabbitQueueDeclareResponse RabbitProducerImpl::declareQueue(
+    const std::string &name,
+    bool durable,
+    bool exclusive,
+    bool autoDelete,
+    const std::map<std::string, RabbitHeaderValue> &arguments)
+{
+    return declareQueueOnAdminConnection(name, durable, exclusive,
+                                         autoDelete, arguments);
+}
+
+void RabbitProducerImpl::declareExchange(const std::string &name,
+                                         RabbitExchangeType type,
+                                         bool durable,
+                                         bool autoDelete,
+                                         bool internal)
+{
+    declareExchangeOnAdminConnection(name, rabbitExchangeTypeName(type),
+                                     durable, autoDelete, internal);
+}
+
+void RabbitProducerImpl::declareExchange(const std::string &name,
+                                         const std::string &type,
+                                         bool durable,
+                                         bool autoDelete,
+                                         bool internal)
+{
+    declareExchangeOnAdminConnection(name, type, durable, autoDelete,
+                                     internal);
+}
+
+void RabbitProducerImpl::bindQueue(const std::string &queue,
+                                   const std::string &exchange,
+                                   const std::string &routingKey)
+{
+    bindQueueOnAdminConnection(queue, exchange, routingKey);
+}
+}
+}

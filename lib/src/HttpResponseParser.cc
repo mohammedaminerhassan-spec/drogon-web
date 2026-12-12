@@ -103,6 +103,21 @@ bool HttpResponseParser::appendBody(const char *data, size_t len)
     return true;
 }
 
+size_t HttpResponseParser::bufferedBodyBytes() const
+{
+    return responsePtr_ ? responsePtr_->getBodyLength() : 0;
+}
+
+size_t HttpResponseParser::bufferedHeaderCount() const
+{
+    return responsePtr_ ? responsePtr_->headers().size() : 0;
+}
+
+size_t HttpResponseParser::retainedBytesEstimate() const
+{
+    return bufferedBodyBytes() + bufferedHeaderCount() * 64;
+}
+
 HttpResponseParser::HttpResponseParser(const trantor::TcpConnectionPtr &connPtr)
     : status_(HttpResponseParseStatus::kExpectResponseLine),
       responsePtr_(new HttpResponseImpl),
@@ -378,6 +393,11 @@ bool HttpResponseParser::parseResponse(MsgBuffer *buf, bool forConnect)
             const char *crlf = buf->findCRLF();
             if (crlf)
             {
+                if (static_cast<size_t>(crlf - buf->peek()) >
+                    kMaxChunkLenLineSize)
+                {
+                    return false;
+                }
                 const std::string_view len(buf->peek(),
                                            crlf - buf->peek());
                 if (!parseChunkSizeLine(len, currentChunkLength_) ||
@@ -398,6 +418,10 @@ bool HttpResponseParser::parseResponse(MsgBuffer *buf, bool forConnect)
             }
             else
             {
+                if (buf->readableBytes() > kMaxChunkLenLineSize + 2)
+                {
+                    return false;
+                }
                 hasMore = false;
             }
         }

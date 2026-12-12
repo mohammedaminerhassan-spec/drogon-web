@@ -1,5 +1,6 @@
 #pragma once
 
+#include <drogon/JsonValue.h>
 #include <json/json.h>
 
 #include <cstddef>
@@ -26,11 +27,24 @@ bool tryParseJsonFastPadded(const char *data,
                             std::string *errorOut = nullptr,
                             const SimdJsonParseOptions &options = {});
 unsigned simdjsonBridgeVersion() noexcept;
-// Fast serializer: output is byte-identical to Json::FastWriter with
-// default settings (compact separators, \u escaping of non-ASCII,
-// finite/Infinity/NaN spelled 1e+9999/-1e+9999/null, trailing newline).
-// The append overload appends one complete document to out.
 void writeJsonFast(const Json::Value &value, std::string &out);
 std::string writeJsonFast(const Json::Value &value);
+JsonValue jsonCppToOwn(const Json::Value &value);
+Json::Value ownToJsonCpp(const JsonValue &value);
+bool tryParseJsonFastToOwn(std::string_view utf8Json,
+                           JsonValue &out,
+                           std::string *errorOut = nullptr,
+                           const SimdJsonParseOptions &options = {});
+JsonValue parseJsonFastToOwn(std::string_view utf8Json,
+                             std::string *errorOut = nullptr,
+                             const SimdJsonParseOptions &options = {});
+void appendJsonDouble(std::string &out,
+                      double value,
+                      unsigned precision,
+                      bool decimalPlaces);
+void appendJsonQuotedString(std::string &out,
+                            const char *data,
+                            size_t len,
+                            bool emitUTF8);
 
 }

@@ -238,7 +238,6 @@ void RedisClientLockFree::newTransactionAsync(
                 auto thisPtr = thisWeakPtr.lock();
                 if (!thisPtr)
                 {
-                    // Break the self-reference cycle of this task.
                     *selfTaskPtr = nullptr;
                     return;
                 }
@@ -248,9 +247,6 @@ void RedisClientLockFree::newTransactionAsync(
                     callback(thisPtr->makeTransaction(connPtr));
                     return;
                 }
-                // Not reservable (e.g. just EXEC-ed transaction
-                // connection still held by its owner). Keep this
-                // request at the front of the queue.
                 thisPtr->tasks_.push_front(*selfTaskPtr);
             };
             tasks_.emplace_back(taskPtr);
@@ -290,7 +286,6 @@ void RedisClientLockFree::newTransactionAsync(
                             }
                         }
                     }
-                    // Break the self-reference cycle of the task.
                     *selfTaskPtr = nullptr;
                     (*callbackPtr)(nullptr);
                 });
@@ -301,8 +296,6 @@ void RedisClientLockFree::newTransactionAsync(
                 auto thisPtr = thisWeakPtr.lock();
                 if (!thisPtr)
                 {
-                    // The timer callback owns breaking the cycle
-                    // when it fires; resetting here could race it.
                     return;
                 }
                 if (timeoutFlagPtr->done())
@@ -355,12 +348,6 @@ std::shared_ptr<RedisTransaction> RedisClientLockFree::makeTransaction(
             {
                 return;
             }
-            // Return the connection on its own loop thread and
-            // only if still connected. The deleter can run on any
-            // thread that releases the last reference; mutating
-            // readyConnections_ there would race with the loop,
-            // and a dead connection must not re-enter the pool
-            // (its disconnect callback may already have run).
             thisPtr->loop_->queueInLoop([thisPtr, connPtr]() {
                 if (!connPtr->isConnected())
                 {
@@ -380,9 +367,6 @@ void RedisClientLockFree::handleNextTask(const RedisConnectionPtr &connPtr)
     loop_->assertInLoopThread();
     if (!connPtr || connPtr->isInTransaction())
     {
-        // Reserved by an open transaction: a drained +QUEUED reply
-        // must not hand this connection to a queued task, which
-        // the server would queue inside the transaction.
         return;
     }
     std::shared_ptr<std::function<void(const RedisConnectionPtr &)>> taskPtr;

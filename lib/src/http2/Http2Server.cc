@@ -1,9 +1,9 @@
 #include "Http2Server.h"
 
-#include "HttpAppFrameworkImpl.h"
-#include "HttpRequestImpl.h"
-#include "HttpResponseImpl.h"
-#include "HttpServer.h"
+#include "../HttpAppFrameworkImpl.h"
+#include "../HttpRequestImpl.h"
+#include "../HttpResponseImpl.h"
+#include "../HttpServer.h"
 #include <drogon/HttpResponse.h>
 #include <drogon/utils/Utilities.h>
 #include <trantor/utils/Logger.h>
@@ -26,32 +26,22 @@
 
 namespace drogon
 {
-// ---------------------------------------------------------------------------
-// Internal per-session / per-stream state (loop-thread confined, see header).
-// ---------------------------------------------------------------------------
-
 struct Http2ResponseHolder
 {
     enum class Kind
     {
-        kEmpty,        // no body (HEAD, bodyless status, empty buffer)
-        kBuffer,       // owned copy of a buffered body
-        kFile,         // sendfile response, streamed from disk on demand
-        kStreamCallback // pull-style HttpResponse streamCallback
+        kEmpty,
+        kBuffer,
+        kFile,
+        kStreamCallback
     };
     Kind kind{Kind::kEmpty};
-    // kBuffer state
     std::string body;
     size_t offset{0};
-    // kFile state
     std::ifstream file;
     uint64_t remaining{0};
-    // kStreamCallback state
     std::function<std::size_t(char *, std::size_t)> streamCallback;
     bool streamFinished{false};
-    // Header name/value storage backing the nghttp2_nv array. Kept alive in
-    // the stream state until nghttp2 closes the stream (nghttp2 copies the
-    // pairs at submit time, but keeping them is harmless and simpler).
     std::vector<std::string> storage;
     std::vector<nghttp2_nv> nvs;
 };
@@ -68,7 +58,16 @@ struct Http2StreamState
     bool isHead{false};
     bool methodSeen{false};
     bool pathSeen{false};
+    bool authoritySeen{false};
     bool badMethod{false};
+    size_t bodyBytesStored{0};
+    bool streamClosed{false};
+    size_t retainedBytes{0};
+    std::string coalesce;
+    std::string headerScratch;
+    trantor::TimerId deadlineTimerId{trantor::InvalidTimerId};
+    bool deadlineArmed{false};
+    uint64_t deadlineGeneration{0};
     size_t headerCount{0};
     size_t headerBytes{0};
     bool hasError{false};
@@ -78,7 +77,7 @@ struct Http2StreamState
     std::shared_ptr<Http2ResponseHolder> dataHolder;
 };
 
-struct Http2Session::Impl
+struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
 {
     trantor::TcpConnectionPtr conn;
     nghttp2_session *session{nullptr};
@@ -87,12 +86,42 @@ struct Http2Session::Impl
     bool closed{false};
     int recvDepth{0};
     bool writePending{false};
+    bool flushing{false};
+    bool teardownPending{false};
+    bool blockedOnSend{false};
+    bool blockedRetryArmed{false};
+    trantor::TimerId blockedTimerId{trantor::InvalidTimerId};
     size_t sendProgress{0};
     size_t connWindowPending{0};
+    size_t maxConcurrentStreams{100};
+    size_t aggregateCapBytes{0};
+    size_t aggregateBodyBytes{0};
+    int32_t lastStreamIdSeen{0};
+    bool peerGoawayReceived{false};
+    uint64_t nextDeadlineGeneration{0};
     std::unordered_map<int32_t, std::shared_ptr<Http2StreamState>> streams;
+    static constexpr size_t kStreamPoolCap = 128;
+    static constexpr size_t kHolderPoolCap = 128;
+    static constexpr size_t kHolderPoolRetainedCap = 16 * 1024 * 1024;
+    static constexpr size_t kCoalesceBatchBytes = 64 * 1024;
+    std::vector<Http2StreamState *> streamPool;
+    std::vector<Http2ResponseHolder *> holderPool;
+    size_t pooledHolderBytes{0};
+    bool poolClosed{false};
+    size_t retainedBytes{0};
+    size_t effectiveRetainedBudget{0};
+    size_t maxMemoryBodySizeCached{64 * 1024};
+    uint64_t budgetExceeds{0};
 
     ~Impl()
     {
+        for (auto *p : streamPool)
+            delete p;
+        streamPool.clear();
+        for (auto *p : holderPool)
+            delete p;
+        holderPool.clear();
+        pooledHolderBytes = 0;
         destroySession();
         if (callbacks)
         {
@@ -100,9 +129,6 @@ struct Http2Session::Impl
             callbacks = nullptr;
         }
     }
-
-    // After nghttp2_session_del the library holds no pointers into our
-    // stream/response holders, so they may be freed safely afterwards.
     void destroySession()
     {
         if (session)
@@ -117,6 +143,152 @@ struct Http2Session::Impl
         auto it = streams.find(streamId);
         return it == streams.end() ? nullptr : it->second;
     }
+    std::shared_ptr<Http2StreamState> acquireStreamState()
+    {
+        Http2StreamState *raw = nullptr;
+        if (!streamPool.empty())
+        {
+            raw = streamPool.back();
+            streamPool.pop_back();
+        }
+        else
+        {
+            raw = new Http2StreamState();
+        }
+        auto deleter = [weakSelf = weak_from_this()](
+                           Http2StreamState *p) {
+            if (auto impl = weakSelf.lock())
+            {
+                impl->releaseStreamState(p);
+            }
+            else
+            {
+                delete p;
+            }
+        };
+        return std::shared_ptr<Http2StreamState>(raw, deleter);
+    }
+
+    void releaseStreamState(Http2StreamState *p)
+    {
+        if (poolClosed || !p->streamClosed ||
+            streamPool.size() >= kStreamPoolCap)
+        {
+            delete p;
+            return;
+        }
+        resetStreamState(p);
+        streamPool.push_back(p);
+    }
+    void resetStreamState(Http2StreamState *p)
+    {
+        disarmStreamDeadline(p);
+        p->deadlineGeneration = ++nextDeadlineGeneration;
+        p->streamId = 0;
+        p->streamClosed = false;
+        p->headersDone = false;
+        p->trailers = false;
+        p->endStream = false;
+        p->dispatched = false;
+        p->responded = false;
+        p->isHead = false;
+        p->methodSeen = false;
+        p->pathSeen = false;
+        p->authoritySeen = false;
+        p->badMethod = false;
+        p->hasError = false;
+        p->errorStatus = k400BadRequest;
+        p->discardBody = false;
+        p->headerCount = 0;
+        p->headerBytes = 0;
+        p->windowPending = 0;
+        p->bodyBytesStored = 0;
+        p->retainedBytes = 0;
+        p->coalesce.clear();
+        p->headerScratch.clear();
+        if (p->coalesce.capacity() > 128 * 1024)
+        {
+            std::string{}.swap(p->coalesce);
+        }
+        if (p->headerScratch.capacity() > 128 * 1024)
+        {
+            std::string{}.swap(p->headerScratch);
+        }
+        p->dataHolder.reset();
+        p->req.reset();
+    }
+
+    std::shared_ptr<Http2ResponseHolder> acquireResponseHolder()
+    {
+        Http2ResponseHolder *raw = nullptr;
+        if (!holderPool.empty())
+        {
+            raw = holderPool.back();
+            holderPool.pop_back();
+            const size_t pooledBytes = holderRetainedBytes(raw);
+            pooledHolderBytes = pooledHolderBytes >= pooledBytes
+                                    ? pooledHolderBytes - pooledBytes
+                                    : 0;
+        }
+        else
+        {
+            raw = new Http2ResponseHolder();
+        }
+        auto deleter = [weakSelf = weak_from_this()](
+                           Http2ResponseHolder *p) {
+            if (auto impl = weakSelf.lock())
+            {
+                impl->releaseResponseHolder(p);
+            }
+            else
+            {
+                delete p;
+            }
+        };
+        return std::shared_ptr<Http2ResponseHolder>(raw, deleter);
+    }
+
+    static size_t holderRetainedBytes(const Http2ResponseHolder *p)
+    {
+        size_t bytes = p->body.capacity();
+        for (const auto &s : p->storage)
+        {
+            bytes += s.capacity();
+        }
+        return bytes;
+    }
+
+    void releaseResponseHolder(Http2ResponseHolder *p)
+    {
+        if (poolClosed)
+        {
+            delete p;
+            return;
+        }
+        p->kind = Http2ResponseHolder::Kind::kEmpty;
+        p->body.clear();
+        p->offset = 0;
+        if (p->file.is_open())
+        {
+            p->file.close();
+        }
+        p->remaining = 0;
+        p->streamCallback = {};
+        p->streamFinished = false;
+        p->storage.clear();
+        p->nvs.clear();
+        const size_t bytes = holderRetainedBytes(p);
+        if (holderPool.size() < kHolderPoolCap &&
+            pooledHolderBytes + bytes <= kHolderPoolRetainedCap)
+        {
+            pooledHolderBytes += bytes;
+            holderPool.push_back(p);
+        }
+        else
+        {
+            delete p;
+        }
+    }
 
     void requestFlush()
     {
@@ -127,19 +299,150 @@ struct Http2Session::Impl
         }
     }
 
-    // Loop thread only. Deferred while inside nghttp2_session_mem_recv:
-    // submitting frames from callbacks is fine, but pumping the outbound
-    // queue reentrantly from a recv callback is avoided by design.
-    void flushWrites()
+    void disarmStreamDeadline(Http2StreamState *state)
     {
+        if (state->deadlineArmed)
+        {
+            if (conn)
+            {
+                conn->getLoop()->invalidateTimer(state->deadlineTimerId);
+            }
+            state->deadlineArmed = false;
+            state->deadlineTimerId = trantor::InvalidTimerId;
+        }
+    }
+    void armStreamDeadline(const std::shared_ptr<Http2StreamState> &state)
+    {
+        const size_t timeout =
+            HttpAppFrameworkImpl::instance().getRequestDeadlineTimeout();
+        if (timeout == 0 || !conn)
+        {
+            return;
+        }
+        const uint64_t generation = ++nextDeadlineGeneration;
+        state->deadlineGeneration = generation;
+        const int32_t streamId = state->streamId;
+        state->deadlineTimerId = conn->getLoop()->runAfter(
+            static_cast<double>(timeout),
+            [weakSelf = self, streamId, generation]() {
+                if (auto sessionPtr = weakSelf.lock())
+                {
+                    sessionPtr->impl_->onStreamDeadline(streamId, generation);
+                }
+            });
+        state->deadlineArmed = true;
+    }
+
+    void onStreamDeadline(int32_t streamId, uint64_t generation)
+    {
+        auto state = findStream(streamId);
+        if (!state || state->dispatched ||
+            state->deadlineGeneration != generation)
+        {
+            return;
+        }
+        state->deadlineArmed = false;
+        state->deadlineTimerId = trantor::InvalidTimerId;
+        LOG_TRACE << "HTTP/2 stream " << streamId
+                  << " request deadline exceeded";
+        setStreamError(state, k408RequestTimeout);
+        respondError(state);
+        if (session && !closed)
+        {
+            nghttp2_submit_rst_stream(session,
+                                      NGHTTP2_FLAG_NONE,
+                                      streamId,
+                                      NGHTTP2_CANCEL);
+            requestFlush();
+        }
+    }
+
+    void doTeardown()
+    {
+        poolClosed = true;
+        for (auto &kv : streams)
+        {
+            disarmStreamDeadline(kv.second.get());
+        }
+        streams.clear();
+        for (auto *p : streamPool)
+            delete p;
+        streamPool.clear();
+        for (auto *p : holderPool)
+            delete p;
+        holderPool.clear();
+        pooledHolderBytes = 0;
+        retainedBytes = 0;
+        aggregateBodyBytes = 0;
+        if (blockedRetryArmed)
+        {
+            if (conn)
+            {
+                conn->getLoop()->invalidateTimer(blockedTimerId);
+            }
+            blockedRetryArmed = false;
+            blockedTimerId = trantor::InvalidTimerId;
+        }
+        destroySession();
+    }
+    void beginTeardown()
+    {
+        closed = true;
+        if (flushing || recvDepth > 0)
+        {
+            teardownPending = true;
+            writePending = true;
+            return;
+        }
+        doTeardown();
+    }
+
+    void armBlockedRetry()
+    {
+        if (blockedRetryArmed || closed || !conn)
+        {
+            return;
+        }
+        blockedRetryArmed = true;
+        blockedTimerId = conn->getLoop()->runAfter(
+            0.01, [weakSelf = self]() {
+                if (auto sessionPtr = weakSelf.lock())
+                {
+                    auto *impl = sessionPtr->impl_.get();
+                    impl->blockedRetryArmed = false;
+                    impl->blockedTimerId = trantor::InvalidTimerId;
+                    impl->flushWrites();
+                }
+            });
+    }
+    void flushWrites(size_t budget = (std::numeric_limits<size_t>::max)())
+    {
+        if (teardownPending && !flushing && recvDepth == 0)
+        {
+            teardownPending = false;
+            doTeardown();
+            return;
+        }
         if (closed || !session || recvDepth > 0)
         {
             writePending = true;
             return;
         }
+        if (flushing)
+        {
+            writePending = true;
+            return;
+        }
+        flushing = true;
         writePending = false;
+        blockedOnSend = false;
+        const size_t sentBefore = sendProgress;
         while (nghttp2_session_want_write(session))
         {
+            if (sendProgress - sentBefore >= budget)
+            {
+                break;
+            }
             const size_t before = sendProgress;
             const int rc = nghttp2_session_send(session);
             if (rc != 0)
@@ -149,10 +452,19 @@ struct Http2Session::Impl
             }
             if (sendProgress == before)
             {
-                // No byte left the process (peer flow-control window
-                // exhausted): want_write stays true, stop to avoid spinning.
                 break;
             }
+        }
+        flushing = false;
+        if (teardownPending)
+        {
+            teardownPending = false;
+            doTeardown();
+            return;
+        }
+        if (blockedOnSend)
+        {
+            armBlockedRetry();
         }
     }
 
@@ -197,12 +509,21 @@ struct Http2Session::Impl
             requestFlush();
         }
     }
-
-    // Terminal (pre-dispatch) transport errors: 413 body cap, 431 header
-    // cap, 400 malformed headers. Answered immediately with the framework
-    // error handler response; any later DATA is consumed and discarded
-    // (window still replenished) until END_STREAM. This mirrors the
-    // HTTP/1.1 parser errors, which also bypass routing/advices.
+    bool flushCoalesce(const std::shared_ptr<Http2StreamState> &state)
+    {
+        if (state->coalesce.empty())
+        {
+            return true;
+        }
+        const bool ok = state->req->appendToBody(state->coalesce.data(),
+                                                 state->coalesce.size());
+        state->coalesce.clear();
+        if (!ok)
+        {
+            setStreamError(state, k500InternalServerError);
+        }
+        return ok;
+    }
     void respondError(const std::shared_ptr<Http2StreamState> &state)
     {
         if (state->responded || state->dispatched)
@@ -210,6 +531,8 @@ struct Http2Session::Impl
             return;
         }
         state->discardBody = true;
+        state->coalesce.clear();
+        state->headerScratch.clear();
         HttpResponsePtr resp;
         try
         {
@@ -243,6 +566,7 @@ struct Http2Session::Impl
 
     void finishStream(const std::shared_ptr<Http2StreamState> &state)
     {
+        disarmStreamDeadline(state.get());
         if (state->dispatched)
         {
             return;
@@ -254,9 +578,18 @@ struct Http2Session::Impl
             respondError(state);
             return;
         }
+        if (!flushCoalesce(state))
+        {
+            state->dispatched = false;
+            respondError(state);
+            return;
+        }
+        state->headerScratch.clear();
+        state->coalesce.clear();
         auto &req = state->req;
         if (!req || !state->headersDone || !state->methodSeen ||
-            !state->pathSeen || state->badMethod)
+            !state->pathSeen || state->badMethod || !state->authoritySeen ||
+            req->getHeaderBy("host").empty())
         {
             if (req)
             {
@@ -266,8 +599,14 @@ struct Http2Session::Impl
             }
             return;
         }
-        // Mirror the HTTP/1.1 chunked-completion behaviour: handlers expect
-        // a content-length header once the body is fully buffered.
+        if (auto declared = req->getContentLengthHeaderValue();
+            declared && req->realContentLength() != *declared)
+        {
+            setStreamError(state, k400BadRequest);
+            state->dispatched = false;
+            respondError(state);
+            return;
+        }
         if (req->getHeaderBy("content-length").empty() &&
             req->realContentLength() > 0)
         {
@@ -281,17 +620,6 @@ struct Http2Session::Impl
         {
             return;
         }
-        // Dispatch through the same routing/middleware/handler machinery as
-        // HTTP/1.1 (HttpServer::onHttp2Request -> onHttpRequest). Note the
-        // round-1 limitation: the body is fully buffered before dispatch,
-        // so drogon request-stream handlers (enableRequestStream) are not
-        // fed incrementally over HTTP/2; they receive a completed request.
-        // True stream dispatch at HEADERS completion is a round-2 item.
-        // The
-        // wrapper in HttpServer.cc applies session-for-response,
-        // pre-sending advices and response compression exactly like
-        // HttpServer::handleResponse does for HTTP/1.1, then calls back
-        // here; completions from other threads are marshalled to the loop.
         HttpInternalForwardHelper::forwardHttp2(
             req, [selfPtr, state](const HttpResponsePtr &response) {
                 auto *loop = selfPtr->impl_->conn->getLoop();
@@ -329,13 +657,10 @@ struct Http2Session::Impl
         }
         auto respImpl = static_cast<HttpResponseImpl *>(response.get());
         const int status = static_cast<int>(respImpl->statusCode());
-
-        // 1xx interim headers (except 101): HEADERS without END_STREAM, the
-        // stream stays open for the final response.
         if (status >= 100 && status < 200 &&
             status != static_cast<int>(k101SwitchingProtocols))
         {
-            auto holder = std::make_shared<Http2ResponseHolder>();
+            auto holder = acquireResponseHolder();
             holder->storage.push_back(":status");
             holder->storage.push_back(std::to_string(status));
             nghttp2_nv nv{};
@@ -347,22 +672,13 @@ struct Http2Session::Impl
             nghttp2_submit_headers(session,
                                    NGHTTP2_FLAG_NONE,
                                    state->streamId,
-                                   nullptr,  // no priority spec (RFC 9113)
+                                   nullptr,
                                    &nv,
                                    1,
                                    nullptr);
             requestFlush();
             return;
         }
-
-        // Round 1 TODO (exact hook): asyncStreamCallback responses
-        // (HttpResponse::newAsyncStreamResponse) ride on
-        // trantor::AsyncStream with HTTP/1.1 chunk framing inside
-        // ResponseStream::send (HttpResponse.h). There is no pull interface
-        // to adapt to an nghttp2 data source, so the stream is reset. A
-        // round-2 implementation would queue pushed chunks and feed them
-        // from the data-source read callback (kStreamCallback kind with an
-        // internal chunk queue + NGHTTP2_ERR_DEFERRED when empty).
         if (respImpl->asyncStreamCallback() ||
             status == static_cast<int>(k101SwitchingProtocols))
         {
@@ -380,19 +696,14 @@ struct Http2Session::Impl
 
         HttpResponsePtr resp = response;
         auto *respPtr = respImpl;
-        auto holder = std::make_shared<Http2ResponseHolder>();
+        auto holder = acquireResponseHolder();
         const bool bodyAllowed = respPtr->contentLengthIsAllowed();
         std::optional<size_t> knownLength;
-
-        // --- choose the body source (before headers are built, so a file
-        // open failure can still swap in a plain 500 response) ---
         if (!bodyAllowed || state->isHead)
         {
             holder->kind = Http2ResponseHolder::Kind::kEmpty;
             if (bodyAllowed && state->isHead)
             {
-                // HEAD: advertise the length the equivalent GET would send,
-                // but never read a file or invoke a stream callback.
                 if (respPtr->streamCallback())
                 {
                     knownLength.reset();
@@ -454,7 +765,11 @@ struct Http2Session::Impl
         if (rc != 0)
         {
             LOG_TRACE << "nghttp2_submit_response failed on stream "
-                      << state->streamId << ": " << rc;
+                      << state->streamId << ": " << rc << ", resetting";
+            nghttp2_submit_rst_stream(session,
+                                      NGHTTP2_FLAG_NONE,
+                                      state->streamId,
+                                      NGHTTP2_INTERNAL_ERROR);
         }
         requestFlush();
     }
@@ -514,11 +829,6 @@ struct Http2Session::Impl
         holder.remaining = remaining;
         return true;
     }
-
-    // Builds :status + headers mirroring HttpResponseImpl::makeHeaderString
-    // / renderToBuffer, minus HTTP/1.1-only fields (RFC 9113 sec. 8.2.2:
-    // no connection, transfer-encoding, keep-alive, upgrade, TE except
-    // trailers). Exactly one set-cookie field per cookie.
     void buildResponseHeaders(const std::shared_ptr<Http2StreamState> &state,
                               HttpResponseImpl *respPtr,
                               int status,
@@ -572,8 +882,6 @@ struct Http2Session::Impl
                 pairs.emplace_back(name, kv.second);
             }
         }
-        // content-length/content-type supplied by the user as explicit
-        // headers (passThrough style) are honoured verbatim once.
         if (hasContentLength)
         {
             pairs.emplace_back("content-length",
@@ -726,8 +1034,6 @@ struct Http2Session::Impl
                 if (n == 0)
                 {
                     holder->streamFinished = true;
-                    // Mirror the HTTP/1.1 chunked sender cleanup call
-                    // (HttpServer.cc chunkingCallback with a null buffer).
                     try
                     {
                         holder->streamCallback(nullptr, 0);
@@ -749,13 +1055,6 @@ struct Http2Session::Impl
         return 0;
     }
 };
-
-// ---------------------------------------------------------------------------
-// nghttp2 callbacks (user_data is Impl*). None of them returns an error to
-// nghttp2 except for the stream-callback data path: per-stream problems are
-// answered with a response (respondError) to preserve 413/431 semantics.
-// ---------------------------------------------------------------------------
-
 ssize_t http2SendCallback(nghttp2_session *session,
                           const uint8_t *data,
                           size_t length,
@@ -768,6 +1067,15 @@ ssize_t http2SendCallback(nghttp2_session *session,
     if (impl->closed || !impl->conn ||
         !impl->conn->connected())
     {
+        return NGHTTP2_ERR_WOULDBLOCK;
+    }
+    static constexpr size_t kQueuedBlockThreshold = 8 * 1024 * 1024;
+    const size_t sentTotal = impl->conn->bytesSent();
+    const size_t queuedEstimate =
+        impl->sendProgress > sentTotal ? impl->sendProgress - sentTotal : 0;
+    if (queuedEstimate > kQueuedBlockThreshold)
+    {
+        impl->blockedOnSend = true;
         return NGHTTP2_ERR_WOULDBLOCK;
     }
     impl->conn->send(static_cast<const void *>(data), length);
@@ -785,15 +1093,38 @@ int http2OnBeginHeaders(nghttp2_session *session,
     if (frame->hd.type != NGHTTP2_HEADERS ||
         frame->headers.cat != NGHTTP2_HCAT_REQUEST)
     {
-        // Trailer fields (NGHTTP2_HCAT_HEADERS): mark the stream so its
-        // fields are ignored. Drogon exposes no trailer API in round 1.
         if (auto state = impl->findStream(streamId))
         {
             state->trailers = true;
         }
         return 0;
     }
-    auto state = std::make_shared<Http2StreamState>();
+    if (impl->retainedBytes >= impl->effectiveRetainedBudget &&
+        impl->effectiveRetainedBudget != 0)
+    {
+        ++impl->budgetExceeds;
+        LOG_WARN << "HTTP/2 retained-bytes budget exceeded at stream "
+                 << streamId << " retained=" << impl->retainedBytes
+                 << " budget=" << impl->effectiveRetainedBudget
+                 << " count=" << impl->budgetExceeds;
+        nghttp2_submit_rst_stream(session,
+                                  NGHTTP2_FLAG_NONE,
+                                  streamId,
+                                  NGHTTP2_REFUSED_STREAM);
+        return 0;
+    }
+    if (impl->peerGoawayReceived ||
+        impl->streams.size() >= impl->maxConcurrentStreams)
+    {
+        LOG_TRACE << "HTTP/2 refusing new stream " << streamId
+                  << " (active=" << impl->streams.size() << ")";
+        nghttp2_submit_rst_stream(session,
+                                  NGHTTP2_FLAG_NONE,
+                                  streamId,
+                                  NGHTTP2_REFUSED_STREAM);
+        return 0;
+    }
+    auto state = impl->acquireStreamState();
     state->streamId = streamId;
     auto req = std::make_shared<HttpRequestImpl>(impl->conn->getLoop());
     req->setPeerAddr(impl->conn->peerAddr());
@@ -802,11 +1133,10 @@ int http2OnBeginHeaders(nghttp2_session *session,
     req->setSecure(impl->conn->isSSLConnection());
     req->setPeerCertificate(impl->conn->peerCertificate());
     req->setConnectionPtr(impl->conn);
-    // Round 1 presents HTTP/2 requests as HTTP/1.1-valid (Version has no
-    // kHttp2 enumerator yet; see devlog). keepAlive stays true.
     req->setVersion(Version::kHttp11);
     state->req = std::move(req);
     impl->streams[streamId] = state;
+    impl->armStreamDeadline(state);
     return 0;
 }
 
@@ -823,7 +1153,7 @@ int http2OnHeader(nghttp2_session *session,
     (void)flags;
     auto *impl = static_cast<Http2Session::Impl *>(userData);
     auto state = impl->findStream(frame->hd.stream_id);
-    if (!state || state->trailers || state->hasError)
+    if (!state || state->hasError)
     {
         return 0;
     }
@@ -845,6 +1175,30 @@ int http2OnHeader(nghttp2_session *session,
         impl->setStreamError(state, k431RequestHeaderFieldsTooLarge);
         return 0;
     }
+    if (state->trailers)
+    {
+        return 0;
+    }
+    {
+        const size_t fieldCost = namelen + valuelen + 4;
+        if (impl->effectiveRetainedBudget != 0 &&
+            (impl->retainedBytes > impl->effectiveRetainedBudget ||
+             fieldCost >
+                 impl->effectiveRetainedBudget - impl->retainedBytes))
+        {
+            ++impl->budgetExceeds;
+            LOG_WARN << "HTTP/2 retained-bytes budget exceeded at header "
+                        "stream "
+                     << frame->hd.stream_id
+                     << " retained=" << impl->retainedBytes
+                     << " budget=" << impl->effectiveRetainedBudget
+                     << " count=" << impl->budgetExceeds;
+            impl->setStreamError(state, k431RequestHeaderFieldsTooLarge);
+            return 0;
+        }
+        impl->retainedBytes += fieldCost;
+        state->retainedBytes += fieldCost;
+    }
 
     const std::string_view nameSv(reinterpret_cast<const char *>(name),
                                   namelen);
@@ -860,8 +1214,6 @@ int http2OnHeader(nghttp2_session *session,
                 !req->setMethod(valueSv.data(),
                                 valueSv.data() + valueSv.size()))
             {
-                // Unknown/extension methods cannot be represented by the
-                // drogon HttpMethod enum in round 1.
                 state->badMethod = true;
                 impl->setStreamError(state, k400BadRequest);
             }
@@ -870,6 +1222,15 @@ int http2OnHeader(nghttp2_session *session,
         }
         else if (nameSv == ":path")
         {
+            for (const unsigned char c : valueSv)
+            {
+                if (c < 0x20 || c == 0x7F)
+                {
+                    impl->setStreamError(state, k400BadRequest);
+                    state->pathSeen = true;
+                    return 0;
+                }
+            }
             if (state->pathSeen)
             {
                 impl->setStreamError(state, k400BadRequest);
@@ -889,25 +1250,21 @@ int http2OnHeader(nghttp2_session *session,
         }
         else if (nameSv == ":authority")
         {
-            if (!valueSv.empty())
+            if (state->authoritySeen || valueSv.empty())
             {
-                req->addHeader("host", std::string(valueSv));
+                impl->setStreamError(state, k400BadRequest);
+            }
+            else
+            {
+                state->authoritySeen = true;
+                req->addHeader(std::string("host"), std::string(valueSv));
             }
         }
         else if (nameSv == ":scheme")
         {
-            if (valueSv == "https")
-            {
-                req->setSecure(true);
-            }
         }
-        // Unknown pseudo-headers are ignored (nghttp2 already validated the
-        // mandatory ones under HTTP messaging rules).
         return 0;
     }
-
-    // Connection-specific fields are forbidden in HTTP/2 (RFC 9113 8.2.2);
-    // nghttp2 normally rejects them as a stream error before this callback.
     if (nameSv == "connection" || nameSv == "transfer-encoding" ||
         nameSv == "keep-alive" || nameSv == "upgrade" ||
         nameSv == "proxy-connection" ||
@@ -915,11 +1272,8 @@ int http2OnHeader(nghttp2_session *session,
     {
         return 0;
     }
-
-    // Route regular fields through the "name: value" overload so cookie
-    // parsing, content-length bookkeeping and duplicate host/content-length
-    // rejection match the HTTP/1.1 parser exactly.
-    std::string line;
+    auto &line = state->headerScratch;
+    line.clear();
     line.reserve(namelen + 2 + valuelen);
     line.append(nameSv.data(), nameSv.size());
     line.append(": ");
@@ -946,8 +1300,6 @@ int http2OnDataChunkRecv(nghttp2_session *session,
     {
         return 0;
     }
-    // Flow-control accounting happens for consumed AND discarded bytes, so
-    // an upload rejected with 413 never stalls the connection window.
     state->windowPending += len;
     impl->connWindowPending += len;
     impl->maybeFlushWindow(state, false);
@@ -959,7 +1311,7 @@ int http2OnDataChunkRecv(nghttp2_session *session,
     auto &req = state->req;
     const size_t maxBody =
         HttpAppFrameworkImpl::instance().getClientMaxBodySize();
-    const size_t received = req->realContentLength();
+    const size_t received = req->realContentLength() + state->coalesce.size();
     if (received > maxBody || len > maxBody - received)
     {
         impl->setStreamError(state, k413RequestEntityTooLarge);
@@ -973,10 +1325,51 @@ int http2OnDataChunkRecv(nghttp2_session *session,
         impl->respondError(state);
         return 0;
     }
-    if (len > 0 && !req->appendToBody(reinterpret_cast<const char *>(data), len))
+    if (impl->aggregateBodyBytes > impl->aggregateCapBytes ||
+        len > impl->aggregateCapBytes - impl->aggregateBodyBytes)
+    {
+        impl->setStreamError(state, k413RequestEntityTooLarge);
+        impl->respondError(state);
+        return 0;
+    }
+    if (impl->effectiveRetainedBudget != 0 &&
+        (impl->retainedBytes > impl->effectiveRetainedBudget ||
+         len > impl->effectiveRetainedBudget - impl->retainedBytes))
+    {
+        ++impl->budgetExceeds;
+        LOG_WARN << "HTTP/2 retained-bytes budget exceeded at DATA stream "
+                 << streamId << " retained=" << impl->retainedBytes
+                 << " budget=" << impl->effectiveRetainedBudget
+                 << " count=" << impl->budgetExceeds;
+        impl->setStreamError(state, k413RequestEntityTooLarge);
+        impl->respondError(state);
+        return 0;
+    }
+    impl->aggregateBodyBytes += len;
+    state->bodyBytesStored += len;
+    impl->retainedBytes += len;
+    state->retainedBytes += len;
+    if (len == 0)
+    {
+        return 0;
+    }
+    if (received >= impl->maxMemoryBodySizeCached)
+    {
+        state->coalesce.append(reinterpret_cast<const char *>(data), len);
+        if (state->coalesce.size() >= Http2Session::Impl::kCoalesceBatchBytes)
+        {
+            if (!impl->flushCoalesce(state))
+            {
+                impl->respondError(state);
+            }
+        }
+        return 0;
+    }
+    if (!req->appendToBody(reinterpret_cast<const char *>(data), len))
     {
         impl->setStreamError(state, k500InternalServerError);
         impl->respondError(state);
+        return 0;
     }
     return 0;
 }
@@ -988,6 +1381,12 @@ int http2OnFrameRecv(nghttp2_session *session,
     (void)session;
     auto *impl = static_cast<Http2Session::Impl *>(userData);
     const bool endStream = (frame->hd.flags & NGHTTP2_FLAG_END_STREAM) != 0;
+    if ((frame->hd.type == NGHTTP2_HEADERS ||
+         frame->hd.type == NGHTTP2_DATA) &&
+        frame->hd.stream_id > impl->lastStreamIdSeen)
+    {
+        impl->lastStreamIdSeen = frame->hd.stream_id;
+    }
 
     if (frame->hd.type == NGHTTP2_HEADERS)
     {
@@ -1008,8 +1407,12 @@ int http2OnFrameRecv(nghttp2_session *session,
         if (auto declared = state->req->getContentLengthHeaderValue();
             declared && *declared > 0)
         {
-            // Same preallocation/spill decision as the HTTP/1.1 parser.
-            if (!state->req->reserveBodySize(*declared))
+            if (*declared >
+                HttpAppFrameworkImpl::instance().getClientMaxBodySize())
+            {
+                impl->setStreamError(state, k413RequestEntityTooLarge);
+            }
+            else if (!state->req->reserveBodySize(*declared))
             {
                 impl->setStreamError(state, k500InternalServerError);
             }
@@ -1039,8 +1442,15 @@ int http2OnFrameRecv(nghttp2_session *session,
 
     if (frame->hd.type == NGHTTP2_SETTINGS)
     {
-        // nghttp2 queues the SETTINGS ACK itself; nothing to do (the ACK is
-        // flushed by requestFlush from the mem_recv loop).
+        return 0;
+    }
+
+    if (frame->hd.type == NGHTTP2_GOAWAY)
+    {
+        impl->peerGoawayReceived = true;
+        LOG_TRACE << "HTTP/2 peer GOAWAY last_stream_id="
+                  << frame->goaway.last_stream_id
+                  << " error_code=" << frame->goaway.error_code;
         return 0;
     }
     return 0;
@@ -1067,11 +1477,32 @@ int http2OnStreamClose(nghttp2_session *session,
     (void)session;
     (void)errorCode;
     auto *impl = static_cast<Http2Session::Impl *>(userData);
-    impl->streams.erase(streamId);
+    if (auto state = impl->findStream(streamId))
+    {
+        impl->disarmStreamDeadline(state.get());
+        if (impl->aggregateBodyBytes >= state->bodyBytesStored)
+        {
+            impl->aggregateBodyBytes -= state->bodyBytesStored;
+        }
+        else
+        {
+            impl->aggregateBodyBytes = 0;
+        }
+        if (impl->retainedBytes >= state->retainedBytes)
+        {
+            impl->retainedBytes -= state->retainedBytes;
+        }
+        else
+        {
+            impl->retainedBytes = 0;
+        }
+        state->streamClosed = true;
+        impl->streams.erase(streamId);
+    }
     return 0;
 }
 
-}  // namespace drogon
+}
 
 std::shared_ptr<drogon::Http2Session> drogon::Http2Session::create(
     const trantor::TcpConnectionPtr &conn)
@@ -1108,8 +1539,6 @@ std::shared_ptr<drogon::Http2Session> drogon::Http2Session::create(
         LOG_ERROR << "nghttp2_option_new failed";
         return nullptr;
     }
-    // Flow control is replenished manually (discarded oversize uploads must
-    // keep consuming window without growing buffers without bound).
     nghttp2_option_set_no_auto_window_update(option, 1);
     const int rc = nghttp2_session_server_new3(
         &impl->session, impl->callbacks, impl.get(), option, nullptr);
@@ -1128,26 +1557,68 @@ std::shared_ptr<drogon::Http2Session> drogon::Http2Session::create(
     {
         maxStreams = 1;
     }
-    // No nghttp2_option setter exists for the server-advertised
-    // MAX_CONCURRENT_STREAMS (nghttp2_option_set_peer_max_concurrent_streams
-    // is the opposite direction, for clients). It is a SETTINGS value.
     constexpr size_t kMaxStreamsCap =
         (std::numeric_limits<uint32_t>::max)();
     if (maxStreams > kMaxStreamsCap)
     {
         maxStreams = kMaxStreamsCap;
     }
+    impl->maxConcurrentStreams = maxStreams;
+    {
+        const size_t maxBody =
+            HttpAppFrameworkImpl::instance().getClientMaxBodySize();
+        impl->aggregateCapBytes =
+            (maxStreams > 0 &&
+             maxBody > (std::numeric_limits<size_t>::max)() / maxStreams)
+                ? (std::numeric_limits<size_t>::max)()
+                : maxBody * maxStreams;
+    }
+    size_t maxHeaderList =
+        HttpAppFrameworkImpl::instance().getClientMaxHeaderSectionSize();
+    if (maxHeaderList == 0)
+    {
+        maxHeaderList = 64 * 1024;
+    }
+    if (maxHeaderList > kMaxStreamsCap)
+    {
+        maxHeaderList = kMaxStreamsCap;
+    }
+    impl->maxMemoryBodySizeCached =
+        HttpAppFrameworkImpl::instance().getClientMaxMemoryBodySize();
+    {
+        const size_t explicitBudget =
+            HttpAppFrameworkImpl::instance().getHttp2MaxRetainedBytes();
+        if (explicitBudget > 0)
+        {
+            impl->effectiveRetainedBudget = explicitBudget;
+        }
+        else
+        {
+            impl->effectiveRetainedBudget =
+                (maxStreams > 0 &&
+                 maxHeaderList >
+                     (std::numeric_limits<size_t>::max)() / maxStreams)
+                    ? (std::numeric_limits<size_t>::max)()
+                    : impl->aggregateCapBytes + maxStreams * maxHeaderList;
+            if (impl->effectiveRetainedBudget < impl->aggregateCapBytes)
+            {
+                impl->effectiveRetainedBudget =
+                    (std::numeric_limits<size_t>::max)();
+            }
+        }
+    }
     const nghttp2_settings_entry settings[] = {
         {NGHTTP2_SETTINGS_ENABLE_PUSH, 0},
         {NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS,
          static_cast<uint32_t>(maxStreams)},
         {NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, kInitialWindowSize},
+        {NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE,
+         static_cast<uint32_t>(maxHeaderList)},
     };
     nghttp2_submit_settings(impl->session,
                             NGHTTP2_FLAG_NONE,
                             settings,
                             sizeof(settings) / sizeof(settings[0]));
-    // Raise the connection-level window to match the stream-level one.
     nghttp2_submit_window_update(impl->session,
                                  NGHTTP2_FLAG_NONE,
                                  0,
@@ -1178,9 +1649,23 @@ void drogon::Http2Session::onMessage(trantor::MsgBuffer *buf)
         {
             LOG_ERROR << "nghttp2_session_mem_recv failed: " << consumed
                       << ", closing HTTP/2 connection";
+            const uint32_t goawayError =
+                (consumed == NGHTTP2_ERR_BAD_CLIENT_MAGIC ||
+                 consumed == NGHTTP2_ERR_PROTO ||
+                 consumed == NGHTTP2_ERR_INVALID_FRAME ||
+                 consumed == NGHTTP2_ERR_HTTP_MESSAGING ||
+                 consumed == NGHTTP2_ERR_HEADER_COMP)
+                    ? NGHTTP2_PROTOCOL_ERROR
+                    : NGHTTP2_INTERNAL_ERROR;
+            nghttp2_submit_goaway(impl->session,
+                                  NGHTTP2_FLAG_NONE,
+                                  impl->lastStreamIdSeen,
+                                  goawayError,
+                                  nullptr,
+                                  0);
+            impl->flushWrites(64 * 1024);
             impl->closed = true;
-            impl->destroySession();
-            impl->streams.clear();
+            impl->doTeardown();
             buf->retrieveAll();
             if (impl->conn && impl->conn->connected())
             {
@@ -1193,16 +1678,15 @@ void drogon::Http2Session::onMessage(trantor::MsgBuffer *buf)
             break;
         }
         buf->retrieve(static_cast<size_t>(consumed));
-        // want_write covers frames the library queued by itself during
-        // mem_recv (SETTINGS/PING ACKs), which never touch writePending.
         if (impl->writePending ||
             (impl->session && nghttp2_session_want_write(impl->session)))
         {
             impl->flushWrites();
         }
     }
-    if (!impl->closed && impl->session &&
-        nghttp2_session_want_write(impl->session))
+    if (impl->teardownPending ||
+        (!impl->closed && impl->session &&
+         nghttp2_session_want_write(impl->session)))
     {
         impl->flushWrites();
     }
@@ -1212,23 +1696,18 @@ void drogon::Http2Session::onDisconnect()
 {
     if (impl_)
     {
-        impl_->closed = true;
-        // Destroy the nghttp2 session before dropping stream state so no
-        // data-provider pointer can outlive its response holder. Handler
-        // completions arriving later see closed==true and drop the reply.
-        impl_->destroySession();
-        impl_->streams.clear();
+        impl_->beginTeardown();
     }
 }
 
-#else  // !USE_HTTP2
+#else
 
 namespace drogon
 {
 struct Http2Session::Impl
 {
 };
-}  // namespace drogon
+}
 
 std::shared_ptr<drogon::Http2Session> drogon::Http2Session::create(
     const trantor::TcpConnectionPtr &conn)
@@ -1254,4 +1733,4 @@ void drogon::Http2Session::onDisconnect()
 {
 }
 
-#endif  // USE_HTTP2
+#endif

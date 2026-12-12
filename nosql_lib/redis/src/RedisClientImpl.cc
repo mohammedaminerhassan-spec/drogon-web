@@ -274,7 +274,6 @@ void RedisClientImpl::newTransactionAsync(
                 auto thisPtr = thisWeakPtr.lock();
                 if (!thisPtr)
                 {
-                    // Break the self-reference cycle of this task.
                     *selfTaskPtr = nullptr;
                     return;
                 }
@@ -284,10 +283,6 @@ void RedisClientImpl::newTransactionAsync(
                     callback(thisPtr->makeTransaction(connPtr));
                     return;
                 }
-                // connPtr is not reservable (e.g. the just EXEC-ed
-                // transaction connection whose owner still holds
-                // it). Keep this request at the front of the queue
-                // instead of requeueing it behind later tasks.
                 std::lock_guard<std::mutex> lock(
                     thisPtr->connectionsMutex_);
                 thisPtr->tasks_.push_front(*selfTaskPtr);
@@ -332,7 +327,6 @@ void RedisClientImpl::newTransactionAsync(
                             }
                         }
                     }
-                    // Break the self-reference cycle of the task.
                     *selfTaskPtr = nullptr;
                     (*callbackPtr)(nullptr);
                 });
@@ -343,8 +337,6 @@ void RedisClientImpl::newTransactionAsync(
                 auto thisPtr = thisWeakPtr.lock();
                 if (!thisPtr)
                 {
-                    // The timer callback owns breaking the cycle
-                    // when it fires; resetting here could race it.
                     return;
                 }
                 if (timeoutFlagPtr->done())
@@ -399,12 +391,6 @@ std::shared_ptr<RedisTransaction> RedisClientImpl::makeTransaction(
             {
                 return;
             }
-            // Return the connection to the pool on its own loop
-            // thread and only if it is still connected. Returning
-            // it inline here could put a dead connection or one
-            // whose DISCARD is still queued ahead of the next task
-            // back into readyConnections_ (the disconnect callback
-            // may already have run and erased its entry).
             connPtr->getLoop()->queueInLoop([thisPtr, connPtr]() {
                 if (!connPtr->isConnected())
                 {
@@ -427,11 +413,6 @@ void RedisClientImpl::handleNextTask(const RedisConnectionPtr &connPtr)
 {
     if (!connPtr || connPtr->isInTransaction())
     {
-        // The connection is reserved by an open transaction. Its
-        // reply queue draining to empty (a +QUEUED reply) must not
-        // hand it to a queued task, which the server would queue
-        // inside the transaction. The task is assigned when EXEC
-        // or DISCARD completes and the connection is returned.
         return;
     }
     std::shared_ptr<std::function<void(const RedisConnectionPtr &)>> taskPtr;

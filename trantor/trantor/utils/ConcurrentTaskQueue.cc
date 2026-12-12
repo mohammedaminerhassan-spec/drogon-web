@@ -19,16 +19,26 @@ ConcurrentTaskQueue::ConcurrentTaskQueue(size_t threadNum,
 void ConcurrentTaskQueue::runTaskInQueue(const std::function<void()> &task)
 {
     LOG_TRACE << "copy task into queue";
-    std::lock_guard<std::mutex> lock(taskMutex_);
-    taskQueue_.push(task);
-    taskCond_.notify_one();
+    bool wasEmpty;
+    {
+        std::lock_guard<std::mutex> lock(taskMutex_);
+        wasEmpty = taskQueue_.empty();
+        taskQueue_.push(task);
+    }
+    if (wasEmpty)
+        taskCond_.notify_one();
 }
 void ConcurrentTaskQueue::runTaskInQueue(std::function<void()> &&task)
 {
     LOG_TRACE << "move task into queue";
-    std::lock_guard<std::mutex> lock(taskMutex_);
-    taskQueue_.push(std::move(task));
-    taskCond_.notify_one();
+    bool wasEmpty;
+    {
+        std::lock_guard<std::mutex> lock(taskMutex_);
+        wasEmpty = taskQueue_.empty();
+        taskQueue_.push(std::move(task));
+    }
+    if (wasEmpty)
+        taskCond_.notify_one();
 }
 void ConcurrentTaskQueue::queueFunc(int queueNum)
 {
@@ -37,25 +47,28 @@ void ConcurrentTaskQueue::queueFunc(int queueNum)
 #ifdef __linux__
     ::prctl(PR_SET_NAME, tmpName);
 #endif
+    std::vector<std::function<void()>> batch;
+    batch.reserve(32);
     while (!stop_)
     {
-        std::function<void()> r;
         {
             std::unique_lock<std::mutex> lock(taskMutex_);
             while (!stop_ && taskQueue_.size() == 0)
             {
                 taskCond_.wait(lock);
             }
-            if (taskQueue_.size() > 0)
+            while (!taskQueue_.empty() && batch.size() < 32)
             {
-                LOG_TRACE << "got a new task!";
-                r = std::move(taskQueue_.front());
+                batch.push_back(std::move(taskQueue_.front()));
                 taskQueue_.pop();
             }
-            else
+            if (batch.empty())
                 continue;
         }
-        r();
+        LOG_TRACE << "got a new task batch!";
+        for (auto &task : batch)
+            task();
+        batch.clear();
     }
 }
 

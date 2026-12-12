@@ -13,8 +13,6 @@
 
 namespace
 {
-// RFC 9110 token characters, used for method names, header names,
-// and option values that must never carry separators past parsing.
 bool isTokenChar(unsigned char c)
 {
     if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
@@ -88,10 +86,6 @@ bool containsForbiddenOriginChar(std::string_view value)
     }
     return false;
 }
-
-// DNS label rules for the non-bracketed host form. The input host
-// must already be lowercased. Dotted-quad addresses are accepted
-// as four numeric labels of at most three digits each.
 bool isValidHostName(const std::string &host)
 {
     if (host.empty() || host.size() > 253)
@@ -137,14 +131,12 @@ bool isValidHostName(const std::string &host)
             break;
         start = dot + 1;
         if (start >= host.size())
-            return false;  // trailing dot: empty final label
+            return false;
     }
     if (allNumericDots && labelCount != 4)
         return false;
     return true;
 }
-
-// Splits an already-lowercased host into labels for suffix checks.
 std::vector<std::string_view> hostLabels(std::string_view host)
 {
     return drogon::utils::splitStringView(host, ".");
@@ -169,17 +161,11 @@ bool parsePortValue(std::string_view text, int &port)
 
 struct ParsedOrigin
 {
-    std::string scheme;  // lowercased
-    std::string host;    // lowercased; bracketed form without brackets
-    int port{-1};        // -1 when absent
+    std::string scheme;
+    std::string host;
+    int port{-1};
     bool bracketed{false};
 };
-
-// Parses "host[:port]" or "[v6][:port]" (the part after "://").
-// The host is lowercased into @p out. Userinfo, path, query,
-// fragment, and percent signs are rejected by the caller-visible
-// character rules here: none of them can appear in a valid host
-// or port, so any occurrence fails validation.
 bool parseAuthority(std::string_view authority, ParsedOrigin &out)
 {
     if (authority.empty())
@@ -196,8 +182,6 @@ bool parseAuthority(std::string_view authority, ParsedOrigin &out)
         if (close == std::string_view::npos || close == 1)
             return false;
         const auto inside = authority.substr(1, close - 1);
-        // IPv6 literal: hex digits, colons, and dots only, and it
-        // must contain a colon so plain bracketed names fail.
         if (inside.find(':') == std::string_view::npos)
             return false;
         for (const char ch : inside)
@@ -225,7 +209,7 @@ bool parseAuthority(std::string_view authority, ParsedOrigin &out)
         if (colon != std::string_view::npos)
         {
             if (authority.find(':', colon + 1) != std::string_view::npos)
-                return false;  // unbracketed IPv6 is not an origin
+                return false;
             hostPart = authority.substr(0, colon);
             portPart = authority.substr(colon + 1);
             hasPort = true;
@@ -238,8 +222,6 @@ bool parseAuthority(std::string_view authority, ParsedOrigin &out)
         return false;
     return true;
 }
-
-// Scheme token: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
 bool isValidScheme(std::string_view scheme)
 {
     if (scheme.empty())
@@ -255,8 +237,6 @@ bool isValidScheme(std::string_view scheme)
     }
     return true;
 }
-
-// Parses a full serialized origin "scheme://authority".
 bool parseSerializedOrigin(std::string_view origin, ParsedOrigin &out)
 {
     if (origin.empty() || containsForbiddenOriginChar(origin))
@@ -288,10 +268,6 @@ bool readBool(const Json::Value &config,
     }
     return value.asBool();
 }
-
-// Accepts a single string (split on commas, entries trimmed) or
-// an array of strings (entries trimmed). Anything else, and
-// non-string array entries, are logged and skipped.
 std::vector<std::string> readStringList(const Json::Value &config,
                                         const char *key,
                                         const char *pluginName)
@@ -348,7 +324,7 @@ int readMaxAge(const Json::Value &config, const char *pluginName)
     }
     const int64_t seconds = value.asInt64();
     if (seconds < 0)
-        return -1;  // negative means: omit the header
+        return -1;
     if (seconds > kMaxMaxAge)
     {
         LOG_WARN << pluginName << ": config 'max_age' (" << seconds
@@ -357,8 +333,6 @@ int readMaxAge(const Json::Value &config, const char *pluginName)
     }
     return static_cast<int>(seconds);
 }
-
-// Case-insensitive de-duplication preserving first spelling/order.
 std::vector<std::string> dedupCaseInsensitive(std::vector<std::string> items)
 {
     std::vector<std::string> out;
@@ -390,10 +364,6 @@ std::string joinComma(const std::vector<std::string> &items)
     }
     return out;
 }
-
-// Merges tokens into Vary without dropping handler-set tokens.
-// addHeader replaces the stored value, so the merged result is
-// always written back as one value.
 void addVaryTokens(const drogon::HttpResponsePtr &resp,
                    std::initializer_list<const char *> tokens)
 {
@@ -430,7 +400,7 @@ void addVaryTokens(const drogon::HttpResponsePtr &resp,
         resp->addHeader("Vary", joinComma(merged));
 }
 
-}  // namespace
+}
 
 namespace drogon
 {
@@ -468,9 +438,6 @@ Cors::OriginMatch Cors::matchOrigin(const std::string &origin) const
                 anyMatched = true;
                 break;
             case OriginPatternKind::Exact:
-                // Exact comparison is on the normalized scheme,
-                // host, and port triple. Bracketed IPv6 hosts are
-                // stored without brackets on both sides.
                 if (parsed.host == pattern.host &&
                     parsed.scheme == pattern.scheme &&
                     parsed.port == pattern.port)
@@ -488,10 +455,6 @@ Cors::OriginMatch Cors::matchOrigin(const std::string &origin) const
                     break;
                 }
                 const std::string &suffix = pattern.host;
-                // Dot-boundary suffix match: the origin host must
-                // be "<something>.<suffix>" with a non-empty
-                // prefix, which excludes the bare suffix itself
-                // and look-alikes such as "evilexample.com".
                 if (parsed.host.size() <= suffix.size() + 1)
                     break;
                 const std::size_t suffixStart =
@@ -589,8 +552,6 @@ HttpResponsePtr Cors::makePreflightRejection(
 {
     auto resp = HttpResponse::newHttpResponse(code, CT_NONE);
     resp->addHeader("Cache-Control", "no-store");
-    // X-Cors-Error mirrors HttpResponse::newOptionsResponse and
-    // exists for curl-level debugging only; browsers ignore it.
     resp->addHeader("X-Cors-Error", diagnostic);
     addVaryTokens(resp,
                   {"Origin",
@@ -704,11 +665,11 @@ void Cors::onPreSending(const HttpRequestPtr &req,
     if (!resp || !req || !req->isCorsRequest())
         return;
     if (req->isCorsPreflightRequest())
-        return;  // answered by the pre-routing advice
+        return;
     if (resp->headers().find("access-control-allow-origin") !=
         resp->headers().end())
     {
-        return;  // handler or built-in OPTIONS path already decided
+        return;
     }
     const std::string origin(
         drogon::utils::trim(std::string_view(req->getHeader("Origin"))));
@@ -722,9 +683,6 @@ void Cors::onPreSending(const HttpRequestPtr &req,
     if (matched == OriginMatch::NoMatch ||
         (nullOrigin && allowCredentials_))
     {
-        // Disallowed origins (including the null origin under a
-        // credentialed policy, which must never be reflected)
-        // receive no CORS headers; the browser enforces the block.
         addVaryTokens(resp, {"Origin"});
         return;
     }
@@ -756,8 +714,6 @@ void Cors::initAndStart(const Json::Value &config)
     allowPrivateNetwork_ =
         readBool(cfg, "allow_private_network", false, "Cors");
     maxAgeSeconds_ = readMaxAge(cfg, "Cors");
-
-    // allow_origins patterns.
     allowOrigins_.clear();
     const auto originEntries = readStringList(cfg, "allow_origins", "Cors");
     for (const auto &entry : originEntries)
@@ -853,8 +809,6 @@ void Cors::initAndStart(const Json::Value &config)
         LOG_WARN << "Cors: no valid allow_origins configured; no "
                     "origin will be allowed";
     }
-
-    // allow_methods.
     static const std::vector<std::string> kDefaultMethods = {
         "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"};
     auto methods = readStringList(cfg, "allow_methods", "Cors");
@@ -888,8 +842,6 @@ void Cors::initAndStart(const Json::Value &config)
     allowMethodsWildcard_ =
         std::find(allowMethods_.begin(), allowMethods_.end(), "*") !=
         allowMethods_.end();
-
-    // allow_headers (unset means: reflect requested headers).
     auto headers = readStringList(cfg, "allow_headers", "Cors");
     std::vector<std::string> validHeaders;
     for (auto &header : headers)
@@ -913,8 +865,6 @@ void Cors::initAndStart(const Json::Value &config)
     allowHeadersWildcard_ =
         std::find(allowHeaders_.begin(), allowHeaders_.end(), "*") !=
         allowHeaders_.end();
-
-    // expose_headers.
     auto expose = readStringList(cfg, "expose_headers", "Cors");
     std::vector<std::string> validExpose;
     for (auto &header : expose)
@@ -979,5 +929,5 @@ void Cors::shutdown()
     LOG_TRACE << "Cors plugin is shutdown!";
 }
 
-}  // namespace plugin
-}  // namespace drogon
+}
+}

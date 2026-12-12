@@ -52,10 +52,6 @@ bool readBool(const Json::Value &config,
     }
     return value.asBool();
 }
-
-// Reads a case-insensitive enum string. "off" and empty values
-// return an empty string (header omitted); unknown values are
-// logged and yield @p fallback (already in emission form).
 std::string readEnumString(const Json::Value &config,
                            const char *key,
                            const std::vector<std::string> &allowedLower,
@@ -86,10 +82,6 @@ std::string readEnumString(const Json::Value &config,
               << fallback << "'";
     return fallback;
 }
-
-// Reads a verbatim policy header value. Control characters other
-// than tab, DEL, and oversized values are rejected so config can
-// never turn into response splitting.
 std::string readPolicyString(const Json::Value &config,
                              const char *key,
                              const char *pluginName)
@@ -139,7 +131,7 @@ std::string buildHstsValue(int64_t maxAge,
         out.append("; preload");
     return out;
 }
-}  // namespace
+}
 
 namespace drogon
 {
@@ -153,7 +145,7 @@ void SecurityHeaders::addIfAbsent(const HttpResponsePtr &resp,
     if (!resp || value.empty())
         return;
     if (!resp->getHeader(field).empty())
-        return;  // the application set this header; it wins
+        return;
     resp->addHeader(field, value);
 }
 
@@ -213,8 +205,6 @@ void SecurityHeaders::initAndStart(const Json::Value &config)
         readPolicyString(cfg, "content_security_policy", "SecurityHeaders");
     permissionsPolicy_ =
         readPolicyString(cfg, "permissions_policy", "SecurityHeaders");
-
-    // Strict-Transport-Security: boolean or object form.
     hstsEnabled_ = true;
     strictTransportSecurityValue_.clear();
     if (!cfg.isMember("strict_transport_security"))
@@ -329,5 +319,5 @@ void SecurityHeaders::shutdown()
     LOG_TRACE << "SecurityHeaders plugin is shutdown!";
 }
 
-}  // namespace plugin
-}  // namespace drogon
+}
+}

@@ -345,6 +345,11 @@ void PgConnection::handleRead()
             LOG_WARN << PQerrorMessage(connectionPtr_.get());
             if (isWorking_)
             {
+                if (!isPreparingStatement_ &&
+                    detail::pgResultIsMissingPreparedStatement(res.get()))
+                {
+                    evictPreparedStatement(sql_);
+                }
                 handleFatalError(res.get());
                 callback_ = nullptr;
             }

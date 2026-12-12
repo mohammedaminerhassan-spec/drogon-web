@@ -86,23 +86,15 @@ template <typename T>
 void LogStream::formatInteger(T v)
 {
     constexpr static int kMaxNumericSize = std::numeric_limits<T>::digits10 + 4;
-    if (exBuffer_.empty())
+    if (exBuffer_.empty() && buffer_.avail() >= kMaxNumericSize)
     {
-        if (buffer_.avail() >= kMaxNumericSize)
-        {
-            size_t len = convert(buffer_.current(), v);
-            buffer_.add(len);
-            return;
-        }
-        else
-        {
-            exBuffer_.append(buffer_.data(), buffer_.length());
-        }
+        size_t len = convert(buffer_.current(), v);
+        buffer_.add(len);
+        return;
     }
-    auto oldLen = exBuffer_.length();
-    exBuffer_.resize(oldLen + kMaxNumericSize);
-    size_t len = convert(&exBuffer_[oldLen], v);
-    exBuffer_.resize(oldLen + len);
+    char tmp[32];
+    size_t len = convert(tmp, v);
+    append(tmp, len);
 }
 
 LogStream &LogStream::operator<<(short v)
@@ -158,74 +150,59 @@ LogStream &LogStream::operator<<(const void *p)
     uintptr_t v = reinterpret_cast<uintptr_t>(p);
     constexpr static int kMaxNumericSize =
         std::numeric_limits<uintptr_t>::digits / 4 + 4;
-    if (exBuffer_.empty())
+    if (exBuffer_.empty() && buffer_.avail() >= kMaxNumericSize)
     {
-        if (buffer_.avail() >= kMaxNumericSize)
-        {
-            char *buf = buffer_.current();
-            buf[0] = '0';
-            buf[1] = 'x';
-            size_t len = convertHex(buf + 2, v);
-            buffer_.add(len + 2);
-            return *this;
-        }
-        else
-        {
-            exBuffer_.append(buffer_.data(), buffer_.length());
-        }
+        char *buf = buffer_.current();
+        buf[0] = '0';
+        buf[1] = 'x';
+        size_t len = convertHex(buf + 2, v);
+        buffer_.add(len + 2);
+        return *this;
     }
-    auto oldLen = exBuffer_.length();
-    exBuffer_.resize(oldLen + kMaxNumericSize);
-    char *buf = &exBuffer_[oldLen];
-    buf[0] = '0';
-    buf[1] = 'x';
-    size_t len = convertHex(buf + 2, v);
-    exBuffer_.resize(oldLen + len + 2);
+    char tmp[24];
+    tmp[0] = '0';
+    tmp[1] = 'x';
+    size_t len = convertHex(tmp + 2, v);
+    append(tmp, len + 2);
     return *this;
 }
 LogStream &LogStream::operator<<(const double &v)
 {
     constexpr static int kMaxNumericSize = 32;
-    if (exBuffer_.empty())
+    if (exBuffer_.empty() && buffer_.avail() >= kMaxNumericSize)
     {
-        if (buffer_.avail() >= kMaxNumericSize)
-        {
-            int len = snprintf(buffer_.current(), kMaxNumericSize, "%.12g", v);
-            buffer_.add(len);
-            return *this;
-        }
-        else
-        {
-            exBuffer_.append(buffer_.data(), buffer_.length());
-        }
+        int len = snprintf(buffer_.current(), kMaxNumericSize, "%.12g", v);
+        buffer_.add(len);
+        return *this;
     }
-    auto oldLen = exBuffer_.length();
-    exBuffer_.resize(oldLen + kMaxNumericSize);
-    int len = snprintf(&(exBuffer_[oldLen]), kMaxNumericSize, "%.12g", v);
-    exBuffer_.resize(oldLen + len);
+    char tmp[kMaxNumericSize];
+    int len = snprintf(tmp, sizeof(tmp), "%.12g", v);
+    if (len > 0)
+    {
+        append(tmp, static_cast<size_t>(len) < sizeof(tmp)
+                        ? static_cast<size_t>(len)
+                        : sizeof(tmp) - 1);
+    }
     return *this;
 }
 
 LogStream &LogStream::operator<<(const long double &v)
 {
     constexpr static int kMaxNumericSize = 48;
-    if (exBuffer_.empty())
+    if (exBuffer_.empty() && buffer_.avail() >= kMaxNumericSize)
     {
-        if (buffer_.avail() >= kMaxNumericSize)
-        {
-            int len = snprintf(buffer_.current(), kMaxNumericSize, "%.12Lg", v);
-            buffer_.add(len);
-            return *this;
-        }
-        else
-        {
-            exBuffer_.append(buffer_.data(), buffer_.length());
-        }
+        int len = snprintf(buffer_.current(), kMaxNumericSize, "%.12Lg", v);
+        buffer_.add(len);
+        return *this;
     }
-    auto oldLen = exBuffer_.length();
-    exBuffer_.resize(oldLen + kMaxNumericSize);
-    int len = snprintf(&(exBuffer_[oldLen]), kMaxNumericSize, "%.12Lg", v);
-    exBuffer_.resize(oldLen + len);
+    char tmp[kMaxNumericSize];
+    int len = snprintf(tmp, sizeof(tmp), "%.12Lg", v);
+    if (len > 0)
+    {
+        append(tmp, static_cast<size_t>(len) < sizeof(tmp)
+                        ? static_cast<size_t>(len)
+                        : sizeof(tmp) - 1);
+    }
     return *this;
 }
 

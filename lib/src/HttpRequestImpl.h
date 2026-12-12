@@ -3,6 +3,7 @@
 #include "HttpUtils.h"
 #include "CacheFile.h"
 #include "impl_forwards.h"
+#include <drogon/utils/Arena.h>
 #include <drogon/utils/Utilities.h>
 #include <drogon/HttpRequest.h>
 #include <drogon/RequestStream.h>
@@ -52,6 +53,8 @@ class HttpRequestImpl : public HttpRequest
     explicit HttpRequestImpl(trantor::EventLoop *loop)
         : creationDate_(trantor::Date::now()), loop_(loop)
     {
+        headers_.reserve(16);
+        cookies_.reserve(4);
     }
 
     void reset()
@@ -71,6 +74,7 @@ class HttpRequestImpl : public HttpRequest
         matchedPathPattern_ = "";
         query_.clear();
         parameters_.clear();
+        arena_.reset();
         jsonPtr_.reset();
         sessionPtr_.reset();
         attributesPtr_.reset();
@@ -720,6 +724,7 @@ class HttpRequestImpl : public HttpRequest
     std::optional<size_t> contentLengthHeaderValue_;
     size_t realContentLength_{0};
     mutable SafeStringMap<std::string> parameters_;
+    mutable utils::Arena arena_;
     mutable std::shared_ptr<Json::Value> jsonPtr_;
     SessionPtr sessionPtr_;
     mutable AttributesPtr attributesPtr_;

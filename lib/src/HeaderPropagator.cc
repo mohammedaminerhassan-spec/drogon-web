@@ -12,17 +12,12 @@
 
 namespace
 {
-// Shared capture limits, enforced both by the plugin capture
-// path (with logging) and by utils::setCurrentPropagatedHeaders
-// (silent filtering for manual callers).
 constexpr std::size_t kMaxPropagatedHeaders = 64;
 constexpr std::size_t kMaxPropagatedValueSize = 4096;
 
 thread_local drogon::utils::PropagatedHeaders currentHeaders;
 thread_local uint64_t currentGeneration{0};
 thread_local bool hasCurrentHeaders{false};
-// Pre-incremented on every store, so the first generation is 1
-// and 0 stays reserved for "no context".
 thread_local uint64_t nextGeneration{0};
 
 bool isTokenChar(unsigned char c)
@@ -77,10 +72,6 @@ std::string toLowerString(std::string_view value)
                    [](unsigned char c) { return std::tolower(c); });
     return out;
 }
-
-// Any control character (tab included) or DEL rejects the value:
-// propagated values are re-emitted on client requests, where a
-// stray control could split headers.
 bool containsForbiddenCtl(std::string_view value)
 {
     for (const char ch : value)
@@ -91,12 +82,6 @@ bool containsForbiddenCtl(std::string_view value)
     }
     return false;
 }
-
-// Normalizes and filters a caller-supplied map. Keys are trimmed
-// and lowercased and must be tokens; values are trimmed, must be
-// non-empty, within the size cap, and free of controls. Invalid
-// entries are dropped. Later entries win on case-folded key
-// collisions.
 drogon::utils::PropagatedHeaders filterHeaders(
     const drogon::utils::PropagatedHeaders &input)
 {
@@ -120,11 +105,6 @@ drogon::utils::PropagatedHeaders filterHeaders(
     }
     return out;
 }
-
-// Clears the thread-local slot only when it still holds the
-// snapshot stored for @p req. A response completing late for an
-// earlier request must not clear a newer request context that
-// this thread now carries.
 void clearMatchedCurrentHeaders(const drogon::HttpRequestPtr &req)
 {
     if (!req)
@@ -159,10 +139,6 @@ bool readBool(const Json::Value &config,
     }
     return value.asBool();
 }
-
-// Accepts a single string (split on commas, entries trimmed) or
-// an array of strings (entries trimmed). Anything else, and
-// non-string array entries, are logged and skipped.
 std::vector<std::string> readStringList(const Json::Value &config,
                                         const char *key,
                                         const char *pluginName)
@@ -205,9 +181,6 @@ std::vector<std::string> readStringList(const Json::Value &config,
 
 bool isFramingHeader(const std::string &lowerName)
 {
-    // Propagating any of these would corrupt the outgoing
-    // request head (host routing, body framing, or hop-by-hop
-    // state), so they are refused regardless of configuration.
     static const std::vector<std::string> kFraming = {
         "host",
         "content-length",
@@ -232,7 +205,7 @@ bool looksSensitive(const std::string &lowerName)
     }
     return false;
 }
-}  // namespace
+}
 
 namespace drogon
 {
@@ -254,7 +227,7 @@ uint64_t setCurrentPropagatedHeaders(const PropagatedHeaders &headers)
     }
     uint64_t generation = ++nextGeneration;
     if (generation == 0)
-        generation = ++nextGeneration;  // wraparound guard
+        generation = ++nextGeneration;
     currentHeaders = std::move(filtered);
     currentGeneration = generation;
     hasCurrentHeaders = true;
@@ -288,13 +261,12 @@ void injectPropagatedHeaders(const HttpRequestPtr &req)
         return;
     for (const auto &entry : *current)
     {
-        // A header the caller set explicitly always wins.
         if (req->getHeader(entry.first).empty())
             req->addHeader(entry.first, entry.second);
     }
 }
 
-}  // namespace utils
+}
 
 namespace plugin
 {
@@ -315,9 +287,6 @@ utils::PropagatedHeaders HeaderPropagator::propagatedHeadersFromRequest(
 
 void HeaderPropagator::onRequest(const HttpRequestPtr &req)
 {
-    // Start from a clean slot: this observer is the first stage
-    // for the request, and a stale context from the previous
-    // request on this IO thread must never leak into it.
     utils::clearCurrentPropagatedHeaders();
     if (!req)
         return;
@@ -399,7 +368,7 @@ void HeaderPropagator::initAndStart(const Json::Value &config)
         if (std::find(headerNames_.begin(), headerNames_.end(), name) !=
             headerNames_.end())
         {
-            continue;  // duplicate after normalization
+            continue;
         }
         if (headerNames_.size() >= kMaxPropagatedHeaders)
         {
@@ -433,9 +402,6 @@ void HeaderPropagator::initAndStart(const Json::Value &config)
     }
 
     std::weak_ptr<HeaderPropagator> weakPtr = shared_from_this();
-    // Observer form: runs before routing on the accepting IO
-    // thread for HTTP and WebSocket-upgrade requests, and cannot
-    // short-circuit the chain (same stage as Tracing).
     drogon::app().registerPreRoutingAdvice(
         [weakPtr](const HttpRequestPtr &req) {
             auto thisPtr = weakPtr.lock();
@@ -467,5 +433,5 @@ void HeaderPropagator::shutdown()
     LOG_TRACE << "HeaderPropagator plugin is shutdown!";
 }
 
-}  // namespace plugin
-}  // namespace drogon
+}
+}

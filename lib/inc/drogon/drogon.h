@@ -7,6 +7,7 @@
 
 #include <drogon/CacheMap.h>
 #include <drogon/HttpAppFramework.h>
+#include <drogon/JsonValue.h>
 #include <drogon/HttpClient.h>
 #include <drogon/HttpController.h>
 #include <drogon/HttpSimpleController.h>
@@ -26,6 +27,10 @@
 #include <drogon/plugins/SecurityHeaders.h>
 #include <drogon/plugins/HeaderPropagator.h>
 #include <drogon/plugins/ExceptionHandler.h>
+#include <drogon/plugins/OtlpExporter.h>
+#include <drogon/plugins/Alerting.h>
+#include <drogon/plugins/ErrorInjection.h>
+#include <drogon/plugins/CongestionControl.h>
 #include <drogon/IntranetIpFilter.h>
 #include <drogon/LocalHostFilter.h>
 #include <drogon/Cookie.h>

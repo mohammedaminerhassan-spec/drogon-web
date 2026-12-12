@@ -1,27 +1,11 @@
-# Development stack: Drogon app behind nginx, with Postgres, MariaDB,
-# Redis and MongoDB for local development.
-#
-# Usage (from the repository root):
-#   docker compose -f docker/dev/compose.yaml up --build
-#
-# The app image (docker/ubuntu/Dockerfile) builds and installs the
-# Drogon library only; it has no CMD. Override `command` below (or in
-# a compose.override.yaml) with your application binary and arguments.
-
 services:
   app:
     build:
       context: ../..
       dockerfile: docker/ubuntu/Dockerfile
     image: web-drogon:dev
-    # Replace with your application entrypoint, e.g.
-    #   command: ["/opt/app/server", "-c", "/opt/app/config.json"]
-    # The placeholder keeps the container alive for debugging
-    # (docker compose exec app sh) until an app command is set.
     command: ["sleep", "infinity"]
     environment:
-      # Consumed by the application through its config.json; the
-      # service names below are the hostnames on the compose network.
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
       MARIADB_HOST: mariadb
@@ -30,7 +14,6 @@ services:
       REDIS_PORT: "6379"
       MONGO_HOST: mongo
       MONGO_PORT: "27017"
-    # Not published to the host: nginx is the only entry point.
     expose:
       - "8080"
     depends_on:
@@ -52,8 +35,6 @@ services:
       - "${HTTPS_PORT:-443}:443"
     volumes:
       - ./nginx.conf:/etc/nginx/nginx.conf:ro
-      # Uncomment to enable the HTTPS server block in nginx.conf:
-      # - ./certs:/etc/nginx/certs:ro
     depends_on:
       - app
     networks:

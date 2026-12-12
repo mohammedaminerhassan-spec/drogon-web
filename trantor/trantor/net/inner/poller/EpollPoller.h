@@ -7,6 +7,7 @@
 #if defined __linux__ || defined _WIN32
 #include <memory>
 #include <map>
+#include <unordered_map>
 using EventList = std::vector<struct epoll_event>;
 #endif
 namespace trantor
@@ -32,6 +33,7 @@ class EpollPoller : public Poller
   private:
 #if defined __linux__ || defined _WIN32
     static const int kInitEventListSize = 16;
+    static constexpr size_t kMaxEventListSize = 4096;
 #ifdef _WIN32
     void *epollfd_;
     EventCallback eventCallback_{[](uint64_t event) {}};
@@ -39,6 +41,7 @@ class EpollPoller : public Poller
     int epollfd_;
 #endif
     EventList events_;
+    std::unordered_map<int, int> registeredEvents_;
     void update(int operation, Channel *channel);
 #ifndef NDEBUG
     using ChannelMap = std::map<int, Channel *>;

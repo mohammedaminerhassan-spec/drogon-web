@@ -1,0 +1,213 @@
+#pragma once
+#include <drogon/exports.h>
+
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <variant>
+#include <vector>
+
+namespace drogon
+{
+
+struct JsonValueParseOptions
+{
+    std::size_t maxDepth = 512;
+    std::size_t maxElements = 1000000;
+};
+
+struct JsonValueWriteOptions
+{
+    enum class FloatPrecisionType
+    {
+        SignificantDigits,
+        DecimalPlaces
+    };
+    bool emitUTF8 = false;
+    unsigned precision = 17;
+    FloatPrecisionType precisionType = FloatPrecisionType::SignificantDigits;
+    bool trailingNewline = false;
+    static JsonValueWriteOptions fastWriterDefaults()
+    {
+        JsonValueWriteOptions options;
+        options.trailingNewline = true;
+        return options;
+    }
+};
+
+class DROGON_EXPORT JsonValue
+{
+  public:
+    enum class Type
+    {
+        Null = 0,
+        Int,
+        UInt,
+        Double,
+        Bool,
+        String,
+        Array,
+        Object
+    };
+
+    using Array = std::vector<JsonValue>;
+    using Object = std::map<std::string, JsonValue, std::less<>>;
+
+    JsonValue() noexcept;
+    JsonValue(std::nullptr_t) noexcept;
+    JsonValue(Type type);
+    JsonValue(bool value) noexcept;
+
+    template <typename T>
+        requires(std::integral<T> && !std::same_as<T, bool>)
+    JsonValue(T value)
+        : storage_(static_cast<int64_t>(value))
+    {
+        if constexpr (std::is_unsigned_v<T>)
+        {
+            storage_.emplace<uint64_t>(static_cast<uint64_t>(value));
+        }
+    }
+
+    template <typename T>
+        requires std::floating_point<T>
+    JsonValue(T value) noexcept
+        : storage_(static_cast<double>(value))
+    {
+    }
+
+    JsonValue(const char *value);
+    JsonValue(std::string value);
+    JsonValue(std::string_view value);
+
+    JsonValue(const JsonValue &other);
+    JsonValue(JsonValue &&other) noexcept;
+    JsonValue &operator=(const JsonValue &other);
+    JsonValue &operator=(JsonValue &&other) noexcept;
+    ~JsonValue();
+    static bool tryParse(std::string_view utf8Json,
+                         JsonValue &out,
+                         std::string *errorOut = nullptr,
+                         const JsonValueParseOptions &options = {});
+    static JsonValue parse(std::string_view utf8Json,
+                           std::string *errorOut = nullptr,
+                           const JsonValueParseOptions &options = {});
+    std::string toJsonString(
+        const JsonValueWriteOptions &options = {}) const;
+    void writeToString(std::string &out,
+                       const JsonValueWriteOptions &options = {}) const;
+    Type type() const noexcept;
+    bool isNull() const noexcept;
+    bool isBool() const noexcept;
+    bool isInt() const noexcept;
+    bool isUInt() const noexcept;
+    bool isInt64() const noexcept;
+    bool isUInt64() const noexcept;
+    bool isIntegral() const noexcept;
+    bool isDouble() const noexcept;
+    bool isNumeric() const noexcept;
+    bool isString() const noexcept;
+    bool isArray() const noexcept;
+    bool isObject() const noexcept;
+    bool isMember(std::string_view key) const;
+    bool asBool() const;
+    int asInt() const;
+    int64_t asInt64() const;
+    unsigned int asUInt() const;
+    uint64_t asUInt64() const;
+    double asDouble() const;
+    std::string asString() const;
+    const JsonValue &operator[](std::string_view key) const;
+    JsonValue &operator[](std::string_view key);
+    const JsonValue &operator[](int index) const;
+    JsonValue &operator[](int index);
+    JsonValue get(std::string_view key, const JsonValue &defaultValue) const;
+    JsonValue get(int index, const JsonValue &defaultValue) const;
+    JsonValue &append(const JsonValue &value);
+    JsonValue &append(JsonValue &&value);
+    std::size_t size() const noexcept;
+    bool empty() const noexcept;
+    explicit operator bool() const noexcept;
+    std::vector<std::string> getMemberNames() const;
+    bool removeMember(std::string_view key);
+    void clear();
+    void swapPayload(JsonValue &other);
+    const Array &elements() const;
+    const Object &members() const;
+    template <bool Const>
+    class IteratorT
+    {
+        using ArrayIter =
+            std::conditional_t<Const, typename Array::const_iterator,
+                               typename Array::iterator>;
+        using ObjectIter =
+            std::conditional_t<Const, typename Object::const_iterator,
+                               typename Object::iterator>;
+        std::variant<ArrayIter, ObjectIter> iter_;
+
+      public:
+        using iterator_category = std::forward_iterator_tag;
+        using difference_type = std::ptrdiff_t;
+        using value_type = JsonValue;
+        using reference =
+            std::conditional_t<Const, const JsonValue &, JsonValue &>;
+        using pointer =
+            std::conditional_t<Const, const JsonValue *, JsonValue *>;
+
+        IteratorT() = default;
+        explicit IteratorT(ArrayIter iter) noexcept
+            : iter_(iter)
+        {
+        }
+        explicit IteratorT(ObjectIter iter) noexcept
+            : iter_(iter)
+        {
+        }
+
+        reference operator*() const;
+        pointer operator->() const
+        {
+            return &(**this);
+        }
+        IteratorT &operator++();
+        IteratorT operator++(int);
+        bool operator==(const IteratorT &other) const
+        {
+            return iter_ == other.iter_;
+        }
+        bool operator!=(const IteratorT &other) const
+        {
+            return !(*this == other);
+        }
+        std::string_view name() const;
+    };
+    using iterator = IteratorT<false>;
+    using const_iterator = IteratorT<true>;
+
+    iterator begin();
+    const_iterator begin() const;
+    const_iterator cbegin() const;
+    iterator end();
+    const_iterator end() const;
+    const_iterator cend() const;
+    friend bool operator==(const JsonValue &lhs, const JsonValue &rhs);
+    friend bool operator!=(const JsonValue &lhs, const JsonValue &rhs);
+    friend bool operator<(const JsonValue &lhs, const JsonValue &rhs);
+    int compare(const JsonValue &other) const;
+
+    static const JsonValue &nullSingleton();
+
+  private:
+    using Storage = std::variant<std::monostate, bool, int64_t, uint64_t,
+                                 double, std::string, Array, Object>;
+    Storage storage_;
+
+    void requireObject(const char *what) const;
+    void requireArray(const char *what) const;
+};
+
+}

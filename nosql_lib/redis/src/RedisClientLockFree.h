@@ -78,9 +78,6 @@ class RedisClientLockFree final
         const std::shared_ptr<RedisSubscriberImpl> &);
     std::shared_ptr<RedisTransaction> makeTransaction(
         const RedisConnectionPtr &connPtr);
-    // Removes connPtr from the ready list if present. Loop thread
-    // only. Used by queued transaction requests so they reserve
-    // the connection that triggered them.
     bool reserveConnection(const RedisConnectionPtr &connPtr);
     void handleNextTask(const RedisConnectionPtr &connPtr);
     void execCommandAsyncWithTimeout(const std::string &command,

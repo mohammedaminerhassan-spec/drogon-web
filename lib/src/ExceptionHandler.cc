@@ -117,10 +117,6 @@ std::string readErrorCode(const Json::Value &config,
     }
     return std::string(code);
 }
-
-// Generic 500 used after the plugin object is gone (the framework
-// slot cannot be uninstalled at shutdown). Kept free of member
-// state so the expired-weak_ptr path still answers safely.
 drogon::HttpResponsePtr makeFallbackErrorResponse()
 {
     Json::Value body(Json::objectValue);
@@ -131,7 +127,7 @@ drogon::HttpResponsePtr makeFallbackErrorResponse()
     resp->addHeader("Cache-Control", "no-store");
     return resp;
 }
-}  // namespace
+}
 
 namespace drogon
 {
@@ -141,13 +137,6 @@ namespace plugin
 ExceptionHandler::ExceptionKind ExceptionHandler::classify(
     const std::exception &ex)
 {
-    // Order follows the documented table. ArgumentError first:
-    // it is both a DrogonDbException and a std::invalid_argument,
-    // and its semantics are the bad-request class. The generic
-    // database rule next: every remaining DB type (Failure and
-    // its SqlError relatives, InternalError, TimeoutError,
-    // UsageError, ConversionError, RangeError) is a dependency
-    // failure regardless of its std::exception relative.
     if (dynamic_cast<const orm::ArgumentError *>(&ex) != nullptr)
         return ExceptionKind::DbArgument;
     if (dynamic_cast<const orm::DrogonDbException *>(&ex) != nullptr)
@@ -223,7 +212,7 @@ void ExceptionHandler::handle(
     }
     const char *whatText = ex.what() != nullptr ? ex.what() : "";
     LOG_ERROR << "ExceptionHandler: unhandled exception "
-              << DrClassMap::demangle(typeid(ex).name().c_str()) << " ("
+              << DrClassMap::demangle(typeid(ex).name()) << " ("
               << kindName(kind) << ") in "
               << (req ? req->methodString() : "?") << " " << pathWithQuery
               << ", what(): " << whatText;
@@ -470,12 +459,8 @@ void ExceptionHandler::initAndStart(const Json::Value &config)
 
 void ExceptionHandler::shutdown()
 {
-    // The framework slot cannot be uninstalled through the public
-    // API; the installed callback keeps answering with the static
-    // fallback body once this object is destroyed. See the class
-    // documentation.
     LOG_TRACE << "ExceptionHandler plugin is shutdown!";
 }
 
-}  // namespace plugin
-}  // namespace drogon
+}
+}

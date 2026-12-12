@@ -72,8 +72,11 @@ class TRANTOR_EXPORT Channel : NonCopyable
     };
     void disableAll()
     {
-        events_ = kNoneEvent;
-        update();
+        if (events_ != kNoneEvent)
+        {
+            events_ = kNoneEvent;
+            update();
+        }
     }
     void remove();
     void removeAfterClose();
@@ -83,23 +86,35 @@ class TRANTOR_EXPORT Channel : NonCopyable
     };
     void enableReading()
     {
-        events_ |= kReadEvent;
-        update();
+        if (!(events_ & kReadEvent))
+        {
+            events_ |= kReadEvent;
+            update();
+        }
     }
     void disableReading()
     {
-        events_ &= ~kReadEvent;
-        update();
+        if (events_ & kReadEvent)
+        {
+            events_ &= ~kReadEvent;
+            update();
+        }
     }
     void enableWriting()
     {
-        events_ |= kWriteEvent;
-        update();
+        if (!(events_ & kWriteEvent))
+        {
+            events_ |= kWriteEvent;
+            update();
+        }
     }
     void disableWriting()
     {
-        events_ &= ~kWriteEvent;
-        update();
+        if (events_ & kWriteEvent)
+        {
+            events_ &= ~kWriteEvent;
+            update();
+        }
     }
     bool isWriting() const
     {
@@ -111,8 +126,11 @@ class TRANTOR_EXPORT Channel : NonCopyable
     }
     void updateEvents(int events)
     {
-        events_ = events;
-        update();
+        if (events_ != events)
+        {
+            events_ = events;
+            update();
+        }
     }
     void tie(const std::shared_ptr<void> &obj)
     {

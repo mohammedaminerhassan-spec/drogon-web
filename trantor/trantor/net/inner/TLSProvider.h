@@ -146,13 +146,13 @@ struct TLSProvider : public std::enable_shared_from_this<TLSProvider>
     TcpConnection* conn_ = nullptr;
     const TLSPolicyPtr policyPtr_;
     const SSLContextPtr contextPtr_;
-    MsgBuffer recvBuffer_;
+    MsgBuffer recvBuffer_{512};
     EventLoop* loop_ = nullptr;
     CertificatePtr peerCertificate_;
     CertificatePtr localCertificate_;
     std::string applicationProtocol_;
     std::string sniName_;
-    MsgBuffer writeBuffer_;
+    MsgBuffer writeBuffer_{512};
 };
 
 std::shared_ptr<TLSProvider> newTLSProvider(TcpConnection* conn,

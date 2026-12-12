@@ -15,13 +15,6 @@ namespace
 constexpr int kDefaultTimeoutMs = 1000;
 constexpr int kMaxTimeoutMs = 60000;
 constexpr std::size_t kMaxDetailLen = 512;
-
-// State of one in-flight readiness evaluation. All fields except
-// the callback move-out are guarded by mutex. The evaluation is
-// finished exactly once: either when the last checker reports, or
-// when the deadline timer fires, whichever comes first. Late
-// completions after the deadline are dropped, so a slow dependency
-// cannot complete the response twice.
 struct ReadinessState
 {
     std::mutex mutex;
@@ -40,11 +33,6 @@ std::string truncateDetail(std::string detail)
     }
     return detail;
 }
-
-// Completes the state if every checker has reported, or if this
-// call is the deadline firing. The response callback is invoked
-// after the lock is released; it is moved out of the state under
-// the lock so it can never run twice.
 void tryFinish(const std::shared_ptr<ReadinessState> &state, bool timedOut)
 {
     std::function<void(const HttpResponsePtr &)> callback;
@@ -224,15 +212,12 @@ std::vector<std::string> readNameList(const Json::Value &config,
     }
     return names;
 }
-}  // namespace
+}
 
 HealthCheck::AsyncChecker HealthCheck::makeDbChecker(std::string clientName)
 {
     return [clientName](AsyncCompletion done) {
         auto &framework = drogon::app();
-        // hasDbClient guards the asserting getDbClient lookup, so a
-        // mistyped name in config fails this check instead of
-        // aborting the process.
         if (!framework.hasDbClient(clientName))
         {
             done(false, "db client not found: " + clientName);
@@ -260,11 +245,11 @@ HealthCheck::AsyncChecker HealthCheck::makeRedisChecker(
 {
     return [clientName](AsyncCompletion done) {
 #ifdef USE_REDIS
-        // NOTE: the framework has no hasRedisClient() guard, and
-        // RedisClientManager::getRedisClient asserts that the name
-        // exists. In assert-enabled builds a wrong name aborts here
-        // before the null check below can run. Keep check_redis
-        // names in sync with the configured Redis clients.
+        if (!drogon::app().hasRedisClient(clientName))
+        {
+            done(false, "redis client not found: " + clientName);
+            return;
+        }
         auto client = drogon::app().getRedisClient(clientName);
         if (!client)
         {
@@ -507,11 +492,6 @@ void HealthCheck::handleReadiness(
     auto *loop = drogon::app().getLoop();
     if (loop != nullptr && timeoutMs_ > 0)
     {
-        // The timer is deliberately not cancelled when all checks
-        // finish first: tryFinish is idempotent, the state is kept
-        // alive by the timer capture until it fires (bounded by
-        // timeoutMs_), and invalidating a timer from a database or
-        // redis callback thread would cross loop threads.
         loop->runAfter(timeoutMs_ / 1000.0,
                        [state]() { tryFinish(state, true); });
     }
@@ -544,7 +524,5 @@ void HealthCheck::handleReadiness(
             completion(false, "checker threw an exception");
         }
     }
-
-    // Covers the empty-registry case; a no-op otherwise.
     tryFinish(state, false);
 }

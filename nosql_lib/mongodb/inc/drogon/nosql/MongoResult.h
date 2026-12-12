@@ -12,25 +12,6 @@ namespace drogon
 namespace nosql
 {
 class MongoClientImpl;
-
-/**
- * @brief Value result of a MongoDB operation.
- *
- * A MongoResult is only delivered through MongoResultCallback on
- * success; failures go to MongoExceptionCallback instead, so a
- * delivered result always reports ok() == true. Find operations drain
- * their cursor eagerly (capped by maxDocs, see MongoClient::find) into
- * documents(); insert/update/delete results carry no documents, only
- * insertedId()/insertedIds()/upsertedId()/counts. (insertMany fills
- * insertedIds() in input order; insertOne fills both insertedId()
- * and a one-element insertedIds().) Documents are relaxed Extended
- * JSON converted
- * to Json::Value, so BSON-only types keep their Extended JSON wrapper
- * form (e.g. an ObjectId appears as {"$oid": "<hex>"}).
- *
- * Header-only by design (no MongoResult.cc): all members are plain
- * values, unlike RedisResult which wraps a hiredis reply pointer.
- */
 class DROGON_EXPORT MongoResult
 {
   public:
@@ -60,7 +41,6 @@ class DROGON_EXPORT MongoResult
     {
         return documents_.empty();
     }
-    // Throws std::out_of_range if index >= size() (via vector::at).
     const Json::Value &operator[](size_t index) const
     {
         return documents_.at(index);
@@ -74,7 +54,6 @@ class DROGON_EXPORT MongoResult
     {
         return insertedId_;
     }
-    // insertMany only (input order); insertOne sets a 1-element list.
     const std::vector<std::string> &insertedIds() const noexcept
     {
         return insertedIds_;
@@ -83,8 +62,6 @@ class DROGON_EXPORT MongoResult
     {
         return !upsertedId_.empty();
     }
-    // Set when an upserting updateOne/updateMany inserted a new
-    // document (server reply "upsertedId", stringified like _id).
     const std::string &upsertedId() const noexcept
     {
         return upsertedId_;
@@ -106,9 +83,6 @@ class DROGON_EXPORT MongoResult
     {
         return deletedCount_;
     }
-    // Primary count for the operation: insertedCount for
-    // insertOne/insertMany, modifiedCount for updateOne/updateMany,
-    // deletedCount for deleteOne/deleteMany, 0 for find/findOne/ping.
     int64_t affectedCount() const noexcept
     {
         return affectedCount_;
@@ -165,5 +139,5 @@ class DROGON_EXPORT MongoResult
 };
 
 using MongoResultCallback = std::function<void(const MongoResult &)>;
-}  // namespace nosql
-}  // namespace drogon
+}
+}

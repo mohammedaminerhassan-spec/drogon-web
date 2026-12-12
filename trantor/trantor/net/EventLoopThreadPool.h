@@ -5,9 +5,14 @@
 #include <vector>
 #include <memory>
 #include <atomic>
+#include <mutex>
 
 namespace trantor
 {
+void setEventLoopThreadAffinityConfig(
+    bool enabled,
+    std::shared_ptr<const std::vector<int>> mask);
+
 class TRANTOR_EXPORT EventLoopThreadPool : NonCopyable
 {
   public:
@@ -23,9 +28,14 @@ class TRANTOR_EXPORT EventLoopThreadPool : NonCopyable
     EventLoop *getNextLoop();
     EventLoop *getLoop(size_t id);
     std::vector<EventLoop *> getLoops() const;
+    void setCpuAffinity(bool enable);
+    void setCpuAffinityMask(std::vector<int> cpus);
 
   private:
     std::vector<std::shared_ptr<EventLoopThread>> loopThreadVector_;
     std::atomic<size_t> loopIndex_{0};
+    std::atomic<bool> cpuAffinityEnabled_{false};
+    std::mutex cpuAffinityMutex_;
+    std::shared_ptr<const std::vector<int>> cpuAffinityMask_;
 };
 }

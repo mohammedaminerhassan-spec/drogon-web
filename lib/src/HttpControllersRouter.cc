@@ -569,13 +569,22 @@ void HttpControllersRouter::addHttpPath(
 
 RouteResult HttpControllersRouter::route(const HttpRequestImplPtr &req)
 {
-    std::string loweredPath(req->path().length(), 0);
-    std::transform(req->path().begin(),
-                   req->path().end(),
-                   loweredPath.begin(),
-                   [](unsigned char c) { return tolower(c); });
+    const std::string &path = req->path();
+    std::string loweredPath;
+    const std::string *pathKey = &path;
+    if (std::any_of(path.begin(), path.end(), [](unsigned char c) {
+            return c != tolower(c);
+        }))
     {
-        auto it = simpleCtrlMap_.find(loweredPath);
+        loweredPath.resize(path.size());
+        std::transform(path.begin(),
+                       path.end(),
+                       loweredPath.begin(),
+                       [](unsigned char c) { return tolower(c); });
+        pathKey = &loweredPath;
+    }
+    {
+        auto it = simpleCtrlMap_.find(*pathKey);
         if (it != simpleCtrlMap_.end())
         {
             auto &ctrlInfo = it->second;
@@ -590,7 +599,7 @@ RouteResult HttpControllersRouter::route(const HttpRequestImplPtr &req)
     }
     HttpControllerRouterItem *routerItemPtr = nullptr;
     std::smatch result;
-    auto it = ctrlMap_.find(loweredPath);
+    auto it = ctrlMap_.find(*pathKey);
     if (it != ctrlMap_.end())
     {
         routerItemPtr = &it->second;
@@ -661,15 +670,24 @@ RouteResult HttpControllersRouter::route(const HttpRequestImplPtr &req)
 
 RouteResult HttpControllersRouter::routeWs(const HttpRequestImplPtr &req)
 {
-    std::string wsKey = req->getHeaderBy("sec-websocket-key");
+    const std::string &wsKey = req->getHeaderBy("sec-websocket-key");
     if (!wsKey.empty())
     {
-        std::string pathLower(req->path().length(), 0);
-        std::transform(req->path().begin(),
-                       req->path().end(),
-                       pathLower.begin(),
-                       [](unsigned char c) { return tolower(c); });
-        auto iter = wsCtrlMap_.find(pathLower);
+        const std::string &path = req->path();
+        std::string loweredPath;
+        const std::string *pathKey = &path;
+        if (std::any_of(path.begin(), path.end(), [](unsigned char c) {
+                return c != tolower(c);
+            }))
+        {
+            loweredPath.resize(path.size());
+            std::transform(path.begin(),
+                           path.end(),
+                           loweredPath.begin(),
+                           [](unsigned char c) { return tolower(c); });
+            pathKey = &loweredPath;
+        }
+        auto iter = wsCtrlMap_.find(*pathKey);
         if (iter != wsCtrlMap_.end())
         {
             auto &ctrlInfo = iter->second;

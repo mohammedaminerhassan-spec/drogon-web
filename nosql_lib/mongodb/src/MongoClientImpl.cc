@@ -2,6 +2,8 @@
 
 #include <bson/bson.h>
 #include <mongoc/mongoc.h>
+#include <trantor/utils/Logger.h>
+#include <chrono>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -16,14 +18,50 @@ namespace nosql
 {
 namespace
 {
-// libmongoc must be initialized once, before any other call, and
-// mongoc_cleanup() is intentionally never called: cleanup is only
-// safe when no client exists anywhere in the process, which a
-// library cannot guarantee. Initialization is process-lifetime.
 void ensureMongocInit()
 {
     static std::once_flag once;
     std::call_once(once, []() { mongoc_init(); });
+}
+constexpr size_t kMaxBsonJsonBytes = 16 * 1024 * 1024;
+constexpr size_t kMaxJsonDepth = 200;
+constexpr size_t kMaxJsonNodes = 1000000;
+constexpr int32_t kPoolPopTimeoutMs = 5000;
+void invokeCallbackSafely(const std::function<void()> &fn, const char *what)
+{
+    try
+    {
+        fn();
+    }
+    catch (const std::exception &e)
+    {
+        LOG_ERROR << "mongo " << what << " callback threw: " << e.what();
+    }
+    catch (...)
+    {
+        LOG_ERROR << "mongo " << what << " callback threw unknown exception";
+    }
+}
+std::string redactUriUserinfo(const char *message)
+{
+    if (!message)
+    {
+        return "unknown error";
+    }
+    std::string text(message);
+    auto scheme = text.find("://");
+    if (scheme != std::string::npos)
+    {
+        auto authorityStart = scheme + 3;
+        auto at = text.find('@', authorityStart);
+        auto slash = text.find('/', authorityStart);
+        if (at != std::string::npos &&
+            (slash == std::string::npos || at < slash))
+        {
+            text.replace(authorityStart, at - authorityStart, "***");
+        }
+    }
+    return text;
 }
 
 struct BsonDestroy
@@ -73,9 +111,6 @@ struct BsonFree
     }
 };
 using BsonStringPtr = std::unique_ptr<char, BsonFree>;
-
-// Stack reply document in canonical libmongoc style: a bson_t
-// storage location that the called function fills in.
 struct StackBson
 {
     bson_t doc;
@@ -106,8 +141,6 @@ MongoException makeException(const bson_error_t &error, const char *context)
     message += error.message ? error.message : "unknown error";
     message += " (domain=" + std::to_string(error.domain);
     message += ", code=" + std::to_string(error.code) + ")";
-    // All libmongoc/server errors map to kServerError for now; the
-    // domain/code pair above keeps the precise reason available.
     return MongoException(MongoErrorCode::kServerError, std::move(message));
 }
 
@@ -122,11 +155,6 @@ std::string stringifyJson(const Json::Value &value)
     });
     return Json::writeString(builder, value);
 }
-
-// A null value becomes the empty document {} (match-all filter /
-// empty insert). Anything non-object is rejected: bson_new_from_json
-// accepts a single JSON object only, so array/pipeline updates are
-// not supported through the Json::Value API.
 BsonPtr jsonToBson(const Json::Value &value, const char *what)
 {
     Json::Value object =
@@ -137,10 +165,39 @@ BsonPtr jsonToBson(const Json::Value &value, const char *what)
                              std::string(what) +
                                  " must be a JSON object (or null)");
     }
+    {
+        std::vector<std::pair<const Json::Value *, size_t>> stack;
+        stack.emplace_back(&object, 1);
+        size_t nodes = 0;
+        while (!stack.empty())
+        {
+            auto [value, depth] = stack.back();
+            stack.pop_back();
+            if (depth > kMaxJsonDepth || ++nodes > kMaxJsonNodes)
+            {
+                throw MongoException(
+                    MongoErrorCode::kConversionError,
+                    std::string(what) +
+                        " exceeds maximum JSON depth/node count");
+            }
+            if (value->isObject() || value->isArray())
+            {
+                for (auto it = value->begin(); it != value->end(); ++it)
+                {
+                    stack.emplace_back(&(*it), depth + 1);
+                }
+            }
+        }
+    }
     auto text = stringifyJson(object);
+    if (text.size() > kMaxBsonJsonBytes)
+    {
+        throw MongoException(
+            MongoErrorCode::kConversionError,
+            std::string(what) +
+                " exceeds maximum BSON document size (16 MiB)");
+    }
     bson_error_t error{};
-    // Length -1 lets libbson use strlen; stringifyJson output never
-    // contains a raw NUL byte (jsoncpp escapes it).
     BsonPtr doc(bson_new_from_json(
         reinterpret_cast<const uint8_t *>(text.c_str()), -1, &error));
     if (!doc)
@@ -180,7 +237,7 @@ Json::Value bsonToJson(const bson_t *doc)
 int64_t replyCount(const bson_t *reply, const char *key)
 {
     bson_iter_t iter;
-    if (!bson_iter_init_find(reply, &iter, key))
+    if (!bson_iter_init_find(&iter, reply, key))
     {
         return 0;
     }
@@ -200,7 +257,7 @@ int64_t replyCount(const bson_t *reply, const char *key)
 std::string idToString(const bson_t *doc, const char *key)
 {
     bson_iter_t iter;
-    if (!bson_iter_init_find(doc, &iter, key))
+    if (!bson_iter_init_find(&iter, doc, key))
     {
         return "";
     }
@@ -264,20 +321,23 @@ void appendInt64(bson_t *doc, const char *key, int64_t value)
                                  key + ")");
     }
 }
-
-// RAII pooled-client holder: pops on construction, pushes back on
-// destruction (i.e. before any user callback runs).
 class ClientGuard
 {
   public:
-    explicit ClientGuard(mongoc_client_pool_t *pool)
-        : pool_(pool), client_(mongoc_client_pool_pop(pool))
+    explicit ClientGuard(mongoc_client_pool_t *pool) : pool_(pool)
     {
-        if (!client_)
+        auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(kPoolPopTimeoutMs);
+        while (!(client_ = mongoc_client_pool_try_pop(pool)))
         {
-            throw MongoException(
-                MongoErrorCode::kConnection,
-                "failed to pop a client from the MongoDB connection pool");
+            if (std::chrono::steady_clock::now() >= deadline)
+            {
+                throw MongoException(
+                    MongoErrorCode::kConnection,
+                    "timed out waiting for a pooled MongoDB client "
+                    "(pool exhausted or pool closing)");
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
     }
     ~ClientGuard()
@@ -296,27 +356,60 @@ class ClientGuard
 
   private:
     mongoc_client_pool_t *pool_;
-    mongoc_client_t *client_;
+    mongoc_client_t *client_{nullptr};
 };
-
-// Validation deliberately runs on the worker thread (inside the
-// do* bodies) so callbacks are never invoked inline on the calling
-// thread -- the coroutine awaiter resumes from the callback and
-// must not be resumed re-entrantly from await_suspend.
 void requireDbColl(const std::string &db, const std::string &collection)
 {
+    auto invalid = [](const char *what) {
+        throw MongoException(MongoErrorCode::kInvalidArgument,
+                             std::string("invalid ") + what + " name");
+    };
     if (db.empty() || collection.empty())
     {
         throw MongoException(
             MongoErrorCode::kInvalidArgument,
             "database and collection names must be non-empty");
     }
+    for (char c : db)
+    {
+        auto u = static_cast<unsigned char>(c);
+        if (u < 0x20 || u == 0x7F)
+        {
+            invalid("database");
+        }
+        switch (c)
+        {
+            case '/':
+            case '\\':
+            case '.':
+            case '"':
+            case '$':
+            case '*':
+            case '<':
+            case '>':
+            case ':':
+            case '|':
+            case '?':
+                invalid("database");
+            default:
+                break;
+        }
+    }
+    for (char c : collection)
+    {
+        auto u = static_cast<unsigned char>(c);
+        if (u < 0x20 || u == 0x7F || c == '$')
+        {
+            invalid("collection");
+        }
+    }
+    if (collection.rfind("system.", 0) == 0)
+    {
+        throw MongoException(
+            MongoErrorCode::kInvalidArgument,
+            "collection names starting with \"system.\" are reserved");
+    }
 }
-
-// BSON opts document carrying {"upsert": true}. The non-_with_opts
-// update entry points take a BSON opts document (with "upsert" as a
-// documented option) in libmongoc 1.21; the typed mongoc_update_opts_t
-// API only arrived in later releases and is not used.
 BsonPtr makeUpsertOpts(bool upsert)
 {
     BsonPtr opts(bson_new());
@@ -327,7 +420,7 @@ BsonPtr makeUpsertOpts(bool upsert)
     }
     return opts;
 }
-}  // namespace
+}
 
 std::shared_ptr<MongoClient> MongoClient::newMongoClient(
     const std::string &connInfo)
@@ -344,12 +437,8 @@ MongoClientImpl::MongoClientImpl(const std::string &connInfo)
     {
         throw MongoException(
             MongoErrorCode::kInvalidArgument,
-            std::string("invalid MongoDB URI: ") +
-                (error.message ? error.message : "unknown error"));
+            "invalid MongoDB URI: " + redactUriUserinfo(error.message));
     }
-    // The URI is kept in uri_ for the pool's whole lifetime (see
-    // MongoClientImpl.h) and destroyed in the destructor after the
-    // pool. It is never logged or echoed: it may carry a password.
     pool_ = mongoc_client_pool_new(uri_);
     if (!pool_)
     {
@@ -401,17 +490,18 @@ void MongoClientImpl::runPooled(MongoResultCallback &&resultCallback,
                 MongoErrorCode::kInternalError,
                 "unknown error during MongoDB operation");
         }
-    }  // pooled client returned here, before user callbacks run
+    }
     if (error)
     {
         if (exceptionCallback)
         {
-            exceptionCallback(*error);
+            invokeCallbackSafely([&]() { exceptionCallback(*error); },
+                                 "exception");
         }
     }
     else if (resultCallback)
     {
-        resultCallback(result);
+        invokeCallbackSafely([&]() { resultCallback(result); }, "result");
     }
 }
 
@@ -419,12 +509,6 @@ void MongoClientImpl::launch(MongoResultCallback &&resultCallback,
                              MongoExceptionCallback &&exceptionCallback,
                              Operation operation)
 {
-    // The operation lambda may capture `this` raw: it is only ever
-    // invoked by runPooled, which runs on this detached thread while
-    // the thread lambda below holds a shared_ptr keeping the impl
-    // (and thus the pool) alive. Callbacks are copied (not moved)
-    // into the thread so a thread-creation failure can still be
-    // reported through exceptionCallback synchronously.
     auto self = shared_from_this();
     try
     {
@@ -437,20 +521,28 @@ void MongoClientImpl::launch(MongoResultCallback &&resultCallback,
     {
         if (exceptionCallback)
         {
-            exceptionCallback(
-                MongoException(MongoErrorCode::kInternalError,
-                               std::string("failed to start MongoDB worker "
-                                           "thread: ") +
-                                   e.what()));
+            invokeCallbackSafely(
+                [&]() {
+                    exceptionCallback(
+                        MongoException(MongoErrorCode::kInternalError,
+                                       std::string("failed to start MongoDB "
+                                                   "worker thread: ") +
+                                           e.what()));
+                },
+                "exception");
         }
     }
     catch (...)
     {
         if (exceptionCallback)
         {
-            exceptionCallback(MongoException(
-                MongoErrorCode::kInternalError,
-                "failed to start MongoDB worker thread"));
+            invokeCallbackSafely(
+                [&]() {
+                    exceptionCallback(MongoException(
+                        MongoErrorCode::kInternalError,
+                        "failed to start MongoDB worker thread"));
+                },
+                "exception");
         }
     }
 }
@@ -619,8 +711,6 @@ MongoResult MongoClientImpl::doInsert(mongoc_client_t *client,
     {
         throw makeException(error, "insertOne");
     }
-    // libmongoc generates and appends an _id into the document when
-    // the caller did not provide one, so read it back from doc.
     MongoResult result;
     auto id = idToString(doc.get(), "_id");
     auto inserted = replyCount(reply.get(), "insertedCount");
@@ -645,14 +735,6 @@ MongoResult MongoClientImpl::doInsertMany(
         throw MongoException(MongoErrorCode::kInvalidArgument,
                              "insertMany requires at least one document");
     }
-    // mongoc_collection_insert_many takes an array of bson_t
-    // pointers; the BsonPtrs keep them alive until the call returns.
-    // Ordered semantics (driver/server default): the first error
-    // stops the batch. On failure we throw (documents inserted
-    // before the error stay inserted, but no partial result is
-    // reported); on success insertedCount/insertedIds are exact --
-    // _ids are read back from the local documents, into which
-    // libmongoc appends generated _id fields.
     std::vector<BsonPtr> docs;
     docs.reserve(documents.size());
     std::vector<const bson_t *> ptrs;
@@ -699,10 +781,15 @@ MongoResult MongoClientImpl::doFind(mongoc_client_t *client,
                                     const Json::Value &sort)
 {
     requireDbColl(db, collection);
+    if (maxDocs > kHardMaxDocs)
+    {
+        throw MongoException(
+            MongoErrorCode::kInvalidArgument,
+            "maxDocs exceeds the hard limit of " +
+                std::to_string(kHardMaxDocs) +
+                " documents; paginate with skip instead");
+    }
     auto filterDoc = jsonToBson(filter, "filter");
-    // Server-side find options in the opts BSON (documented
-    // find_with_opts options: limit/skip are int64, sort is a
-    // document). No mongoc_find_opts_t typed API is needed.
     BsonPtr opts(bson_new());
     if (maxDocs > 0)
     {
@@ -735,8 +822,6 @@ MongoResult MongoClientImpl::doFind(mongoc_client_t *client,
     bool capped = false;
     while (mongoc_cursor_next(cursor.get(), &doc))
     {
-        // Convert before the next iteration: doc is only valid
-        // until the following mongoc_cursor_next() call.
         documents.push_back(bsonToJson(doc));
         if (maxDocs > 0 && documents.size() >= maxDocs)
         {
@@ -818,5 +903,5 @@ MongoResult MongoClientImpl::doDelete(mongoc_client_t *client,
     result.setDeletedCount(replyCount(reply.get(), "deletedCount"));
     return result;
 }
-}  // namespace nosql
-}  // namespace drogon
+}
+}

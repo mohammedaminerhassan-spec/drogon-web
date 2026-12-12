@@ -275,7 +275,6 @@ class CacheMap
 
         return flag;
     }
-    /// Return the number of entries currently in the map.
     size_t size()
     {
         std::lock_guard<std::mutex> lock(mtx_);

@@ -179,13 +179,6 @@ class RedisConnection : public trantor::NonCopyable,
     {
         return loop_;
     }
-
-    // True while this connection is reserved by an open MULTI
-    // transaction. Set by the clients when a transaction is created
-    // and cleared when EXEC or DISCARD completes on the wire. The
-    // clients must not hand this connection to a queued task while
-    // it is set, or that task would be queued inside the
-    // transaction by the server.
     void setInTransaction(bool inTransaction)
     {
         inTransaction_.store(inTransaction);
@@ -194,9 +187,6 @@ class RedisConnection : public trantor::NonCopyable,
     {
         return inTransaction_.load();
     }
-
-    // status_ is only mutated on the owning loop thread, so this
-    // must only be called from that thread.
     bool isConnected() const
     {
         return status_ == ConnectStatus::kConnected;

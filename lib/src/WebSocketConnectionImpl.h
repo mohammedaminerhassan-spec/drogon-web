@@ -19,10 +19,6 @@ class WebSocketMessageParser
 {
   public:
     bool parse(trantor::MsgBuffer *buffer, bool isServer = true);
-
-    // RFC 7693 permessage-deflate negotiated state (default off:
-    // RSV1 frames are rejected unless negotiated). Set by
-    // WebSocketConnectionImpl once the handshake agrees.
     void setPermessageDeflateEnabled(bool enabled)
     {
         permessageDeflate_ = enabled;
@@ -92,12 +88,6 @@ class WebSocketConnectionImpl final
     {
         messageCallback_ = callback;
     }
-
-    // Enable RFC 7693 permessage-deflate for this connection.
-    // Must only be called after the handshake negotiated the
-    // extension (see HttpControllerBinder/WebSocketClientImpl);
-    // default off, and inbound RSV1 frames are rejected while off.
-    // No context takeover: every message uses a fresh zlib stream.
     void setPermessageDeflateEnabled(bool enabled)
     {
         permessageDeflate_ = enabled;
@@ -135,8 +125,6 @@ class WebSocketConnectionImpl final
     size_t pingCountInWindow_{0};
     std::chrono::steady_clock::time_point pingWindowStart_{};
     std::optional<std::chrono::steady_clock::time_point> awaitingPongSince_;
-    // RFC 7693: messages below this size are never compressed
-    // (fresh-stream overhead exceeds any gain). Default off overall.
     static constexpr size_t kMinCompressSize = 64;
     bool permessageDeflate_{false};
 
