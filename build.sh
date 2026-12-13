@@ -1,80 +1,97 @@
 #!/usr/bin/env bash
-function build_drogon() {
-    git submodule update --init
+set -euo pipefail
+
+# Enforce Linux-only build target (Ubuntu / WSL / Linux servers)
+if [ "$(uname -s)" != "Linux" ]; then
+    echo "Error: web-drogon targets Linux servers only (run inside Linux or WSL Ubuntu)." >&2
+    exit 1
+fi
+
+build_drogon() {
+    local mode="${1:-0}"
+
+    if [ -f .gitmodules ]; then
+        git submodule update --init
+    fi
+
     rm -f lib/inc/drogon/config.h
-    current_dir="${PWD}"
-    build_dir='./build'
-    if [ -d $build_dir ]; then
+    local current_dir="${PWD}"
+    local build_dir="./build"
+
+    if [ -d "$build_dir" ]; then
         echo "Deleted folder: ${build_dir}"
-        rm -rf $build_dir
+        rm -rf "$build_dir"
     fi
+
     echo "Created building folder: ${build_dir}"
-    mkdir $build_dir
+    mkdir -p "$build_dir"
+    cd "$build_dir"
 
-    echo "Entering folder: ${build_dir}"
-    cd $build_dir
+    local cmake_args=(
+        -DCMAKE_BUILD_TYPE=Release
+        -DCMAKE_CXX_STANDARD=20
+    )
 
-    echo "Start building drogon ..."
-    if [ $1 -eq 1 ]; then
-        cmake .. -DBUILD_TESTING=YES $cmake_gen
-    elif [ $1 -eq 2 ]; then
-        cmake .. -DBUILD_TESTING=YES -DBUILD_SHARED_LIBS=ON -DCMAKE_CXX_VISIBILITY_PRESET=hidden -DCMAKE_VISIBILITY_INLINES_HIDDEN=1 $cmake_gen
-    else
-        cmake .. -DCMAKE_BUILD_TYPE=release $cmake_gen
-    fi
-    if [ "$?" != "0" ]; then
-        exit -1
-    fi
-    
-    $make_program $make_flags
-    if [ "$?" != "0" ]; then
-        exit -1
+    # Prefer Clang/LLVM if available and CC/CXX not explicitly overridden
+    if [ -z "${CC:-}" ] && [ -z "${CXX:-}" ] && command -v clang >/dev/null 2>&1 && command -v clang++ >/dev/null 2>&1; then
+        cmake_args+=(-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++)
     fi
 
-    echo "Installing ..."
-    $make_program install
-    cd $current_dir
+    # Optional: pass EXTRA_CMAKE_FLAGS or enable shared build with -shared
+    if [ "$mode" -eq 2 ]; then
+        cmake_args+=(
+            -DBUILD_SHARED_LIBS=ON
+            -DCMAKE_CXX_VISIBILITY_PRESET=hidden
+            -DCMAKE_VISIBILITY_INLINES_HIDDEN=1
+        )
+    fi
+
+    if [ -n "${CMAKE_INSTALL_PREFIX:-}" ]; then
+        cmake_args+=("-DCMAKE_INSTALL_PREFIX=${CMAKE_INSTALL_PREFIX}")
+    fi
+
+    echo "Start building web-drogon (Linux Release) ..."
+    cmake .. "${cmake_gen[@]}" "${cmake_args[@]}"
+
+    "$make_program" "${make_flags[@]}"
+
+    if [ "${SKIP_INSTALL:-0}" != "1" ]; then
+        echo "Installing ..."
+        if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1 && [ -z "${CMAKE_INSTALL_PREFIX:-}" ]; then
+            sudo "$make_program" install
+        else
+            "$make_program" install
+        fi
+    fi
+
+    cd "$current_dir"
 }
 
-make_program=make
-make_flags=''
-cmake_gen=''
-parallel=1
-
-case $(uname) in
- FreeBSD)
-    nproc=$(sysctl -n hw.ncpu)
-    ;;
- Darwin)
-    nproc=$(sysctl -n hw.ncpu)
-    ;;
- *)
-    nproc=$(nproc)
-    ;;
-esac
-case nproc in
- 1)
-    parallel=$(( nproc + 1 ))
-    ;;
- 2)
-    parallel=$(( nproc + 1 ))
-    ;;
- *)
-    parallel=$(( nproc + 2 ))
-    ;;
+nproc_val=$(nproc)
+case "$nproc_val" in
+    1|2)
+        parallel=$(( nproc_val + 1 ))
+        ;;
+    *)
+        parallel=$(( nproc_val + 2 ))
+        ;;
 esac
 
-if [ -f /bin/ninja ]; then
-    make_program=ninja
-    cmake_gen='-GNinja'
+cmake_gen=()
+make_flags=()
+if command -v ninja >/dev/null 2>&1; then
+    make_program="ninja"
+    cmake_gen=(-GNinja)
 else
-    make_flags="$make_flags -j$parallel"
+    make_program="make"
+    make_flags=("-j${parallel}")
 fi
 
-if [ "X$1" = "X-t" ]; then
-    build_drogon 1
-elif [ "X$1" = "X-tshared" ]; then
-    build_drogon 2
-else
-    build_drogon 0
-fi
+case "${1:-}" in
+    -shared|-tshared)
+        build_drogon 2
+        ;;
+    *)
+        build_drogon 0
+        ;;
+esac
