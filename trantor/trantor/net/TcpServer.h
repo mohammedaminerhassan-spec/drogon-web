@@ -30,6 +30,8 @@ class TRANTOR_EXPORT TcpServer : NonCopyable
     {
         assert(!started_);
         loopPoolPtr_ = std::make_shared<EventLoopThreadPool>(num);
+        if (threadPerCoreConfigured_)
+            loopPoolPtr_->setThreadPerCoreAffinity(threadPerCoreAffinity_);
         loopPoolPtr_->start();
         ioLoops_ = loopPoolPtr_->getLoops();
         numIoLoops_ = ioLoops_.size();
@@ -39,9 +41,31 @@ class TRANTOR_EXPORT TcpServer : NonCopyable
         assert(pool->size() > 0);
         assert(!started_);
         loopPoolPtr_ = pool;
+        if (threadPerCoreConfigured_)
+            loopPoolPtr_->setThreadPerCoreAffinity(threadPerCoreAffinity_);
         loopPoolPtr_->start();
         ioLoops_ = loopPoolPtr_->getLoops();
         numIoLoops_ = ioLoops_.size();
+    }
+    void setThreadPerCoreAffinity(bool enable)
+    {
+        threadPerCoreAffinity_ = enable;
+        threadPerCoreConfigured_ = true;
+        if (loopPoolPtr_)
+            loopPoolPtr_->setThreadPerCoreAffinity(enable);
+    }
+    bool threadPerCoreAffinity() const
+    {
+        return threadPerCoreAffinity_;
+    }
+    void setReusePortAcceptors(bool enable)
+    {
+        assert(!started_);
+        reusePortAcceptorsEnabled_ = enable;
+    }
+    bool reusePortAcceptors() const
+    {
+        return reusePortAcceptorsEnabled_;
     }
     void setIoLoops(const std::vector<trantor::EventLoop *> &ioLoops)
     {
@@ -140,10 +164,19 @@ class TRANTOR_EXPORT TcpServer : NonCopyable
   private:
     void handleCloseInLoop(const TcpConnectionPtr &connectionPtr);
     void newConnection(int fd, const InetAddress &peer);
+    void newConnectionOnLoop(EventLoop *ioLoop,
+                             int fd,
+                             const InetAddress &peer);
+    void onReusePortAccept(EventLoop *ioLoop,
+                           int fd,
+                           const InetAddress &peer);
+    void startReusePortAcceptorsInLoop();
+    void stopReusePortAcceptorsInLoop();
     void connectionClosed(const TcpConnectionPtr &connectionPtr);
 
     EventLoop *loop_;
     std::unique_ptr<Acceptor> acceptorPtr_;
+    bool reUsePortSaved_{true};
     std::string serverName_;
     std::set<TcpConnectionPtr> connSet_;
 
@@ -156,6 +189,10 @@ class TRANTOR_EXPORT TcpServer : NonCopyable
     bool zeroCopyEnabled_{false};
 
     size_t idleTimeout_{0};
+    bool threadPerCoreAffinity_{false};
+    bool threadPerCoreConfigured_{false};
+    bool reusePortAcceptorsEnabled_{false};
+    std::vector<std::unique_ptr<Acceptor>> ioAcceptors_;
     std::map<EventLoop *, std::shared_ptr<TimingWheel>> timingWheelMap_;
     std::shared_ptr<EventLoopThreadPool> loopPoolPtr_;
     std::vector<EventLoop *> ioLoops_;

@@ -65,7 +65,7 @@ class KafkaConsumerImpl final
     int pollTimeoutMs_{100};
 
     std::mutex mutex_;
-    std::map<std::pair<std::string, int32_t>, int64_t> storedOffsets_;
+    std::map<std::string, std::map<int32_t, int64_t>> storedOffsets_;
     KafkaMessageCallback messageCallback_;
     KafkaRebalanceCallback rebalanceCallback_;
     KafkaExceptionCallback errorCallback_;

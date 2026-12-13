@@ -8,6 +8,7 @@
 #include <trantor/utils/AsyncFileLogger.h>
 #include <algorithm>
 #include <atomic>
+#include <shared_mutex>
 #include "AOPAdvice.h"
 #include "ConfigLoader.h"
 #include "DbClientManager.h"
@@ -407,12 +408,45 @@ HttpAppFramework &HttpAppFrameworkImpl::setMaxConnectionNumPerIP(
     return *this;
 }
 
+#if !defined(_WIN32) && !TARGET_OS_IOS
+void HttpAppFrameworkImpl::applyDevHotReloadConfig()
+{
+    devHotReloadEnabled_ = false;
+    devHotReloadDirs_.clear();
+    devHotReloadDebounceSeconds_ = 0.5;
+    if (!jsonConfig_.isObject() || !jsonConfig_.isMember("dev_hot_reload"))
+        return;
+    const JsonValue &cfg = jsonConfig_["dev_hot_reload"];
+    if (!cfg.isObject())
+        return;
+    const JsonValue &enabled = cfg["enabled"];
+    devHotReloadEnabled_ = enabled.isBool() && enabled.asBool();
+    if (!devHotReloadEnabled_)
+        return;
+    const JsonValue &dirs = cfg["dirs"];
+    if (dirs.isArray())
+    {
+        for (const auto &dir : dirs.elements())
+        {
+            if (dir.isString())
+                devHotReloadDirs_.push_back(dir.asString());
+        }
+    }
+    const JsonValue &debounce = cfg["debounce_seconds"];
+    if (debounce.isNumeric())
+        devHotReloadDebounceSeconds_ = debounce.asDouble();
+}
+#endif
+
 HttpAppFramework &HttpAppFrameworkImpl::loadConfigFile(
     const std::string &fileName)
 {
     ConfigLoader loader(fileName);
     loader.load();
     jsonConfig_ = loader.jsonValue();
+#if !defined(_WIN32) && !TARGET_OS_IOS
+    applyDevHotReloadConfig();
+#endif
     return *this;
 }
 
@@ -421,6 +455,9 @@ HttpAppFramework &HttpAppFrameworkImpl::loadConfigJson(const JsonValue &data)
     ConfigLoader loader(data);
     loader.load();
     jsonConfig_ = loader.jsonValue();
+#if !defined(_WIN32) && !TARGET_OS_IOS
+    applyDevHotReloadConfig();
+#endif
     return *this;
 }
 
@@ -429,6 +466,9 @@ HttpAppFramework &HttpAppFrameworkImpl::loadConfigJson(JsonValue &&data)
     ConfigLoader loader(std::move(data));
     loader.load();
     jsonConfig_ = loader.jsonValue();
+#if !defined(_WIN32) && !TARGET_OS_IOS
+    applyDevHotReloadConfig();
+#endif
     return *this;
 }
 
@@ -574,11 +614,19 @@ void HttpAppFrameworkImpl::run()
     }
 
 #if !defined(_WIN32) && !TARGET_OS_IOS
-    if (!libFilePaths_.empty())
+    if (!libFilePaths_.empty() || devHotReloadEnabled_)
     {
         sharedLibManagerPtr_ =
             std::make_unique<SharedLibManager>(libFilePaths_,
                                                libFileOutputPath_);
+        if (devHotReloadEnabled_)
+        {
+            const auto &dirs = devHotReloadDirs_.empty()
+                                   ? libFilePaths_
+                                   : devHotReloadDirs_;
+            sharedLibManagerPtr_->enableDevHotReload(
+                dirs, devHotReloadDebounceSeconds_);
+        }
     }
 #endif
     ioLoopThreadPool_ =
@@ -670,15 +718,16 @@ void HttpAppFrameworkImpl::findSessionForRequest(const HttpRequestImplPtr &req)
 {
     if (useSession_)
     {
-        std::string sessionId = req->getCookie(sessionCookieKey_);
-        bool needSetSessionid = false;
-        if (sessionId.empty())
+        const std::string &existingId = req->getCookie(sessionCookieKey_);
+        if (!existingId.empty())
         {
-            sessionId = sessionIdGeneratorCallback_();
-            needSetSessionid = true;
+            req->setSession(sessionManagerPtr_->getSession(existingId, false));
         }
-        req->setSession(
-            sessionManagerPtr_->getSession(sessionId, needSetSessionid));
+        else
+        {
+            const std::string generatedId = sessionIdGeneratorCallback_();
+            req->setSession(sessionManagerPtr_->getSession(generatedId, true));
+        }
     }
 }
 
@@ -824,9 +873,18 @@ void HttpAppFrameworkImpl::forward(
     {
         static std::unordered_map<std::string, HttpClientImplPtr> clientsMap;
         HttpClientImplPtr clientPtr;
-        static std::mutex mtx;
+        static std::shared_mutex mtx;
         {
-            std::lock_guard<std::mutex> lock(mtx);
+            std::shared_lock<std::shared_mutex> lock(mtx);
+            auto iter = clientsMap.find(hostString);
+            if (iter != clientsMap.end())
+            {
+                clientPtr = iter->second;
+            }
+        }
+        if (!clientPtr)
+        {
+            std::unique_lock<std::shared_mutex> lock(mtx);
             auto iter = clientsMap.find(hostString);
             if (iter != clientsMap.end())
             {

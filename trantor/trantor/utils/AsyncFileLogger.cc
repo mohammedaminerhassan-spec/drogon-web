@@ -141,6 +141,7 @@ void AsyncFileLogger::logThreadFunc()
 #ifdef __linux__
     prctl(PR_SET_NAME, "AsyncFileLogger");
 #endif
+    std::vector<StringPtr> batch;
     while (!stopFlag_)
     {
         {
@@ -161,7 +162,7 @@ void AsyncFileLogger::logThreadFunc()
             queuedBytes_ = 0;
         }
 
-        std::vector<StringPtr> batch;
+        batch.clear();
         batch.reserve(tmpBuffers_.size());
         while (!tmpBuffers_.empty())
         {

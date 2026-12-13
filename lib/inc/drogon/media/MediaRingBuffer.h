@@ -108,6 +108,26 @@ class MediaRingBuffer
         }
         return nullptr;
     }
+    std::shared_ptr<const T> readAt(uint64_t sequence) const
+    {
+        if (sequence == 0 || sequence < oldestSequence() ||
+            sequence > latestSequence())
+            return nullptr;
+        const Slot &slot =
+            *slots_[sequence & static_cast<uint64_t>(mask_)];
+        if (slot.sequence.load(std::memory_order_acquire) != sequence)
+            return nullptr;
+        auto frame = slot.frame.load(std::memory_order_acquire);
+        if (!frame)
+            return nullptr;
+        if (slot.sequence.load(std::memory_order_acquire) != sequence)
+            return nullptr;
+        return frame;
+    }
+    bool contains(uint64_t sequence) const
+    {
+        return readAt(sequence) != nullptr;
+    }
 
   private:
     static std::size_t roundUpPow2(std::size_t value)
@@ -128,6 +148,9 @@ struct MediaFrame
     uint64_t durationUs{0};
     bool keyFrame{false};
     std::shared_ptr<const std::string> payload;
+    uint64_t dtsUs{0};
+    bool hasDts{false};
+    std::string sourceId;
 };
 
 }

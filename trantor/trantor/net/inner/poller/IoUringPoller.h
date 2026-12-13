@@ -35,12 +35,40 @@ class IoUringPoller : public Poller
     {
         return registeredBuffers_;
     }
+    bool supportsIoUringSend() const override
+    {
+        return supportsSend_;
+    }
+    bool supportsIoUringSendZc() const override
+    {
+        return supportsSendZc_;
+    }
+    bool supportsMultishotRecv() const override
+    {
+        return multishotRecvEnabled_;
+    }
+    bool prepareIoUringSend(int fd,
+                            const void *data,
+                            std::size_t len,
+                            bool zeroCopy,
+                            SendCompletion completion) override;
+    bool channelUsesMultishotRecv(Channel *channel) const override;
+    std::size_t stagedRecvBytes(Channel *channel) const override;
+    bool takeStagedRecv(Channel *channel,
+                        char *dst,
+                        std::size_t cap,
+                        std::size_t *outLen) override;
+    void disarmMultishotRecv(Channel *channel) override;
+    bool takeMultishotEof(Channel *channel) override;
 
   private:
-    static constexpr std::uintptr_t kTagMask = 0x3;
+    static constexpr std::uintptr_t kTagMask = 0x7;
     static constexpr std::uintptr_t kTagChannel = 0;
     static constexpr std::uintptr_t kTagPollRemove = 1;
     static constexpr std::uintptr_t kTagTimeout = 2;
+    static constexpr std::uintptr_t kTagMultishotRecv = 3;
+    static constexpr std::uintptr_t kTagSend = 4;
+    static constexpr std::uintptr_t kTagSendNotif = 5;
 
     static std::uintptr_t encodeUserData(Channel *channel,
                                          std::uintptr_t tag)
@@ -69,6 +97,14 @@ class IoUringPoller : public Poller
 
     bool initRing();
     bool tryRegisterBuffers();
+    void probeFeatures();
+    void tryRegisterRingFd();
+    void teardownRingFd();
+    bool trySetupBufRing();
+    void teardownBufRing();
+    bool armMultishotRecv(Channel *channel, int fd);
+    bool cancelMultishotRecv(Channel *channel);
+    void recycleBufRingBuffer(std::uint32_t flags);
     struct io_uring_sqe *getSqe();
     int submitPending();
     bool preparePollAdd(Channel *channel, int fd, int mask);
@@ -90,6 +126,26 @@ class IoUringPoller : public Poller
     std::unordered_map<Channel *, int> fdByChannel_;
     std::vector<PendingRemoval> pendingRemovals_;
     std::unordered_set<Channel *> removeAwaiting_;
+    bool supportsSend_{false};
+    bool supportsSendZc_{false};
+    bool supportsRecv_{false};
+    unsigned setupFlagsUsed_{0};
+    bool ringFdRegistered_{false};
+    bool multishotRecvEnabled_{false};
+    bool bufRingRegistered_{false};
+    static constexpr unsigned kBufRingEntries = 64;
+    static constexpr std::size_t kBufRingBufferSize = 4096;
+    static constexpr int kBufGroupId = 0;
+    struct io_uring_buf_ring *bufRing_{nullptr};
+    std::vector<unsigned char> bufRingStorage_;
+    std::unordered_map<std::uint64_t, SendCompletion> pendingSends_;
+    std::uint64_t nextSendId_{1};
+    std::unordered_map<Channel *, std::vector<char>> stagedByChannel_;
+    std::unordered_set<Channel *> multishotArmed_;
+    std::unordered_set<Channel *> multishotCancelAwaiting_;
+    std::unordered_set<Channel *> multishotExcluded_;
+    std::unordered_set<Channel *> multishotEofPending_;
+    std::unordered_set<int> multishotDisabledFds_;
 };
 
 }

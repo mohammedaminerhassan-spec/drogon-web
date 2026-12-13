@@ -6,7 +6,8 @@
 #include <queue>
 #include <memory>
 #include <atomic>
-#include <unordered_set>
+#include <cstdint>
+#include <vector>
 namespace trantor
 {
 class EventLoop;
@@ -51,11 +52,17 @@ class TimerQueue : NonCopyable
 
     bool callingExpiredTimers_;
     bool insert(const TimerPtr &timePtr);
-    std::vector<TimerPtr> getExpired();
     void reset(const std::vector<TimerPtr> &expired, const TimePoint &now);
-    std::vector<TimerPtr> getExpired(const TimePoint &now);
+    void getExpired(const TimePoint &now, std::vector<TimerPtr> &expired);
 
   private:
-    std::unordered_set<uint64_t> timerIdSet_;
+    bool timerIdContains(uint64_t id) const;
+    void timerIdInsert(uint64_t id);
+    void timerIdErase(uint64_t id);
+    void timerIdGrow(size_t minCapacity);
+    std::vector<uint64_t> timerIdSlots_;
+    size_t timerIdUsed_{0};
+    size_t timerIdTombstones_{0};
+    std::vector<TimerPtr> expiredScratch_;
 };
 }

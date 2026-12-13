@@ -103,7 +103,7 @@ class RabbitConsumerImpl final
     bool enqueueControl(const ControlJobPtr &job);
     void failQueuedControlJobs(const RabbitException &error);
     void executeControlJob(const ControlJobPtr &job);
-    void deliverMessage(const RabbitMessage &message);
+    void deliverMessage(RabbitMessage &&message);
     void enqueueAck(AckKind kind,
                     uint64_t deliveryTag,
                     bool multiple,

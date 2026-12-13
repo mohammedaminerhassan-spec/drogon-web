@@ -35,6 +35,10 @@ bool tryParseJsonFastToOwn(std::string_view utf8Json,
 JsonValue parseJsonFastToOwn(std::string_view utf8Json,
                              std::string *errorOut = nullptr,
                              const SimdJsonParseOptions &options = {});
+bool tryParseJsonFastOnDemand(std::string_view utf8Json,
+                              JsonValue &out,
+                              std::string *errorOut = nullptr,
+                              const SimdJsonParseOptions &options = {});
 void appendJsonDouble(std::string &out,
                       double value,
                       unsigned precision,

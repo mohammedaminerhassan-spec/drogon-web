@@ -1,7 +1,11 @@
 #include "RedisConnection.h"
 #include <drogon/nosql/RedisResult.h>
+#include <cstdio>
+#include <cstdarg>
 #include <future>
+#include <new>
 #include <string.h>
+#include <vector>
 
 #ifdef _MSC_VER
 #define strcasecmp _stricmp
@@ -12,6 +16,488 @@
 #endif
 
 using namespace drogon::nosql;
+
+namespace
+{
+size_t countDecimalDigits(size_t value) noexcept
+{
+    size_t digits = 1;
+    while (value >= 10)
+    {
+        value /= 10;
+        ++digits;
+    }
+    return digits;
+}
+
+size_t bulkLen(size_t len) noexcept
+{
+    return 1 + countDecimalDigits(len) + 2 + len + 2;
+}
+
+enum class SpecKind
+{
+    kString,
+    kBinary,
+    kPercent,
+    kInt,
+    kLong,
+    kLongLong,
+    kDouble,
+    kInvalid
+};
+
+struct SpecInfo
+{
+    SpecKind kind;
+    size_t length;
+};
+
+bool isIntConversion(char c) noexcept
+{
+    return c == 'd' || c == 'i' || c == 'o' || c == 'u' || c == 'x' ||
+           c == 'X';
+}
+
+bool isDoubleConversion(char c) noexcept
+{
+    return c == 'e' || c == 'E' || c == 'f' || c == 'F' || c == 'g' ||
+           c == 'G' || c == 'a' || c == 'A';
+}
+
+SpecInfo invalidSpec() noexcept
+{
+    return {SpecKind::kInvalid, 0};
+}
+SpecInfo classifySpec(const char *spec) noexcept
+{
+    if (spec[1] == 's')
+    {
+        return {SpecKind::kString, 2};
+    }
+    if (spec[1] == 'b')
+    {
+        return {SpecKind::kBinary, 2};
+    }
+    if (spec[1] == '%')
+    {
+        return {SpecKind::kPercent, 2};
+    }
+    const char *p = spec + 1;
+    while (*p == '#' || *p == '0' || *p == '-' || *p == '+' || *p == ' ')
+    {
+        ++p;
+    }
+    while (*p >= '0' && *p <= '9')
+    {
+        ++p;
+    }
+    if (*p == '.')
+    {
+        ++p;
+        while (*p >= '0' && *p <= '9')
+        {
+            ++p;
+        }
+    }
+    if (*p == '\0')
+    {
+        return invalidSpec();
+    }
+    if (isIntConversion(*p))
+    {
+        return {SpecKind::kInt, static_cast<size_t>((p + 1) - spec)};
+    }
+    if (isDoubleConversion(*p))
+    {
+        return {SpecKind::kDouble, static_cast<size_t>((p + 1) - spec)};
+    }
+    if (p[0] == 'h' && p[1] == 'h')
+    {
+        p += 2;
+        if (*p != '\0' && isIntConversion(*p))
+        {
+            return {SpecKind::kInt, static_cast<size_t>((p + 1) - spec)};
+        }
+        return invalidSpec();
+    }
+    if (p[0] == 'h')
+    {
+        p += 1;
+        if (*p != '\0' && isIntConversion(*p))
+        {
+            return {SpecKind::kInt, static_cast<size_t>((p + 1) - spec)};
+        }
+        return invalidSpec();
+    }
+    if (p[0] == 'l' && p[1] == 'l')
+    {
+        p += 2;
+        if (*p != '\0' && isIntConversion(*p))
+        {
+            return {SpecKind::kLongLong,
+                    static_cast<size_t>((p + 1) - spec)};
+        }
+        return invalidSpec();
+    }
+    if (p[0] == 'l')
+    {
+        p += 1;
+        if (*p != '\0' && isIntConversion(*p))
+        {
+            return {SpecKind::kLong, static_cast<size_t>((p + 1) - spec)};
+        }
+        return invalidSpec();
+    }
+    return invalidSpec();
+}
+constexpr size_t kMaxNumericSpecLen = 14;
+
+size_t numericPieceLen(const char *spec, size_t specLen, va_list ap) noexcept
+{
+    if (specLen >= kMaxNumericSpecLen)
+    {
+        return 0;
+    }
+    char fmt[16];
+    std::memcpy(fmt, spec, specLen);
+    fmt[specLen] = '\0';
+    va_list copy;
+    va_copy(copy, ap);
+    const int len = std::vsnprintf(nullptr, 0, fmt, copy);
+    va_end(copy);
+    return len > 0 ? static_cast<size_t>(len) : 0;
+}
+
+struct MeasureHandler
+{
+    size_t curLen{0};
+    size_t count{0};
+    size_t smallLens[16]{};
+    std::vector<size_t> bigLens;
+
+    void argBegin()
+    {
+        curLen = 0;
+    }
+    void bytes(const char *, size_t len)
+    {
+        curLen += len;
+    }
+    void numeric(const char *spec, size_t len, SpecKind, va_list ap)
+    {
+        curLen += numericPieceLen(spec, len, ap);
+    }
+    void argEnd()
+    {
+        if (count < 16)
+        {
+            smallLens[count] = curLen;
+        }
+        else
+        {
+            if (bigLens.empty())
+            {
+                bigLens.assign(smallLens, smallLens + 16);
+            }
+            bigLens.push_back(curLen);
+        }
+        ++count;
+    }
+    size_t argLen(size_t index) const
+    {
+        return index < 16 ? smallLens[index] : bigLens[index];
+    }
+};
+
+struct WriteHandler
+{
+    char *dst;
+    size_t total;
+    const MeasureHandler *measure;
+    size_t pos{0};
+    size_t argIndex{0};
+
+    void checkRange(size_t len) const
+    {
+        if (pos + len > total)
+        {
+            throw RedisException(RedisErrorCode::kInternalError,
+                                 "command format length mismatch");
+        }
+    }
+    void argBegin()
+    {
+        char hdr[32];
+        const int len = std::snprintf(hdr,
+                                      sizeof(hdr),
+                                      "$%zu\r\n",
+                                      measure->argLen(argIndex));
+        if (len < 0)
+        {
+            throw RedisException(RedisErrorCode::kInternalError,
+                                 "command format length mismatch");
+        }
+        checkRange(static_cast<size_t>(len));
+        std::memcpy(dst + pos, hdr, static_cast<size_t>(len));
+        pos += static_cast<size_t>(len);
+    }
+    void bytes(const char *data, size_t len)
+    {
+        checkRange(len);
+        std::memcpy(dst + pos, data, len);
+        pos += len;
+    }
+    void numeric(const char *spec, size_t len, SpecKind, va_list ap)
+    {
+        const size_t need = numericPieceLen(spec, len, ap);
+        checkRange(need);
+        if (need == 0)
+        {
+            return;
+        }
+        char fmt[16];
+        std::memcpy(fmt, spec, len);
+        fmt[len] = '\0';
+        char stackBuf[64];
+        std::vector<char> heapBuf;
+        char *buf = stackBuf;
+        size_t bufCap = sizeof(stackBuf);
+        if (need + 1 > bufCap)
+        {
+            heapBuf.resize(need + 1);
+            buf = heapBuf.data();
+            bufCap = heapBuf.size();
+        }
+        va_list copy;
+        va_copy(copy, ap);
+        const int written = std::vsnprintf(buf, bufCap, fmt, copy);
+        va_end(copy);
+        if (written < 0)
+        {
+            throw RedisException(RedisErrorCode::kInternalError,
+                                 "command format length mismatch");
+        }
+        std::memcpy(dst + pos, buf, need);
+        pos += need;
+    }
+    void argEnd()
+    {
+        checkRange(2);
+        dst[pos++] = '\r';
+        dst[pos++] = '\n';
+        ++argIndex;
+    }
+};
+
+template <typename Handler>
+size_t walkFormat(const char *format, va_list ap, Handler &handler)
+{
+    size_t argc = 0;
+    bool touched = false;
+    const char *c = format;
+    while (*c != '\0')
+    {
+        if (*c != '%' || c[1] == '\0')
+        {
+            if (*c == ' ')
+            {
+                if (touched)
+                {
+                    handler.argEnd();
+                    ++argc;
+                    touched = false;
+                }
+            }
+            else
+            {
+                if (!touched)
+                {
+                    handler.argBegin();
+                }
+                handler.bytes(c, 1);
+                touched = true;
+            }
+            ++c;
+            continue;
+        }
+        const SpecInfo spec = classifySpec(c);
+        switch (spec.kind)
+        {
+            case SpecKind::kString:
+            {
+                char *arg = va_arg(ap, char *);
+                if (arg == nullptr)
+                {
+                    throw RedisException(RedisErrorCode::kInternalError,
+                                         "Invalid format string");
+                }
+                const size_t len = std::strlen(arg);
+                if (!touched)
+                {
+                    handler.argBegin();
+                }
+                if (len > 0)
+                {
+                    handler.bytes(arg, len);
+                }
+                touched = true;
+                break;
+            }
+            case SpecKind::kBinary:
+            {
+                char *arg = va_arg(ap, char *);
+                const size_t len = va_arg(ap, size_t);
+                if (len > 0 && arg == nullptr)
+                {
+                    throw RedisException(RedisErrorCode::kInternalError,
+                                         "Invalid format string");
+                }
+                if (!touched)
+                {
+                    handler.argBegin();
+                }
+                if (len > 0)
+                {
+                    handler.bytes(arg, len);
+                }
+                touched = true;
+                break;
+            }
+            case SpecKind::kPercent:
+            {
+                if (!touched)
+                {
+                    handler.argBegin();
+                }
+                handler.bytes("%", 1);
+                touched = true;
+                break;
+            }
+            case SpecKind::kInt:
+            case SpecKind::kLong:
+            case SpecKind::kLongLong:
+            case SpecKind::kDouble:
+            {
+                if (!touched)
+                {
+                    handler.argBegin();
+                }
+                va_list specAp;
+                va_copy(specAp, ap);
+                try
+                {
+                    handler.numeric(c, spec.length, spec.kind, specAp);
+                }
+                catch (...)
+                {
+                    va_end(specAp);
+                    throw;
+                }
+                va_end(specAp);
+                switch (spec.kind)
+                {
+                    case SpecKind::kInt:
+                        (void)va_arg(ap, int);
+                        break;
+                    case SpecKind::kLong:
+                        (void)va_arg(ap, long);
+                        break;
+                    case SpecKind::kLongLong:
+                        (void)va_arg(ap, long long);
+                        break;
+                    default:
+                        (void)va_arg(ap, double);
+                        break;
+                }
+                touched = true;
+                break;
+            }
+            case SpecKind::kInvalid:
+            default:
+                throw RedisException(RedisErrorCode::kInternalError,
+                                     "Invalid format string");
+        }
+        c += spec.length;
+    }
+    if (touched)
+    {
+        handler.argEnd();
+        ++argc;
+    }
+    return argc;
+}
+}
+
+void RedisConnection::formatCommandInto(std::string &out,
+                                        const char *format,
+                                        va_list ap)
+{
+    try
+    {
+        MeasureHandler measure;
+        va_list measureAp;
+        va_copy(measureAp, ap);
+        size_t argc = 0;
+        try
+        {
+            argc = walkFormat(format, measureAp, measure);
+        }
+        catch (...)
+        {
+            va_end(measureAp);
+            throw;
+        }
+        va_end(measureAp);
+        size_t totlen = 1 + countDecimalDigits(argc) + 2;
+        for (size_t i = 0; i < argc; ++i)
+        {
+            totlen += bulkLen(measure.argLen(i));
+        }
+        out.resize(totlen);
+        WriteHandler writer{out.data(), totlen, &measure, 0, 0};
+        const int hdrLen =
+            std::snprintf(out.data(), totlen + 1, "*%zu\r\n", argc);
+        if (hdrLen < 0 || static_cast<size_t>(hdrLen) > totlen)
+        {
+            throw RedisException(RedisErrorCode::kInternalError,
+                                 "command format length mismatch");
+        }
+        writer.pos = static_cast<size_t>(hdrLen);
+        walkFormat(format, ap, writer);
+        if (writer.pos != totlen)
+        {
+            throw RedisException(RedisErrorCode::kInternalError,
+                                 "command format length mismatch");
+        }
+    }
+    catch (const RedisException &)
+    {
+        throw;
+    }
+    catch (const std::exception &)
+    {
+        throw RedisException(RedisErrorCode::kInternalError,
+                             "Out of memory");
+    }
+}
+
+std::string RedisConnection::getFormattedCommand(const std::string &command,
+                                                 va_list ap) noexcept(false)
+{
+    std::string out;
+    formatCommandInto(out, command.c_str(), ap);
+    return out;
+}
+
+void RedisConnection::startConnection()
+{
+    auto selfPtr = shared_from_this();
+    loop_->queueInLoop([this, selfPtr]() {
+        (void)selfPtr;
+        startConnectionInLoop();
+    });
+}
 
 RedisConnection::RedisConnection(const trantor::InetAddress &serverAddress,
                                  const std::string &hostname,
@@ -27,7 +513,6 @@ RedisConnection::RedisConnection(const trantor::InetAddress &serverAddress,
       loop_(loop)
 {
     assert(loop_);
-    loop_->queueInLoop([this]() { startConnectionInLoop(); });
 }
 
 void RedisConnection::startConnectionInLoop()
@@ -258,26 +743,31 @@ void RedisConnection::handleDisconnect()
     LOG_TRACE << "handleDisconnect";
     disconnectRequested_.store(true);
     loop_->assertInLoopThread();
-    while ((!resultCallbacks_.empty()) && (!exceptionCallbacks_.empty()))
+    while (!pendingCallbacks_.empty())
     {
-        if (exceptionCallbacks_.front())
+        auto entry = std::move(pendingCallbacks_.front());
+        pendingCallbacks_.pop_front();
+        if (entry.second)
         {
-            exceptionCallbacks_.front()(
-                RedisException(RedisErrorCode::kConnectionBroken,
-                               "Connection is broken"));
+            entry.second(RedisException(RedisErrorCode::kConnectionBroken,
+                                        "Connection is broken"));
         }
-        resultCallbacks_.pop();
-        exceptionCallbacks_.pop();
     }
     status_ = ConnectStatus::kEnd;
-    channel_->disableAll();
-    channel_->remove();
-    redisContext_->ev.addWrite = nullptr;
-    redisContext_->ev.delWrite = nullptr;
-    redisContext_->ev.addRead = nullptr;
-    redisContext_->ev.delRead = nullptr;
-    redisContext_->ev.cleanup = nullptr;
-    redisContext_->ev.data = nullptr;
+    if (channel_)
+    {
+        channel_->disableAll();
+        channel_->remove();
+    }
+    if (redisContext_)
+    {
+        redisContext_->ev.addWrite = nullptr;
+        redisContext_->ev.delWrite = nullptr;
+        redisContext_->ev.addRead = nullptr;
+        redisContext_->ev.delRead = nullptr;
+        redisContext_->ev.cleanup = nullptr;
+        redisContext_->ev.data = nullptr;
+    }
 }
 
 void RedisConnection::addWrite(void *userData)
@@ -356,7 +846,8 @@ void RedisConnection::handleRedisError()
 }
 
 void RedisConnection::sendCommandInLoop(
-    const std::string &command,
+    const char *data,
+    size_t len,
     RedisResultCallback &&resultCallback,
     RedisExceptionCallback &&exceptionCallback)
 {
@@ -370,32 +861,48 @@ void RedisConnection::sendCommandInLoop(
         }
         return;
     }
-    resultCallbacks_.emplace(std::move(resultCallback));
-    exceptionCallbacks_.emplace(std::move(exceptionCallback));
-
-    redisAsyncFormattedCommand(
+    pendingCallbacks_.emplace_back(std::move(resultCallback),
+                                   std::move(exceptionCallback));
+    const int ret = redisAsyncFormattedCommand(
         redisContext_,
         [](redisAsyncContext *context, void *r, void * ) {
             auto thisPtr = static_cast<RedisConnection *>(context->ev.data);
             thisPtr->handleResult(static_cast<redisReply *>(r));
         },
         nullptr,
-        command.c_str(),
-        command.length());
+        data,
+        len);
+    if (ret != REDIS_OK)
+    {
+        auto entry = std::move(pendingCallbacks_.back());
+        pendingCallbacks_.pop_back();
+        if (entry.second)
+        {
+            entry.second(RedisException(RedisErrorCode::kInternalError,
+                                        "failed to queue redis command"));
+        }
+        if (pendingCallbacks_.empty() && idleCallback_)
+        {
+            if (auto self = weak_from_this().lock())
+            {
+                idleCallback_(std::move(self));
+            }
+        }
+    }
 }
 
 void RedisConnection::handleResult(redisReply *result)
 {
-    if (resultCallbacks_.empty() || exceptionCallbacks_.empty())
+    if (pendingCallbacks_.empty())
     {
         LOG_ERROR << "Redis reply without a pending command callback on "
                   << hostname_ << ":" << serverAddr_.toPort();
         return;
     }
-    auto commandCallback = std::move(resultCallbacks_.front());
-    resultCallbacks_.pop();
-    auto exceptionCallback = std::move(exceptionCallbacks_.front());
-    exceptionCallbacks_.pop();
+    auto entry = std::move(pendingCallbacks_.front());
+    pendingCallbacks_.pop_front();
+    auto &commandCallback = entry.first;
+    auto &exceptionCallback = entry.second;
     if (result && result->type != REDIS_REPLY_ERROR)
     {
         commandCallback(RedisResult(result));
@@ -414,9 +921,8 @@ void RedisConnection::handleResult(redisReply *result)
                                              "Network failure"));
         }
     }
-    if (resultCallbacks_.empty())
+    if (pendingCallbacks_.empty())
     {
-        assert(exceptionCallbacks_.empty());
         if (idleCallback_)
         {
             if (auto self = weak_from_this().lock())
@@ -535,22 +1041,17 @@ void RedisConnection::handleSubscribeResult(redisReply *result,
         }
         if (strcasecmp(type, "message") == 0)
         {
+            if (!subCtx->alive())
+            {
+                LOG_DEBUG << "Subscribe callback receive message, but "
+                             "context is no longer alive";
+                return;
+            }
             std::string channel(result->element[1 + isPattern]->str,
                                 result->element[1 + isPattern]->len);
             std::string message(result->element[2 + isPattern]->str,
                                 result->element[2 + isPattern]->len);
-            if (!subCtx->alive())
-            {
-                LOG_DEBUG << "Subscribe callback receive message, but "
-                             "context is no "
-                             "longer alive"
-                          << ", channel: " << channel
-                          << ", message: " << message;
-            }
-            else
-            {
-                subCtx->onMessage(channel, message);
-            }
+            subCtx->onMessage(channel, message);
             return;
         }
 

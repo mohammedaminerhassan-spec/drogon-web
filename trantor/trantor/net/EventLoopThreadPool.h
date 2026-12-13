@@ -30,6 +30,14 @@ class TRANTOR_EXPORT EventLoopThreadPool : NonCopyable
     std::vector<EventLoop *> getLoops() const;
     void setCpuAffinity(bool enable);
     void setCpuAffinityMask(std::vector<int> cpus);
+    void setThreadPerCoreAffinity(bool enable)
+    {
+        setCpuAffinity(enable);
+    }
+    bool threadPerCoreAffinityEnabled() const
+    {
+        return cpuAffinityEnabled_.load(std::memory_order_relaxed);
+    }
 
   private:
     std::vector<std::shared_ptr<EventLoopThread>> loopThreadVector_;

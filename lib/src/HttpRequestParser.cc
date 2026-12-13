@@ -20,11 +20,232 @@ using namespace drogon;
 static constexpr size_t CRLF_LEN = 2;
 static constexpr size_t METHOD_MAX_LEN = 7;
 static constexpr size_t TRUNK_LEN_MAX_LEN = 16;
+#if defined(__AVX2__) && \
+    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
+     defined(_M_IX86))
+#define DROGON_PARSER_AVX2 1
+#include <immintrin.h>
+#if defined(_MSC_VER) && !defined(__GNUC__) && !defined(__clang__)
+#include <intrin.h>
+#endif
+#endif
+#include <cstdint>
+#include <cstring>
+
+static bool wordHasByte(uint64_t word, char c)
+{
+    const uint64_t needle =
+        uint64_t{0x0101010101010101ULL} *
+        static_cast<uint64_t>(static_cast<unsigned char>(c));
+    const uint64_t x = word ^ needle;
+    return ((x - uint64_t{0x0101010101010101ULL}) & ~x &
+            uint64_t{0x8080808080808080ULL}) != 0;
+}
+static uint64_t loadWordBytes(const char *p)
+{
+    uint64_t word = 0;
+    std::memcpy(&word, p, sizeof(word));
+    return word;
+}
+static const char *findCharSwar(const char *begin, const char *end, char c)
+{
+    const char *p = begin;
+    while (end - p >= 8)
+    {
+        if (wordHasByte(loadWordBytes(p), c))
+        {
+            for (int i = 0; i < 8; ++i)
+            {
+                if (p[i] == c)
+                    return p + i;
+            }
+        }
+        p += 8;
+    }
+    for (; p != end; ++p)
+    {
+        if (*p == c)
+            return p;
+    }
+    return end;
+}
+#if defined(DROGON_PARSER_AVX2)
+static bool parserDetectAvx2()
+{
+#if defined(_MSC_VER) && !defined(__GNUC__) && !defined(__clang__)
+    int regs[4] = {0, 0, 0, 0};
+    __cpuidex(regs, 1);
+    const unsigned int ecx = static_cast<unsigned int>(regs[2]);
+    const bool hasAvx = (ecx & (1u << 28)) != 0;
+    const bool hasOsxSave = (ecx & (1u << 27)) != 0;
+    if (!hasAvx || !hasOsxSave)
+        return false;
+    if ((_xgetbv(0) & 0x6u) != 0x6u)
+        return false;
+    __cpuidex(regs, 7);
+    return (static_cast<unsigned int>(regs[1]) & (1u << 5)) != 0;
+#else
+    return __builtin_cpu_supports("avx2") != 0;
+#endif
+}
+static bool parserCpuHasAvx2()
+{
+    static const bool hasAvx2 = parserDetectAvx2();
+    return hasAvx2;
+}
+static unsigned firstBitIndex(uint32_t mask)
+{
+#if defined(_MSC_VER) && !defined(__GNUC__) && !defined(__clang__)
+    unsigned long idx = 0;
+    _BitScanForward(&idx, mask);
+    return static_cast<unsigned>(idx);
+#else
+    return static_cast<unsigned>(__builtin_ctz(mask));
+#endif
+}
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx2")))
+#endif
+static const char *findCharAvx2Blocks(const char *begin,
+                                      const char *end,
+                                      char c)
+{
+    const __m256i needle = _mm256_set1_epi8(c);
+    for (const char *p = begin; p + 32 <= end; p += 32)
+    {
+        const __m256i chunk = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i *>(p));
+        uint32_t mask = static_cast<uint32_t>(
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, needle)));
+        if (mask != 0)
+            return p + firstBitIndex(mask);
+    }
+    return nullptr;
+}
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx2")))
+#endif
+static const char *findCRLFAvx2Blocks(const char *begin, const char *end)
+{
+    const __m256i needle = _mm256_set1_epi8('\r');
+    for (const char *p = begin; p + 32 <= end; p += 32)
+    {
+        const __m256i chunk = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i *>(p));
+        uint32_t mask = static_cast<uint32_t>(
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, needle)));
+        while (mask != 0)
+        {
+            const char *q = p + firstBitIndex(mask);
+            if (q + 1 < end && q[1] == '\n')
+                return q;
+            mask &= mask - 1;
+        }
+    }
+    return nullptr;
+}
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx2")))
+#endif
+static bool hasBareLfAvx2Blocks(const char *begin, const char *end)
+{
+    const __m256i needle = _mm256_set1_epi8('\n');
+    for (const char *p = begin; p + 32 <= end; p += 32)
+    {
+        const __m256i chunk = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i *>(p));
+        uint32_t mask = static_cast<uint32_t>(
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, needle)));
+        while (mask != 0)
+        {
+            const char *q = p + firstBitIndex(mask);
+            if (q == begin || q[-1] != '\r')
+                return true;
+            mask &= mask - 1;
+        }
+    }
+    return false;
+}
+static const char *avx2BlockBoundary(const char *begin, const char *end)
+{
+    return begin + ((end - begin) / 32) * 32;
+}
+#endif
+static const char *findCharRange(const char *begin, const char *end, char c)
+{
+#if defined(DROGON_PARSER_AVX2)
+    if (parserCpuHasAvx2() && end - begin >= 32)
+    {
+        if (const char *hit = findCharAvx2Blocks(begin, end, c))
+            return hit;
+        begin = avx2BlockBoundary(begin, end);
+    }
+#endif
+    return findCharSwar(begin, end, c);
+}
+static const char *findCRLFRange(const char *begin, const char *end)
+{
+#if defined(DROGON_PARSER_AVX2)
+    if (parserCpuHasAvx2() && end - begin >= 32)
+    {
+        if (const char *hit = findCRLFAvx2Blocks(begin, end))
+            return hit;
+        begin = avx2BlockBoundary(begin, end);
+    }
+#endif
+    const char *p = begin;
+    while (end - p >= 8)
+    {
+        if (wordHasByte(loadWordBytes(p), '\r'))
+        {
+            for (int i = 0; i < 8; ++i)
+            {
+                const char *q = p + i;
+                if (*q == '\r' && q + 1 < end && q[1] == '\n')
+                    return q;
+            }
+        }
+        p += 8;
+    }
+    for (; p < end; ++p)
+    {
+        if (*p == '\r' && p + 1 < end && p[1] == '\n')
+            return p;
+    }
+    return nullptr;
+}
+static const char *findCRLFInBuffer(const trantor::MsgBuffer *buf)
+{
+    return findCRLFRange(buf->peek(), buf->beginWrite());
+}
 static bool hasBareLf(const char *begin, const char *end)
 {
-    for (const char *p = begin; p != end; ++p)
+    const char *origin = begin;
+    const char *p = begin;
+#if defined(DROGON_PARSER_AVX2)
+    if (parserCpuHasAvx2() && end - p >= 32)
     {
-        if (*p == '\n' && (p == begin || *(p - 1) != '\r'))
+        if (hasBareLfAvx2Blocks(p, end))
+            return true;
+        p = avx2BlockBoundary(p, end);
+    }
+#endif
+    while (end - p >= 8)
+    {
+        if (wordHasByte(loadWordBytes(p), '\n'))
+        {
+            for (int i = 0; i < 8; ++i)
+            {
+                const char *q = p + i;
+                if (*q == '\n' && (q == origin || q[-1] != '\r'))
+                    return true;
+            }
+        }
+        p += 8;
+    }
+    for (; p < end; ++p)
+    {
+        if (*p == '\n' && (p == origin || p[-1] != '\r'))
             return true;
     }
     return false;
@@ -78,7 +299,7 @@ bool HttpRequestParser::processRequestLine(const char *begin, const char *end)
 {
     bool succeed = false;
     const char *start = begin;
-    const char *space = std::find(start, end, ' ');
+    const char *space = findCharRange(start, end, ' ');
     if (space != end)
     {
         const char *slash = std::find(start, space, '/');
@@ -126,32 +347,40 @@ bool HttpRequestParser::processRequestLine(const char *begin, const char *end)
     return succeed;
 }
 
+void HttpRequestParser::recyclePooledRequest(HttpRequestImpl *p)
+{
+    assert(loop_->isInLoopThread());
+    p->reset();
+    if (requestsPool_.size() < kMaxPooledRequests)
+    {
+        requestsPool_.emplace_back(makeRequestForPool(p));
+    }
+    else
+    {
+        delete p;
+    }
+}
+
 HttpRequestImplPtr HttpRequestParser::makeRequestForPool(HttpRequestImpl *ptr)
 {
     return std::shared_ptr<HttpRequestImpl>(
         ptr, [weakPtr = weak_from_this()](HttpRequestImpl *p) {
             auto thisPtr = weakPtr.lock();
-            if (thisPtr)
+            if (!thisPtr)
             {
-                if (thisPtr->loop_->isInLoopThread())
-                {
-                    p->reset();
-                    thisPtr->requestsPool_.emplace_back(
-                        thisPtr->makeRequestForPool(p));
-                }
-                else
-                {
-                    auto &loop = thisPtr->loop_;
-                    loop->queueInLoop([thisPtr = std::move(thisPtr), p]() {
-                        p->reset();
-                        thisPtr->requestsPool_.emplace_back(
-                            thisPtr->makeRequestForPool(p));
-                    });
-                }
+                delete p;
+                return;
+            }
+            if (thisPtr->loop_->isInLoopThread())
+            {
+                thisPtr->recyclePooledRequest(p);
             }
             else
             {
-                delete p;
+                auto &loop = thisPtr->loop_;
+                loop->queueInLoop([thisPtr = std::move(thisPtr), p]() {
+                    thisPtr->recyclePooledRequest(p);
+                });
             }
         });
 }
@@ -225,15 +454,27 @@ void HttpRequestParser::armRequestDeadline()
 
 int HttpRequestParser::parseRequestInternal(MsgBuffer *buf)
 {
+    const size_t maxHeaderSectionSize = [] {
+        const size_t configured =
+            HttpAppFrameworkImpl::instance().getClientMaxHeaderSectionSize();
+        return configured != 0 ? configured : static_cast<size_t>(64 * 1024);
+    }();
+    const size_t maxHeaderCount = [] {
+        const size_t configured =
+            HttpAppFrameworkImpl::instance().getClientMaxHeaderCount();
+        return configured != 0 ? configured : static_cast<size_t>(100);
+    }();
+    const size_t maxBodySize =
+        HttpAppFrameworkImpl::instance().getClientMaxBodySize();
     while (true)
     {
         switch (status_)
         {
             case (HttpRequestParseStatus::kExpectMethod):
             {
-                auto *space = std::find(buf->peek(),
-                                        (const char *)buf->beginWrite(),
-                                        ' ');
+                auto *space = findCharRange(buf->peek(),
+                                            buf->beginWrite(),
+                                            ' ');
                 if (space == buf->beginWrite())
                 {
                     if (buf->readableBytes() > METHOD_MAX_LEN) [[unlikely]]
@@ -252,7 +493,7 @@ int HttpRequestParser::parseRequestInternal(MsgBuffer *buf)
             }
             case HttpRequestParseStatus::kExpectRequestLine:
             {
-                const char *crlf = buf->findCRLF();
+                const char *crlf = findCRLFInBuffer(buf);
                 if (!crlf)
                 {
                     if (hasBareLf(buf->peek(), buf->beginWrite()))
@@ -279,16 +520,7 @@ int HttpRequestParser::parseRequestInternal(MsgBuffer *buf)
             }
             case HttpRequestParseStatus::kExpectHeaders:
             {
-                auto maxHeaderSectionSize =
-                    HttpAppFrameworkImpl::instance()
-                        .getClientMaxHeaderSectionSize();
-                if (maxHeaderSectionSize == 0)
-                    maxHeaderSectionSize = 64 * 1024;
-                auto maxHeaderCount =
-                    HttpAppFrameworkImpl::instance().getClientMaxHeaderCount();
-                if (maxHeaderCount == 0)
-                    maxHeaderCount = 100;
-                const char *crlf = buf->findCRLF();
+                const char *crlf = findCRLFInBuffer(buf);
                 if (!crlf)
                 {
                     if (hasBareLf(buf->peek(), buf->beginWrite()))
@@ -371,8 +603,7 @@ int HttpRequestParser::parseRequestInternal(MsgBuffer *buf)
                         return -k501NotImplemented;
                     }
                 }
-                if (remainContentLength_ >
-                    HttpAppFrameworkImpl::instance().getClientMaxBodySize())
+                if (remainContentLength_ > maxBodySize)
                 {
                     return -k413RequestEntityTooLarge;
                 }
@@ -462,7 +693,7 @@ int HttpRequestParser::parseRequestInternal(MsgBuffer *buf)
             }
             case HttpRequestParseStatus::kExpectChunkLen:
             {
-                const char *crlf = buf->findCRLF();
+                const char *crlf = findCRLFInBuffer(buf);
                 if (!crlf)
                 {
                     if (buf->readableBytes() > TRUNK_LEN_MAX_LEN + CRLF_LEN)
@@ -491,10 +722,8 @@ int HttpRequestParser::parseRequestInternal(MsgBuffer *buf)
                 }
                 if (currentChunkLength_ != 0)
                 {
-                    const size_t maxBody =
-                        HttpAppFrameworkImpl::instance().getClientMaxBodySize();
-                    if (remainContentLength_ > maxBody ||
-                        currentChunkLength_ > maxBody - remainContentLength_)
+                    if (remainContentLength_ > maxBodySize ||
+                        currentChunkLength_ > maxBodySize - remainContentLength_)
                     {
                         return -k413RequestEntityTooLarge;
                     }

@@ -8,13 +8,20 @@
 #include <trantor/net/Certificate.h>
 #include <trantor/net/TLSPolicy.h>
 #include <trantor/net/AsyncStream.h>
+#include <cstddef>
 #include <memory>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace trantor
 {
 class TimingWheel;
+struct IoSlice
+{
+    const void *data{nullptr};
+    std::size_t size{0};
+};
 
 struct SSLContext;
 using SSLContextPtr = std::shared_ptr<SSLContext>;
@@ -38,6 +45,21 @@ class TRANTOR_EXPORT TcpConnection
     virtual void send(MsgBuffer &&buffer) = 0;
     virtual void send(const std::shared_ptr<std::string> &msgPtr) = 0;
     virtual void send(const std::shared_ptr<MsgBuffer> &msgPtr) = 0;
+    virtual void sendv(std::vector<IoSlice> &&slices);
+    virtual std::size_t sendPendingBytes() const noexcept;
+    void setSendHighWaterMark(std::size_t bytes)
+    {
+        sendHighWaterMarkBytes_ = bytes;
+    }
+    std::size_t sendHighWaterMark() const noexcept
+    {
+        return sendHighWaterMarkBytes_;
+    }
+    bool sendWatermarkExceeded() const
+    {
+        return sendHighWaterMarkBytes_ > 0 &&
+               sendPendingBytes() > sendHighWaterMarkBytes_;
+    }
     virtual void sendFile(const char *fileName,
                           long long offset = 0,
                           long long length = 0) = 0;
@@ -72,6 +94,10 @@ class TRANTOR_EXPORT TcpConnection
         return 0;
     }
     virtual void setTcpNoDelay(bool on) = 0;
+    virtual int socketFd() const
+    {
+        return -1;
+    }
     virtual void shutdown() = 0;
     virtual void forceClose() = 0;
     virtual EventLoop *getLoop() = 0;
@@ -124,10 +150,32 @@ class TRANTOR_EXPORT TcpConnection
             .setConfCmds(sslConfCmds);
         startEncryption(std::move(policy), false, std::move(callback));
     }
-
     void setValidationPolicy(TLSPolicy &&policy)
     {
-        tlsPolicy_ = std::move(policy);
+        tlsPolicyPtr_ = std::make_shared<TLSPolicy>(std::move(policy));
+    }
+    void setValidationPolicy(TLSPolicyPtr policy)
+    {
+        tlsPolicyPtr_ = std::move(policy);
+    }
+    void resetValidationPolicy()
+    {
+        tlsPolicyPtr_.reset();
+    }
+    bool hasValidationPolicy() const
+    {
+        return tlsPolicyPtr_ != nullptr;
+    }
+    const TLSPolicy &tlsPolicy() const
+    {
+        if (tlsPolicyPtr_)
+            return *tlsPolicyPtr_;
+        static const TLSPolicy kDefaultPolicy{};
+        return kDefaultPolicy;
+    }
+    TLSPolicyPtr tlsPolicyPtr() const
+    {
+        return tlsPolicyPtr_;
     }
 
     void setRecvMsgCallback(const RecvMessageCallback &cb)
@@ -189,7 +237,8 @@ class TRANTOR_EXPORT TcpConnection
     WriteCompleteCallback writeCompleteCallback_;
     HighWaterMarkCallback highWaterMarkCallback_;
     SSLErrorCallback sslErrorCallback_;
-    TLSPolicy tlsPolicy_;
+    TLSPolicyPtr tlsPolicyPtr_{nullptr};
+    std::size_t sendHighWaterMarkBytes_{0};
 
   private:
     std::shared_ptr<void> contextPtr_;

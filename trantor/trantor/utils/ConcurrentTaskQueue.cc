@@ -62,6 +62,10 @@ void ConcurrentTaskQueue::queueFunc(int queueNum)
                 batch.push_back(std::move(taskQueue_.front()));
                 taskQueue_.pop();
             }
+            if (taskQueue_.empty())
+            {
+                std::queue<std::function<void()>>().swap(taskQueue_);
+            }
             if (batch.empty())
                 continue;
         }

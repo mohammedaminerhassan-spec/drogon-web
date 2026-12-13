@@ -68,9 +68,12 @@ std::optional<std::array<std::uint8_t, 16>> parseV6(std::string_view ip)
 {
     std::array<std::uint8_t, 16> bytes{};
 #if defined(_WIN32) || defined(__linux__)
-    const std::string text(ip);
+    if (ip.size() >= 48)
+        return std::nullopt;
+    char text[48]{};
+    std::memcpy(text, ip.data(), ip.size());
     struct in6_addr addr6 {};
-    if (::inet_pton(AF_INET6, text.c_str(), &addr6) == 1)
+    if (::inet_pton(AF_INET6, text, &addr6) == 1)
     {
         std::memcpy(bytes.data(), &addr6, bytes.size());
         return bytes;

@@ -38,6 +38,8 @@ class DROGON_EXPORT RedisResult
         return asStringView();
     }
     std::vector<RedisResult> asArray() const noexcept(false);
+    size_t arraySize() const noexcept(false);
+    RedisResult arrayElement(size_t index) const noexcept(false);
     long long asInteger() const noexcept(false);
     std::string getStringForDisplaying() const noexcept;
     std::string getStringForDisplayingWithIndent(

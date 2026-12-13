@@ -51,6 +51,7 @@ class Http2ClientSession : public std::enable_shared_from_this<Http2ClientSessio
                      double timeoutSeconds,
                      int32_t *streamIdOut);
     void onMessage(trantor::MsgBuffer *buf);
+    bool cancelStream(int32_t streamId, ReqResult result);
     std::vector<DrainedStream> failAllStreams(ReqResult result);
     void onDisconnect();
 

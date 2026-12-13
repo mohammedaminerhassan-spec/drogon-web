@@ -38,23 +38,20 @@ Result makeResult(std::shared_ptr<MYSQL_RES> &&r = nullptr,
 
 namespace
 {
-struct PlaceholderScan
+void scanPlaceholders(std::string_view sql,
+                      std::vector<size_t> &positions,
+                      size_t &quotedQuestionMarks)
 {
-    std::vector<size_t> positions;
-    size_t quotedQuestionMarks{0};
-};
-
-PlaceholderScan scanPlaceholders(std::string_view sql)
-{
-    PlaceholderScan scan;
+    positions.clear();
+    quotedQuestionMarks = 0;
     const size_t n = sql.size();
     size_t i = 0;
-    auto countQuoted = [&scan, sql](size_t from, size_t to) {
+    auto countQuoted = [&quotedQuestionMarks, sql](size_t from, size_t to) {
         for (size_t k = from; k < to; ++k)
         {
             if (sql[k] == '?')
             {
-                ++scan.quotedQuestionMarks;
+                ++quotedQuestionMarks;
             }
         }
     };
@@ -145,12 +142,11 @@ PlaceholderScan scanPlaceholders(std::string_view sql)
         {
             if (c == '?')
             {
-                scan.positions.push_back(i);
+                positions.push_back(i);
             }
             ++i;
         }
     }
-    return scan;
 }
 void appendFraction(std::string &out,
                     unsigned long secondPart,
@@ -212,7 +208,7 @@ std::string formatMysqlTime(const MYSQL_TIME &t, unsigned int decimals)
 bool fetchAllStmtRows(
     MYSQL_STMT *stmt,
     const std::vector<MysqlResultImpl::FieldInfo> &fields,
-    std::vector<std::vector<std::optional<std::string>>> &rows)
+    MysqlResultImpl::OwnedData &out)
 {
     enum class ColKind
     {
@@ -233,16 +229,23 @@ bool fetchAllStmtRows(
     };
     constexpr size_t kChunkSize = 8192;
     const size_t colCount = fields.size();
-    std::vector<ColumnBuffer> buffers(colCount);
-    std::vector<ColKind> kinds(colCount, ColKind::Bytes);
-    std::vector<unsigned long> lengths(colCount, 0);
-    std::vector<my_bool> isNulls(colCount, 0);
-    std::vector<my_bool> errors(colCount, 0);
-    std::vector<MYSQL_BIND> binds(colCount);
+    thread_local std::vector<ColumnBuffer> buffers;
+    thread_local std::vector<ColKind> kinds;
+    thread_local std::vector<unsigned long> lengths;
+    thread_local std::vector<my_bool> isNulls;
+    thread_local std::vector<my_bool> errors;
+    thread_local std::vector<MYSQL_BIND> binds;
+    buffers.resize(colCount);
+    kinds.assign(colCount, ColKind::Bytes);
+    lengths.assign(colCount, 0);
+    isNulls.assign(colCount, 0);
+    errors.assign(colCount, 0);
+    binds.resize(colCount);
     for (size_t i = 0; i < colCount; ++i)
     {
         const auto &field = fields[i];
         MYSQL_BIND &bind = binds[i];
+        bind = MYSQL_BIND{};
         bind.buffer_length = 0;
         bind.length = &lengths[i];
         bind.is_null = &isNulls[i];
@@ -345,7 +348,17 @@ bool fetchAllStmtRows(
     {
         return false;
     }
-    rows.clear();
+    out.arena.clear();
+    out.cells.clear();
+    {
+        const unsigned long long rowCount = mysql_stmt_num_rows(stmt);
+        if (rowCount > 0 && colCount > 0 &&
+            rowCount <=
+                static_cast<unsigned long long>(-1) / colCount)
+        {
+            out.cells.reserve(static_cast<size_t>(rowCount) * colCount);
+        }
+    }
     while (true)
     {
         const int rc = mysql_stmt_fetch(stmt);
@@ -357,45 +370,75 @@ bool fetchAllStmtRows(
         {
             return false;
         }
-        std::vector<std::optional<std::string>> row;
-        row.reserve(colCount);
         for (size_t i = 0; i < colCount; ++i)
         {
             if (kinds[i] == ColKind::Null || isNulls[i])
             {
-                row.push_back(std::nullopt);
+                out.appendNull();
                 continue;
             }
             switch (kinds[i])
             {
                 case ColKind::SignedInt:
-                    row.push_back(std::to_string(buffers[i].signedValue));
+                {
+                    char buffer[32];
+                    const int len = std::snprintf(buffer,
+                                                  sizeof(buffer),
+                                                  "%lld",
+                                                  buffers[i].signedValue);
+                    out.appendBytes(buffer,
+                                    len > 0 ? static_cast<size_t>(len) : 0);
                     break;
+                }
                 case ColKind::UnsignedInt:
-                    row.push_back(std::to_string(buffers[i].unsignedValue));
+                {
+                    char buffer[32];
+                    const int len = std::snprintf(buffer,
+                                                  sizeof(buffer),
+                                                  "%llu",
+                                                  buffers[i].unsignedValue);
+                    out.appendBytes(buffer,
+                                    len > 0 ? static_cast<size_t>(len) : 0);
                     break;
+                }
                 case ColKind::Date:
-                    row.push_back(formatMysqlDate(buffers[i].timeValue));
+                {
+                    const std::string text =
+                        formatMysqlDate(buffers[i].timeValue);
+                    out.appendBytes(text.data(), text.size());
                     break;
+                }
                 case ColKind::DateTime:
-                    row.push_back(formatMysqlDateTime(
-                        buffers[i].timeValue, fields[i].decimals));
+                {
+                    const std::string text = formatMysqlDateTime(
+                        buffers[i].timeValue, fields[i].decimals);
+                    out.appendBytes(text.data(), text.size());
                     break;
+                }
                 case ColKind::Time:
-                    row.push_back(formatMysqlTime(buffers[i].timeValue,
-                                                  fields[i].decimals));
+                {
+                    const std::string text = formatMysqlTime(
+                        buffers[i].timeValue, fields[i].decimals);
+                    out.appendBytes(text.data(), text.size());
                     break;
+                }
                 case ColKind::Bytes:
                 case ColKind::Null:
                 default:
                 {
-                    std::string value;
                     unsigned long copied =
                         std::min(lengths[i],
                                  static_cast<unsigned long>(
                                      buffers[i].bytes.size()));
+                    if (!errors[i])
+                    {
+                        out.appendBytes(buffers[i].bytes.data(), copied);
+                        break;
+                    }
+                    std::string value;
                     value.append(buffers[i].bytes.data(), copied);
                     unsigned long offset = copied;
+                    bool becameNull = false;
                     while (errors[i])
                     {
                         MYSQL_BIND chunkBind{};
@@ -414,7 +457,7 @@ bool fetchAllStmtRows(
                         }
                         if (isNulls[i])
                         {
-                            value.clear();
+                            becameNull = true;
                             break;
                         }
                         const unsigned long chunkCopied =
@@ -426,12 +469,18 @@ bool fetchAllStmtRows(
                         value.append(buffers[i].bytes.data(), chunkCopied);
                         offset += chunkCopied;
                     }
-                    row.push_back(std::move(value));
+                    if (becameNull)
+                    {
+                        out.appendNull();
+                    }
+                    else
+                    {
+                        out.appendBytes(value.data(), value.size());
+                    }
                     break;
                 }
             }
         }
-        rows.push_back(std::move(row));
     }
     return true;
 }
@@ -948,23 +997,23 @@ void MysqlConnection::execSqlInLoop(
                        " format=" + std::to_string(format.size()));
         return;
     }
-    const auto scan = scanPlaceholders(sql);
-    if (scan.positions.size() != paraNum)
+    scanPlaceholders(sql, placeholderPositions_, quotedQuestionMarks_);
+    if (placeholderPositions_.size() != paraNum)
     {
         failValidation(
             "The number of parameters (" + std::to_string(paraNum) +
             ") does not match the number of placeholders (" +
-            std::to_string(scan.positions.size()) +
+            std::to_string(placeholderPositions_.size()) +
             ")" +
-            (scan.quotedQuestionMarks > 0
+            (quotedQuestionMarks_ > 0
                  ? " ('?' inside string literals or comments is not a "
                    "placeholder)"
                  : ""));
         return;
     }
-    if (scan.quotedQuestionMarks > 0)
+    if (quotedQuestionMarks_ > 0)
     {
-        LOG_WARN << "Ignoring " << scan.quotedQuestionMarks
+        LOG_WARN << "Ignoring " << quotedQuestionMarks_
                  << " '?' inside string literals/comments in sql:" << sql_;
     }
     if (paraNum == 0)
@@ -975,12 +1024,11 @@ void MysqlConnection::execSqlInLoop(
     }
     resetStmtState();
     preparedSql_.reserve(sql.size() + 8 * paraNum);
-    std::vector<int> compactFormats;
-    compactFormats.reserve(paraNum);
+    compactFormats_.reserve(paraNum);
     size_t cursor = 0;
     for (size_t i = 0; i < paraNum; ++i)
     {
-        const size_t pos = scan.positions[i];
+        const size_t pos = placeholderPositions_[i];
         preparedSql_.append(sql.data() + cursor, pos - cursor);
         cursor = pos + 1;
         if (format[i] == internal::DrogonDefaultValue)
@@ -1022,7 +1070,7 @@ void MysqlConnection::execSqlInLoop(
                                std::to_string(format[i]));
                 return;
         }
-        compactFormats.push_back(format[i]);
+        compactFormats_.push_back(format[i]);
         stmtParamPtrs_.push_back(parameters[i]);
         stmtParamLengths_.push_back(
             format[i] == internal::MySqlString
@@ -1033,15 +1081,15 @@ void MysqlConnection::execSqlInLoop(
     }
     preparedSql_.append(sql.data() + cursor, sql.size() - cursor);
     static const char emptyString[] = "";
-    stmtBinds_.reserve(compactFormats.size());
-    for (size_t b = 0; b < compactFormats.size(); ++b)
+    stmtBinds_.reserve(compactFormats_.size());
+    for (size_t b = 0; b < compactFormats_.size(); ++b)
     {
         MYSQL_BIND bind{};
         bind.length = &stmtParamLengths_[b];
         bind.is_null = &stmtParamIsNull_[b];
         bind.error = &stmtParamError_[b];
         const char *ptr = stmtParamPtrs_[b];
-        switch (compactFormats[b])
+        switch (compactFormats_[b])
         {
             case internal::MySqlTiny:
                 bind.buffer_type = MYSQL_TYPE_TINY;
@@ -1098,8 +1146,8 @@ void MysqlConnection::execSqlInLoop(
                 bind.buffer_length = stmtParamLengths_[b];
                 break;
         }
-        if (compactFormats[b] != internal::MySqlString &&
-            compactFormats[b] != internal::MySqlNull)
+        if (compactFormats_[b] != internal::MySqlString &&
+            compactFormats_[b] != internal::MySqlNull)
         {
             stmtParamLengths_[b] = bind.buffer_length;
         }
@@ -1261,6 +1309,7 @@ void MysqlConnection::resetStmtState()
     stmtParamIsNull_.clear();
     stmtParamError_.clear();
     stmtBinds_.clear();
+    compactFormats_.clear();
     switch (execStatus_)
     {
         case ExecStatus::StmtPrepare:
@@ -1390,7 +1439,7 @@ void MysqlConnection::onStmtStored(int err)
 void MysqlConnection::finishStmtResult()
 {
     std::vector<MysqlResultImpl::FieldInfo> fields;
-    std::vector<std::vector<std::optional<std::string>>> rows;
+    MysqlResultImpl::OwnedData rows;
     const unsigned long long insertId = mysql_stmt_insert_id(stmtPtr_);
     unsigned long long affectedRows = mysql_stmt_affected_rows(stmtPtr_);
     if (mysql_stmt_field_count(stmtPtr_) > 0)
@@ -1572,9 +1621,10 @@ bool MysqlConnection::insertStmtCache(const std::string &key,
     }
     if (stmtCache_.size() >= kMaxCachedStmts && !stmtCacheOrder_.empty())
     {
-        const std::string oldest = stmtCacheOrder_.front();
+        auto it = stmtCache_.find(
+            std::string_view{stmtCacheOrder_.front().data(),
+                             stmtCacheOrder_.front().size()});
         stmtCacheOrder_.pop_front();
-        auto it = stmtCache_.find(oldest);
         if (it != stmtCache_.end())
         {
             mysql_stmt_close(it->second.stmt);

@@ -6,6 +6,8 @@
 #include <trantor/net/callbacks.h>
 #include <trantor/net/TcpConnection.h>
 
+#include <cerrno>
+#include <cstddef>
 #include <memory>
 
 namespace trantor
@@ -30,6 +32,15 @@ struct TLSProvider : public std::enable_shared_from_this<TLSProvider>
     virtual void recvData(MsgBuffer* buffer) = 0;
     virtual ssize_t sendData(const char* ptr, size_t size) = 0;
     virtual void close() = 0;
+    virtual bool pullsFromSocket() const
+    {
+        return false;
+    }
+    virtual ssize_t sendFileData(int , std::size_t )
+    {
+        errno = ENOSYS;
+        return -1;
+    }
 
     virtual void startEncryption() = 0;
 

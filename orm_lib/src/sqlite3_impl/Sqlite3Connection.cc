@@ -2,6 +2,7 @@
 #include "Sqlite3ResultImpl.h"
 #include <drogon/orm/Exception.h>
 #include <drogon/utils/Utilities.h>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -226,7 +227,8 @@ void Sqlite3Connection::execSqlInQueue(
         auto iter = stmtsMap_.find(sql);
         if (iter != stmtsMap_.end())
         {
-            stmtPtr = iter->second;
+            stmtPtr = iter->second.first;
+            stmtsLru_.splice(stmtsLru_.begin(), stmtsLru_, iter->second.second);
         }
     }
     if (!stmtPtr)
@@ -234,8 +236,11 @@ void Sqlite3Connection::execSqlInQueue(
         sqlite3_stmt *stmt = nullptr;
         newStmt = true;
         const char *remaining;
-        auto ret = sqlite3_prepare_v2(
-            connectionPtr_.get(), sql.data(), -1, &stmt, &remaining);
+        auto ret = sqlite3_prepare_v2(connectionPtr_.get(),
+                                      sql.data(),
+                                      static_cast<int>(sql.size()),
+                                      &stmt,
+                                      &remaining);
         stmtPtr = stmt ? std::shared_ptr<sqlite3_stmt>(stmt,
                                                        [](sqlite3_stmt *p) {
                                                            sqlite3_finalize(p);
@@ -292,6 +297,24 @@ void Sqlite3Connection::execSqlInQueue(
                 bindRet =
                     sqlite3_bind_int64(stmt, i + 1, *(int64_t *)parameters[i]);
                 break;
+            case Sqlite3TypeUChar:
+                bindRet = sqlite3_bind_int(
+                    stmt, i + 1, static_cast<int>(*(unsigned char *)parameters[i]));
+                break;
+            case Sqlite3TypeUShort:
+                bindRet = sqlite3_bind_int(
+                    stmt, i + 1, static_cast<int>(*(uint16_t *)parameters[i]));
+                break;
+            case Sqlite3TypeULong:
+                bindRet = sqlite3_bind_int64(
+                    stmt, i + 1, static_cast<int64_t>(*(uint32_t *)parameters[i]));
+                break;
+            case Sqlite3TypeULongLong:
+                bindRet = sqlite3_bind_int64(
+                    stmt,
+                    i + 1,
+                    static_cast<int64_t>(*(uint64_t *)parameters[i]));
+                break;
             case Sqlite3TypeDouble:
                 bindRet =
                     sqlite3_bind_double(stmt, i + 1, *(double *)parameters[i]);
@@ -323,6 +346,9 @@ void Sqlite3Connection::execSqlInQueue(
     int r, er;
     int columnNum = sqlite3_column_count(stmt);
     auto resultPtr = std::make_shared<Sqlite3ResultImpl>();
+    resultPtr->setColumnCount(static_cast<size_t>(columnNum));
+    resultPtr->columnNames_.reserve(static_cast<size_t>(columnNum));
+    resultPtr->columnNamesMap_.reserve(static_cast<size_t>(columnNum) * 2);
     for (int i = 0; i < columnNum; ++i)
     {
         auto name = std::string(sqlite3_column_name(stmt, i));
@@ -400,17 +426,35 @@ void Sqlite3Connection::execSqlInQueue(
     }
     if (paraNum > 0 && newStmt)
     {
-        if (kMaxCachedStmts != 0 &&
-            stmts_.size() >= kMaxCachedStmts)
+        if (kMaxCachedStmts != 0 && stmts_.size() >= kMaxCachedStmts &&
+            !stmtsLru_.empty())
         {
-            auto victimIt = stmts_.begin();
-            stmtsMap_.erase(
-                std::string_view{victimIt->data(), victimIt->size()});
-            stmts_.erase(victimIt);
+            const std::string victim{stmtsLru_.back()};
+            stmtsLru_.pop_back();
+            stmtsMap_.erase(std::string_view{victim.data(), victim.size()});
+            auto victimIt = stmts_.find(victim);
+            if (victimIt != stmts_.end())
+            {
+                stmts_.erase(victimIt);
+            }
         }
         auto r = stmts_.insert(std::string{sql});
-        stmtsMap_[std::string_view{r.first->data(), r.first->length()}] =
-            stmtPtr;
+        const std::string_view key{r.first->data(), r.first->size()};
+        if (r.second)
+        {
+            stmtsLru_.push_front(key);
+            stmtsMap_.emplace(key, StmtCacheEntry{stmtPtr, stmtsLru_.begin()});
+        }
+        else
+        {
+            auto iter = stmtsMap_.find(key);
+            if (iter == stmtsMap_.end())
+            {
+                stmtsLru_.push_front(key);
+                stmtsMap_.emplace(
+                    key, StmtCacheEntry{stmtPtr, stmtsLru_.begin()});
+            }
+        }
     }
     rcb(Result(std::move(resultPtr)));
     idleCb_();
@@ -424,40 +468,65 @@ int Sqlite3Connection::stmtStep(
     int r;
     while ((r = sqlite3_step(stmt)) == SQLITE_ROW)
     {
-        std::vector<std::shared_ptr<std::string>> row;
-        row.reserve(static_cast<size_t>(columnNum));
         for (int i = 0; i < columnNum; ++i)
         {
             switch (sqlite3_column_type(stmt, i))
             {
                 case SQLITE_INTEGER:
-                    row.push_back(std::make_shared<std::string>(
-                        std::to_string(sqlite3_column_int64(stmt, i))));
+                {
+                    char buffer[32];
+                    const int len =
+                        std::snprintf(buffer,
+                                      sizeof(buffer),
+                                      "%lld",
+                                      static_cast<long long>(
+                                          sqlite3_column_int64(stmt, i)));
+                    resultPtr->appendCell(
+                        buffer, len > 0 ? static_cast<size_t>(len) : 0);
                     break;
+                }
                 case SQLITE_FLOAT:
-                    row.push_back(std::make_shared<std::string>(
-                        std::to_string(sqlite3_column_double(stmt, i))));
+                {
+                    char buffer[64];
+                    const double value = sqlite3_column_double(stmt, i);
+                    const int len =
+                        std::snprintf(buffer, sizeof(buffer), "%f", value);
+                    if (len < 0 || static_cast<size_t>(len) >= sizeof(buffer))
+                    {
+                        const std::string text = std::to_string(value);
+                        resultPtr->appendCell(text.data(), text.size());
+                    }
+                    else
+                    {
+                        resultPtr->appendCell(buffer, static_cast<size_t>(len));
+                    }
                     break;
+                }
                 case SQLITE_TEXT:
-                    row.push_back(std::make_shared<std::string>(
-                        (const char *)sqlite3_column_text(stmt, i),
-                        (size_t)sqlite3_column_bytes(stmt, i)));
+                {
+                    const char *buf =
+                        reinterpret_cast<const char *>(
+                            sqlite3_column_text(stmt, i));
+                    const size_t len =
+                        static_cast<size_t>(sqlite3_column_bytes(stmt, i));
+                    resultPtr->appendCell(buf, buf != nullptr ? len : 0);
                     break;
+                }
                 case SQLITE_BLOB:
                 {
                     const char *buf =
-                        (const char *)sqlite3_column_blob(stmt, i);
-                    size_t len = sqlite3_column_bytes(stmt, i);
-                    row.push_back(buf ? std::make_shared<std::string>(buf, len)
-                                      : std::make_shared<std::string>());
+                        reinterpret_cast<const char *>(
+                            sqlite3_column_blob(stmt, i));
+                    const size_t len =
+                        static_cast<size_t>(sqlite3_column_bytes(stmt, i));
+                    resultPtr->appendCell(buf, buf != nullptr ? len : 0);
                 }
                 break;
                 case SQLITE_NULL:
-                    row.push_back(nullptr);
+                    resultPtr->appendNullCell();
                     break;
             }
         }
-        resultPtr->result_.push_back(std::move(row));
     }
     return r;
 }
@@ -476,6 +545,7 @@ void Sqlite3Connection::invalidate()
     status_ = ConnectStatus::Bad;
     stmtsMap_.clear();
     stmts_.clear();
+    stmtsLru_.clear();
     closeCallback_(shared_from_this());
 }
 

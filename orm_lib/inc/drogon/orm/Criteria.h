@@ -50,6 +50,10 @@ class DROGON_EXPORT Criteria
     {
         return conditionString_;
     }
+    const std::string &criteriaStringRef() const noexcept
+    {
+        return conditionString_;
+    }
     template <typename... Arguments>
     explicit Criteria(const CustomSql &sql, Arguments &&...args)
     {
@@ -133,6 +137,7 @@ class DROGON_EXPORT Criteria
                 (opera == CompareOperator::NotIn)) &&
                (argsSize > 0));
         validateColumnName(colName);
+        conditionString_.reserve(colName.size() + argsSize * 3 + 16);
         if (opera == CompareOperator::In)
         {
             conditionString_ = colName + " in (";
@@ -167,6 +172,7 @@ class DROGON_EXPORT Criteria
                 (opera == CompareOperator::NotIn)) &&
                (argsSize > 0));
         validateColumnName(colName);
+        conditionString_.reserve(colName.size() + argsSize * 3 + 16);
         if (opera == CompareOperator::In)
         {
             conditionString_ = colName + " in (";

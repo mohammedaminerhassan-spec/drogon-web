@@ -9,11 +9,13 @@
 #include <sqlite3.h>
 #include <functional>
 #include <iostream>
+#include <list>
 #include <memory>
 #include <shared_mutex>
 #include <string>
 #include <thread>
 #include <set>
+#include <utility>
 #include <vector>
 
 namespace drogon
@@ -84,9 +86,11 @@ class Sqlite3Connection : public DbConnection,
     std::shared_ptr<sqlite3> connectionPtr_;
     std::shared_ptr<SharedMutex> sharedMutexPtr_;
     static constexpr size_t kMaxCachedStmts = 256;
-    std::unordered_map<std::string_view, std::shared_ptr<sqlite3_stmt>>
-        stmtsMap_;
+    using StmtCacheEntry = std::pair<std::shared_ptr<sqlite3_stmt>,
+                                     std::list<std::string_view>::iterator>;
+    std::unordered_map<std::string_view, StmtCacheEntry> stmtsMap_;
     std::set<std::string> stmts_;
+    std::list<std::string_view> stmtsLru_;
     std::string connInfo_;
     std::vector<std::string> initializationQueries_;
 };

@@ -2,9 +2,19 @@
 
 #include <trantor/net/EventLoopThread.h>
 #include <trantor/utils/NonCopyable.h>
+
+#include <atomic>
+#include <memory>
+#include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <sys/stat.h>
+
+namespace trantor
+{
+class Channel;
+}
 
 namespace drogon
 {
@@ -14,6 +24,13 @@ class SharedLibManager : public trantor::NonCopyable
     SharedLibManager(const std::vector<std::string> &libPaths,
                      const std::string &outputPath);
     ~SharedLibManager();
+    void enableDevHotReload(const std::vector<std::string> &soDirs,
+                            double debounceSeconds = 0.5);
+
+    bool devHotReloadEnabled() const
+    {
+        return devHotReloadEnabled_.load(std::memory_order_relaxed);
+    }
 
   private:
     void managerLibs();
@@ -33,5 +50,28 @@ class SharedLibManager : public trantor::NonCopyable
                           const struct stat &sourceStat);
     trantor::TimerId timeId_;
     trantor::EventLoopThread workingThread_;
+    std::atomic<bool> devHotReloadEnabled_{false};
+    std::vector<std::string> soDirs_;
+    double debounceSeconds_{0.5};
+    int inotifyFd_{-1};
+    std::unique_ptr<trantor::Channel> inotifyChannel_;
+    std::unordered_map<int, std::string> watchDirs_;
+    std::unordered_map<std::string, DLStat> soMap_;
+    std::unordered_set<std::string> dirtyDirs_;
+    bool scanScheduled_{false};
+    trantor::TimerId debounceTimerId_{0};
+    trantor::TimerId pollTimerId_{0};
+    uint64_t reloadCounter_{0};
+
+    void setupHotReloadOnLoop();
+    void teardownHotReloadOnLoop();
+    void onInotifyReadable();
+    void scheduleScan();
+    void scanSoDirs();
+    void scanSoDir(const std::string &dir, bool baselineOnly);
+    static bool isSoFile(const std::string &filename);
+    static bool mtimeChanged(const struct timespec &known,
+                             const struct stat &st);
+    static struct timespec mtimeOf(const struct stat &st);
 };
 }

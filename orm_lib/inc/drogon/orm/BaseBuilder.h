@@ -167,40 +167,62 @@ class BaseBuilder
             return type == ClientType::PostgreSQL ? "$" + std::to_string(pCount)
                                                   : "?";
         };
-
-        std::string sql = "select " + columns_ + " from " + from_;
+        std::string sql = "select ";
+        sql += columns_;
+        sql += " from ";
+        sql += from_;
         for (const auto &join : joins_)
         {
-            sql += " " + to_join_string(join.type) + " " + join.table + " ON " +
-                   join.onLeft + " = " + join.onRight;
+            sql.push_back(' ');
+            sql.append(to_join_string(join.type));
+            sql.push_back(' ');
+            sql += join.table;
+            sql += " ON ";
+            sql += join.onLeft;
+            sql += " = ";
+            sql += join.onRight;
         }
         if (!filters_.empty())
         {
-            sql += " where " + filters_[0].column + " " +
-                   to_string(filters_[0].op) + " " + placeholder() + "";
+            sql += " where ";
+            sql += filters_[0].column;
+            sql.push_back(' ');
+            sql.append(to_string(filters_[0].op));
+            sql.push_back(' ');
+            sql.append(placeholder());
             for (int i = 1; i < filters_.size(); ++i)
             {
-                sql += " and " + filters_[i].column + " " +
-                       to_string(filters_[i].op) + " " + placeholder() + "";
+                sql += " and ";
+                sql += filters_[i].column;
+                sql.push_back(' ');
+                sql.append(to_string(filters_[i].op));
+                sql.push_back(' ');
+                sql.append(placeholder());
             }
         }
         if (!orders_.empty())
         {
-            sql += " order by " + orders_[0].first + " " +
-                   std::string(orders_[0].second ? "asc" : "desc");
+            sql += " order by ";
+            sql += orders_[0].first;
+            sql.push_back(' ');
+            sql += orders_[0].second ? "asc" : "desc";
             for (int i = 1; i < orders_.size(); ++i)
             {
-                sql += ", " + orders_[i].first + " " +
-                       std::string(orders_[i].second ? "asc" : "desc");
+                sql += ", ";
+                sql += orders_[i].first;
+                sql.push_back(' ');
+                sql += orders_[i].second ? "asc" : "desc";
             }
         }
         if (limit_.has_value())
         {
-            sql += " limit " + std::to_string(limit_.value());
+            sql += " limit ";
+            sql.append(std::to_string(limit_.value()));
         }
         if (offset_.has_value())
         {
-            sql += " offset " + std::to_string(offset_.value());
+            sql += " offset ";
+            sql.append(std::to_string(offset_.value()));
         }
         return sql;
     }
@@ -230,9 +252,10 @@ class BaseBuilder
             else
             {
                 std::vector<T> ret;
+                ret.reserve(r.size());
                 for (const Row &row : r)
                 {
-                    ret.emplace_back(T(row));
+                    ret.emplace_back(row);
                 }
                 return ret;
             }
@@ -255,9 +278,30 @@ class BaseBuilder
         Result r(nullptr);
         {
             auto binder = *client << gen_sql(client->type());
-            for (const std::string &a : gen_args())
+            binder.reserveParameters(filters_.size());
+            int textFormat = 0;
+            switch (client->type())
             {
-                binder << a;
+                case ClientType::PostgreSQL:
+                    textFormat = 0;
+                    break;
+                case ClientType::Mysql:
+                    textFormat = internal::MySqlString;
+                    break;
+                case ClientType::Sqlite3:
+                    textFormat = Sqlite3TypeText;
+                    break;
+                case ClientType::Oracle:
+                case ClientType::Mssql:
+                    textFormat = OdbcTypeText;
+                    break;
+            }
+            for (const Filter &f : filters_)
+            {
+                binder << drogon::orm::RawParameter{std::shared_ptr<void>{},
+                                        f.value.data(),
+                                        static_cast<int>(f.value.size()),
+                                        textFormat};
             }
             binder << Mode::Blocking;
             binder >> [&r](const Result &result) { r = result; };

@@ -22,11 +22,13 @@ void RedisSubscriberImpl::subscribe(
     LOG_TRACE << "Subscribe " << channel;
 
     std::shared_ptr<SubscribeContext> subCtx;
+    RedisConnectionPtr connPtr;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (subContexts_.find(channel) != subContexts_.end())
+        auto iter = subContexts_.find(channel);
+        if (iter != subContexts_.end())
         {
-            subCtx = subContexts_.at(channel);
+            subCtx = iter->second;
         }
         else
         {
@@ -34,11 +36,6 @@ void RedisSubscriberImpl::subscribe(
             subContexts_.emplace(channel, subCtx);
         }
         subCtx->addMessageCallback(std::move(messageCallback));
-    }
-
-    RedisConnectionPtr connPtr;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
         connPtr = conn_;
     }
 
@@ -59,11 +56,13 @@ void RedisSubscriberImpl::psubscribe(
     LOG_TRACE << "Psubscribe " << pattern;
 
     std::shared_ptr<SubscribeContext> subCtx;
+    RedisConnectionPtr connPtr;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (psubContexts_.find(pattern) != psubContexts_.end())
+        auto iter = psubContexts_.find(pattern);
+        if (iter != psubContexts_.end())
         {
-            subCtx = psubContexts_.at(pattern);
+            subCtx = iter->second;
         }
         else
         {
@@ -72,11 +71,6 @@ void RedisSubscriberImpl::psubscribe(
             psubContexts_.emplace(pattern, subCtx);
         }
         subCtx->addMessageCallback(std::move(messageCallback));
-    }
-
-    RedisConnectionPtr connPtr;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
         connPtr = conn_;
     }
 

@@ -2,6 +2,7 @@
 
 #include <drogon/utils/Utilities.h>
 #include <trantor/utils/Logger.h>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -138,7 +139,7 @@ int64_t summaryCount(const JsonValue &summary, const char *key)
     }
     if (v.isString())
     {
-        const std::string s = v.asString();
+        const std::string_view s = v.asStringView();
         if (s.empty())
         {
             return -1;
@@ -355,19 +356,6 @@ void ClickHouseClientImpl::configureClient(const HttpClientPtr &client) const
     }
 }
 
-void ClickHouseClientImpl::applyCommonParams(
-    std::map<std::string, std::string> &params) const
-{
-    if (!options_.database.empty())
-    {
-        params["database"] = options_.database;
-    }
-    for (const auto &[key, value] : options_.settings)
-    {
-        params.emplace(key, value);
-    }
-}
-
 HttpRequestPtr ClickHouseClientImpl::makeRequest(
     HttpMethod method,
     const std::map<std::string, std::string> &extraParams) const
@@ -375,15 +363,44 @@ HttpRequestPtr ClickHouseClientImpl::makeRequest(
     auto req = HttpRequest::newHttpRequest();
     req->setMethod(method);
     req->setPath("/");
-    std::map<std::string, std::string> params;
-    applyCommonParams(params);
+    std::vector<std::pair<std::string_view, std::string_view>> params;
+    params.reserve(1 + options_.settings.size() + extraParams.size());
+    auto setParam = [&params](std::string_view key,
+                              std::string_view value,
+                              bool overwrite) {
+        for (auto &entry : params)
+        {
+            if (entry.first == key)
+            {
+                if (overwrite)
+                {
+                    entry.second = value;
+                }
+                return;
+            }
+        }
+        params.emplace_back(key, value);
+    };
+    if (!options_.database.empty())
+    {
+        setParam("database", options_.database, true);
+    }
+    for (const auto &[key, value] : options_.settings)
+    {
+        setParam(key, value, false);
+    }
     for (const auto &[key, value] : extraParams)
     {
-        params[key] = value;
+        setParam(key, value, true);
     }
+    std::sort(params.begin(),
+              params.end(),
+              [](const auto &lhs, const auto &rhs) {
+                  return lhs.first < rhs.first;
+              });
     for (const auto &[key, value] : params)
     {
-        req->setQueryParameter(key, value);
+        req->setQueryParameter(std::string(key), std::string(value));
     }
     return req;
 }
@@ -440,11 +457,15 @@ void ClickHouseClientImpl::launch(
     auto self = shared_from_this();
     try
     {
-        std::thread([self, resultCallback, exceptionCallback, operation]() mutable {
-            self->runOp(std::move(resultCallback),
-                        std::move(exceptionCallback),
-                        operation);
-        }).detach();
+        std::thread(
+            [self,
+             resultCallback = std::move(resultCallback),
+             exceptionCallback = std::move(exceptionCallback),
+             operation = std::move(operation)]() mutable {
+                self->runOp(std::move(resultCallback),
+                            std::move(exceptionCallback),
+                            operation);
+            }).detach();
     }
     catch (const std::exception &e)
     {
@@ -535,7 +556,7 @@ ClickHouseResult ClickHouseClientImpl::doInsertRows(
     return result;
 }
 
-ClickHouseResult ClickHouseClientImpl::doSelect(const std::string &query,
+ClickHouseResult ClickHouseClientImpl::doSelect(std::string query,
                                                 size_t maxRows)
 {
     if (query.empty())
@@ -545,7 +566,7 @@ ClickHouseResult ClickHouseClientImpl::doSelect(const std::string &query,
     }
     const size_t cap = maxRows == 0 ? options_.maxRows : maxRows;
     auto req = makeRequest(Post, {{"format", "JSON"}});
-    req->setBody(query);
+    req->setBody(std::move(query));
     auto [res, resp] = sendSync(req, httpClient_);
     if (res != ReqResult::Ok || !resp)
     {
@@ -585,7 +606,7 @@ ClickHouseResult ClickHouseClientImpl::doSelect(const std::string &query,
 }
 
 ClickHouseResult ClickHouseClientImpl::doSelectStream(
-    const std::string &query,
+    std::string query,
     ClickHouseRowCallback &&rowCallback,
     size_t maxRows)
 {
@@ -644,18 +665,26 @@ ClickHouseResult ClickHouseClientImpl::doSelectStream(
                     "streamed row exceeds line size cap");
                 return;
             }
+            size_t start = 0;
             size_t pos;
             while (!state->error &&
-                   (pos = state->pending.find('\n')) != std::string::npos)
+                   (pos = state->pending.find('\n', start)) !=
+                       std::string::npos)
             {
-                std::string line = state->pending.substr(0, pos);
-                state->pending.erase(0, pos + 1);
-                deliverStreamLine(*state, line);
+                deliverStreamLine(*state,
+                                  std::string_view(
+                                      state->pending.data() + start,
+                                      pos - start));
+                start = pos + 1;
+            }
+            if (start > 0)
+            {
+                state->pending.erase(0, start);
             }
         });
 
     auto req = makeRequest(Post, {{"format", "JSONEachRow"}});
-    req->setBody(query);
+    req->setBody(std::move(query));
     auto [res, resp] = sendSync(req, client);
     if (!state->error && !state->pending.empty())
     {
@@ -690,7 +719,7 @@ ClickHouseResult ClickHouseClientImpl::doSelectStream(
     return result;
 }
 
-ClickHouseResult ClickHouseClientImpl::doExec(const std::string &query)
+ClickHouseResult ClickHouseClientImpl::doExec(std::string query)
 {
     if (query.empty())
     {
@@ -698,7 +727,7 @@ ClickHouseResult ClickHouseClientImpl::doExec(const std::string &query)
                                   "empty ClickHouse query");
     }
     auto req = makeRequest(Post, {});
-    req->setBody(query);
+    req->setBody(std::move(query));
     auto [res, resp] = sendSync(req, httpClient_);
     if (res != ReqResult::Ok || !resp)
     {
@@ -737,7 +766,9 @@ void ClickHouseClientImpl::select(const std::string &query,
 {
     launch(std::move(resultCallback),
            std::move(exceptionCallback),
-           [this, query, maxRows]() { return doSelect(query, maxRows); });
+           [this, query, maxRows]() mutable {
+               return doSelect(std::move(query), maxRows);
+           });
 }
 
 void ClickHouseClientImpl::selectStream(
@@ -751,7 +782,9 @@ void ClickHouseClientImpl::selectStream(
            std::move(exceptionCallback),
            [this, query, rowCallback = std::move(rowCallback),
             maxRows]() mutable {
-               return doSelectStream(query, std::move(rowCallback), maxRows);
+               return doSelectStream(std::move(query),
+                                     std::move(rowCallback),
+                                     maxRows);
            });
 }
 
@@ -761,7 +794,7 @@ void ClickHouseClientImpl::exec(const std::string &query,
 {
     launch(std::move(resultCallback),
            std::move(exceptionCallback),
-           [this, query]() { return doExec(query); });
+           [this, query]() mutable { return doExec(std::move(query)); });
 }
 
 }

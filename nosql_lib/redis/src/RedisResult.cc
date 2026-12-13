@@ -1,6 +1,7 @@
 #include <drogon/nosql/RedisResult.h>
 #include <drogon/nosql/RedisClient.h>
 #include <hiredis/hiredis.h>
+#include <stdexcept>
 
 using namespace drogon::nosql;
 
@@ -150,6 +151,28 @@ std::vector<RedisResult> RedisResult::asArray() const noexcept(false)
         return array;
     }
     throw RedisException(RedisErrorCode::kBadType, "bad type");
+}
+
+size_t RedisResult::arraySize() const noexcept(false)
+{
+    if (type() == RedisResultType::kArray)
+    {
+        return static_cast<size_t>(result_->elements);
+    }
+    throw RedisException(RedisErrorCode::kBadType, "bad type");
+}
+
+RedisResult RedisResult::arrayElement(size_t index) const noexcept(false)
+{
+    if (type() != RedisResultType::kArray)
+    {
+        throw RedisException(RedisErrorCode::kBadType, "bad type");
+    }
+    if (index >= static_cast<size_t>(result_->elements))
+    {
+        throw std::out_of_range("RedisResult array index out of range");
+    }
+    return RedisResult(result_->element[index]);
 }
 
 long long RedisResult::asInteger() const noexcept(false)

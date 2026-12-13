@@ -1,5 +1,8 @@
 #pragma once
+#include <cstddef>
+#include <deque>
 #include <string>
+#include <utility>
 #include <drogon/nosql/RedisException.h>
 #include <drogon/nosql/RedisResult.h>
 #include <drogon/utils/Utilities.h>
@@ -11,7 +14,6 @@
 #include <hiredis/async.h>
 #include <hiredis/hiredis.h>
 #include <memory>
-#include <queue>
 #include <atomic>
 
 #include "SubscribeContext.h"
@@ -59,31 +61,13 @@ class RedisConnection : public trantor::NonCopyable,
     {
         idleCallback_ = callback;
     }
+    static void formatCommandInto(std::string &out,
+                                  const char *format,
+                                  va_list ap);
 
     static std::string getFormattedCommand(const std::string &command,
-                                           va_list ap) noexcept(false)
-    {
-        char *cmd{nullptr};
-        auto len = redisvFormatCommand(&cmd, command.c_str(), ap);
-        if (len == -1)
-        {
-            throw RedisException(RedisErrorCode::kInternalError,
-                                 "Out of memory");
-        }
-        else if (len == -2)
-        {
-            throw RedisException(RedisErrorCode::kInternalError,
-                                 "Invalid format string");
-        }
-        else if (len <= 0)
-        {
-            throw RedisException(RedisErrorCode::kInternalError,
-                                 "Unknown format error");
-        }
-        std::string fullCommand{cmd, static_cast<size_t>(len)};
-        redisFreeCommand(cmd);
-        return fullCommand;
-    }
+                                           va_list ap) noexcept(false);
+    void startConnection();
 
     void sendFormattedCommand(std::string &&command,
                               RedisResultCallback &&resultCallback,
@@ -91,7 +75,8 @@ class RedisConnection : public trantor::NonCopyable,
     {
         if (loop_->isInLoopThread())
         {
-            sendCommandInLoop(command,
+            sendCommandInLoop(command.data(),
+                              command.size(),
                               std::move(resultCallback),
                               std::move(exceptionCallback));
         }
@@ -105,7 +90,8 @@ class RedisConnection : public trantor::NonCopyable,
                  exceptionCallback = std::move(exceptionCallback),
                  command = std::move(command)]() mutable {
                     (void)selfPtr;
-                    sendCommandInLoop(command,
+                    sendCommandInLoop(command.data(),
+                                      command.size(),
                                       std::move(callback),
                                       std::move(exceptionCallback));
                 });
@@ -118,34 +104,53 @@ class RedisConnection : public trantor::NonCopyable,
                       va_list ap)
     {
         LOG_TRACE << "redis command: " << command;
-        try
+        if (loop_->isInLoopThread())
         {
-            auto fullCommand = getFormattedCommand(command, ap);
-            if (loop_->isInLoopThread())
+            try
             {
-                sendCommandInLoop(fullCommand,
-                                  std::move(resultCallback),
-                                  std::move(exceptionCallback));
+                formatCommandInto(formatScratch_, command.c_str(), ap);
             }
-            else
+            catch (const RedisException &err)
             {
-                auto selfPtr = shared_from_this();
-                loop_->queueInLoop(
-                    [this,
-                     selfPtr,
-                     callback = std::move(resultCallback),
-                     exceptionCallback = std::move(exceptionCallback),
-                     fullCommand = std::move(fullCommand)]() mutable {
-                        (void)selfPtr;
-                        sendCommandInLoop(fullCommand,
-                                          std::move(callback),
-                                          std::move(exceptionCallback));
-                    });
+                if (exceptionCallback)
+                {
+                    exceptionCallback(err);
+                }
+                return;
             }
+            sendCommandInLoop(formatScratch_.data(),
+                              formatScratch_.size(),
+                              std::move(resultCallback),
+                              std::move(exceptionCallback));
         }
-        catch (const RedisException &err)
+        else
         {
-            exceptionCallback(err);
+            std::string fullCommand;
+            try
+            {
+                formatCommandInto(fullCommand, command.c_str(), ap);
+            }
+            catch (const RedisException &err)
+            {
+                if (exceptionCallback)
+                {
+                    exceptionCallback(err);
+                }
+                return;
+            }
+            auto selfPtr = shared_from_this();
+            loop_->queueInLoop(
+                [this,
+                 selfPtr,
+                 callback = std::move(resultCallback),
+                 exceptionCallback = std::move(exceptionCallback),
+                 fullCommand = std::move(fullCommand)]() mutable {
+                    (void)selfPtr;
+                    sendCommandInLoop(fullCommand.data(),
+                                      fullCommand.size(),
+                                      std::move(callback),
+                                      std::move(exceptionCallback));
+                });
         }
     }
 
@@ -206,8 +211,9 @@ class RedisConnection : public trantor::NonCopyable,
     std::function<void(std::shared_ptr<RedisConnection> &&)>
         disconnectCallback_;
     std::function<void(const std::shared_ptr<RedisConnection> &)> idleCallback_;
-    std::queue<RedisResultCallback> resultCallbacks_;
-    std::queue<RedisExceptionCallback> exceptionCallbacks_;
+    std::deque<std::pair<RedisResultCallback, RedisExceptionCallback>>
+        pendingCallbacks_;
+    std::string formatScratch_;
     ConnectStatus status_{ConnectStatus::kNone};
     bool unhandledErrorLogged_{false};
     std::atomic<bool> inTransaction_{false};
@@ -226,7 +232,8 @@ class RedisConnection : public trantor::NonCopyable,
     void handleRedisWrite();
     void handleRedisError();
     void handleResult(redisReply *result);
-    void sendCommandInLoop(const std::string &command,
+    void sendCommandInLoop(const char *data,
+                           size_t len,
                            RedisResultCallback &&resultCallback,
                            RedisExceptionCallback &&exceptionCallback);
     void sendSubscribeInLoop(const std::shared_ptr<SubscribeContext> &subCtx);

@@ -1,24 +1,217 @@
 #pragma once
 
+#include <drogon/HttpClient.h>
 #include <drogon/JsonValue.h>
 #include <drogon/exports.h>
+#include <drogon/security/Jwt.h>
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <tuple>
+#include <utility>
+#include <vector>
 
 namespace drogon
 {
 namespace security
 {
-struct OidcDiscovery
+
+struct DROGON_EXPORT OidcDiscovery
 {
     std::string issuer;
     std::string jwksUri;
     std::string authorizationEndpoint;
     std::string tokenEndpoint;
     std::string userinfoEndpoint;
+    std::string revocationEndpoint;
+    std::string introspectionEndpoint;
+    std::string endSessionEndpoint;
+    std::vector<std::string> idTokenSigningAlgValues;
+    std::vector<std::string> tokenEndpointAuthMethods;
 };
 DROGON_EXPORT std::optional<OidcDiscovery> parseOidcDiscovery(
     const JsonValue &document) noexcept;
+struct PkcePair
+{
+    std::string verifier;
+    std::string codeChallenge;
+};
+
+DROGON_EXPORT std::optional<PkcePair> generatePkce() noexcept;
+DROGON_EXPORT std::optional<std::string> generateOidcTokenValue() noexcept;
+
+struct AuthorizationRequestParams
+{
+    std::string clientId;
+    std::string redirectUri;
+    std::string scope{"openid"};
+    std::string state;
+    std::string nonce;
+    std::string responseType{"code"};
+    PkcePair pkce;
+    bool pkceEnabled{true};
+    std::vector<std::pair<std::string, std::string>> extraParams;
+};
+DROGON_EXPORT std::optional<std::string> buildAuthorizationUrl(
+    const OidcDiscovery &discovery,
+    const AuthorizationRequestParams &params) noexcept;
+
+struct TokenResponse
+{
+    bool ok{false};
+    std::string accessToken;
+    std::string idToken;
+    std::string refreshToken;
+    std::string tokenType;
+    std::string scope;
+    int64_t expiresIn{0};
+    std::string error;
+    JsonValue raw;
+    explicit operator bool() const noexcept
+    {
+        return ok;
+    }
+};
+DROGON_EXPORT TokenResponse parseTokenResponse(
+    const JsonValue &document) noexcept;
+
+struct TokenIntrospection
+{
+    bool ok{false};
+    bool active{false};
+    std::string error;
+    JsonValue claims;
+    explicit operator bool() const noexcept
+    {
+        return ok;
+    }
+};
+
+DROGON_EXPORT TokenIntrospection parseTokenIntrospection(
+    const JsonValue &document) noexcept;
+DROGON_EXPORT std::set<JwtAlgorithm> allowedIdTokenAlgorithms(
+    const OidcDiscovery &discovery) noexcept;
+DROGON_EXPORT JwtVerifyResult validateIdToken(
+    std::string_view idToken,
+    const OidcDiscovery &discovery,
+    const JwtKeyResolver &resolver,
+    const JwtExpected &expected,
+    std::string_view expectedNonce) noexcept;
+class DROGON_EXPORT JwksCache
+{
+  public:
+    explicit JwksCache(std::size_t maxKeys = 128,
+                       int64_t minRefetchIntervalSeconds = 20) noexcept;
+    JwksCache(const JwksCache &) = delete;
+    JwksCache &operator=(const JwksCache &) = delete;
+
+    std::optional<JwtKey> resolve(std::string_view kid,
+                                  JwtAlgorithm algorithm) const;
+    bool updateFromJwksJson(const JsonValue &jwks,
+                            int64_t ttlSeconds,
+                            std::string &errorOut);
+    bool isFresh() const noexcept;
+    bool tryBeginRefetch() noexcept;
+    void endRefetch() noexcept;
+    std::size_t size() const noexcept;
+
+  private:
+    mutable std::mutex mutex_;
+    std::vector<std::pair<std::string, JwtKey>> entries_;
+    std::chrono::steady_clock::time_point expiresAt_{};
+    std::chrono::steady_clock::time_point lastRefetchAt_{};
+    bool hasExpiry_{false};
+    bool hasRefetched_{false};
+    bool refetchInFlight_{false};
+    std::size_t maxKeys_{128};
+    int64_t minRefetchIntervalSeconds_{20};
+};
+
+using OidcHttpClientFactory =
+    std::function<HttpClientPtr(const std::string &absoluteUrl)>;
+
+struct OidcClientConfig
+{
+    std::string issuer;
+    std::string clientId;
+    std::string clientSecret;
+    std::string redirectUri;
+    double timeoutSeconds{10.0};
+    int64_t discoveryTtlSeconds{3600};
+    int64_t jwksDefaultTtlSeconds{300};
+    int64_t jwksMinRefetchIntervalSeconds{20};
+    std::size_t maxResponseBodyBytes{1024 * 1024};
+    std::size_t maxJwksKeys{128};
+    OidcHttpClientFactory httpClientFactory;
+};
+
+using OidcDiscoveryCallback =
+    std::function<void(std::optional<OidcDiscovery>, std::string)>;
+using OidcTokenCallback = std::function<void(TokenResponse)>;
+using OidcIntrospectionCallback = std::function<void(TokenIntrospection)>;
+using OidcIdTokenCallback = std::function<void(JwtVerifyResult)>;
+using OidcKeyCallback =
+    std::function<void(std::optional<JwtKey>, std::string)>;
+class DROGON_EXPORT OidcClient
+{
+  public:
+    explicit OidcClient(OidcClientConfig config);
+    OidcClient(const OidcClient &) = delete;
+    OidcClient &operator=(const OidcClient &) = delete;
+
+    const OidcClientConfig &config() const noexcept
+    {
+        return config_;
+    }
+
+    void fetchDiscoveryAsync(bool forceRefresh,
+                             OidcDiscoveryCallback callback);
+    std::optional<OidcDiscovery> cachedDiscovery() const noexcept;
+    void resolveKeyAsync(std::string_view kid,
+                         JwtAlgorithm algorithm,
+                         OidcKeyCallback callback);
+    JwtKeyResolver keyResolver() const;
+
+    void exchangeCodeAsync(std::string code,
+                           std::string codeVerifier,
+                           OidcTokenCallback callback);
+    void refreshAsync(std::string refreshToken,
+                      OidcTokenCallback callback);
+    void introspectAsync(std::string token,
+                         std::string tokenTypeHint,
+                         OidcIntrospectionCallback callback);
+    void validateIdTokenAsync(std::string idToken,
+                              std::string expectedNonce,
+                              OidcIdTokenCallback callback);
+
+  private:
+    HttpClientPtr makeClient(const std::string &absoluteUrl) const;
+    void withDiscovery(std::function<void(const OidcDiscovery &)> action,
+                       std::function<void(std::string)> onError);
+    void fetchJwksOnce(
+        std::function<void(bool, std::string)> done);
+    void postTokenForm(
+        const std::string &endpoint,
+        const std::vector<std::pair<std::string, std::string>> &fields,
+        std::function<void(bool, JsonValue, std::string)> done) const;
+
+    OidcClientConfig config_;
+    std::shared_ptr<JwksCache> jwks_;
+    mutable std::mutex discoveryMutex_;
+    std::optional<OidcDiscovery> discovery_;
+    std::chrono::steady_clock::time_point discoveryExpiresAt_{};
+    bool discoveryInFlight_{false};
+    bool hasDiscoveryAttempt_{false};
+    std::chrono::steady_clock::time_point lastDiscoveryAttemptAt_{};
+    std::vector<OidcDiscoveryCallback> discoveryWaiters_;
+    mutable std::mutex keyWaitersMutex_;
+    std::vector<std::tuple<std::string, JwtAlgorithm, OidcKeyCallback>>
+        keyWaiters_;
+};
 
 }
 }

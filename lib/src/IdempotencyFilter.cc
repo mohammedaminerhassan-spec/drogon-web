@@ -4,14 +4,17 @@
 #include <drogon/JsonValue.h>
 #include <drogon/nosql/RedisClient.h>
 #include <drogon/security/Crypto.h>
+#include <trantor/utils/crypto/blake3.h>
 #include <drogon/utils/LruCache.h>
 #include <drogon/utils/Utilities.h>
 #include <trantor/net/EventLoop.h>
 #include <trantor/utils/Logger.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <mutex>
 #include <optional>
 #include <string_view>
@@ -130,15 +133,27 @@ std::string scopedKey(const HttpRequestPtr &req, const std::string &key)
 
 std::string requestFingerprint(const HttpRequestPtr &req)
 {
-    std::string material;
+    trantor::Blake3 hasher;
     const char *method = req->methodString();
     if (method != nullptr)
-        material.append(method);
-    material.push_back(' ');
-    material.append(req->path());
-    material.push_back('\n');
-    material.append(req->getBody());
-    return security::blake3Hex(material);
+        hasher.update(method, std::strlen(method));
+    hasher.update(" ", 1);
+    const std::string &path = req->path();
+    hasher.update(path.data(), path.size());
+    hasher.update("\n", 1);
+    const std::string_view body = req->getBody();
+    hasher.update(body.data(), body.size());
+    std::array<std::uint8_t, 32> digest{};
+    hasher.final(digest.data(), digest.size());
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(64);
+    for (const std::uint8_t byte : digest)
+    {
+        out.push_back(kHex[(byte >> 4) & 0xf]);
+        out.push_back(kHex[byte & 0xf]);
+    }
+    return out;
 }
 
 enum class LookupState
@@ -336,7 +351,7 @@ Task<HttpResponsePtr> IdempotencyFilter::invoke(
                 if (result.isNil())
                     co_return LookupResult{};
                 JsonValue root;
-                if (JsonValue::tryParse(result.asString(), root) &&
+                if (JsonValue::tryParse(result.asStringView(), root) &&
                     root.isObject() && root.isMember("state") &&
                     root["state"].isString())
                 {

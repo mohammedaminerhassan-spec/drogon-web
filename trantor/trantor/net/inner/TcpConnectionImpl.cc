@@ -1,8 +1,10 @@
 #include "TcpConnectionImpl.h"
 #include "Socket.h"
 #include "Channel.h"
+#include "Poller.h"
 #include <trantor/utils/Utilities.h>
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #ifdef __linux__
@@ -21,6 +23,11 @@
 
 using namespace trantor;
 
+int TcpConnectionImpl::socketFd() const
+{
+    return socketPtr_ ? socketPtr_->fd() : -1;
+}
+
 #ifdef _WIN32
 #undef EWOULDBLOCK
 #define EWOULDBLOCK WSAEWOULDBLOCK
@@ -31,9 +38,10 @@ using namespace trantor;
 #endif
 static inline bool isEAGAIN()
 {
-    if (errno == EWOULDBLOCK || errno == EAGAIN || errno == 0)
+    if (errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR ||
+        errno == 0)
     {
-        LOG_TRACE << "write buffer is full";
+        LOG_TRACE << "transient write error";
         return true;
     }
     else if (errno == EPIPE || errno == ECONNRESET)
@@ -84,6 +92,22 @@ void releaseMemBufferNode(BufferNodePtr &&node)
 bool isMemBufferNode(const BufferNodePtr &node)
 {
     return !node->isFile() && !node->isStream() && !node->isAsync();
+}
+bool ioUringSendRequestedByEnvironment()
+{
+    static const bool requested = []() {
+        const char *value = std::getenv("TRANTOR_IO_URING_SEND_ZC");
+        if (value == nullptr)
+            return false;
+        return std::strcmp(value, "1") == 0 ||
+               std::strcmp(value, "true") == 0 ||
+               std::strcmp(value, "TRUE") == 0 ||
+               std::strcmp(value, "on") == 0 ||
+               std::strcmp(value, "ON") == 0 ||
+               std::strcmp(value, "yes") == 0 ||
+               std::strcmp(value, "YES") == 0;
+    }();
+    return requested;
 }
 }
 
@@ -148,67 +172,222 @@ TcpConnectionImpl::~TcpConnectionImpl()
         tlsProviderPtr_->close();
 }
 
+bool TcpConnectionImpl::drainMultishotStaged()
+{
+    auto *poller = loop_->poller();
+    if (poller == nullptr || ioChannelPtr_ == nullptr)
+        return false;
+    Channel *channel = ioChannelPtr_.get();
+    if (!poller->channelUsesMultishotRecv(channel))
+        return false;
+    std::size_t total = 0;
+    char chunk[8192];
+    for (;;)
+    {
+        std::size_t outLen = 0;
+        if (!poller->takeStagedRecv(channel, chunk, sizeof(chunk), &outLen) ||
+            outLen == 0)
+            break;
+        readBuffer_.ensureWritableBytes(outLen);
+        std::memcpy(readBuffer_.beginWrite(), chunk, outLen);
+        readBuffer_.hasWritten(outLen);
+        total += outLen;
+    }
+    if (total > 0)
+        bytesReceived_ += total;
+    return total > 0;
+}
+
+void TcpConnectionImpl::disarmMultishotRecv()
+{
+    if (loop_ == nullptr || ioChannelPtr_ == nullptr)
+        return;
+    auto *poller = loop_->poller();
+    if (poller != nullptr)
+        poller->disarmMultishotRecv(ioChannelPtr_.get());
+}
+
 void TcpConnectionImpl::readCallback()
 {
     loop_->assertInLoopThread();
-    int ret = 0;
-
-    ssize_t n = readBuffer_.readFd(socketPtr_->fd(), &ret);
-    if (n == 0)
     {
-        handleClose();
-    }
-    else if (n < 0)
-    {
-        if (errno == EPIPE || errno == ECONNRESET)
+        const bool staged = drainMultishotStaged();
+        bool multishotArmed = staged;
+        if (!multishotArmed && loop_->poller() != nullptr &&
+            ioChannelPtr_ != nullptr)
         {
-#ifdef _WIN32
-            LOG_TRACE << "WSAENOTCONN or WSAECONNRESET, errno=" << errno
-                      << " fd=" << socketPtr_->fd();
-#else
-            LOG_TRACE << "EPIPE or ECONNRESET, errno=" << errno
-                      << " fd=" << socketPtr_->fd();
-#endif
+            multishotArmed =
+                loop_->poller()->channelUsesMultishotRecv(ioChannelPtr_.get());
+        }
+        if (staged)
+        {
+            extendLife();
+            if (tlsProviderPtr_)
+            {
+                tlsProviderPtr_->recvData(&readBuffer_);
+                if (readBuffer_.readableBytes() == 0)
+                    readBuffer_.releaseAll();
+                return;
+            }
+            if (encryptionPending_)
+            {
+                return;
+            }
+            if (recvMsgCallback_)
+                recvMsgCallback_(shared_from_this(), &readBuffer_);
+            if (loop_->poller() != nullptr && ioChannelPtr_ != nullptr &&
+                loop_->poller()->takeMultishotEof(ioChannelPtr_.get()))
+            {
+                for (int i = 0; i < 8 && readBuffer_.readableBytes() > 0 &&
+                     recvMsgCallback_;
+                     ++i)
+                {
+                    const std::size_t before = readBuffer_.readableBytes();
+                    recvMsgCallback_(shared_from_this(), &readBuffer_);
+                    if (readBuffer_.readableBytes() >= before)
+                        break;
+                }
+                if (readBuffer_.readableBytes() == 0)
+                    readBuffer_.releaseAll();
+                handleClose();
+                return;
+            }
+            if (status_ != ConnStatus::Connected || readPaused_ ||
+                tlsProviderPtr_ || encryptionPending_)
+            {
+                extendLife();
+                if (status_ == ConnStatus::Connected &&
+                    readBuffer_.readableBytes() == 0)
+                    readBuffer_.releaseAll();
+                return;
+            }
+            if (multishotArmed)
+            {
+                if (readBuffer_.readableBytes() == 0)
+                    readBuffer_.releaseAll();
+                return;
+            }
+        }
+        else if (multishotArmed)
+        {
             return;
         }
-#ifdef _WIN32
-        if (errno == WSAECONNABORTED)
+    }
+    if (tlsProviderPtr_ || encryptionPending_)
+    {
+        if (tlsProviderPtr_ && tlsProviderPtr_->pullsFromSocket())
         {
-            LOG_TRACE << "WSAECONNABORTED, errno=" << errno;
+            extendLife();
+            tlsProviderPtr_->recvData(&readBuffer_);
+            return;
+        }
+        int ret = 0;
+        ssize_t n = readBuffer_.readFd(socketPtr_->fd(), &ret);
+        if (n == 0)
+        {
             handleClose();
             return;
         }
-#else
-        if (errno == EAGAIN)
+        if (n < 0)
         {
-            LOG_TRACE << "EAGAIN, errno=" << errno
-                      << " fd=" << socketPtr_->fd();
+            if (errno == EINTR)
+                return;
+#ifdef _WIN32
+            if (errno == EWOULDBLOCK)
+                return;
+#else
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                return;
+#endif
+            if (errno == EPIPE || errno == ECONNRESET)
+            {
+                handleClose();
+                return;
+            }
+#ifdef _WIN32
+            if (errno == WSAECONNABORTED)
+            {
+                handleClose();
+                return;
+            }
+#endif
+            LOG_SYSERR << "read socket error";
+            handleClose();
             return;
         }
-#endif
-        LOG_SYSERR << "read socket error";
-        handleClose();
-        return;
-    }
-    extendLife();
-    if (n > 0)
-    {
+        extendLife();
         bytesReceived_ += n;
         if (tlsProviderPtr_)
         {
             tlsProviderPtr_->recvData(&readBuffer_);
         }
-        else if (encryptionPending_)
-        {
-        }
-        else if (recvMsgCallback_)
-        {
-            recvMsgCallback_(shared_from_this(), &readBuffer_);
-        }
         if (readBuffer_.readableBytes() == 0)
         {
             readBuffer_.releaseAll();
         }
+        return;
+    }
+    static constexpr int kMaxReadsPerEvent = 8;
+    size_t totalReceived = 0;
+    for (int i = 0; i < kMaxReadsPerEvent; ++i)
+    {
+        int ret = 0;
+        ssize_t n = readBuffer_.readFd(socketPtr_->fd(), &ret);
+        if (n == 0)
+        {
+            handleClose();
+            return;
+        }
+        if (n < 0)
+        {
+            if (errno == EINTR || errno == EWOULDBLOCK
+#ifndef _WIN32
+                || errno == EAGAIN
+#endif
+            )
+            {
+                if (totalReceived > 0)
+                    extendLife();
+                if (readBuffer_.readableBytes() == 0)
+                    readBuffer_.releaseAll();
+                return;
+            }
+            if (errno == EPIPE || errno == ECONNRESET)
+            {
+                handleClose();
+                return;
+            }
+#ifdef _WIN32
+            if (errno == WSAECONNABORTED)
+            {
+                handleClose();
+                return;
+            }
+#endif
+            LOG_SYSERR << "read socket error";
+            handleClose();
+            return;
+        }
+        totalReceived += static_cast<size_t>(n);
+        bytesReceived_ += n;
+        if (recvMsgCallback_)
+        {
+            recvMsgCallback_(shared_from_this(), &readBuffer_);
+        }
+        if (status_ != ConnStatus::Connected || readPaused_ ||
+            tlsProviderPtr_ || encryptionPending_)
+        {
+            extendLife();
+            if (status_ == ConnStatus::Connected &&
+                readBuffer_.readableBytes() == 0)
+                readBuffer_.releaseAll();
+            return;
+        }
+    }
+    extendLife();
+    if (readBuffer_.readableBytes() == 0)
+    {
+        readBuffer_.releaseAll();
     }
 }
 void TcpConnectionImpl::extendLife()
@@ -246,9 +425,10 @@ void TcpConnectionImpl::writeCallback()
             ioChannelPtr_->disableWriting();
             return;
         }
+        drainZeroCopyCompletions();
         while (!writeBufferList_.empty())
         {
-            auto &nodePtr = writeBufferList_.front();
+            BufferNodePtr nodePtr = writeBufferList_.front();
             if (nodePtr->remainingBytes() == 0)
             {
                 if (!nodePtr->isAsync() || !nodePtr->available())
@@ -256,7 +436,7 @@ void TcpConnectionImpl::writeCallback()
                     auto drained = std::move(writeBufferList_.front());
                     writeBufferList_.pop_front();
                     if (isMemBufferNode(drained) &&
-                        zcInFlight_.count(drained.get()) == 0)
+                        zcInFlightCount(drained.get()) == 0)
                         releaseMemBufferNode(std::move(drained));
                 }
                 else
@@ -267,6 +447,83 @@ void TcpConnectionImpl::writeCallback()
             }
             else
             {
+#ifndef _WIN32
+                if (!tlsProviderPtr_)
+                {
+                    struct iovec iovs[32];
+                    size_t iovcnt = 0;
+                    for (const auto &candidate : writeBufferList_)
+                    {
+                        if (iovcnt >= 32)
+                            break;
+                        if (!isMemBufferNode(candidate))
+                            break;
+                        if (zcInFlightCount(candidate.get()) != 0)
+                            break;
+                        const char *data = nullptr;
+                        size_t len = 0;
+                        candidate->getData(data, len);
+                        if (len == 0)
+                            break;
+                        if (zeroCopyEnabled_ && !zeroCopyFailed_ &&
+                            len >= kZeroCopyMinBytes)
+                            break;
+                        iovs[iovcnt].iov_base = const_cast<char *>(data);
+                        iovs[iovcnt].iov_len = len;
+                        ++iovcnt;
+                    }
+                    if (iovcnt >= 2)
+                    {
+                        ssize_t nWritten = ::writev(socketPtr_->fd(),
+                                                    iovs,
+                                                    static_cast<int>(iovcnt));
+                        if (nWritten > 0)
+                        {
+                            bytesSent_ += static_cast<size_t>(nWritten);
+                            extendLife();
+                            size_t remainingWrite =
+                                static_cast<size_t>(nWritten);
+                            bool partialNode = false;
+                            while (remainingWrite > 0 &&
+                                   !writeBufferList_.empty())
+                            {
+                                BufferNodePtr frontNode =
+                                    writeBufferList_.front();
+                                const char *data = nullptr;
+                                size_t len = 0;
+                                frontNode->getData(data, len);
+                                if (remainingWrite >= len)
+                                {
+                                    remainingWrite -= len;
+                                    auto drained =
+                                        std::move(writeBufferList_.front());
+                                    writeBufferList_.pop_front();
+                                    if (isMemBufferNode(drained) &&
+                                        zcInFlightCount(drained.get()) == 0)
+                                        releaseMemBufferNode(
+                                            std::move(drained));
+                                }
+                                else
+                                {
+                                    frontNode->retrieve(remainingWrite);
+                                    remainingWrite = 0;
+                                    partialNode = true;
+                                }
+                            }
+                            if (partialNode)
+                            {
+                                if (!ioChannelPtr_->isWriting())
+                                    ioChannelPtr_->enableWriting();
+                                return;
+                            }
+                            continue;
+                        }
+                        if (!ioChannelPtr_->isWriting())
+                            ioChannelPtr_->enableWriting();
+                        return;
+                    }
+                }
+#endif
                 auto n = sendNodeInLoop(nodePtr);
                 if (nodePtr->remainingBytes() > 0 || n < 0)
                     return;
@@ -314,6 +571,8 @@ void TcpConnectionImpl::connectEstablished()
         thisPtr->ioChannelPtr_->tie(thisPtr);
         thisPtr->ioChannelPtr_->enableReading();
         thisPtr->status_ = ConnStatus::Connected;
+        if (thisPtr->tlsProviderPtr_)
+            thisPtr->disarmMultishotRecv();
 
         if (thisPtr->tlsProviderPtr_)
         {
@@ -334,10 +593,13 @@ void TcpConnectionImpl::handleClose()
         LOG_TRACE << writeBufferList_.front()->isStream();
     }
     loop_->assertInLoopThread();
+    if (status_ == ConnStatus::Disconnected)
+        return;
     disarmTlsHandshakeTimer();
     status_ = ConnStatus::Disconnected;
     zcPending_.clear();
     zcInFlight_.clear();
+    uringSendPending_.clear();
     ioChannelPtr_->disableAll();
     auto guardThis = shared_from_this();
     if (connectionCallback_)
@@ -355,14 +617,15 @@ void TcpConnectionImpl::handleError()
         return;
     const std::string name =
         localAddr_.toIpPort() + "--" + peerAddr_.toIpPort();
-    if (err == EPIPE ||
+    bool fatal = err == EPIPE || err == ECONNRESET || err == ECONNABORTED;
 #ifndef _WIN32
-        err == EBADMSG ||
+    fatal = fatal || err == EBADMSG;
 #endif
-        err == ECONNRESET)
+    if (fatal)
     {
         LOG_TRACE << "[" << name << "] - SO_ERROR = " << err << " "
                   << strerror_tl(err);
+        handleClose();
     }
     else
     {
@@ -474,7 +737,7 @@ void TcpConnectionImpl::deferForceClose()
 size_t TcpConnectionImpl::queuedMemBytes() const
 {
     size_t total = 0;
-    const auto addList = [&total](const std::list<BufferNodePtr> &list) {
+    const auto addList = [&total](const auto &list) {
         for (const auto &node : list)
         {
             if (node->isFile())
@@ -502,6 +765,42 @@ size_t TcpConnectionImpl::tlsBufferCapacity() const
     const auto &write = tlsProviderPtr_->getBufferedData();
     return recv.readableBytes() + recv.writableBytes() +
            write.readableBytes() + write.writableBytes();
+}
+size_t TcpConnectionImpl::zcInFlightCount(BufferNode *node) const
+{
+    for (const auto &entry : zcInFlight_)
+    {
+        if (entry.first == node)
+            return entry.second;
+    }
+    return 0;
+}
+void TcpConnectionImpl::zcInFlightInc(BufferNode *node)
+{
+    for (auto &entry : zcInFlight_)
+    {
+        if (entry.first == node)
+        {
+            ++entry.second;
+            return;
+        }
+    }
+    zcInFlight_.push_back(std::make_pair(node, size_t{1}));
+}
+void TcpConnectionImpl::zcInFlightDec(BufferNode *node)
+{
+    for (size_t i = 0; i < zcInFlight_.size(); ++i)
+    {
+        if (zcInFlight_[i].first == node)
+        {
+            if (--zcInFlight_[i].second == 0)
+            {
+                zcInFlight_[i] = zcInFlight_.back();
+                zcInFlight_.pop_back();
+            }
+            return;
+        }
+    }
 }
 bool TcpConnectionImpl::checkQueuedWriteHardCap()
 {
@@ -561,7 +860,7 @@ void TcpConnectionImpl::sendInLoop(const char *buffer, size_t length)
     {
         if (writeBufferList_.empty() || writeBufferList_.back()->isFile() ||
             writeBufferList_.back()->isStream() ||
-            zcInFlight_.count(writeBufferList_.back().get()) != 0)
+            zcInFlightCount(writeBufferList_.back().get()) != 0)
         {
             writeBufferList_.push_back(acquireMemBufferNode());
         }
@@ -689,6 +988,174 @@ void TcpConnectionImpl::send(MsgBuffer &&buffer)
             });
     }
 }
+void TcpConnectionImpl::queueSlicesInLoop(const IoSlice *slices,
+                                          std::size_t count,
+                                          std::size_t skipBytes)
+{
+    loop_->assertInLoopThread();
+    std::size_t skipped = skipBytes;
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        const void *data = slices[i].data;
+        std::size_t len = slices[i].size;
+        if (data == nullptr || len == 0)
+            continue;
+        if (skipped >= len)
+        {
+            skipped -= len;
+            continue;
+        }
+        if (skipped > 0)
+        {
+            data = static_cast<const char *>(data) + skipped;
+            len -= skipped;
+            skipped = 0;
+        }
+        if (encryptionPending_ || tlsHandshakePending_)
+        {
+            if (pendingTlsWriteBufferList_.empty() ||
+                pendingTlsWriteBufferList_.back()->isFile() ||
+                pendingTlsWriteBufferList_.back()->isStream())
+            {
+                pendingTlsWriteBufferList_.push_back(acquireMemBufferNode());
+            }
+            pendingTlsWriteBufferList_.back()->append(
+                static_cast<const char *>(data), len);
+        }
+        else
+        {
+            if (writeBufferList_.empty() ||
+                writeBufferList_.back()->isFile() ||
+                writeBufferList_.back()->isStream() ||
+                writeBufferList_.back()->isAsync() ||
+                zcInFlightCount(writeBufferList_.back().get()) != 0)
+            {
+                writeBufferList_.push_back(acquireMemBufferNode());
+            }
+            writeBufferList_.back()->append(static_cast<const char *>(data),
+                                            len);
+        }
+    }
+    checkQueuedWriteHardCap();
+}
+
+void TcpConnectionImpl::sendvInLoop(const IoSlice *slices, std::size_t count)
+{
+    loop_->assertInLoopThread();
+    if (status_ != ConnStatus::Connected)
+    {
+        LOG_DEBUG << "Connection is not connected,give up sending";
+        return;
+    }
+    std::size_t total = 0;
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        if (slices[i].data != nullptr)
+            total += slices[i].size;
+    }
+    if (total == 0)
+        return;
+    if (encryptionPending_ || tlsHandshakePending_)
+    {
+        queueSlicesInLoop(slices, count, 0);
+        return;
+    }
+    if (tlsProviderPtr_)
+    {
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            if (slices[i].data == nullptr || slices[i].size == 0)
+                continue;
+            sendInLoop(slices[i].data, slices[i].size);
+            if (status_ != ConnStatus::Connected)
+                return;
+        }
+        return;
+    }
+    if (!ioChannelPtr_->isWriting() && writeBufferList_.empty())
+    {
+#ifndef _WIN32
+        struct iovec iovs[32];
+        std::size_t iovcnt = 0;
+        if (!uringSendFailed_ && ioUringSendRequestedByEnvironment())
+        {
+        }
+        else
+        {
+            for (std::size_t i = 0; i < count && iovcnt < 32; ++i)
+            {
+                const void *data = slices[i].data;
+                const std::size_t len = slices[i].size;
+                if (data == nullptr || len == 0)
+                    continue;
+                if (zeroCopyEnabled_ && !zeroCopyFailed_ &&
+                    len >= kZeroCopyMinBytes)
+                    break;
+                iovs[iovcnt].iov_base = const_cast<void *>(data);
+                iovs[iovcnt].iov_len = len;
+                ++iovcnt;
+            }
+        }
+        if (iovcnt > 0)
+        {
+            const ssize_t nWritten =
+                ::writev(socketPtr_->fd(),
+                         iovs,
+                         static_cast<int>(iovcnt));
+            if (nWritten > 0)
+            {
+                bytesSent_ += static_cast<std::size_t>(nWritten);
+                extendLife();
+                if (static_cast<std::size_t>(nWritten) < total)
+                {
+                    queueSlicesInLoop(
+                        slices, count, static_cast<std::size_t>(nWritten));
+                    if (!ioChannelPtr_->isWriting())
+                        ioChannelPtr_->enableWriting();
+                }
+                return;
+            }
+            if (nWritten < 0 && !isEAGAIN())
+            {
+                LOG_TRACE << "writev error in sendvInLoop";
+                return;
+            }
+        }
+#endif
+    }
+    queueSlicesInLoop(slices, count, 0);
+    if (!writeBufferList_.empty() && !ioChannelPtr_->isWriting())
+        ioChannelPtr_->enableWriting();
+}
+
+void TcpConnectionImpl::sendv(std::vector<IoSlice> &&slices)
+{
+    if (loop_->isInLoopThread())
+    {
+        sendvInLoop(slices.data(), slices.size());
+        return;
+    }
+    std::string owned;
+    std::size_t total = 0;
+    for (const auto &slice : slices)
+    {
+        if (slice.data != nullptr)
+            total += slice.size;
+    }
+    owned.reserve(total);
+    for (const auto &slice : slices)
+    {
+        if (slice.data == nullptr || slice.size == 0)
+            continue;
+        owned.append(static_cast<const char *>(slice.data), slice.size);
+    }
+    loop_->queueInLoop([thisPtr = shared_from_this(),
+                        owned = std::move(owned)]() mutable {
+        const IoSlice slice{owned.data(), owned.size()};
+        thisPtr->sendvInLoop(&slice, 1);
+    });
+}
+
 void TcpConnectionImpl::sendFile(const char *fileName,
                                  long long offset,
                                  long long length)
@@ -825,6 +1292,30 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr)
 {
     loop_->assertInLoopThread();
     drainZeroCopyCompletions();
+    if (nodePtr->isFile() && tlsProviderPtr_)
+    {
+        const auto toSend = nodePtr->remainingBytes();
+        if (toSend > 0)
+        {
+            const ssize_t n = tlsProviderPtr_->sendFileData(
+                nodePtr->getFd(), static_cast<std::size_t>(toSend));
+            if (n > 0)
+            {
+                nodePtr->retrieve(static_cast<std::size_t>(n));
+                bytesSent_ += static_cast<std::size_t>(n);
+                extendLife();
+                if (n < toSend && !ioChannelPtr_->isWriting())
+                    ioChannelPtr_->enableWriting();
+                return n;
+            }
+            if (n == 0)
+            {
+                if (!ioChannelPtr_->isWriting())
+                    ioChannelPtr_->enableWriting();
+                return 0;
+            }
+        }
+    }
 #ifdef __linux__
     if (nodePtr->isFile() && !tlsProviderPtr_)
     {
@@ -898,6 +1389,43 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr)
         }
         ssize_t nWritten;
         bool sentViaZeroCopy = false;
+        if (!tlsProviderPtr_ && len >= kZeroCopyMinBytes &&
+            isMemBufferNode(nodePtr) && !uringSendFailed_)
+        {
+            if (!uringSendChecked_)
+            {
+                uringSendChecked_ = true;
+                uringSendEnabled_ = ioUringSendRequestedByEnvironment();
+            }
+            auto *poller = loop_->poller();
+            const bool useZc = poller != nullptr &&
+                               poller->supportsIoUringSendZc();
+            const bool canUring = uringSendEnabled_ && poller != nullptr &&
+                                  (useZc || poller->supportsIoUringSend());
+            if (canUring)
+            {
+                auto nodeCopy = nodePtr;
+                std::weak_ptr<TcpConnectionImpl> weakSelf = shared_from_this();
+                const bool submitted = poller->prepareIoUringSend(
+                    socketPtr_->fd(),
+                    data,
+                    len,
+                    useZc,
+                    [weakSelf, nodeCopy](std::int64_t res) {
+                        auto self = weakSelf.lock();
+                        if (self)
+                            self->onUringSendComplete(nodeCopy, res);
+                    });
+                if (submitted)
+                {
+                    uringSendPending_.push_back(
+                        UringSendPending{nodePtr, len});
+                    if (!ioChannelPtr_->isWriting())
+                        ioChannelPtr_->enableWriting();
+                    break;
+                }
+            }
+        }
         if (zeroCopyEnabled_ && !zeroCopyFailed_ && !tlsProviderPtr_ &&
             len >= kZeroCopyMinBytes && !nodePtr->isStream() &&
             !nodePtr->isAsync())
@@ -922,7 +1450,7 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr)
             {
                 zcPending_.push_back(ZeroCopyPending{
                     nodePtr, std::chrono::steady_clock::now()});
-                ++zcInFlight_[nodePtr.get()];
+                zcInFlightInc(nodePtr.get());
                 ensureZeroCopyTimer();
             }
             hasSent += nWritten;
@@ -1068,9 +1596,7 @@ void TcpConnectionImpl::drainZeroCopyCompletions()
     if (zcPending_.empty())
         return;
     const auto releaseOneInFlight = [this](BufferNode *node) {
-        auto it = zcInFlight_.find(node);
-        if (it != zcInFlight_.end() && --it->second == 0)
-            zcInFlight_.erase(it);
+        zcInFlightDec(node);
     };
 #if defined(__linux__) && defined(MSG_ZEROCOPY)
     alignas(cmsghdr) char control[CMSG_SPACE(sizeof(sock_extended_err))];
@@ -1125,6 +1651,61 @@ void TcpConnectionImpl::drainZeroCopyCompletions()
     }
     if (!zcPending_.empty())
         ensureZeroCopyTimer();
+}
+
+void TcpConnectionImpl::onUringSendComplete(BufferNodePtr node,
+                                             std::int64_t res)
+{
+    loop_->assertInLoopThread();
+    for (std::size_t i = 0; i < uringSendPending_.size(); ++i)
+    {
+        if ((*(uringSendPending_.begin() +
+               static_cast<std::ptrdiff_t>(i)))
+                .node.get() == node.get())
+        {
+            uringSendPending_.eraseAt(i);
+            break;
+        }
+    }
+    if (res > 0)
+    {
+        const std::size_t confirmed = static_cast<std::size_t>(res);
+        const std::size_t remaining =
+            node->remainingBytes() > 0
+                ? static_cast<std::size_t>(node->remainingBytes())
+                : 0;
+        const std::size_t take = (std::min)(confirmed, remaining);
+        if (take > 0)
+        {
+            node->retrieve(take);
+            bytesSent_ += take;
+            extendLife();
+        }
+    }
+    else if (res < 0)
+    {
+        const auto err = static_cast<int>(-res);
+        if (err != EAGAIN && err != EINTR && err != EWOULDBLOCK)
+        {
+            if (!uringSendFailed_)
+            {
+                uringSendFailed_ = true;
+                LOG_WARN << "io_uring send failed (" << std::strerror(err)
+                         << "); falling back to synchronous sends";
+            }
+        }
+    }
+    std::weak_ptr<TcpConnectionImpl> weakSelf = shared_from_this();
+    loop_->queueInLoop([weakSelf]() {
+        auto self = weakSelf.lock();
+        if (!self || self->status_ != ConnStatus::Connected)
+            return;
+        if (!self->ioChannelPtr_->isWriting() &&
+            !self->writeBufferList_.empty())
+            self->ioChannelPtr_->enableWriting();
+        else if (self->ioChannelPtr_->isWriting())
+            self->writeCallback();
+    });
 }
 
 #if !(defined(USE_OPENSSL) || defined(USE_BOTAN))
@@ -1187,6 +1768,7 @@ void TcpConnectionImpl::startPendingEncryption()
     assert(writeBufferList_.empty());
     assert(pendingTlsPolicy_);
 
+    disarmMultishotRecv();
     auto policy = std::move(pendingTlsPolicy_);
     auto upgradeCallback = std::move(pendingUpgradeCallback_);
     const bool isServer = pendingTlsIsServer_;
@@ -1250,7 +1832,7 @@ void TcpConnectionImpl::finishEncryptionHandshake()
         return;
     disarmTlsHandshakeTimer();
     tlsHandshakePending_ = false;
-    writeBufferList_.splice(writeBufferList_.end(), pendingTlsWriteBufferList_);
+    writeBufferList_.appendAll(pendingTlsWriteBufferList_);
     if (!writeBufferList_.empty() && !ioChannelPtr_->isWriting())
         ioChannelPtr_->enableWriting();
 }

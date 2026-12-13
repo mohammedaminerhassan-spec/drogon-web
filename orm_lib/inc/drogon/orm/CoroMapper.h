@@ -54,6 +54,15 @@ class CoroMapper : public Mapper<T>
     explicit CoroMapper(DbClientPtr client) : Mapper<T>(std::move(client))
     {
     }
+    CoroMapper(DbClientPtr client, DbClientPtr replica)
+        : Mapper<T>(std::move(client), std::move(replica))
+    {
+    }
+    CoroMapper<T> &setReplicaClient(DbClientPtr replica)
+    {
+        Mapper<T>::setReplicaClient(std::move(replica));
+        return *this;
+    }
 
     using TraitsPKType = typename Mapper<T>::TraitsPKType;
 
@@ -76,8 +85,9 @@ class CoroMapper : public Mapper<T>
                 {
                     sql += " for update";
                 }
+                auto readPtr = this->readClient();
                 this->clear();
-                auto binder = *(this->client_) << std::move(sql);
+                auto binder = *readPtr << std::move(sql);
                 this->outputPrimaryKeyToBinder(key, binder);
 
                 binder >> [callback = std::move(callback),
@@ -177,11 +187,12 @@ class CoroMapper : public Mapper<T>
             if (criteria)
             {
                 sql += " where ";
-                sql += criteria.criteriaString();
+                sql += criteria.criteriaStringRef();
                 sql = this->replaceSqlPlaceHolder(sql, "$?");
             }
+            auto readPtr = this->readClient();
             this->clear();
-            auto binder = *(this->client_) << std::move(sql);
+            auto binder = *readPtr << std::move(sql);
             if (criteria)
                 criteria.outputArgs(binder);
             binder >> [callback = std::move(callback)](const Result &r) {
@@ -204,7 +215,7 @@ class CoroMapper : public Mapper<T>
             if (criteria)
             {
                 sql += " where ";
-                sql += criteria.criteriaString();
+                sql += criteria.criteriaStringRef();
                 hasParameters = true;
             }
             sql.append(this->orderByString_);
@@ -224,7 +235,7 @@ class CoroMapper : public Mapper<T>
             {
                 sql += " for update";
             }
-            auto binder = *(this->client_) << std::move(sql);
+            auto binder = *(this->readClient()) << std::move(sql);
             if (criteria)
                 criteria.outputArgs(binder);
             if (this->limit_ > 0)
@@ -267,7 +278,7 @@ class CoroMapper : public Mapper<T>
             {
                 hasParameters = true;
                 sql += " where ";
-                sql += criteria.criteriaString();
+                sql += criteria.criteriaStringRef();
             }
             sql.append(this->orderByString_);
             if (this->limit_ > 0)
@@ -286,7 +297,7 @@ class CoroMapper : public Mapper<T>
             {
                 sql += " for update";
             }
-            auto binder = *(this->client_) << std::move(sql);
+            auto binder = *(this->readClient()) << std::move(sql);
             if (criteria)
                 criteria.outputArgs(binder);
             if (this->limit_ > 0)
@@ -296,11 +307,12 @@ class CoroMapper : public Mapper<T>
             this->clear();
             binder >> [callback = std::move(callback)](const Result &r) {
                 std::vector<T> ret;
+                ret.reserve(r.size());
                 for (auto const &row : r)
                 {
-                    ret.push_back(T(row));
+                    ret.emplace_back(row);
                 }
-                callback(ret);
+                callback(std::move(ret));
             };
             binder >> std::move(errCallback);
         };
@@ -461,6 +473,7 @@ class CoroMapper : public Mapper<T>
         sql += " set ";
 
         std::vector<const char *> temps;
+        temps.reserve(sizeof...(args));
         (void)std::initializer_list<int>{(
             [&args, &temps] {
                 args = (args < 0) ? (temps.push_back(" - $?,"), -args)
@@ -501,7 +514,7 @@ class CoroMapper : public Mapper<T>
             if (criteria)
             {
                 sql += " where ";
-                sql += criteria.criteriaString();
+                sql += criteria.criteriaStringRef();
             }
 
             sql = this->replaceSqlPlaceHolder(sql, "$?");
@@ -555,7 +568,7 @@ class CoroMapper : public Mapper<T>
             if (criteria)
             {
                 sql += " where ";
-                sql += criteria.criteriaString();
+                sql += criteria.criteriaStringRef();
                 sql = this->replaceSqlPlaceHolder(sql, "$?");
             }
 

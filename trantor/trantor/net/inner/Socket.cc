@@ -75,9 +75,10 @@ int Socket::accept(InetAddress *peeraddr)
                            &size,
                            SOCK_NONBLOCK | SOCK_CLOEXEC);
 #else
-    int connfd =
-        static_cast<int>(::accept(sockFd_, (struct sockaddr *)&addr6, &size));
-    setNonBlockAndCloseOnExec(connfd);
+    int connfd = static_cast<int>(
+        ::accept(sockFd_, (struct sockaddr *)&addr6, &size));
+    if (connfd >= 0)
+        setNonBlockAndCloseOnExec(connfd);
 #endif
     if (connfd >= 0)
     {

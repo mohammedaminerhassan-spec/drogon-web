@@ -6,6 +6,7 @@
 
 #include <drogon/utils/Utilities.h>
 #include <charconv>
+#include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -25,6 +26,54 @@ using namespace drogon;
 
 namespace
 {
+std::pair<std::string_view, std::string_view> parseHeaderLineSwar(
+    const char *begin,
+    const char *end)
+{
+    const char *p = begin;
+    const uint64_t needle =
+        uint64_t{0x0101010101010101ULL} *
+        static_cast<uint64_t>(static_cast<unsigned char>(':'));
+    while (end - p >= 8)
+    {
+        uint64_t word = 0;
+        std::memcpy(&word, p, sizeof(word));
+        const uint64_t x = word ^ needle;
+        if (((x - uint64_t{0x0101010101010101ULL}) & ~x &
+             uint64_t{0x8080808080808080ULL}) != 0)
+        {
+            for (int i = 0; i < 8; ++i)
+            {
+                if (p[i] != ':')
+                    continue;
+                const char *colon = p + i;
+                if (colon + 1 != end && *(colon + 1) == ' ')
+                {
+                    return std::make_pair(
+                        std::string_view(begin, colon - begin),
+                        std::string_view(colon + 2, end - colon - 2));
+                }
+                return std::make_pair(
+                    std::string_view(begin, colon - begin),
+                    std::string_view(colon + 1, end - colon - 1));
+            }
+        }
+        p += 8;
+    }
+    for (; p != end; ++p)
+    {
+        if (*p != ':')
+            continue;
+        if (p + 1 != end && *(p + 1) == ' ')
+        {
+            return std::make_pair(std::string_view(begin, p - begin),
+                                  std::string_view(p + 2, end - p - 2));
+        }
+        return std::make_pair(std::string_view(begin, p - begin),
+                              std::string_view(p + 1, end - p - 1));
+    }
+    return std::make_pair(std::string_view(), std::string_view());
+}
 bool containsForbiddenCtl(std::string_view str, bool allowTab)
 {
     for (const unsigned char c : str)
@@ -33,6 +82,12 @@ bool containsForbiddenCtl(std::string_view str, bool allowTab)
             return true;
     }
     return false;
+}
+std::string decodeParameterPart(std::string_view value)
+{
+    if (!utils::needUrlDecoding(value.data(), value.data() + value.size()))
+        return std::string(value);
+    return utils::urlDecode(value.data(), value.data() + value.size());
 }
 void appendMultipartQuotedValue(std::string &out, std::string_view raw)
 {
@@ -118,11 +173,11 @@ void HttpRequestImpl::parseParameters() const
                     ++cpos;
                 key.remove_prefix(cpos);
                 auto pvalue = coo.substr(epos + 1);
-                parameters_[utils::urlDecode(key)] = utils::urlDecode(pvalue);
+                parameters_[decodeParameterPart(key)] = decodeParameterPart(pvalue);
             }
             else
             {
-                parameters_[utils::urlDecode(coo)];
+                parameters_[decodeParameterPart(coo)];
             }
             value.remove_prefix(pos + 1);
         }
@@ -139,11 +194,11 @@ void HttpRequestImpl::parseParameters() const
                     ++cpos;
                 key.remove_prefix(cpos);
                 auto pvalue = coo.substr(epos + 1);
-                parameters_[utils::urlDecode(key)] = utils::urlDecode(pvalue);
+                parameters_[decodeParameterPart(key)] = decodeParameterPart(pvalue);
             }
             else
             {
-                parameters_[utils::urlDecode(coo)];
+                parameters_[decodeParameterPart(coo)];
             }
         }
     }
@@ -152,20 +207,28 @@ void HttpRequestImpl::parseParameters() const
     if (input.empty())
         return;
     const std::string &contentTypeHeader = getHeaderBy("content-type");
-    char *typeBuffer = static_cast<char *>(
-        arena_.allocate(contentTypeHeader.size()));
-    std::memcpy(typeBuffer,
-                contentTypeHeader.data(),
-                contentTypeHeader.size());
-    for (size_t i = 0; i < contentTypeHeader.size(); ++i)
+    constexpr std::string_view kFormContentType{
+        "application/x-www-form-urlencoded"};
+    bool isFormContent = contentTypeHeader.empty() ||
+                         contentTypeHeader.find(kFormContentType) !=
+                             std::string::npos;
+    if (!isFormContent)
     {
-        typeBuffer[i] = static_cast<char>(
-            tolower(static_cast<unsigned char>(typeBuffer[i])));
+        char *typeBuffer = static_cast<char *>(
+            arena_.allocate(contentTypeHeader.size()));
+        std::memcpy(typeBuffer,
+                    contentTypeHeader.data(),
+                    contentTypeHeader.size());
+        for (size_t i = 0; i < contentTypeHeader.size(); ++i)
+        {
+            typeBuffer[i] = static_cast<char>(
+                tolower(static_cast<unsigned char>(typeBuffer[i])));
+        }
+        const std::string_view type(typeBuffer, contentTypeHeader.size());
+        isFormContent =
+            type.find(kFormContentType) != std::string_view::npos;
     }
-    const std::string_view type(typeBuffer, contentTypeHeader.size());
-    if (type.empty() ||
-        type.find("application/x-www-form-urlencoded") !=
-            std::string_view::npos)
+    if (isFormContent)
     {
         std::string_view::size_type pos = 0;
         while (pos < input.length() &&
@@ -188,11 +251,11 @@ void HttpRequestImpl::parseParameters() const
                     ++cpos;
                 key.remove_prefix(cpos);
                 auto pvalue = coo.substr(epos + 1);
-                parameters_[utils::urlDecode(key)] = utils::urlDecode(pvalue);
+                parameters_[decodeParameterPart(key)] = decodeParameterPart(pvalue);
             }
             else
             {
-                parameters_[utils::urlDecode(coo)];
+                parameters_[decodeParameterPart(coo)];
             }
             value.remove_prefix(pos + 1);
         }
@@ -209,11 +272,11 @@ void HttpRequestImpl::parseParameters() const
                     ++cpos;
                 key.remove_prefix(cpos);
                 auto pvalue = coo.substr(epos + 1);
-                parameters_[utils::urlDecode(key)] = utils::urlDecode(pvalue);
+                parameters_[decodeParameterPart(key)] = decodeParameterPart(pvalue);
             }
             else
             {
-                parameters_[utils::urlDecode(coo)];
+                parameters_[decodeParameterPart(coo)];
             }
         }
     }
@@ -528,19 +591,186 @@ void HttpRequestImpl::appendToBuffer(
         output->append(cachedBody.data(), cachedBody.length());
 }
 
+void HttpRequestImpl::appendToIovecs(
+    std::vector<trantor::IoSlice> &out) const
+{
+    std::string_view bodySlice;
+    if (cacheFilePtr_)
+        bodySlice = cacheFilePtr_->getStringView();
+    else
+        bodySlice = content_;
+    const bool multipartGenerated =
+        !passThrough_ && contentType_ == CT_MULTIPART_FORM_DATA &&
+        dynamic_cast<const HttpFileUploadRequest *>(this) != nullptr;
+    const bool formGenerated = !passThrough_ && !parameters_.empty() &&
+                               contentType_ == CT_APPLICATION_X_FORM;
+    if (multipartGenerated || formGenerated || isStreamMode())
+    {
+        iovRenderBuffer_.retrieveAll();
+        appendToBuffer(&iovRenderBuffer_);
+        if (iovRenderBuffer_.readableBytes() > 0)
+        {
+            out.push_back(trantor::IoSlice{iovRenderBuffer_.peek(),
+                                           iovRenderBuffer_.readableBytes()});
+        }
+        return;
+    }
+    if (containsForbiddenCtl(path_, false) ||
+        containsForbiddenCtl(query_, false))
+        return;
+    for (auto it = headers_.begin(); it != headers_.end(); ++it)
+    {
+        if (containsForbiddenCtl(it->first, false) ||
+            containsForbiddenCtl(it->second, true))
+            return;
+    }
+    for (auto it = cookies_.begin(); it != cookies_.end(); ++it)
+    {
+        if (containsForbiddenCtl(it->first, false) ||
+            containsForbiddenCtl(it->second, false))
+            return;
+    }
+    const char *methodToken = methodString();
+    if (std::string_view(methodToken) == "UNKNOWN")
+        return;
+    std::string &header = iovHeaderBuffer_;
+    header.clear();
+    if (header.capacity() < 256)
+        header.reserve(256);
+    header.append(methodToken);
+    header.push_back(' ');
+    if (path_.empty())
+    {
+        header.push_back('/');
+    }
+    else if (pathEncode_)
+    {
+        header.append(utils::urlEncodePath(path_));
+    }
+    else
+    {
+        header.append(path_);
+    }
+    if (!query_.empty())
+    {
+        header.push_back('?');
+        header.append(query_);
+    }
+    if (!passThrough_ && !parameters_.empty() &&
+        contentType_ != CT_MULTIPART_FORM_DATA &&
+        contentType_ != CT_APPLICATION_X_FORM)
+    {
+        const size_t questionPos = header.find('?');
+        if (questionPos == std::string::npos)
+        {
+            header.push_back('?');
+        }
+        else if (questionPos != header.size() - 1)
+        {
+            header.push_back('&');
+        }
+        bool first = true;
+        for (auto const &para : parameters_)
+        {
+            if (!first)
+                header.push_back('&');
+            first = false;
+            const std::string_view encKey =
+                arena_.copyString(utils::urlEncodeComponent(para.first));
+            header.append(encKey.data(), encKey.size());
+            header.push_back('=');
+            const std::string_view encVal =
+                arena_.copyString(utils::urlEncodeComponent(para.second));
+            header.append(encVal.data(), encVal.size());
+        }
+    }
+    header.push_back(' ');
+    if (version_ == Version::kHttp11)
+    {
+        header.append("HTTP/1.1");
+    }
+    else if (version_ == Version::kHttp10)
+    {
+        header.append("HTTP/1.0");
+    }
+    else
+    {
+        header.clear();
+        return;
+    }
+    header.append("\r\n");
+    if (!passThrough_)
+    {
+        if (!bodySlice.empty())
+        {
+            char numBuf[32];
+            const auto numResult = std::to_chars(numBuf,
+                                                 numBuf + sizeof(numBuf),
+                                                 bodySlice.size());
+            header.append("content-length: ");
+            header.append(numBuf,
+                          static_cast<size_t>(numResult.ptr - numBuf));
+            header.append("\r\n");
+            if (contentTypeString_.empty())
+            {
+                auto &type = contentTypeToMime(contentType_);
+                header.append("content-type: ");
+                header.append(type.data(), type.length());
+                header.append("\r\n");
+            }
+        }
+        else if (method_ == Post || method_ == Put || method_ == Options ||
+                 method_ == Patch)
+        {
+            header.append("content-length: 0\r\n");
+        }
+        if (!contentTypeString_.empty())
+        {
+            header.append("content-type: ");
+            header.append(contentTypeString_);
+            header.append("\r\n");
+        }
+    }
+    for (auto it = headers_.begin(); it != headers_.end(); ++it)
+    {
+        header.append(it->first);
+        header.append(": ");
+        header.append(it->second);
+        header.append("\r\n");
+    }
+    if (!cookies_.empty())
+    {
+        header.append("cookie: ");
+        for (auto it = cookies_.begin(); it != cookies_.end(); ++it)
+        {
+            header.append(it->first);
+            header.push_back('=');
+            header.append(it->second);
+            header.push_back(';');
+        }
+        header.pop_back();
+        header.append("\r\n");
+    }
+    header.append("\r\n");
+    out.push_back(
+        trantor::IoSlice{header.data(), header.size()});
+    if (!bodySlice.empty())
+    {
+        out.push_back(
+            trantor::IoSlice{bodySlice.data(), bodySlice.size()});
+    }
+}
+
 bool HttpRequestImpl::addHeader(std::string_view line)
 {
     auto [fieldView, valueView] =
-        internal::parseLine(line.data(), line.data() + line.size());
+        parseHeaderLineSwar(line.data(), line.data() + line.size());
     if (valueView.data() == nullptr)
         return false;
     if (!isValidHeader(fieldView, valueView))
         return false;
     std::string field(fieldView);
-    std::transform(field.begin(),
-                   field.end(),
-                   field.begin(),
-                   [](unsigned char c) { return tolower(c); });
+    internal::lowercaseAsciiInPlace(field);
     while (!valueView.empty() &&
            (valueView.front() == ' ' || valueView.front() == '\t'))
         valueView.remove_prefix(1);
@@ -571,18 +801,18 @@ bool HttpRequestImpl::addHeader(std::string_view line)
         size_t parsedLength = 0;
         if (!parseContentLength(value, parsedLength))
             return false;
-        if (headers_.find(field) != headers_.end())
+        auto inserted =
+            headers_.emplace(std::move(field), std::move(value));
+        if (!inserted.second)
             return false;
         contentLengthHeaderValue_ = parsedLength;
-        headers_.emplace(std::move(field), std::move(value));
         return true;
     }
     else
     {
-        if ((field == "host" || field == "transfer-encoding" ||
-             field == "expect") &&
-            headers_.find(field) != headers_.end())
-            return false;
+        const bool rejectDuplicate = field == "host" ||
+                                     field == "transfer-encoding" ||
+                                     field == "expect";
         if (field == "transfer-encoding" && value.empty())
             return false;
         if (field == "host" && value.empty() &&
@@ -616,7 +846,10 @@ bool HttpRequestImpl::addHeader(std::string_view line)
             default:
                 break;
         }
-        headers_.emplace(std::move(field), std::move(value));
+        auto inserted =
+            headers_.emplace(std::move(field), std::move(value));
+        if (!inserted.second && rejectDuplicate)
+            return false;
     }
     return true;
 }
@@ -671,6 +904,7 @@ void HttpRequestImpl::swap(HttpRequestImpl &that) noexcept
 {
     using std::swap;
     swap(method_, that.method_);
+    swap(previousMethod_, that.previousMethod_);
     swap(version_, that.version_);
     swap(flagForParsingJson_, that.flagForParsingJson_);
     swap(flagForParsingParameters_, that.flagForParsingParameters_);
@@ -685,6 +919,9 @@ void HttpRequestImpl::swap(HttpRequestImpl &that) noexcept
     swap(realContentLength_, that.realContentLength_);
     swap(parameters_, that.parameters_);
     arena_.swap(that.arena_);
+    swap(iovHeaderBuffer_, that.iovHeaderBuffer_);
+    iovRenderBuffer_.retrieveAll();
+    that.iovRenderBuffer_.retrieveAll();
     swap(jsonPtr_, that.jsonPtr_);
     swap(sessionPtr_, that.sessionPtr_);
     swap(attributesPtr_, that.attributesPtr_);
@@ -707,6 +944,9 @@ void HttpRequestImpl::swap(HttpRequestImpl &that) noexcept
     swap(streamExceptionPtr_, that.streamExceptionPtr_);
     swap(startProcessing_, that.startProcessing_);
     swap(connPtr_, that.connPtr_);
+    swap(passThrough_, that.passThrough_);
+    swap(isOnSecureConnection_, that.isOnSecureConnection_);
+    swap(peerCertificate_, that.peerCertificate_);
 }
 
 const char *HttpRequestImpl::versionString() const

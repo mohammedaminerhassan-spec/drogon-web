@@ -18,6 +18,7 @@
 #include <mutex>
 #include <sstream>
 #include <string.h>
+#include <cstdio>
 #include <string>
 #include <vector>
 #include <optional>
@@ -78,7 +79,9 @@ enum class ClientType
 {
     PostgreSQL = 0,
     Mysql,
-    Sqlite3
+    Sqlite3,
+    Oracle,
+    Mssql
 };
 
 enum Sqlite3Type
@@ -90,7 +93,26 @@ enum Sqlite3Type
     Sqlite3TypeDouble,
     Sqlite3TypeText,
     Sqlite3TypeBlob,
-    Sqlite3TypeNull
+    Sqlite3TypeNull,
+    Sqlite3TypeUChar,
+    Sqlite3TypeUShort,
+    Sqlite3TypeULong,
+    Sqlite3TypeULongLong
+};
+enum OdbcType
+{
+    OdbcTypeChar = 0,
+    OdbcTypeShort,
+    OdbcTypeInt,
+    OdbcTypeInt64,
+    OdbcTypeDouble,
+    OdbcTypeText,
+    OdbcTypeBlob,
+    OdbcTypeNull,
+    OdbcTypeUChar,
+    OdbcTypeUShort,
+    OdbcTypeULong,
+    OdbcTypeULongLong
 };
 
 class DbClient;
@@ -345,9 +367,9 @@ class DROGON_EXPORT SqlBinder : public trantor::NonCopyable
         }
         else if constexpr (traits::isSqlCallback)
         {
-            callbackHolder_ = std::shared_ptr<CallbackHolderBase>(
-                new CallbackHolder<typename std::decay<CallbackType>::type>(
-                    std::forward<CallbackType>(callback)));
+            callbackHolder_ = std::make_shared<
+                CallbackHolder<typename std::decay<CallbackType>::type>>(
+                std::forward<CallbackType>(callback));
             return *this;
         }
         else
@@ -358,11 +380,24 @@ class DROGON_EXPORT SqlBinder : public trantor::NonCopyable
             return *this;
         }
     }
+    void reserveParameters(size_t count)
+    {
+        if (count > parameters_.capacity())
+        {
+            parameters_.reserve(count);
+            lengths_.reserve(count);
+            formats_.reserve(count);
+            objs_.reserve(count);
+        }
+    }
 
     template <typename T>
     self &operator<<(T &&parameter)
     {
         using ParaType = std::remove_cv_t<std::remove_reference_t<T>>;
+        static_assert(!std::is_pointer_v<ParaType>,
+                      "Pointer parameters are not supported by the numeric "
+                      "binder; bind the pointed-to value instead");
         ++parametersNumber_;
         std::shared_ptr<void> obj = std::make_shared<ParaType>(parameter);
         if (type_ == ClientType::PostgreSQL)
@@ -405,17 +440,59 @@ class DROGON_EXPORT SqlBinder : public trantor::NonCopyable
             switch (sizeof(ParaType))
             {
                 case 1:
-                    formats_.push_back(Sqlite3TypeChar);
+                    formats_.push_back(
+                        std::is_unsigned_v<ParaType> ? Sqlite3TypeUChar
+                                                     : Sqlite3TypeChar);
                     break;
                 case 2:
-                    formats_.push_back(Sqlite3TypeShort);
+                    formats_.push_back(
+                        std::is_unsigned_v<ParaType> ? Sqlite3TypeUShort
+                                                     : Sqlite3TypeShort);
                     break;
                 case 4:
-                    formats_.push_back(Sqlite3TypeInt);
+                    formats_.push_back(
+                        std::is_unsigned_v<ParaType> ? Sqlite3TypeULong
+                                                     : Sqlite3TypeInt);
                     break;
                 case 8:
-                    formats_.push_back(Sqlite3TypeInt64);
+                    formats_.push_back(
+                        std::is_unsigned_v<ParaType> ? Sqlite3TypeULongLong
+                                                     : Sqlite3TypeInt64);
+                    break;
                 default:
+                    formats_.push_back(Sqlite3TypeNull);
+                    break;
+            }
+        }
+        else if (type_ == ClientType::Oracle || type_ == ClientType::Mssql)
+        {
+            objs_.push_back(obj);
+            parameters_.push_back((char *)obj.get());
+            lengths_.push_back(0);
+            switch (sizeof(ParaType))
+            {
+                case 1:
+                    formats_.push_back(
+                        std::is_unsigned_v<ParaType> ? OdbcTypeUChar
+                                                     : OdbcTypeChar);
+                    break;
+                case 2:
+                    formats_.push_back(
+                        std::is_unsigned_v<ParaType> ? OdbcTypeUShort
+                                                     : OdbcTypeShort);
+                    break;
+                case 4:
+                    formats_.push_back(
+                        std::is_unsigned_v<ParaType> ? OdbcTypeULong
+                                                     : OdbcTypeInt);
+                    break;
+                case 8:
+                    formats_.push_back(
+                        std::is_unsigned_v<ParaType> ? OdbcTypeULongLong
+                                                     : OdbcTypeInt64);
+                    break;
+                default:
+                    formats_.push_back(OdbcTypeNull);
                     break;
             }
         }
@@ -486,7 +563,14 @@ class DROGON_EXPORT SqlBinder : public trantor::NonCopyable
         {
             return operator<<((double)f);
         }
-        return operator<<(std::to_string(f));
+        char buffer[64];
+        const int len =
+            std::snprintf(buffer, sizeof(buffer), "%f", static_cast<double>(f));
+        if (len < 0 || static_cast<size_t>(len) >= sizeof(buffer))
+        {
+            return operator<<(std::to_string(f));
+        }
+        return operator<<(std::string_view(buffer, static_cast<size_t>(len)));
     }
 
     self &operator<<(double f);

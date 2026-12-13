@@ -72,12 +72,15 @@ class DROGON_EXPORT JsonValue
 
     template <typename T>
         requires(std::integral<T> && !std::same_as<T, bool>)
-    JsonValue(T value)
-        : storage_(static_cast<int64_t>(value))
+    JsonValue(T value) : storage_()
     {
         if constexpr (std::is_unsigned_v<T>)
         {
             storage_.emplace<uint64_t>(static_cast<uint64_t>(value));
+        }
+        else
+        {
+            storage_.emplace<int64_t>(static_cast<int64_t>(value));
         }
     }
 
@@ -104,6 +107,10 @@ class DROGON_EXPORT JsonValue
     static JsonValue parse(std::string_view utf8Json,
                            std::string *errorOut = nullptr,
                            const JsonValueParseOptions &options = {});
+    static bool tryParseOnDemand(std::string_view utf8Json,
+                                 JsonValue &out,
+                                 std::string *errorOut = nullptr,
+                                 const JsonValueParseOptions &options = {});
     std::string toJsonString(
         const JsonValueWriteOptions &options = {}) const;
     void writeToString(std::string &out,
@@ -132,6 +139,7 @@ class DROGON_EXPORT JsonValue
     float asFloat() const;
     std::string asString() const;
     const char *asCString() const;
+    std::string_view asStringView() const;
     const JsonValue &operator[](std::string_view key) const;
     JsonValue &operator[](std::string_view key);
     const JsonValue &operator[](int index) const;
@@ -180,6 +188,9 @@ class DROGON_EXPORT JsonValue
     JsonValue get(int index, const JsonValue &defaultValue) const;
     JsonValue &append(const JsonValue &value);
     JsonValue &append(JsonValue &&value);
+    JsonValue &insertOrAssign(std::string_view key, JsonValue &&value);
+    JsonValue &insertOrAssign(std::string_view key, const JsonValue &value);
+    void reserveArray(std::size_t count);
     std::size_t size() const noexcept;
     bool empty() const noexcept;
     explicit operator bool() const noexcept;
@@ -264,6 +275,11 @@ class DROGON_EXPORT JsonValue
 
     void requireObject(const char *what) const;
     void requireArray(const char *what) const;
+    void appendJsonTo(std::string &out,
+                      const JsonValueWriteOptions &options,
+                      std::size_t depth) const;
+    std::size_t estimatedJsonSize(const JsonValueWriteOptions &options,
+                                  std::size_t depth) const;
 };
 
 }

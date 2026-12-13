@@ -276,6 +276,7 @@ class GrpcClientStreamCallState final
 
     std::mutex mutex_;
     std::deque<std::string> pendingWrites_;
+    std::size_t pendingWriteBytes_{0};
     bool writesDoneRequested_{false};
     bool writesDoneIssued_{false};
     bool writeOutstanding_{false};
@@ -345,6 +346,7 @@ class GrpcBidiStreamCallState final
 
     std::mutex mutex_;
     std::deque<std::string> pendingWrites_;
+    std::size_t pendingWriteBytes_{0};
     bool started_{false};
     bool readOutstanding_{false};
     bool writeOutstanding_{false};

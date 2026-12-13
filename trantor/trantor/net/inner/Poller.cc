@@ -5,6 +5,13 @@
 #include <cstdlib>
 #include <cstring>
 #endif
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || \
+    defined(__NetBSD__) || defined(__DragonFly__)
+#include "poller/KqueuePoller.h"
+#endif
+#if !defined(_WIN32) && !defined(__linux__)
+#include "poller/PollPoller.h"
+#endif
 using namespace trantor;
 namespace
 {
@@ -32,5 +39,18 @@ Poller *Poller::newPoller(EventLoop *loop)
         delete poller;
     }
 #endif
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || \
+    defined(__NetBSD__) || defined(__DragonFly__)
+    {
+        auto *poller = new KqueuePoller(loop);
+        if (poller->isValid())
+            return poller;
+        delete poller;
+        return new PollPoller(loop);
+    }
+#elif !defined(_WIN32) && !defined(__linux__)
+    return new PollPoller(loop);
+#else
     return new EpollPoller(loop);
+#endif
 }

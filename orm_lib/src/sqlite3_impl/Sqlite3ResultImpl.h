@@ -3,6 +3,8 @@
 #include "../ResultImpl.h"
 
 #include <sqlite3.h>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -28,7 +30,39 @@ class Sqlite3ResultImpl : public ResultImpl
 
   private:
     friend class Sqlite3Connection;
-    std::vector<std::vector<std::shared_ptr<std::string>>> result_;
+    struct Cell
+    {
+        size_t offset{0};
+        uint32_t length{0};
+        bool isNull{true};
+    };
+
+    void setColumnCount(size_t count)
+    {
+        columnCount_ = count;
+    }
+    void appendNullCell()
+    {
+        cells_.push_back(Cell{});
+    }
+    void appendCell(const char *data, size_t len)
+    {
+        const size_t offset = arena_.size();
+        if (len > 0)
+        {
+            arena_.append(data, len);
+        }
+        arena_.push_back('\0');
+        cells_.push_back(Cell{offset, static_cast<uint32_t>(len), false});
+    }
+    const Cell &cellAt(SizeType row, RowSizeType column) const
+    {
+        return cells_[row * columnCount_ + column];
+    }
+
+    std::string arena_;
+    std::vector<Cell> cells_;
+    size_t columnCount_{0};
     std::vector<std::string> columnNames_;
     std::unordered_map<std::string, size_t> columnNamesMap_;
     size_t affectedRows_{0};

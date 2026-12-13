@@ -24,17 +24,22 @@ class TRANTOR_EXPORT MsgBuffer
 {
   public:
     explicit MsgBuffer(size_t len = TRANTOR_BUFFER_DEFAULT_LENGTH);
+    ~MsgBuffer();
+    MsgBuffer(const MsgBuffer &other);
+    MsgBuffer &operator=(const MsgBuffer &other);
+    MsgBuffer(MsgBuffer &&other) noexcept;
+    MsgBuffer &operator=(MsgBuffer &&other) noexcept;
     const char *peek() const
     {
-        return buffer_.empty() ? nullptr : begin() + head_;
+        return bufferData_ == nullptr ? nullptr : begin() + head_;
     }
     const char *beginWrite() const
     {
-        return buffer_.empty() ? nullptr : begin() + tail_;
+        return bufferData_ == nullptr ? nullptr : begin() + tail_;
     }
     char *beginWrite()
     {
-        return buffer_.empty() ? nullptr : begin() + tail_;
+        return bufferData_ == nullptr ? nullptr : begin() + tail_;
     }
     uint8_t peekInt8() const
     {
@@ -56,12 +61,17 @@ class TRANTOR_EXPORT MsgBuffer
     }
     size_t writableBytes() const
     {
-        return buffer_.size() > tail_ ? buffer_.size() - tail_ : 0;
+        return capacity_ > tail_ ? capacity_ - tail_ : 0;
+    }
+    size_t capacityBytes() const
+    {
+        return capacity_;
     }
     void releaseAll()
     {
-        std::vector<char> empty;
-        buffer_.swap(empty);
+        delete[] bufferData_;
+        bufferData_ = nullptr;
+        capacity_ = 0;
         head_ = tail_ = 8;
     }
     void append(const MsgBuffer &buf);
@@ -153,16 +163,17 @@ class TRANTOR_EXPORT MsgBuffer
 
   private:
     size_t head_;
-    size_t initCap_;
-    std::vector<char> buffer_;
     size_t tail_;
+    char *bufferData_;
+    size_t capacity_;
+    size_t initCap_;
     const char *begin() const
     {
-        return buffer_.data();
+        return bufferData_;
     }
     char *begin()
     {
-        return buffer_.data();
+        return bufferData_;
     }
 };
 

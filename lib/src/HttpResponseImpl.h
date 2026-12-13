@@ -15,6 +15,12 @@
 #include <string_view>
 #include <atomic>
 #include <unordered_map>
+#include <vector>
+
+namespace trantor
+{
+struct IoSlice;
+}
 
 namespace drogon
 {
@@ -117,17 +123,13 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
 
     const std::string &getHeader(std::string key) const override
     {
-        transform(key.begin(), key.end(), key.begin(), [](unsigned char c) {
-            return tolower(c);
-        });
+        internal::lowercaseAsciiInPlace(key);
         return getHeaderBy(key);
     }
 
     void removeHeader(std::string key) override
     {
-        transform(key.begin(), key.end(), key.begin(), [](unsigned char c) {
-            return tolower(c);
-        });
+        internal::lowercaseAsciiInPlace(key);
         removeHeaderBy(key);
     }
 
@@ -158,10 +160,7 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
         if (!isValidHeader(field, value))
             return;
         fullHeaderString_.reset();
-        transform(field.begin(),
-                  field.end(),
-                  field.begin(),
-                  [](unsigned char c) { return tolower(c); });
+        internal::lowercaseAsciiInPlace(field);
         headers_[std::move(field)] = value;
     }
 
@@ -170,10 +169,7 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
         if (!isValidHeader(field, value))
             return;
         fullHeaderString_.reset();
-        transform(field.begin(),
-                  field.end(),
-                  field.begin(),
-                  [](unsigned char c) { return tolower(c); });
+        internal::lowercaseAsciiInPlace(field);
         headers_[std::move(field)] = std::move(value);
     }
 
@@ -249,6 +245,8 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
     std::shared_ptr<trantor::MsgBuffer> renderToBuffer();
     void renderToBuffer(trantor::MsgBuffer &buffer);
     std::shared_ptr<trantor::MsgBuffer> renderHeaderForHeadMethod();
+    void renderHeaderForHeadMethod(trantor::MsgBuffer &buffer);
+    void appendToIovecs(std::vector<trantor::IoSlice> &out);
     void clear() override;
 
     void setExpiredTime(ssize_t expiredTime) override
@@ -535,6 +533,7 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
     {
         fullHeaderString_.reset();
         httpString_.reset();
+        iovHeaderBuffer_.retrieveAll();
         datePos_ = static_cast<size_t>(-1);
         httpStringDate_ = -1;
     }
@@ -562,6 +561,7 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
     mutable std::shared_ptr<JsonValue> jsonPtr_;
 
     std::shared_ptr<trantor::MsgBuffer> fullHeaderString_;
+    trantor::MsgBuffer iovHeaderBuffer_;
     trantor::CertificatePtr peerCertificate_;
     mutable std::shared_ptr<trantor::MsgBuffer> httpString_;
     mutable size_t datePos_{static_cast<size_t>(-1)};

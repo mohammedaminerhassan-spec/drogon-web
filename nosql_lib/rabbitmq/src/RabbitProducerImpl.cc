@@ -142,6 +142,39 @@ void RabbitProducerImpl::publish(const std::string &exchange,
             "rabbitmq publish priority must be -1 (absent) or 0..9"));
         return;
     }
+    {
+        std::optional<RabbitException> peekError;
+        {
+            std::lock_guard<std::mutex> lock(queueMutex_);
+            if (dead_.load(std::memory_order_relaxed))
+            {
+                peekError = RabbitException(
+                    RabbitErrorCode::kConnection,
+                    "rabbitmq producer connection is dead; create a new "
+                    "RabbitProducer (round-1 no-auto-reconnect)",
+                    true);
+            }
+            else if (closeRequested_)
+            {
+                peekError = RabbitException(
+                    RabbitErrorCode::kInternalError,
+                    "rabbitmq producer is closed");
+            }
+            else if (config_.maxInFlight > 0 &&
+                     inFlight_.load(std::memory_order_relaxed) >=
+                         static_cast<int64_t>(config_.maxInFlight))
+            {
+                peekError = RabbitException(
+                    RabbitErrorCode::kQueueFull,
+                    "rabbitmq producer maxInFlight reached", true);
+            }
+        }
+        if (peekError)
+        {
+            failSync(*peekError);
+            return;
+        }
+    }
     auto job = std::make_shared<PublishJob>();
     job->exchange = exchange;
     job->routingKey = routingKey;
@@ -207,17 +240,14 @@ bool RabbitProducerImpl::ioTick()
         expireConfirms();
     }
     bool closeRequested = false;
+    bool queueEmpty = false;
     {
         std::lock_guard<std::mutex> lock(queueMutex_);
         closeRequested = closeRequested_;
+        queueEmpty = jobQueue_.empty();
     }
     if (closeRequested)
     {
-        bool queueEmpty = false;
-        {
-            std::lock_guard<std::mutex> lock(queueMutex_);
-            queueEmpty = jobQueue_.empty();
-        }
         const int64_t nowMs =
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch())
@@ -254,6 +284,7 @@ bool RabbitProducerImpl::drainJobQueue()
     std::vector<PublishJobPtr> jobs;
     {
         std::lock_guard<std::mutex> lock(queueMutex_);
+        jobs.reserve(jobQueue_.size());
         while (!jobQueue_.empty())
         {
             jobs.push_back(jobQueue_.front());
@@ -286,6 +317,7 @@ bool RabbitProducerImpl::drainJobQueue()
 bool RabbitProducerImpl::writeJob(const PublishJobPtr &job)
 {
     std::vector<amqp_table_entry_t> headerEntries;
+    amqp_table_entry_t stackEntries[16];
     amqp_basic_properties_t props{};
     amqp_flags_t flags = 0;
     if (job->properties.contentType)
@@ -298,8 +330,17 @@ bool RabbitProducerImpl::writeJob(const PublishJobPtr &job)
     if (!job->properties.headers.empty())
     {
         flags |= AMQP_BASIC_HEADERS_FLAG;
-        props.headers =
-            buildTable(job->properties.headers, headerEntries);
+        if (job->properties.headers.size() <= 16)
+        {
+            props.headers = buildTableInto(job->properties.headers,
+                                           stackEntries,
+                                           16);
+        }
+        else
+        {
+            props.headers =
+                buildTable(job->properties.headers, headerEntries);
+        }
     }
     if (job->properties.correlationId)
     {
@@ -457,30 +498,21 @@ void RabbitProducerImpl::handleAckFrame(const amqp_basic_ack_t *ack)
 {
     const uint64_t tag = ack->delivery_tag;
     const bool multiple = ack->multiple != 0;
-    std::vector<PublishJobPtr> completedJobs;
-    for (auto it = pending_.begin();
-         it != pending_.end() && it->first <= tag;)
+    bool found = false;
+    while (!pending_.empty())
     {
+        auto it = pending_.begin();
+        if (it->first > tag)
+        {
+            break;
+        }
         if (!multiple && it->first != tag)
         {
             break;
         }
-        completedJobs.push_back(it->second);
-        it = pending_.erase(it);
-        if (!multiple)
-        {
-            break;
-        }
-    }
-    if (completedJobs.empty())
-    {
-        LOG_WARN << "rabbitmq producer: basic.ack for unknown/late "
-                    "sequence "
-                 << tag << " (ignored)";
-        return;
-    }
-    for (const auto &job : completedJobs)
-    {
+        found = true;
+        auto job = it->second;
+        pending_.erase(it);
         if (job->returned)
         {
             completeWithError(
@@ -498,6 +530,16 @@ void RabbitProducerImpl::handleAckFrame(const amqp_basic_ack_t *ack)
         {
             completeWithResult(job, true);
         }
+        if (!multiple)
+        {
+            break;
+        }
+    }
+    if (!found)
+    {
+        LOG_WARN << "rabbitmq producer: basic.ack for unknown/late "
+                    "sequence "
+                 << tag << " (ignored)";
     }
 }
 
@@ -505,30 +547,21 @@ void RabbitProducerImpl::handleNackFrame(const amqp_basic_nack_t *nack)
 {
     const uint64_t tag = nack->delivery_tag;
     const bool multiple = nack->multiple != 0;
-    std::vector<PublishJobPtr> completedJobs;
-    for (auto it = pending_.begin();
-         it != pending_.end() && it->first <= tag;)
+    bool found = false;
+    while (!pending_.empty())
     {
+        auto it = pending_.begin();
+        if (it->first > tag)
+        {
+            break;
+        }
         if (!multiple && it->first != tag)
         {
             break;
         }
-        completedJobs.push_back(it->second);
-        it = pending_.erase(it);
-        if (!multiple)
-        {
-            break;
-        }
-    }
-    if (completedJobs.empty())
-    {
-        LOG_WARN << "rabbitmq producer: basic.nack for unknown/late "
-                    "sequence "
-                 << tag << " (ignored)";
-        return;
-    }
-    for (const auto &job : completedJobs)
-    {
+        found = true;
+        auto job = it->second;
+        pending_.erase(it);
         completeWithError(
             job,
             RabbitException(
@@ -537,6 +570,16 @@ void RabbitProducerImpl::handleNackFrame(const amqp_basic_nack_t *nack)
                     std::to_string(job->sequenceNo) +
                     (job->returned ? " (after basic.return)" : ""),
                 true));
+        if (!multiple)
+        {
+            break;
+        }
+    }
+    if (!found)
+    {
+        LOG_WARN << "rabbitmq producer: basic.nack for unknown/late "
+                    "sequence "
+                 << tag << " (ignored)";
     }
 }
 
@@ -618,6 +661,7 @@ void RabbitProducerImpl::failQueuedJobs(const RabbitException &error)
     std::vector<PublishJobPtr> jobs;
     {
         std::lock_guard<std::mutex> lock(queueMutex_);
+        jobs.reserve(jobQueue_.size());
         while (!jobQueue_.empty())
         {
             jobs.push_back(jobQueue_.front());

@@ -68,7 +68,8 @@ void RbacFilter::doFilter(const HttpRequestPtr &req,
         return;
     }
     auto cfg = configSnapshot();
-    const Config effective = cfg ? *cfg : Config{};
+    static const Config kDefaultConfig;
+    const Config &effective = cfg ? *cfg : kDefaultConfig;
     if (effective.requiredRoles.empty() ||
         security::hasAnyRole(claims,
                              effective.requiredRoles,

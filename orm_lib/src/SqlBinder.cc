@@ -2,6 +2,7 @@
 #include <drogon/orm/DbClient.h>
 #include <drogon/orm/SqlBinder.h>
 #include <drogon/utils/Utilities.h>
+#include <cstdio>
 #include <cstring>
 #include <future>
 #include <regex>
@@ -46,6 +47,22 @@ void SqlBinder::exec()
     }
     if (mode_ == Mode::NonBlocking)
     {
+        struct ExecContext
+        {
+            std::shared_ptr<CallbackHolderBase> holder;
+            std::vector<std::shared_ptr<void>> objs;
+            std::shared_ptr<std::string> sqlPtr;
+            DrogonDbExceptionCallback exceptionCallback;
+            ExceptPtrCallback exceptionPtrCallback;
+            bool isExceptionPtr{false};
+        };
+        auto ctx = std::make_shared<ExecContext>();
+        ctx->holder = std::move(callbackHolder_);
+        ctx->objs = std::move(objs_);
+        ctx->sqlPtr = std::move(sqlPtr_);
+        ctx->exceptionCallback = std::move(exceptionCallback_);
+        ctx->exceptionPtrCallback = std::move(exceptionPtrCallback_);
+        ctx->isExceptionPtr = isExceptionPtr_;
         client_.execSql(
             sqlViewPtr_,
             sqlViewLength_,
@@ -53,22 +70,19 @@ void SqlBinder::exec()
             std::move(parameters_),
             std::move(lengths_),
             std::move(formats_),
-            [holder = std::move(callbackHolder_),
-             objs = std::move(objs_),
-             sqlptr = std::move(sqlPtr_)](const Result &r) mutable {
+            [ctx](const Result &r) {
+                std::vector<std::shared_ptr<void>> objs;
+                objs.swap(ctx->objs);
                 objs.clear();
-                if (holder)
+                if (ctx->holder)
                 {
-                    holder->execCallback(r);
+                    ctx->holder->execCallback(r);
                 }
             },
-            [exceptCb = std::move(exceptionCallback_),
-             exceptPtrCb = std::move(exceptionPtrCallback_),
-             isExceptPtr =
-                 isExceptionPtr_](const std::exception_ptr &exception) {
-                if (!isExceptPtr)
+            [ctx](const std::exception_ptr &exception) {
+                if (!ctx->isExceptionPtr)
                 {
-                    if (exceptCb)
+                    if (ctx->exceptionCallback)
                     {
                         try
                         {
@@ -76,20 +90,19 @@ void SqlBinder::exec()
                         }
                         catch (const DrogonDbException &e)
                         {
-                            exceptCb(e);
+                            ctx->exceptionCallback(e);
                         }
                     }
                 }
-                else
+                else if (ctx->exceptionPtrCallback)
                 {
-                    if (exceptPtrCb)
-                        exceptPtrCb(exception);
+                    ctx->exceptionPtrCallback(exception);
                 }
             });
     }
     else
     {
-        std::shared_ptr<std::promise<Result>> pro(new std::promise<Result>);
+        auto pro = std::make_shared<std::promise<Result>>();
         auto f = pro->get_future();
 
         client_.execSql(
@@ -184,6 +197,10 @@ SqlBinder &SqlBinder::operator<<(const std::string_view &str)
     {
         formats_.push_back(Sqlite3TypeText);
     }
+    else if (type_ == ClientType::Oracle || type_ == ClientType::Mssql)
+    {
+        formats_.push_back(OdbcTypeText);
+    }
     return *this;
 }
 
@@ -205,6 +222,10 @@ SqlBinder &SqlBinder::operator<<(const std::string &str)
     else if (type_ == ClientType::Sqlite3)
     {
         formats_.push_back(Sqlite3TypeText);
+    }
+    else if (type_ == ClientType::Oracle || type_ == ClientType::Mssql)
+    {
+        formats_.push_back(OdbcTypeText);
     }
     return *this;
 }
@@ -229,6 +250,10 @@ SqlBinder &SqlBinder::operator<<(std::string &&str)
     {
         formats_.push_back(Sqlite3TypeText);
     }
+    else if (type_ == ClientType::Oracle || type_ == ClientType::Mssql)
+    {
+        formats_.push_back(OdbcTypeText);
+    }
     return *this;
 }
 
@@ -251,6 +276,10 @@ SqlBinder &SqlBinder::operator<<(const std::vector<char> &v)
     else if (type_ == ClientType::Sqlite3)
     {
         formats_.push_back(Sqlite3TypeBlob);
+    }
+    else if (type_ == ClientType::Oracle || type_ == ClientType::Mssql)
+    {
+        formats_.push_back(OdbcTypeBlob);
     }
     return *this;
 }
@@ -275,6 +304,10 @@ SqlBinder &SqlBinder::operator<<(std::vector<char> &&v)
     {
         formats_.push_back(Sqlite3TypeBlob);
     }
+    else if (type_ == ClientType::Oracle || type_ == ClientType::Mssql)
+    {
+        formats_.push_back(OdbcTypeBlob);
+    }
     return *this;
 }
 
@@ -290,14 +323,19 @@ SqlBinder &SqlBinder::operator<<(double f)
         parameters_.push_back((char *)(obj.get()));
         return *this;
     }
-
+    char buffer[64];
+    const int len = std::snprintf(buffer, sizeof(buffer), "%.17g", f);
+    if (len < 0 || static_cast<size_t>(len) >= sizeof(buffer))
+    {
 #if defined(__cpp_lib_format)
-    return operator<<(std::format("{:.17g}", f));
+        return operator<<(std::format("{:.17g}", f));
 #else
-    std::stringstream ss;
-    ss << std::setprecision(17) << f;
-    return operator<<(ss.str());
+        std::stringstream ss;
+        ss << std::setprecision(17) << f;
+        return operator<<(ss.str());
 #endif
+    }
+    return operator<<(std::string_view(buffer, static_cast<size_t>(len)));
 }
 
 SqlBinder &SqlBinder::operator<<(std::nullptr_t)
@@ -316,6 +354,10 @@ SqlBinder &SqlBinder::operator<<(std::nullptr_t)
     else if (type_ == ClientType::Sqlite3)
     {
         formats_.push_back(Sqlite3TypeNull);
+    }
+    else if (type_ == ClientType::Oracle || type_ == ClientType::Mssql)
+    {
+        formats_.push_back(OdbcTypeNull);
     }
     return *this;
 }
@@ -354,6 +396,13 @@ SqlBinder &SqlBinder::operator<<(DefaultValue dv)
     {
         LOG_FATAL << "default not supported in sqlite3";
         exit(1);
+    }
+    else if (type_ == ClientType::Oracle || type_ == ClientType::Mssql)
+    {
+        ++parametersNumber_;
+        parameters_.push_back(nullptr);
+        lengths_.push_back(0);
+        formats_.push_back(OdbcTypeNull);
     }
     return *this;
 }

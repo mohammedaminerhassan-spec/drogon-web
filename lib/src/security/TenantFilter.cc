@@ -1,0 +1,194 @@
+#include <drogon/HttpAppFramework.h>
+#include <drogon/JsonValue.h>
+#include <drogon/plugins/JwtAuth.h>
+#include <drogon/security/MultiTenancy.h>
+#include <drogon/security/TenantFilter.h>
+#include <any>
+#include <mutex>
+#include <utility>
+
+namespace drogon
+{
+namespace
+{
+
+std::mutex &tenantConfigMutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::shared_ptr<const TenantFilter::Config> &tenantConfigSlot()
+{
+    static std::shared_ptr<const TenantFilter::Config> slot;
+    return slot;
+}
+
+HttpResponsePtr makeTextResponse(HttpStatusCode code, const char *body)
+{
+    auto resp = HttpResponse::newHttpResponse(code, CT_TEXT_PLAIN);
+    resp->setBody(body);
+    return resp;
+}
+
+std::string jwtTenantClaimValue(const HttpRequestPtr &req,
+                                const TenantFilter::Config &config) noexcept
+{
+    try
+    {
+        if (!req || config.jwtTenantClaim.empty())
+            return std::string();
+        auto attributes = req->attributes();
+        if (!attributes ||
+            !attributes->find(std::string(kJwtClaimsAttribute)))
+            return std::string();
+        const JsonValue &claims =
+            attributes->get<JsonValue>(std::string(kJwtClaimsAttribute));
+        if (!claims.isObject() || !claims.isMember(config.jwtTenantClaim))
+            return std::string();
+        const JsonValue &value = claims[config.jwtTenantClaim];
+        if (!value.isString())
+            return std::string();
+        return value.asString();
+    }
+    catch (...)
+    {
+        return std::string();
+    }
+}
+
+void applyTenant(const HttpRequestPtr &req,
+                 const TenantFilter::Config &config) noexcept
+{
+    security::TenantContext::clear();
+    bool conflict = false;
+    const std::string tenantId =
+        TenantFilter::extractTenantId(req, config, conflict);
+    if (!conflict && !tenantId.empty() &&
+        security::TenantContext::isValidTenantId(tenantId))
+    {
+        security::TenantContext::set(tenantId);
+        try
+        {
+            auto attributes = req->attributes();
+            if (attributes)
+                attributes->insert(std::string(kTenantIdAttribute),
+                                   std::any(tenantId));
+        }
+        catch (...)
+        {
+        }
+    }
+}
+
+}
+
+void TenantFilter::setConfig(Config config)
+{
+    std::lock_guard<std::mutex> lock(tenantConfigMutex());
+    tenantConfigSlot() = std::make_shared<const Config>(std::move(config));
+}
+
+TenantFilter::Config TenantFilter::config()
+{
+    auto snapshot = configSnapshot();
+    if (!snapshot)
+        return Config{};
+    return *snapshot;
+}
+
+std::shared_ptr<const TenantFilter::Config> TenantFilter::configSnapshot()
+{
+    std::lock_guard<std::mutex> lock(tenantConfigMutex());
+    return tenantConfigSlot();
+}
+
+std::string TenantFilter::extractTenantId(const HttpRequestPtr &req,
+                                          const Config &config,
+                                          bool &conflict) noexcept
+{
+    conflict = false;
+    try
+    {
+        std::string fromClaim;
+        std::string fromHeader;
+        if (config.allowJwtClaim)
+            fromClaim = jwtTenantClaimValue(req, config);
+        if (config.allowHeader)
+            fromHeader = req->getHeader(config.headerName);
+        if (!fromClaim.empty() && !fromHeader.empty() &&
+            fromClaim != fromHeader)
+        {
+            conflict = true;
+            return std::string();
+        }
+        if (!fromClaim.empty())
+            return fromClaim;
+        return fromHeader;
+    }
+    catch (...)
+    {
+        conflict = true;
+        return std::string();
+    }
+}
+
+void TenantFilter::invoke(const HttpRequestPtr &req,
+                          MiddlewareNextCallback &&nextCb,
+                          MiddlewareCallback &&mcb)
+{
+    auto cfg = configSnapshot();
+    static const Config kDefaultConfig;
+    const Config &effective = cfg ? *cfg : kDefaultConfig;
+    security::TenantContext::clear();
+    bool conflict = false;
+    const std::string tenantId = extractTenantId(req, effective, conflict);
+    if (conflict)
+    {
+        mcb(makeTextResponse(k400BadRequest, "Bad Request"));
+        return;
+    }
+    const bool tenantPresent = !tenantId.empty();
+    if (tenantPresent &&
+        !security::TenantContext::isValidTenantId(tenantId))
+    {
+        mcb(makeTextResponse(k400BadRequest, "Bad Request"));
+        return;
+    }
+    if (!tenantPresent && effective.requireTenant)
+    {
+        mcb(makeTextResponse(k403Forbidden, "Forbidden"));
+        return;
+    }
+    if (tenantPresent)
+    {
+        security::TenantContext::set(tenantId);
+        auto attributes = req->attributes();
+        if (attributes)
+        {
+            attributes->insert(std::string(kTenantIdAttribute),
+                               std::any(tenantId));
+        }
+    }
+    auto mcbPtr = std::make_shared<MiddlewareCallback>(std::move(mcb));
+    nextCb([mcbPtr](const HttpResponsePtr &resp) {
+        security::TenantContext::clear();
+        (*mcbPtr)(resp);
+    });
+}
+
+void TenantFilter::installAopAdvices()
+{
+    app().registerPreRoutingAdvice(
+        [](const HttpRequestPtr &req) {
+            auto cfg = configSnapshot();
+            static const Config kDefaultConfig;
+            applyTenant(req, cfg ? *cfg : kDefaultConfig);
+        });
+    app().registerPostHandlingAdvice(
+        [](const HttpRequestPtr &, const HttpResponsePtr &) {
+            security::TenantContext::clear();
+        });
+}
+
+}

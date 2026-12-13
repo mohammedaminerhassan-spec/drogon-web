@@ -1,13 +1,22 @@
 #include "SharedLibManager.h"
 #include <drogon/config.h>
+#include <cerrno>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fstream>
+#include <future>
+#include <memory>
 #include <sstream>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <trantor/net/Channel.h>
+#include <trantor/net/EventLoop.h>
 #include <trantor/utils/Logger.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/inotify.h>
+#endif
 static int safeExec(const std::vector<std::string> &args)
 {
     if (args.empty())
@@ -92,6 +101,18 @@ SharedLibManager::SharedLibManager(const std::vector<std::string> &libPaths,
 SharedLibManager::~SharedLibManager()
 {
     workingThread_.getLoop()->invalidateTimer(timeId_);
+    if (workingThread_.getLoop()->isInLoopThread())
+    {
+        teardownHotReloadOnLoop();
+        return;
+    }
+    auto done = std::make_shared<std::promise<void>>();
+    auto future = done->get_future();
+    workingThread_.getLoop()->runInLoop([this, done]() {
+        teardownHotReloadOnLoop();
+        done->set_value();
+    });
+    future.get();
 }
 
 void SharedLibManager::managerLibs()
@@ -289,27 +310,334 @@ bool SharedLibManager::shouldCompileLib(const std::string &soFile,
 
 void *SharedLibManager::loadLib(const std::string &soFile, void *oldHld)
 {
-    if (oldHld)
+    if (!oldHld)
     {
-        if (dlclose(oldHld) == 0)
+        auto handle = dlopen(soFile.c_str(), RTLD_LAZY);
+        if (!handle)
         {
-            LOG_TRACE << "Successfully closed dynamic library:" << oldHld;
+            LOG_ERROR << "load " << soFile << " error!";
+            LOG_ERROR << dlerror();
         }
         else
         {
-            LOG_TRACE << dlerror();
+            LOG_TRACE << "Successfully loaded library file " << soFile;
+        }
+        return handle;
+    }
+    const std::string stagingPath =
+        soFile + ".reload." + std::to_string(++reloadCounter_);
+    {
+        std::ifstream in(soFile, std::ios::binary);
+        if (!in)
+        {
+            LOG_ERROR << "hot reload: cannot read " << soFile
+                      << ", keeping the loaded library";
+            return oldHld;
+        }
+        std::ofstream out(stagingPath, std::ios::binary | std::ios::trunc);
+        if (!out)
+        {
+            LOG_ERROR << "hot reload: cannot write staging file "
+                      << stagingPath << ", keeping the loaded library";
+            return oldHld;
+        }
+        out << in.rdbuf();
+        out.flush();
+        if (!out)
+        {
+            LOG_ERROR << "hot reload: staging copy of " << soFile
+                      << " failed, keeping the loaded library";
+            out.close();
+            unlink(stagingPath.c_str());
+            return oldHld;
         }
     }
-    auto Handle = dlopen(soFile.c_str(), RTLD_LAZY);
-    if (!Handle)
+    auto handle = dlopen(stagingPath.c_str(), RTLD_LAZY);
+    if (!handle)
     {
-        LOG_ERROR << "load " << soFile << " error!";
-        LOG_ERROR << dlerror();
+        LOG_ERROR << "hot reload: load of staged " << stagingPath
+                  << " failed, keeping the loaded library: " << dlerror();
+        unlink(stagingPath.c_str());
+        return oldHld;
+    }
+    LOG_TRACE << "hot reload: staged library loaded from " << stagingPath;
+    if (dlclose(oldHld) == 0)
+    {
+        LOG_TRACE << "Successfully closed dynamic library:" << oldHld;
     }
     else
     {
-        LOG_TRACE << "Successfully loaded library file " << soFile;
+        LOG_TRACE << dlerror();
     }
+    unlink(stagingPath.c_str());
+    return handle;
+}
 
-    return Handle;
+bool SharedLibManager::isSoFile(const std::string &filename)
+{
+    return filename.size() > 3 &&
+           filename.compare(filename.size() - 3, 3, ".so") == 0;
+}
+
+struct timespec SharedLibManager::mtimeOf(const struct stat &st)
+{
+    struct timespec result = {0, 0};
+#if defined __linux__ || defined __HAIKU__
+    result = st.st_mtim;
+#elif defined _WIN32
+    result.tv_sec = st.st_mtime;
+#else
+    result = st.st_mtimespec;
+#endif
+    return result;
+}
+
+bool SharedLibManager::mtimeChanged(const struct timespec &known,
+                                    const struct stat &st)
+{
+    const struct timespec current = mtimeOf(st);
+    if (current.tv_sec != known.tv_sec)
+        return current.tv_sec > known.tv_sec;
+#if defined __linux__ || defined __HAIKU__
+    return current.tv_nsec > known.tv_nsec;
+#else
+    (void)known;
+    return false;
+#endif
+}
+
+void SharedLibManager::enableDevHotReload(
+    const std::vector<std::string> &soDirs,
+    double debounceSeconds)
+{
+    bool expected = false;
+    if (!devHotReloadEnabled_.compare_exchange_strong(
+            expected, true, std::memory_order_acq_rel))
+    {
+        LOG_WARN << "hot reload: already enabled, ignoring the new call";
+        return;
+    }
+    soDirs_ = soDirs;
+    if (debounceSeconds < 0.05)
+        debounceSeconds = 0.05;
+    if (debounceSeconds > 5.0)
+        debounceSeconds = 5.0;
+    debounceSeconds_ = debounceSeconds;
+    workingThread_.getLoop()->runInLoop(
+        [this]() { setupHotReloadOnLoop(); });
+}
+
+void SharedLibManager::setupHotReloadOnLoop()
+{
+    for (const auto &dir : soDirs_)
+        scanSoDir(dir, true);
+
+#if defined(__linux__)
+    const int fd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (fd >= 0)
+    {
+        inotifyFd_ = fd;
+        inotifyChannel_ =
+            std::make_unique<trantor::Channel>(workingThread_.getLoop(), fd);
+        inotifyChannel_->setReadCallback(
+            [this]() { onInotifyReadable(); });
+        const uint32_t mask = IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE |
+                              IN_DELETE | IN_ATTRIB | IN_MODIFY;
+        for (const auto &dir : soDirs_)
+        {
+            const int wd = ::inotify_add_watch(fd, dir.c_str(), mask);
+            if (wd < 0)
+            {
+                LOG_WARN << "hot reload: inotify_add_watch failed for "
+                         << dir;
+            }
+            else
+            {
+                watchDirs_[wd] = dir;
+            }
+        }
+        inotifyChannel_->enableReading();
+        LOG_TRACE << "hot reload: inotify watcher active on "
+                  << soDirs_.size() << " directories";
+        return;
+    }
+    LOG_WARN << "hot reload: inotify_init1 failed, falling back to a "
+                "500 ms poll";
+#endif
+    pollTimerId_ = workingThread_.getLoop()->runEvery(
+        0.5, [this]() { scanSoDirs(); });
+}
+
+void SharedLibManager::teardownHotReloadOnLoop()
+{
+    auto *loop = workingThread_.getLoop();
+    if (pollTimerId_ != 0)
+    {
+        loop->invalidateTimer(pollTimerId_);
+        pollTimerId_ = 0;
+    }
+    if (debounceTimerId_ != 0)
+    {
+        loop->invalidateTimer(debounceTimerId_);
+        debounceTimerId_ = 0;
+    }
+    scanScheduled_ = false;
+    if (inotifyChannel_)
+    {
+        inotifyChannel_->disableAll();
+        inotifyChannel_->remove();
+        inotifyChannel_.reset();
+    }
+#if defined(__linux__)
+    for (const auto &kv : watchDirs_)
+        (void)::inotify_rm_watch(inotifyFd_, kv.first);
+    watchDirs_.clear();
+#endif
+    if (inotifyFd_ >= 0)
+    {
+        ::close(inotifyFd_);
+        inotifyFd_ = -1;
+    }
+}
+
+void SharedLibManager::onInotifyReadable()
+{
+#if defined(__linux__)
+    char buffer[8192];
+    bool sawEvent = false;
+    while (true)
+    {
+        const ssize_t count = ::read(inotifyFd_, buffer, sizeof(buffer));
+        if (count < 0)
+        {
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                break;
+            LOG_WARN << "hot reload: inotify read failed";
+            break;
+        }
+        if (count == 0)
+            break;
+        sawEvent = true;
+        const char *cursor = buffer;
+        const char *end = buffer + count;
+        while (cursor + sizeof(struct inotify_event) <= end)
+        {
+            const auto *event =
+                reinterpret_cast<const struct inotify_event *>(cursor);
+            if (event->wd == -1 ||
+                (event->mask & IN_Q_OVERFLOW) != 0)
+            {
+                for (const auto &dir : soDirs_)
+                    dirtyDirs_.insert(dir);
+                cursor += sizeof(struct inotify_event) + event->len;
+                continue;
+            }
+            const auto it = watchDirs_.find(event->wd);
+            if (it != watchDirs_.end())
+            {
+                std::string dir = it->second;
+                if (event->len == 0 || isSoFile(event->name))
+                    dirtyDirs_.insert(dir);
+            }
+            cursor += sizeof(struct inotify_event) + event->len;
+        }
+        if (static_cast<size_t>(count) < sizeof(buffer))
+            break;
+    }
+    if (sawEvent)
+        scheduleScan();
+#endif
+}
+
+void SharedLibManager::scheduleScan()
+{
+    if (scanScheduled_)
+        return;
+    scanScheduled_ = true;
+    debounceTimerId_ = workingThread_.getLoop()->runAfter(
+        debounceSeconds_,
+        [this]() {
+            scanScheduled_ = false;
+            debounceTimerId_ = 0;
+            scanSoDirs();
+        });
+}
+
+void SharedLibManager::scanSoDirs()
+{
+    std::vector<std::string> dirs;
+    if (!dirtyDirs_.empty())
+    {
+        dirs.assign(dirtyDirs_.begin(), dirtyDirs_.end());
+        dirtyDirs_.clear();
+    }
+    else
+    {
+        dirs = soDirs_;
+    }
+    for (const auto &dir : dirs)
+        scanSoDir(dir, false);
+}
+
+void SharedLibManager::scanSoDir(const std::string &dir, bool baselineOnly)
+{
+    std::unordered_set<std::string> seen;
+    forEachFileIn(dir,
+                  [this, &seen, baselineOnly](const std::string &filename,
+                                              const struct stat &st) {
+                      if (!isSoFile(filename))
+                          return;
+                      seen.insert(filename);
+                      auto it = soMap_.find(filename);
+                      if (it == soMap_.end())
+                      {
+                          DLStat entry;
+                          entry.mTime = mtimeOf(st);
+                          if (baselineOnly)
+                          {
+                              soMap_[filename] = entry;
+                              return;
+                          }
+                          entry.handle = loadLib(filename, nullptr);
+                          soMap_[filename] = entry;
+                          return;
+                      }
+                      if (!mtimeChanged(it->second.mTime, st))
+                          return;
+                      if (baselineOnly)
+                      {
+                          it->second.mTime = mtimeOf(st);
+                          return;
+                      }
+                      void *oldHandle = it->second.handle;
+                      void *newHandle = loadLib(filename, oldHandle);
+                      if (newHandle == oldHandle && oldHandle != nullptr)
+                      {
+                          LOG_WARN << "hot reload: keeping previous "
+                                      "library for "
+                                   << filename;
+                          return;
+                      }
+                      it->second.handle = newHandle;
+                      it->second.mTime = mtimeOf(st);
+                  });
+
+    if (baselineOnly)
+        return;
+    const std::string prefix = dir + "/";
+    for (auto it = soMap_.begin(); it != soMap_.end();)
+    {
+        if (it->first.compare(0, prefix.size(), prefix) == 0 &&
+            seen.find(it->first) == seen.end())
+        {
+            LOG_WARN << "hot reload: file vanished, forgetting without "
+                        "dlclose: "
+                     << it->first;
+            it = soMap_.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
 }

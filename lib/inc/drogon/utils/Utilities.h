@@ -538,7 +538,7 @@ class SafeStringMap
 
   private:
     using Entry = value_type;
-    static constexpr size_t kBlockSize = 8;
+    static constexpr size_t kBlockSize = 4;
     static constexpr size_t kInlinePtrs = 16;
     static constexpr size_type npos = static_cast<size_type>(-1);
     struct Block
@@ -959,13 +959,6 @@ class SafeStringMap
 
 namespace trantor
 {
-inline LogStream &operator<<(LogStream &ls, const std::string_view &v)
-{
-    if (!v.empty())
-        ls.append(v.data(), v.length());
-    return ls;
-}
-
 inline LogStream &operator<<(LogStream &ls, const std::filesystem::path &p)
 {
     return ls << p.string();

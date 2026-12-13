@@ -1,5 +1,6 @@
 #include "../../lib/src/DbClientManager.h"
 #include "DbClientLockFree.h"
+#include <drogon/orm/DbRouting.h>
 #include <drogon/config.h>
 #include <drogon/HttpAppFramework.h>
 #include <drogon/utils/Utilities.h>
@@ -93,6 +94,8 @@ void DbClientManager::createDbClients(
                 }
                 dbClientsMap_[cfg.name]->setReconnectInterval(
                     cfg.reconnectInterval);
+                DbRouting::instance().registerPrimary(cfg.name,
+                                                      dbClientsMap_[cfg.name]);
             }
         }
         else if (std::holds_alternative<MysqlConfig>(dbInfo.config_))
@@ -122,6 +125,8 @@ void DbClientManager::createDbClients(
                 }
                 dbClientsMap_[cfg.name]->setReconnectInterval(
                     cfg.reconnectInterval);
+                DbRouting::instance().registerPrimary(cfg.name,
+                                                      dbClientsMap_[cfg.name]);
             }
         }
         else if (std::holds_alternative<Sqlite3Config>(dbInfo.config_))
@@ -135,6 +140,8 @@ void DbClientManager::createDbClients(
             {
                 dbClientsMap_[cfg.name]->setTimeout(cfg.timeout);
             }
+            DbRouting::instance().registerPrimary(cfg.name,
+                                                  dbClientsMap_[cfg.name]);
         }
     }
 }
@@ -259,6 +266,12 @@ DbClientManager::~DbClientManager()
     for (auto &pair : dbClientsMap_)
     {
         pair.second->closeAll();
+        for (auto &replica :
+             DbRouting::instance().drainReplicas(pair.first))
+        {
+            replica->closeAll();
+        }
+        DbRouting::instance().clear(pair.first);
     }
     for (auto &pair : dbFastClientsMap_)
     {

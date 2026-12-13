@@ -5,6 +5,7 @@
 #include <trantor/net/EventLoop.h>
 #include <trantor/net/Resolver.h>
 #include <trantor/net/TcpClient.h>
+#include <trantor/utils/MsgBuffer.h>
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -51,62 +52,39 @@ class HttpClientImpl final : public HttpClient,
         return loop_;
     }
 
-    void setPipeliningDepth(size_t depth) override
-    {
-        pipeliningDepth_ = depth;
-    }
+    void setPipeliningDepth(size_t depth) override;
 
     ~HttpClientImpl();
 
-    void enableCookies(bool flag = true) override
-    {
-        enableCookies_ = flag;
-    }
+    void enableCookies(bool flag = true) override;
 
-    void addCookie(const std::string &key, const std::string &value) override
-    {
-        validCookies_.emplace_back(Cookie(key, value));
-    }
+    void addCookie(const std::string &key, const std::string &value) override;
 
-    void addCookie(const Cookie &cookie) override
-    {
-        validCookies_.emplace_back(cookie);
-    }
+    void addCookie(const Cookie &cookie) override;
 
-    void addHeader(std::string field, const std::string &value) override
-    {
-        std::transform(field.begin(),
-                       field.end(),
-                       field.begin(),
-                       [](unsigned char c) { return tolower(c); });
-        headers_[std::move(field)] = value;
-    }
+    void addHeader(std::string field, const std::string &value) override;
 
     size_t bytesSent() const override
     {
-        return bytesSent_;
+        return bytesSent_.load(std::memory_order_relaxed);
     }
 
     size_t bytesReceived() const override
     {
-        return bytesReceived_;
+        return bytesReceived_.load(std::memory_order_relaxed);
     }
 
-    void setUserAgent(const std::string &userAgent) override
-    {
-        userAgent_ = userAgent;
-    }
+    void setUserAgent(const std::string &userAgent) override;
 
     uint16_t port() const override
     {
-        return serverAddr_.toPort();
+        return cachedPort_.load(std::memory_order_relaxed);
     }
 
     std::string host() const override
     {
-        if (domain_.empty())
-            return serverAddr_.toIp();
-        return domain_;
+        std::lock_guard<std::mutex> lock(hostMutex_);
+        return *hostCache_;
     }
 
     bool secure() const override
@@ -135,11 +113,21 @@ class HttpClientImpl final : public HttpClient,
     {
         return http2Enabled_.load(std::memory_order_relaxed);
     }
-
-    void setSockOptCallback(std::function<void(int)> cb) override
+    void setConnectionSharing(bool enabled) override;
+    bool connectionSharingEnabled() const override
     {
-        sockOptCallback_ = std::move(cb);
+        return connectionSharing_.load(std::memory_order_relaxed);
     }
+    void setHttp3Enabled(bool enabled) override;
+    bool http3Enabled() const override
+    {
+        return http3Enabled_.load(std::memory_order_relaxed);
+    }
+    void setDnsCacheTtl(std::chrono::seconds ttl) override;
+    void setCircuitBreakerConfig(const CircuitBreakerConfig &config) override;
+    void setStreamDeadlines(const StreamDeadlineConfig &config) override;
+
+    void setSockOptCallback(std::function<void(int)> cb) override;
 
     std::size_t outstandingRequests() const override
     {
@@ -157,14 +145,18 @@ class HttpClientImpl final : public HttpClient,
         HttpReqCallback callback;
         size_t retriesUsed{0};
         double timeout{0};
+        std::shared_ptr<HttpClientImpl> clientRef;
     };
 
     void enqueueRequest(const HttpRequestPtr &req,
                         HttpReqCallback callback,
                         double timeout = 0)
     {
-        requestsBuffer_.push_back(
-            PendingRequest{req, std::move(callback), 0, timeout});
+        requestsBuffer_.push_back(PendingRequest{req,
+                                                 std::move(callback),
+                                                 0,
+                                                 timeout,
+                                                 weak_from_this().lock()});
         requestsBufferSize_.fetch_add(1, std::memory_order_relaxed);
     }
 
@@ -218,6 +210,13 @@ class HttpClientImpl final : public HttpClient,
         bool responseStarted{false};
         bool sentOnReusedConnection{false};
         double timeout{0};
+        std::shared_ptr<HttpClientImpl> clientRef;
+        trantor::TimerId streamTimerId{trantor::InvalidTimerId};
+        uint64_t streamTimerGeneration{0};
+        trantor::TimerId streamIdleTimerId{trantor::InvalidTimerId};
+        uint64_t streamIdleGeneration{0};
+        uint64_t streamTag{0};
+        bool streamTotalArmed{false};
     };
     struct Connection
     {
@@ -234,11 +233,19 @@ class HttpClientImpl final : public HttpClient,
         bool fromPool{false};
         std::chrono::steady_clock::time_point idleSince{};
         size_t retainedBytes{0};
+        bool tracked{false};
+        std::weak_ptr<HttpClientImpl> owner;
+        uint64_t happyEyeballsGeneration{0};
+        bool socketOptionsApplied{false};
     };
     using ConnectionPtr = std::shared_ptr<Connection>;
 
     trantor::TLSPolicyPtr makeTlsPolicy() const;
-    std::string connectionKey() const;
+    const std::string &connectionKey();
+    void refreshHostCache();
+    void applyAddHeader(std::string field, const std::string &value);
+    void applyAddSSLConfigs(
+        const std::vector<std::pair<std::string, std::string>> &sslConfCmds);
     void onProxyConnectResponse(const ConnectionPtr &conn,
                                 const trantor::TcpConnectionPtr &connPtr,
                                 trantor::MsgBuffer *msg);
@@ -280,8 +287,78 @@ class HttpClientImpl final : public HttpClient,
                         InflightRequest &&entry,
                         const ConnectionPtr &conn,
                         const trantor::TcpConnectionPtr &connPtr);
-    ConnectionPtr createConnection(const trantor::InetAddress &address);
+    ConnectionPtr createConnection(const trantor::InetAddress &address,
+                                   uint64_t happyEyeballsGeneration = 0);
     void connectToEndpoint();
+    void handleResolvedAddresses(std::vector<trantor::InetAddress> addresses);
+    struct HappyEyeballsRace
+    {
+        uint64_t generation{0};
+        std::vector<trantor::InetAddress> candidates;
+        size_t nextIndex{0};
+        std::vector<ConnectionPtr> attempts;
+        bool winnerChosen{false};
+        bool finished{false};
+        trantor::TimerId staggerTimer{trantor::InvalidTimerId};
+    };
+    void launchHappyEyeballsAttempt(
+        const std::shared_ptr<HappyEyeballsRace> &race);
+    bool handleHappyEyeballsEstablished(const ConnectionPtr &conn);
+    bool handleHappyEyeballsAttemptFailed(const ConnectionPtr &conn,
+                                          ReqResult result);
+    void cancelHappyEyeballsConnection(const ConnectionPtr &conn);
+    bool hasSsrfPolicy() const;
+    bool sharingEligible() const;
+    struct SharedPoolEntry
+    {
+        ConnectionPtr conn;
+        std::chrono::steady_clock::time_point expiresAt{};
+    };
+    static std::unordered_map<std::string, std::deque<SharedPoolEntry>> &
+    sharedPoolForLoop(trantor::EventLoop *loop);
+    bool tryCheckoutSharedConnection(ConnectionPtr &out);
+    bool releaseConnectionToSharedPool(const ConnectionPtr &conn);
+    struct CircuitBreakerState
+    {
+        enum class Phase
+        {
+            Closed,
+            Open,
+            HalfOpen
+        };
+        Phase phase{Phase::Closed};
+        size_t consecutiveFailures{0};
+        std::chrono::steady_clock::time_point openedAt{};
+        bool probeInFlight{false};
+    };
+    bool breakerAllowsRequest();
+    void recordRequestSuccess();
+    void recordRequestFailure();
+    void armStreamTotalTimer(const ConnectionPtr &conn,
+                             InflightRequest &entry,
+                             bool isHttp2,
+                             int32_t http2StreamId);
+    void rearmStreamIdleTimer(const ConnectionPtr &conn,
+                              InflightRequest &entry,
+                              bool isHttp2,
+                              int32_t http2StreamId);
+    void noteStreamProgress(const ConnectionPtr &conn,
+                            InflightRequest &entry,
+                            bool isHttp2,
+                            int32_t http2StreamId);
+    void disarmStreamTimer(InflightRequest &entry);
+    void onStreamDeadlineFired(const ConnectionPtr &conn,
+                               uint64_t generation,
+                               uint64_t tag,
+                               bool isHttp2,
+                               int32_t http2StreamId,
+                               bool idlePhase);
+    void completeHttp3Attempt(const HttpRequestPtr &req,
+                              HttpReqCallback &&callback,
+                              const HttpResponsePtr &resp,
+                              bool threw,
+                              double timeout,
+                              bool idempotent);
     void dispatchRequests();
     ConnectionPtr checkoutIdleConnection();
     ConnectionPtr findPipeliningConnection();
@@ -292,6 +369,7 @@ class HttpClientImpl final : public HttpClient,
     void onConnectionClosed(const ConnectionPtr &conn,
                             const trantor::TcpConnectionPtr &connPtr);
     bool scheduleRetryOrFail(InflightRequest entry, ReqResult result);
+    bool scheduleRetryOrFailInternal(InflightRequest entry, ReqResult result);
     bool scheduleRetryOrFail(PendingRequest entry, ReqResult result);
     void scheduleRetry(PendingRequest &&entry);
     void sweepIdleConnections();
@@ -300,6 +378,10 @@ class HttpClientImpl final : public HttpClient,
     std::deque<PendingRequest> requestsBuffer_;
     std::vector<ConnectionPtr> activeConns_;
     std::vector<ConnectionPtr> idleConns_;
+    trantor::MsgBuffer sendScratch_;
+    std::string keyCache_;
+    bool keyCacheValid_{false};
+    bool keyCacheHttp2_{false};
     trantor::TimerId poolTimerId_{trantor::InvalidTimerId};
     void onRecvMessage(const ConnectionPtr &conn,
                        const trantor::TcpConnectionPtr &,
@@ -312,8 +394,12 @@ class HttpClientImpl final : public HttpClient,
     bool enableCookies_{false};
     std::vector<Cookie> validCookies_;
     SafeStringMap<std::string> headers_;
-    size_t bytesSent_{0};
-    size_t bytesReceived_{0};
+    std::atomic<size_t> bytesSent_{0};
+    std::atomic<size_t> bytesReceived_{0};
+    mutable std::mutex hostMutex_;
+    std::shared_ptr<const std::string> hostCache_{
+        std::make_shared<const std::string>()};
+    std::atomic<uint16_t> cachedPort_{0};
     bool dns_{false};
     std::shared_ptr<trantor::Resolver> resolverPtr_;
     std::string userAgent_{"DrogonClient"};
@@ -334,6 +420,17 @@ class HttpClientImpl final : public HttpClient,
     std::atomic<size_t> maxPooledBytes_{4 * 1024 * 1024};
     std::atomic<size_t> maxResponseBodySize_{64 * 1024 * 1024};
     std::atomic<bool> http2Enabled_{false};
+    std::atomic<bool> connectionSharing_{false};
+    std::atomic<bool> http3Enabled_{false};
+    std::atomic<bool> breakerEnabled_{false};
+    std::atomic<size_t> breakerFailureThreshold_{5};
+    std::atomic<size_t> breakerCooldownSeconds_{30};
+    std::atomic<size_t> streamMaxDurationSeconds_{0};
+    std::atomic<size_t> streamIdleTimeoutSeconds_{0};
+    CircuitBreakerState breakerState_;
+    std::shared_ptr<HappyEyeballsRace> happyEyeballsRace_;
+    uint64_t happyEyeballsGenerationCounter_{0};
+    uint64_t streamSequence_{0};
 };
 
 using HttpClientImplPtr = std::shared_ptr<HttpClientImpl>;

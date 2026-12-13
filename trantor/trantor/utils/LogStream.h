@@ -5,6 +5,7 @@
 #include <assert.h>
 #include <string.h>
 #include <string>
+#include <string_view>
 
 namespace trantor
 {
@@ -171,6 +172,17 @@ class TRANTOR_EXPORT LogStream : NonCopyable
     {
         append(v.c_str(), v.size());
         return *this;
+    }
+
+    self &operator<<(std::string_view v)
+    {
+        append(v.data(), v.size());
+        return *this;
+    }
+
+    void append(std::string_view data)
+    {
+        append(data.data(), data.size());
     }
 
     void append(const char *data, size_t len)

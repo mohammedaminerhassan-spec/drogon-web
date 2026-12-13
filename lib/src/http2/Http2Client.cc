@@ -85,7 +85,7 @@ struct Http2ClientSession::Impl
     uint64_t nextGeneration{0};
     std::unordered_map<int32_t, std::shared_ptr<Http2ClientStreamState>>
         streams;
-    std::unordered_set<std::shared_ptr<Http2RequestHolder>> liveReqHolders;
+    std::vector<std::shared_ptr<Http2RequestHolder>> liveReqHolders;
     std::string headerScratch;
 
     ~Impl()
@@ -115,15 +115,13 @@ struct Http2ClientSession::Impl
 
     void releaseHolder(Http2RequestHolder *holder)
     {
-        for (auto it = liveReqHolders.begin(); it != liveReqHolders.end();)
+        for (size_t i = 0; i < liveReqHolders.size(); ++i)
         {
-            if (it->get() == holder)
+            if (liveReqHolders[i].get() == holder)
             {
-                it = liveReqHolders.erase(it);
-            }
-            else
-            {
-                ++it;
+                liveReqHolders[i] = std::move(liveReqHolders.back());
+                liveReqHolders.pop_back();
+                break;
             }
         }
     }
@@ -268,6 +266,23 @@ struct Http2ClientSession::Impl
         completeStream(state, ReqResult::BadResponse, nullptr);
     }
 
+    bool cancelStream(int32_t streamId, ReqResult result)
+    {
+        auto state = findStream(streamId);
+        if (!state || state->completed)
+            return false;
+        if (session)
+        {
+            nghttp2_submit_rst_stream(session,
+                                      NGHTTP2_FLAG_NONE,
+                                      streamId,
+                                      NGHTTP2_CANCEL);
+        }
+        completeStream(state, result, nullptr);
+        requestFlush();
+        return true;
+    }
+
     void onStreamTimeout(int32_t streamId, uint64_t generation)
     {
         auto state = findStream(streamId);
@@ -323,14 +338,17 @@ static std::string buildRequestPath(const HttpRequestImpl *reqImpl)
     else
     {
         const std::string &original = reqImpl->getOriginalPath();
-        result = (original != path) ? original : utils::urlEncodePath(path);
+        if (original != path)
+            result = original;
+        else
+            result = utils::urlEncodePath(path);
         if (result.empty())
         {
             result = "/";
         }
         else if (result[0] != '/')
         {
-            result = "/" + result;
+            result.insert(result.begin(), '/');
         }
     }
     if (!reqImpl->query().empty())
@@ -356,19 +374,23 @@ bool Http2ClientSession::Impl::submitRequest(const HttpRequestPtr &req,
     }
     const std::string_view bodyView = reqImpl->bodyView();
     const bool passThrough = reqImpl->passThrough();
-
-    std::vector<std::pair<std::string, std::string>> pairs;
-    pairs.emplace_back(":method", std::string(req->methodString()));
-    pairs.emplace_back(":scheme", conn->isSSLConnection() ? "https" : "http");
+    std::vector<std::string> storage;
+    storage.reserve(req->headers().size() * 2 + 16);
+    storage.emplace_back(":method");
+    storage.emplace_back(std::string(req->methodString()));
+    storage.emplace_back(":scheme");
+    storage.emplace_back(conn->isSSLConnection() ? "https" : "http");
     {
         std::string authority = req->getHeader("host");
         if (authority.empty())
         {
             authority = this->authority;
         }
-        pairs.emplace_back(":authority", std::move(authority));
+        storage.emplace_back(":authority");
+        storage.emplace_back(std::move(authority));
     }
-    pairs.emplace_back(":path", buildRequestPath(reqImpl));
+    storage.emplace_back(":path");
+    storage.emplace_back(buildRequestPath(reqImpl));
 
     const auto &headers = req->headers();
     const bool hasContentType = headers.find("content-type") != headers.end();
@@ -391,7 +413,8 @@ bool Http2ClientSession::Impl::submitRequest(const HttpRequestPtr &req,
         {
             continue;
         }
-        pairs.emplace_back(name, value);
+        storage.emplace_back(name);
+        storage.emplace_back(value);
     }
 
     if (!hasContentType)
@@ -402,23 +425,25 @@ bool Http2ClientSession::Impl::submitRequest(const HttpRequestPtr &req,
             const auto mime = contentTypeToMime(ct);
             if (!mime.empty())
             {
-                pairs.emplace_back("content-type",
-                                   std::string(mime.data(), mime.size()));
+                storage.emplace_back("content-type");
+                storage.emplace_back(mime.data(), mime.size());
             }
         }
     }
     if (passThrough && hasUserContentLength)
     {
-        pairs.emplace_back("content-length", contentLengthIt->second);
+        storage.emplace_back("content-length");
+        storage.emplace_back(contentLengthIt->second);
     }
     else if (!bodyView.empty())
     {
-        pairs.emplace_back("content-length",
-                           std::to_string(bodyView.size()));
+        storage.emplace_back("content-length");
+        storage.emplace_back(std::to_string(bodyView.size()));
     }
     else if (hasUserContentLength)
     {
-        pairs.emplace_back("content-length", contentLengthIt->second);
+        storage.emplace_back("content-length");
+        storage.emplace_back(contentLengthIt->second);
     }
 
     if (!req->cookies().empty())
@@ -434,17 +459,15 @@ bool Http2ClientSession::Impl::submitRequest(const HttpRequestPtr &req,
             cookieHeader += "=";
             cookieHeader += kv.second;
         }
-        pairs.emplace_back("cookie", std::move(cookieHeader));
+        storage.emplace_back("cookie");
+        storage.emplace_back(std::move(cookieHeader));
     }
-    auto holderForSubmit = std::make_shared<Http2RequestHolder>();
-    holderForSubmit->req = req;
-    holderForSubmit->bodyView = bodyView;
-    std::vector<std::string> storage;
-    storage.reserve(pairs.size() * 2);
-    for (auto &p : pairs)
+    std::shared_ptr<Http2RequestHolder> holderForSubmit;
+    if (!bodyView.empty())
     {
-        storage.push_back(std::move(p.first));
-        storage.push_back(std::move(p.second));
+        holderForSubmit = std::make_shared<Http2RequestHolder>();
+        holderForSubmit->req = req;
+        holderForSubmit->bodyView = bodyView;
     }
     std::vector<nghttp2_nv> nvs;
     nvs.reserve(storage.size() / 2);
@@ -488,7 +511,7 @@ bool Http2ClientSession::Impl::submitRequest(const HttpRequestPtr &req,
     if (providerPtr != nullptr)
     {
         state->reqHolder = holderForSubmit;
-        liveReqHolders.insert(holderForSubmit);
+        liveReqHolders.push_back(holderForSubmit);
     }
     streams.emplace(streamId, state);
     if (streamIdOut != nullptr)
@@ -642,7 +665,7 @@ int http2ClientOnHeader(nghttp2_session *session,
         }
         std::string field = "x-h2-trailer-";
         field.append(nameSv.data(), nameSv.size());
-        const std::string existing = state->resp->getHeaderBy(field);
+        const std::string &existing = state->resp->getHeaderBy(field);
         if (!existing.empty())
         {
             state->resp->addHeader(
@@ -1124,6 +1147,12 @@ void drogon::Http2ClientSession::onMessage(trantor::MsgBuffer *buf)
     }
 }
 
+bool drogon::Http2ClientSession::cancelStream(int32_t streamId,
+                                              ReqResult result)
+{
+    return impl_ && impl_->cancelStream(streamId, result);
+}
+
 std::vector<drogon::Http2ClientSession::DrainedStream>
 drogon::Http2ClientSession::failAllStreams(ReqResult result)
 {
@@ -1228,6 +1257,14 @@ bool drogon::Http2ClientSession::sendRequest(const HttpRequestPtr &req,
 void drogon::Http2ClientSession::onMessage(trantor::MsgBuffer *buf)
 {
     (void)buf;
+}
+
+bool drogon::Http2ClientSession::cancelStream(int32_t streamId,
+                                              ReqResult result)
+{
+    (void)streamId;
+    (void)result;
+    return false;
 }
 
 std::vector<drogon::Http2ClientSession::DrainedStream>

@@ -38,7 +38,7 @@ int createEventfd()
     int evtfd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (evtfd < 0)
     {
-        std::cout << "Failed in eventfd" << std::endl;
+        LOG_FATAL << "Failed in eventfd";
         abort();
     }
 
@@ -69,7 +69,7 @@ EventLoop::EventLoop()
     }
     t_loopInThisThread = this;
 #ifdef __linux__
-    wakeupChannelPtr_->setReadCallback(std::bind(&EventLoop::wakeupRead, this));
+    wakeupChannelPtr_->setReadCallback([this]() { wakeupRead(); });
     wakeupChannelPtr_->enableReading();
 #elif !defined _WIN32
     auto r = pipe(wakeupFd_);
@@ -79,7 +79,7 @@ EventLoop::EventLoop()
     fcntl(wakeupFd_[1], F_SETFL, O_NONBLOCK | O_CLOEXEC);
     wakeupChannelPtr_ =
         std::unique_ptr<Channel>(new Channel(this, wakeupFd_[0]));
-    wakeupChannelPtr_->setReadCallback(std::bind(&EventLoop::wakeupRead, this));
+    wakeupChannelPtr_->setReadCallback([this]() { wakeupRead(); });
     wakeupChannelPtr_->enableReading();
 #else
     poller_->setEventCallback([](uint64_t event) { assert(event == 1); });
@@ -278,11 +278,19 @@ TimerId EventLoop::runAt(const Date &time, Func &&cb)
 }
 TimerId EventLoop::runAfter(double delay, const Func &cb)
 {
-    return runAt(Date::date().after(delay), cb);
+    const auto dur = std::chrono::microseconds(
+        static_cast<std::chrono::microseconds::rep>(delay * 1000000.0));
+    return timerQueue_->addTimer(cb,
+                                 std::chrono::steady_clock::now() + dur,
+                                 std::chrono::microseconds(0));
 }
 TimerId EventLoop::runAfter(double delay, Func &&cb)
 {
-    return runAt(Date::date().after(delay), std::move(cb));
+    const auto dur = std::chrono::microseconds(
+        static_cast<std::chrono::microseconds::rep>(delay * 1000000.0));
+    return timerQueue_->addTimer(std::move(cb),
+                                 std::chrono::steady_clock::now() + dur,
+                                 std::chrono::microseconds(0));
 }
 TimerId EventLoop::runEvery(double interval, const Func &cb)
 {
@@ -323,11 +331,15 @@ void EventLoop::wakeup()
 {
     uint64_t tmp = 1;
 #ifdef __linux__
+    if (wakeupPending_.exchange(true))
+        return;
     int ret = write(wakeupFd_, &tmp, sizeof(tmp));
     (void)ret;
 #elif defined _WIN32
     poller_->postEvent(1);
 #else
+    if (wakeupPending_.exchange(true))
+        return;
     int ret = write(wakeupFd_[1], &tmp, sizeof(tmp));
     (void)ret;
 #endif
@@ -342,6 +354,10 @@ void EventLoop::wakeupRead()
 #else
     uint64_t tmp;
     ret = read(wakeupFd_[0], &tmp, sizeof(tmp));
+#endif
+#ifndef _WIN32
+    if (ret > 0)
+        wakeupPending_.store(false);
 #endif
     if (ret < 0)
         LOG_SYSERR << "wakeup read error";

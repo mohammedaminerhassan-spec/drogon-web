@@ -5,6 +5,7 @@
 
 #include <poll.h>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 
 namespace trantor
@@ -16,57 +17,387 @@ const int kAdded = 1;
 const int kDeleted = 2;
 constexpr unsigned kInitialRingEntries = 1024;
 constexpr unsigned kMinimumRingEntries = 64;
+
+bool envFlagEnabled(const char *name)
+{
+    const char *value = std::getenv(name);
+    if (value == nullptr)
+        return false;
+    return std::strcmp(value, "1") == 0 || std::strcmp(value, "true") == 0 ||
+           std::strcmp(value, "TRUE") == 0 || std::strcmp(value, "on") == 0 ||
+           std::strcmp(value, "ON") == 0 || std::strcmp(value, "yes") == 0 ||
+           std::strcmp(value, "YES") == 0;
+}
+bool multishotRecvEnvEnabled()
+{
+    return envFlagEnabled("TRANTOR_IO_URING_RECV_MULTISHOT");
+}
+bool sqPollEnvEnabled()
+{
+    return envFlagEnabled("TRANTOR_IO_URING_SQPOLL");
+}
+bool singleIssuerEnvEnabled()
+{
+    return envFlagEnabled("TRANTOR_IO_URING_SINGLE_ISSUER");
+}
+bool registerRingFdsEnvEnabled()
+{
+    return envFlagEnabled("TRANTOR_IO_URING_REGISTER_RING_FDS");
+}
 }
 
 IoUringPoller::IoUringPoller(EventLoop *loop) : Poller(loop)
 {
     ringValid_ = initRing();
     if (ringValid_)
+    {
         tryRegisterBuffers();
+        probeFeatures();
+        tryRegisterRingFd();
+        if (multishotRecvEnvEnabled() && supportsRecv_)
+        {
+            if (trySetupBufRing())
+                multishotRecvEnabled_ = true;
+        }
+    }
 }
 
 IoUringPoller::~IoUringPoller()
 {
     if (ringValid_)
     {
+        teardownBufRing();
+        teardownRingFd();
         if (registeredBuffers_)
             io_uring_unregister_buffers(&ring_);
         io_uring_queue_exit(&ring_);
         ringValid_ = false;
+        registeredBuffers_ = false;
     }
+    pendingSends_.clear();
 }
 
 bool IoUringPoller::initRing()
 {
-    unsigned entries = kInitialRingEntries;
-    int lastRet = 0;
-    for (;;)
+    unsigned flagAttempts[4];
+    std::size_t attemptCount = 0;
+#if defined(IORING_SETUP_SQPOLL) && defined(IORING_SETUP_SINGLE_ISSUER)
+    if (sqPollEnvEnabled())
     {
-        struct io_uring_params params;
-        std::memset(&params, 0, sizeof(params));
-        params.flags = IORING_SETUP_COOP_TASKRUN;
-        params.cq_entries = entries * 4;
-        int ret = io_uring_queue_init_params(entries, &ring_, &params);
-        if (ret == 0)
-            return true;
-        lastRet = ret;
-        if (ret == -EINVAL)
+        flagAttempts[attemptCount++] = IORING_SETUP_COOP_TASKRUN |
+                                       IORING_SETUP_SQPOLL |
+                                       IORING_SETUP_SINGLE_ISSUER;
+    }
+#endif
+#if defined(IORING_SETUP_SINGLE_ISSUER)
+    if (singleIssuerEnvEnabled())
+    {
+        flagAttempts[attemptCount++] = IORING_SETUP_COOP_TASKRUN |
+                                       IORING_SETUP_SINGLE_ISSUER;
+    }
+#endif
+    flagAttempts[attemptCount++] = IORING_SETUP_COOP_TASKRUN;
+    flagAttempts[attemptCount++] = 0;
+
+    int lastRet = 0;
+    for (std::size_t attempt = 0; attempt < attemptCount; ++attempt)
+    {
+        unsigned entries = kInitialRingEntries;
+        for (;;)
         {
+            struct io_uring_params params;
             std::memset(&params, 0, sizeof(params));
+            params.flags = flagAttempts[attempt];
             params.cq_entries = entries * 4;
-            ret = io_uring_queue_init_params(entries, &ring_, &params);
+            const int ret =
+                io_uring_queue_init_params(entries, &ring_, &params);
             if (ret == 0)
+            {
+                setupFlagsUsed_ = flagAttempts[attempt];
                 return true;
+            }
             lastRet = ret;
+            if (entries <= kMinimumRingEntries)
+                break;
+            entries /= 4;
         }
-        if (entries <= kMinimumRingEntries)
-            break;
-        entries /= 4;
     }
     LOG_ERROR << "IoUringPoller: io_uring_queue_init_params failed: "
               << std::strerror(-lastRet)
               << " (continuing with EpollPoller fallback expected)";
     return false;
+}
+
+void IoUringPoller::probeFeatures()
+{
+    supportsSend_ = false;
+    supportsSendZc_ = false;
+    supportsRecv_ = false;
+    struct io_uring_probe *probe = io_uring_get_probe_ring(&ring_);
+    if (probe == nullptr)
+    {
+        LOG_WARN << "IoUringPoller: io_uring probe unavailable "
+                    "(completion features disabled)";
+        return;
+    }
+    supportsSend_ = io_uring_opcode_supported(probe, IORING_OP_SEND) != 0;
+    supportsSendZc_ =
+        io_uring_opcode_supported(probe, IORING_OP_SEND_ZC) != 0;
+    supportsRecv_ = io_uring_opcode_supported(probe, IORING_OP_RECV) != 0;
+    io_uring_free_probe(probe);
+    LOG_TRACE << "IoUringPoller: send=" << supportsSend_
+              << " send_zc=" << supportsSendZc_ << " recv=" << supportsRecv_
+              << " setup_flags=" << setupFlagsUsed_;
+}
+
+void IoUringPoller::tryRegisterRingFd()
+{
+    ringFdRegistered_ = false;
+    if (!registerRingFdsEnvEnabled())
+        return;
+    const int ret = io_uring_register_ring_fd(&ring_);
+    if (ret < 0)
+    {
+        LOG_WARN << "IoUringPoller: io_uring_register_ring_fd failed: "
+                 << std::strerror(-ret)
+                 << " (continuing without a registered ring fd)";
+        return;
+    }
+    ringFdRegistered_ = true;
+}
+
+void IoUringPoller::teardownRingFd()
+{
+    if (!ringFdRegistered_)
+        return;
+    ringFdRegistered_ = false;
+    const int unreg = io_uring_unregister_ring_fd(&ring_);
+    if (unreg < 0)
+        LOG_TRACE << "IoUringPoller: io_uring_unregister_ring_fd failed: "
+                  << std::strerror(-unreg);
+    const int closeRet = io_uring_close_ring_fd(&ring_);
+    if (closeRet < 0)
+        LOG_TRACE << "IoUringPoller: io_uring_close_ring_fd failed: "
+                  << std::strerror(-closeRet);
+}
+
+bool IoUringPoller::trySetupBufRing()
+{
+    teardownBufRing();
+#if defined(IORING_RECV_MULTISHOT) && defined(IOSQE_BUFFER_SELECT)
+    int ret = 0;
+    bufRing_ = io_uring_setup_buf_ring(&ring_,
+                                       kBufRingEntries,
+                                       kBufGroupId,
+                                       0,
+                                       &ret);
+    if (bufRing_ == nullptr || ret < 0)
+    {
+        LOG_WARN << "IoUringPoller: io_uring_setup_buf_ring failed: "
+                 << (ret < 0 ? std::strerror(-ret) : "unknown error")
+                 << " (multishot recv disabled)";
+        bufRing_ = nullptr;
+        multishotRecvEnabled_ = false;
+        bufRingRegistered_ = false;
+        return false;
+    }
+    bufRingStorage_.assign(static_cast<std::size_t>(kBufRingEntries) *
+                               kBufRingBufferSize,
+                           0);
+    io_uring_buf_ring_init(bufRing_);
+    const int mask = io_uring_buf_ring_mask(kBufRingEntries);
+    for (unsigned i = 0; i < kBufRingEntries; ++i)
+    {
+        io_uring_buf_ring_add(
+            bufRing_,
+            bufRingStorage_.data() +
+                static_cast<std::size_t>(i) * kBufRingBufferSize,
+            static_cast<unsigned>(kBufRingBufferSize),
+            static_cast<unsigned short>(i),
+            mask,
+            static_cast<int>(i));
+    }
+    io_uring_buf_ring_advance(bufRing_, static_cast<int>(kBufRingEntries));
+    bufRingRegistered_ = true;
+    return true;
+#else
+    LOG_WARN << "IoUringPoller: multishot recv buffer-select unsupported "
+                "by headers (multishot recv disabled)";
+    multishotRecvEnabled_ = false;
+    return false;
+#endif
+}
+
+void IoUringPoller::teardownBufRing()
+{
+    if (bufRing_ != nullptr)
+    {
+        io_uring_free_buf_ring(&ring_,
+                               bufRing_,
+                               kBufRingEntries,
+                               kBufGroupId);
+        bufRing_ = nullptr;
+    }
+    bufRingRegistered_ = false;
+    bufRingStorage_.clear();
+    bufRingStorage_.shrink_to_fit();
+}
+
+void IoUringPoller::recycleBufRingBuffer(std::uint32_t flags)
+{
+#if defined(IORING_CQE_F_BUFFER)
+    if (bufRing_ == nullptr || (flags & IORING_CQE_F_BUFFER) == 0)
+        return;
+    const unsigned bit = static_cast<unsigned>(flags >> 16);
+    if (bit >= kBufRingEntries)
+        return;
+    const int mask = io_uring_buf_ring_mask(kBufRingEntries);
+    io_uring_buf_ring_add(
+        bufRing_,
+        bufRingStorage_.data() +
+            static_cast<std::size_t>(bit) * kBufRingBufferSize,
+        static_cast<unsigned>(kBufRingBufferSize),
+        static_cast<unsigned short>(bit),
+        mask,
+        0);
+    io_uring_buf_ring_advance(bufRing_, 1);
+#else
+    (void)flags;
+#endif
+}
+
+bool IoUringPoller::armMultishotRecv(Channel *channel, int fd)
+{
+#if defined(IORING_RECV_MULTISHOT) && defined(IOSQE_BUFFER_SELECT)
+    if (!bufRingRegistered_ || channel == nullptr ||
+        multishotDisabledFds_.count(fd) != 0 ||
+        multishotExcluded_.count(channel) != 0 ||
+        multishotArmed_.count(channel) != 0)
+        return false;
+    struct io_uring_sqe *sqe = getSqe();
+    if (sqe == nullptr)
+        return false;
+    io_uring_prep_recv_multishot(sqe, fd, nullptr, 0, 0);
+    sqe->flags |= IOSQE_BUFFER_SELECT;
+    sqe->buf_group = static_cast<__u16>(kBufGroupId);
+    sqe->user_data = encodeUserData(channel, kTagMultishotRecv);
+    multishotArmed_.insert(channel);
+    return true;
+#else
+    (void)channel;
+    (void)fd;
+    return false;
+#endif
+}
+
+bool IoUringPoller::cancelMultishotRecv(Channel *channel)
+{
+    if (channel == nullptr || multishotArmed_.count(channel) == 0)
+        return false;
+    struct io_uring_sqe *sqe = getSqe();
+    if (sqe == nullptr)
+        return false;
+    io_uring_prep_cancel(
+        sqe,
+        reinterpret_cast<void *>(
+            encodeUserData(channel, kTagMultishotRecv)),
+        0);
+    sqe->user_data = encodeUserData(channel, kTagPollRemove);
+    multishotArmed_.erase(channel);
+    multishotCancelAwaiting_.insert(channel);
+    return true;
+}
+
+bool IoUringPoller::prepareIoUringSend(int fd,
+                                       const void *data,
+                                       std::size_t len,
+                                       bool zeroCopy,
+                                       SendCompletion completion)
+{
+    if (!ringValid_ || fd < 0 || data == nullptr || len == 0)
+        return false;
+    if (zeroCopy)
+    {
+        if (!supportsSendZc_)
+            return false;
+    }
+    else if (!supportsSend_)
+    {
+        return false;
+    }
+    struct io_uring_sqe *sqe = getSqe();
+    if (sqe == nullptr)
+        return false;
+    const std::uint64_t id = nextSendId_++;
+    if (zeroCopy)
+        io_uring_prep_send_zc(sqe, fd, data, len, 0, 0);
+    else
+        io_uring_prep_send(sqe, fd, data, len, 0);
+    sqe->user_data = (id << 3) | kTagSend;
+    pendingSends_.emplace(id, std::move(completion));
+    return true;
+}
+
+bool IoUringPoller::channelUsesMultishotRecv(Channel *channel) const
+{
+    if (channel == nullptr)
+        return false;
+    if (multishotArmed_.count(channel) != 0 ||
+        multishotEofPending_.count(channel) != 0)
+        return true;
+    const auto it = stagedByChannel_.find(channel);
+    return it != stagedByChannel_.end() && !it->second.empty();
+}
+
+std::size_t IoUringPoller::stagedRecvBytes(Channel *channel) const
+{
+    if (channel == nullptr)
+        return 0;
+    const auto it = stagedByChannel_.find(channel);
+    return it == stagedByChannel_.end() ? 0 : it->second.size();
+}
+
+bool IoUringPoller::takeStagedRecv(Channel *channel,
+                                   char *dst,
+                                   std::size_t cap,
+                                   std::size_t *outLen)
+{
+    if (outLen != nullptr)
+        *outLen = 0;
+    if (channel == nullptr || dst == nullptr || cap == 0)
+        return false;
+    auto it = stagedByChannel_.find(channel);
+    if (it == stagedByChannel_.end() || it->second.empty())
+        return false;
+    const std::size_t take = (std::min)(cap, it->second.size());
+    std::memcpy(dst, it->second.data(), take);
+    it->second.erase(it->second.begin(),
+                     it->second.begin() + static_cast<std::ptrdiff_t>(take));
+    if (it->second.empty())
+        stagedByChannel_.erase(it);
+    if (outLen != nullptr)
+        *outLen = take;
+    return true;
+}
+
+void IoUringPoller::disarmMultishotRecv(Channel *channel)
+{
+    if (channel == nullptr)
+        return;
+    multishotExcluded_.insert(channel);
+    if (multishotArmed_.count(channel) != 0)
+        cancelMultishotRecv(channel);
+}
+
+bool IoUringPoller::takeMultishotEof(Channel *channel)
+{
+    if (channel == nullptr)
+        return false;
+    const auto it = multishotEofPending_.find(channel);
+    if (it == multishotEofPending_.end())
+        return false;
+    multishotEofPending_.erase(it);
+    return true;
 }
 
 bool IoUringPoller::tryRegisterBuffers()
@@ -109,19 +440,41 @@ void IoUringPoller::resetAfterFork()
 {
     if (ringValid_)
     {
+        teardownBufRing();
+        teardownRingFd();
         if (registeredBuffers_)
             io_uring_unregister_buffers(&ring_);
         io_uring_queue_exit(&ring_);
         ringValid_ = false;
         registeredBuffers_ = false;
     }
+    multishotRecvEnabled_ = false;
+    supportsSend_ = false;
+    supportsSendZc_ = false;
+    supportsRecv_ = false;
+    pendingSends_.clear();
+    stagedByChannel_.clear();
+    multishotArmed_.clear();
+    multishotCancelAwaiting_.clear();
+    multishotExcluded_.clear();
+    multishotEofPending_.clear();
+    multishotDisabledFds_.clear();
     timeoutPending_ = false;
     removeAwaiting_.clear();
     pendingRemovals_.clear();
     for (auto &entry : channelsByFd_)
         entry.second.inflightEvents = 0;
     if (initRing())
+    {
         tryRegisterBuffers();
+        probeFeatures();
+        tryRegisterRingFd();
+        if (multishotRecvEnvEnabled() && supportsRecv_ &&
+            trySetupBufRing())
+        {
+            multishotRecvEnabled_ = true;
+        }
+    }
 }
 
 struct io_uring_sqe *IoUringPoller::getSqe()
@@ -282,6 +635,12 @@ void IoUringPoller::removeChannel(Channel *channel, bool fdClosed)
         }
         channelsByFd_.erase(it);
     }
+    if (multishotArmed_.count(channel) != 0)
+        cancelMultishotRecv(channel);
+    stagedByChannel_.erase(channel);
+    multishotEofPending_.erase(channel);
+    multishotExcluded_.erase(channel);
+    multishotDisabledFds_.erase(fd);
     fdByChannel_.erase(channel);
     channel->setIndex(kNew);
 }
@@ -302,6 +661,8 @@ void IoUringPoller::poll(int timeoutMs, ChannelList *activeChannels)
         ChannelState &state = entry.second;
         if (state.desiredEvents == 0)
         {
+            if (multishotArmed_.count(state.channel) != 0)
+                cancelMultishotRecv(state.channel);
             if (state.inflightEvents != 0 &&
                 removeAwaiting_.count(state.channel) == 0 &&
                 preparePollRemove(state.channel))
@@ -309,6 +670,42 @@ void IoUringPoller::poll(int timeoutMs, ChannelList *activeChannels)
                 removeAwaiting_.insert(state.channel);
                 state.inflightEvents = 0;
             }
+            continue;
+        }
+        const bool wantMultishot =
+            multishotRecvEnabled_ &&
+            (state.desiredEvents & POLLIN) != 0 &&
+            (state.desiredEvents & POLLOUT) == 0 &&
+            multishotDisabledFds_.count(fd) == 0 &&
+            multishotExcluded_.count(state.channel) == 0;
+        if (wantMultishot)
+        {
+            if (multishotArmed_.count(state.channel) != 0)
+                continue;
+            if (multishotCancelAwaiting_.count(state.channel) != 0)
+                continue;
+            if (state.inflightEvents != 0)
+            {
+                if (removeAwaiting_.count(state.channel) == 0 &&
+                    preparePollRemove(state.channel))
+                {
+                    removeAwaiting_.insert(state.channel);
+                    state.inflightEvents = 0;
+                }
+                continue;
+            }
+            if (removeAwaiting_.count(state.channel) != 0)
+                continue;
+            if (armMultishotRecv(state.channel, fd))
+                continue;
+        }
+        else if (multishotArmed_.count(state.channel) != 0)
+        {
+            cancelMultishotRecv(state.channel);
+            continue;
+        }
+        else if (multishotCancelAwaiting_.count(state.channel) != 0)
+        {
             continue;
         }
         if (state.inflightEvents == state.desiredEvents)
@@ -342,7 +739,8 @@ void IoUringPoller::poll(int timeoutMs, ChannelList *activeChannels)
     }
     submitPending();
 
-    bool anyPending = timeoutPending_ || !removeAwaiting_.empty();
+    bool anyPending = timeoutPending_ || !removeAwaiting_.empty() ||
+                      !multishotArmed_.empty() || !pendingSends_.empty();
     if (!anyPending)
     {
         for (const auto &entry : channelsByFd_)
@@ -385,6 +783,7 @@ void IoUringPoller::poll(int timeoutMs, ChannelList *activeChannels)
         const std::uintptr_t userData =
             static_cast<std::uintptr_t>(cur->user_data);
         const int res = cur->res;
+        const std::uint32_t cqeFlags = cur->flags;
         io_uring_cqe_seen(&ring_, cur);
 
         const std::uintptr_t tag = userData & kTagMask;
@@ -393,10 +792,105 @@ void IoUringPoller::poll(int timeoutMs, ChannelList *activeChannels)
             timeoutPending_ = false;
             continue;
         }
+        if (tag == kTagSend || tag == kTagSendNotif)
+        {
+#if defined(IORING_CQE_F_NOTIF)
+            if ((cqeFlags & IORING_CQE_F_NOTIF) != 0)
+                continue;
+#endif
+            const std::uint64_t sendId = userData >> 3;
+            auto sendIt = pendingSends_.find(sendId);
+            if (sendIt != pendingSends_.end())
+            {
+                SendCompletion completion = std::move(sendIt->second);
+                pendingSends_.erase(sendIt);
+                if (completion)
+                    completion(static_cast<std::int64_t>(res));
+            }
+            continue;
+        }
+        if (tag == kTagMultishotRecv)
+        {
+            Channel *mchannel = decodeChannel(userData);
+#if defined(IORING_CQE_F_BUFFER)
+            const bool hadBuffer = (cqeFlags & IORING_CQE_F_BUFFER) != 0;
+            if (hadBuffer && res > 0 && bufRing_ != nullptr)
+            {
+                const unsigned bid = static_cast<unsigned>(cqeFlags >> 16);
+                if (bid < kBufRingEntries)
+                {
+                    const unsigned char *src =
+                        bufRingStorage_.data() +
+                        static_cast<std::size_t>(bid) * kBufRingBufferSize;
+                    std::vector<char> &staged = stagedByChannel_[mchannel];
+                    staged.insert(staged.end(),
+                                  reinterpret_cast<const char *>(src),
+                                  reinterpret_cast<const char *>(src) +
+                                      static_cast<std::size_t>(res));
+                }
+            }
+            if (hadBuffer)
+                recycleBufRingBuffer(cqeFlags);
+            const bool moreComing =
+                (cqeFlags & IORING_CQE_F_MORE) != 0;
+#else
+            const bool moreComing = false;
+#endif
+            if (multishotCancelAwaiting_.count(mchannel) != 0)
+            {
+                multishotCancelAwaiting_.erase(mchannel);
+                continue;
+            }
+            auto mFdIt = fdByChannel_.find(mchannel);
+            if (res < 0)
+            {
+                multishotArmed_.erase(mchannel);
+                if (mFdIt != fdByChannel_.end())
+                    multishotDisabledFds_.insert(mFdIt->second);
+                if (res != -ECANCELED)
+                {
+                    LOG_TRACE << "IoUringPoller: multishot recv failed: "
+                              << std::strerror(-res)
+                              << " (falling back to poll_add)";
+                }
+                continue;
+            }
+            if (!moreComing)
+                multishotArmed_.erase(mchannel);
+            if (mFdIt == fdByChannel_.end())
+                continue;
+            auto mStateIt = channelsByFd_.find(mFdIt->second);
+            if (mStateIt == channelsByFd_.end() ||
+                mStateIt->second.channel != mchannel)
+                continue;
+            int mRevents = POLLIN;
+            if (res == 0)
+            {
+                multishotArmed_.erase(mchannel);
+                multishotDisabledFds_.insert(mFdIt->second);
+                multishotEofPending_.insert(mchannel);
+                const auto stagedIt = stagedByChannel_.find(mchannel);
+                if (stagedIt == stagedByChannel_.end() ||
+                    stagedIt->second.empty())
+                {
+                    mRevents = POLLHUP;
+                }
+            }
+            if (delivered.count(mchannel) != 0)
+            {
+                mchannel->setRevents(mchannel->revents() | mRevents);
+                continue;
+            }
+            delivered.insert(mchannel);
+            mchannel->setRevents(mRevents);
+            activeChannels->push_back(mchannel);
+            continue;
+        }
         Channel *channel = decodeChannel(userData);
         if (tag == kTagPollRemove)
         {
             removeAwaiting_.erase(channel);
+            multishotCancelAwaiting_.erase(channel);
             if (res < 0 && res != -ENOENT && res != -EALREADY)
             {
                 LOG_TRACE << "IoUringPoller: poll_remove failed: "

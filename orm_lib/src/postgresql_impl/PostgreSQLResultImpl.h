@@ -3,6 +3,7 @@
 #include "../ResultImpl.h"
 
 #include <libpq-fe.h>
+#include <cstdlib>
 #include <memory>
 #include <string>
 
@@ -16,6 +17,14 @@ class PostgreSQLResultImpl : public ResultImpl
     explicit PostgreSQLResultImpl(std::shared_ptr<PGresult> r) noexcept
         : result_(std::move(r))
     {
+        if (result_)
+        {
+            const char *str = PQcmdTuples(result_.get());
+            affectedRows_ =
+                (str != nullptr && str[0] != '\0')
+                    ? static_cast<SizeType>(atol(str))
+                    : 0;
+        }
     }
 
     SizeType size() const noexcept override;
@@ -30,6 +39,7 @@ class PostgreSQLResultImpl : public ResultImpl
 
   private:
     std::shared_ptr<PGresult> result_;
+    SizeType affectedRows_{0};
 };
 
 }

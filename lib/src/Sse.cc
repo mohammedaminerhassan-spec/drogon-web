@@ -60,8 +60,14 @@ void SseParser::reset()
     currentData_.clear();
     hasData_ = false;
     currentRetry_.reset();
+    lastRetry_.reset();
     lastEventId_.clear();
     completed_.clear();
+}
+
+void SseParser::setLastEventId(std::string_view id)
+{
+    lastEventId_.assign(firstLine(id));
 }
 
 void SseParser::feed(std::string_view chunk,
@@ -78,6 +84,8 @@ void SseParser::feed(std::string_view chunk,
                                              stored.id,
                                              stored.data,
                                              stored.retryMs});
+            while (completed_.size() > 1024)
+                completed_.pop_front();
         });
 }
 
@@ -112,13 +120,14 @@ void SseParser::feedInternal(
             break;
         }
         std::string joined;
+        bool joinedLive = false;
         std::string_view line;
         if (!lineBuffer_.empty())
         {
-            joined = lineBuffer_;
+            joined.swap(lineBuffer_);
             joined.append(chunk.substr(pos, end - pos));
-            lineBuffer_.clear();
             line = joined;
+            joinedLive = true;
         }
         else
         {
@@ -127,6 +136,12 @@ void SseParser::feedInternal(
         swallowLf_ = chunk[end] == '\r';
         pos = end + 1;
         processLine(line, onEvent);
+        if (joinedLive)
+        {
+            joined.clear();
+            if (lineBuffer_.empty())
+                joined.swap(lineBuffer_);
+        }
     }
 }
 
@@ -176,7 +191,10 @@ void SseParser::processLine(
     {
         int64_t retryMs = 0;
         if (parseRetryValue(value, retryMs))
+        {
             currentRetry_ = retryMs;
+            lastRetry_ = std::chrono::milliseconds(retryMs);
+        }
     }
 }
 
@@ -318,6 +336,7 @@ bool SseEmitter::writeFrame(std::string frame)
             bufferOffset_ = 0;
         }
     }
+    const size_t highWaterMark = options_.highWaterMarkBytes;
     if (buffer_.size() == bufferOffset_)
     {
         bool delivered = false;
@@ -327,9 +346,14 @@ bool SseEmitter::writeFrame(std::string frame)
             delivered = sink_(frame);
         if (delivered)
             return true;
+        if (highWaterMark != 0 && frame.size() > highWaterMark)
+            return false;
         buffer_.append(frame);
         return false;
     }
+    if (highWaterMark != 0 &&
+        buffer_.size() - bufferOffset_ + frame.size() > highWaterMark)
+        return false;
     buffer_.append(frame);
     return flushLocked();
 }

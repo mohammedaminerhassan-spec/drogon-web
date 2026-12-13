@@ -2,6 +2,9 @@
 #include "NonCopyable.h"
 #include "EventLoop.h"
 
+#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <map>
 
@@ -33,6 +36,62 @@ class Poller : NonCopyable
 #endif
     virtual void resetAfterFork()
     {
+    }
+    using SendCompletion = std::function<void(std::int64_t)>;
+    virtual bool supportsIoUringSend() const
+    {
+        return false;
+    }
+    virtual bool supportsIoUringSendZc() const
+    {
+        return false;
+    }
+    virtual bool supportsMultishotRecv() const
+    {
+        return false;
+    }
+    virtual bool prepareIoUringSend(int fd,
+                                    const void *data,
+                                    std::size_t len,
+                                    bool zeroCopy,
+                                    SendCompletion completion)
+    {
+        (void)fd;
+        (void)data;
+        (void)len;
+        (void)zeroCopy;
+        (void)completion;
+        return false;
+    }
+    virtual bool channelUsesMultishotRecv(Channel *channel) const
+    {
+        (void)channel;
+        return false;
+    }
+    virtual std::size_t stagedRecvBytes(Channel *channel) const
+    {
+        (void)channel;
+        return 0;
+    }
+    virtual bool takeStagedRecv(Channel *channel,
+                                char *dst,
+                                std::size_t cap,
+                                std::size_t *outLen)
+    {
+        (void)channel;
+        (void)dst;
+        (void)cap;
+        (void)outLen;
+        return false;
+    }
+    virtual void disarmMultishotRecv(Channel *channel)
+    {
+        (void)channel;
+    }
+    virtual bool takeMultishotEof(Channel *channel)
+    {
+        (void)channel;
+        return false;
     }
     static Poller *newPoller(EventLoop *loop);
 

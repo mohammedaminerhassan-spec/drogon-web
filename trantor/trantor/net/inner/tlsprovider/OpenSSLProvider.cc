@@ -9,8 +9,14 @@
 #include <openssl/x509v3.h>
 
 #include <sys/stat.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include <array>
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
 #include <atomic>
 #include <cstdint>
 #include <iterator>
@@ -37,6 +43,23 @@ using namespace trantor;
 
 namespace internal
 {
+static bool ktlsRequestedByEnvironment()
+{
+    static const bool requested = []() {
+        const char *value = std::getenv("TRANTOR_OPENSSL_KTLS");
+        if (value == nullptr)
+            return false;
+        return std::strcmp(value, "1") == 0 ||
+               std::strcmp(value, "true") == 0 ||
+               std::strcmp(value, "TRUE") == 0 ||
+               std::strcmp(value, "on") == 0 ||
+               std::strcmp(value, "ON") == 0 ||
+               std::strcmp(value, "yes") == 0 ||
+               std::strcmp(value, "YES") == 0;
+    }();
+    return requested;
+}
+
 static bool isIpLiteral(const std::string &hostname)
 {
     struct in_addr ipv4;
@@ -842,17 +865,49 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
         : TLSProvider(conn, std::move(policy), std::move(ctx))
     {
         ssl_ = SSL_new(contextPtr_->ctx());
-        rbio_ = BIO_new(BIO_s_mem());
-        wbio_ = BIO_new(BIO_s_mem());
-        if (!ssl_ || !rbio_ || !wbio_)
-        {
-            BIO_free(rbio_);
-            BIO_free(wbio_);
-            SSL_free(ssl_);
+        if (!ssl_)
             throw std::runtime_error("Failed to allocate OpenSSL connection");
+#if defined(SSL_OP_ENABLE_KTLS) && !defined(LIBRESSL_VERSION_NUMBER) && \
+    !defined(OPENSSL_NO_SOCK) && !defined(_WIN32)
+        if (internal::ktlsRequestedByEnvironment())
+        {
+            const int fd = conn_ != nullptr ? conn_->socketFd() : -1;
+            if (fd >= 0 && SSL_set_fd(ssl_, fd) == 1)
+            {
+                BIO *sockBio = SSL_get_rbio(ssl_);
+                if (sockBio != nullptr)
+                    BIO_set_close(sockBio, 0);
+                rbio_ = sockBio;
+                wbio_ = sockBio;
+                socketFd_ = fd;
+                socketBioMode_ = true;
+                SSL_set_options(ssl_, SSL_OP_ENABLE_KTLS);
+                LOG_TRACE << "OpenSSLProvider: socket BIO mode, "
+                             "kTLS requested (kernel decides at "
+                             "handshake; user-space fallback is silent)";
+            }
+            else
+            {
+                ERR_clear_error();
+                LOG_WARN << "OpenSSLProvider: socket BIO setup failed, "
+                            "falling back to memory BIO TLS";
+            }
         }
-
-        SSL_set_bio(ssl_, rbio_, wbio_);
+#endif
+        if (!socketBioMode_)
+        {
+            rbio_ = BIO_new(BIO_s_mem());
+            wbio_ = BIO_new(BIO_s_mem());
+            if (!rbio_ || !wbio_)
+            {
+                BIO_free(rbio_);
+                BIO_free(wbio_);
+                SSL_free(ssl_);
+                throw std::runtime_error(
+                    "Failed to allocate OpenSSL connection");
+            }
+            SSL_set_bio(ssl_, rbio_, wbio_);
+        }
         SSL_set_ex_data(ssl_, providerIndex(), this);
         SSL_set_mode(ssl_,
                      SSL_MODE_ENABLE_PARTIAL_WRITE |
@@ -956,11 +1011,84 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
         dispatchEvents();
     }
 
+    bool pullsFromSocket() const override
+    {
+        return socketBioMode_;
+    }
+
+    ssize_t sendFileData(int fd, std::size_t size) override
+    {
+#if defined(SSL_OP_ENABLE_KTLS) && !defined(LIBRESSL_VERSION_NUMBER) && \
+    !defined(OPENSSL_NO_SOCK) &&                                        \
+    OPENSSL_VERSION_NUMBER >= 0x30000000L
+        if (!socketBioMode_ || fd < 0 || size == 0)
+        {
+            errno = ENOSYS;
+            return -1;
+        }
+        if (processedSslError_)
+        {
+            errno = EPIPE;
+            return -1;
+        }
+        if (!SSL_is_init_finished(ssl_))
+        {
+            errno = EAGAIN;
+            return 0;
+        }
+#ifndef _WIN32
+        const off_t pos = ::lseek(fd, 0, SEEK_CUR);
+        if (pos == static_cast<off_t>(-1))
+        {
+            errno = ENOSYS;
+            return -1;
+        }
+#else
+        (void)fd;
+        const off_t pos = 0;
+#endif
+        ERR_clear_error();
+        const auto n = SSL_sendfile(ssl_, fd, pos, size, 0);
+        if (n > 0)
+            return static_cast<ssize_t>(n);
+        if (n == 0)
+            return 0;
+        const int err = SSL_get_error(ssl_, static_cast<int>(n));
+        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
+            return 0;
+        if (err != SSL_ERROR_SSL && err != SSL_ERROR_SYSCALL)
+        {
+            errno = ENOSYS;
+            return -1;
+        }
+        return -1;
+#else
+        (void)fd;
+        (void)size;
+        errno = ENOSYS;
+        return -1;
+#endif
+    }
+
     virtual void recvData(MsgBuffer *buffer) override
     {
         if (!started_ || processedSslError_)
         {
             buffer->retrieveAll();
+            return;
+        }
+        if (socketBioMode_)
+        {
+            if (!SSL_is_init_finished(ssl_))
+            {
+                if (processHandshake())
+                    processApplicationData();
+            }
+            else
+            {
+                processApplicationData();
+            }
+            dispatchEvents();
             return;
         }
         LOG_TRACE << "Received " << buffer->readableBytes()
@@ -1068,6 +1196,15 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
 
     bool sendBufferedData() override
     {
+        if (socketBioMode_)
+        {
+            if (!SSL_is_init_finished(ssl_) && !processedSslError_)
+            {
+                processHandshake();
+                dispatchEvents();
+            }
+            return SSL_is_init_finished(ssl_) != 0;
+        }
         auto &buffer = getBufferedData();
         if (buffer.readableBytes() == 0)
             return true;
@@ -1362,6 +1499,8 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
 
     ssize_t sendTLSData()
     {
+        if (socketBioMode_)
+            return 0;
         void *data = nullptr;
         int len = BIO_get_mem_data(wbio_, &data);
         if (len < 0 || data == nullptr)
@@ -1478,6 +1617,8 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
     SSL *ssl_;
     BIO *rbio_;
     BIO *wbio_;
+    bool socketBioMode_{false};
+    int socketFd_{-1};
     SSL_SESSION *configuredSession_{nullptr};
     bool processedHandshakeError_{false};
     bool processedSslError_{false};

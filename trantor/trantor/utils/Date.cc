@@ -297,7 +297,9 @@ std::string Date::toCustomFormattedString(const std::string &fmtStr,
     int microseconds =
         static_cast<int>(microSecondsSinceEpoch_ % MICRO_SECONDS_PER_SEC);
     snprintf(decimals, sizeof(decimals), ".%06d", microseconds);
-    return std::string(buf) + decimals;
+    std::string result(buf);
+    result.append(decimals);
+    return result;
 }
 void Date::toCustomFormattedString(const std::string &fmtStr,
                                    char *str,
@@ -689,7 +691,9 @@ std::string Date::toCustomFormattedStringLocal(const std::string &fmtStr,
     int microseconds =
         static_cast<int>(microSecondsSinceEpoch_ % MICRO_SECONDS_PER_SEC);
     snprintf(decimals, sizeof(decimals), ".%06d", microseconds);
-    return std::string(buf) + decimals;
+    std::string result(buf);
+    result.append(decimals);
+    return result;
 }
 Date::Date(unsigned int year,
            unsigned int month,

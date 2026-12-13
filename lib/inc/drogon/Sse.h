@@ -45,6 +45,17 @@ class DROGON_EXPORT SseParser
     {
         return lastEventId_;
     }
+    std::optional<std::string> lastEventIdHeaderValue() const
+    {
+        if (lastEventId_.empty())
+            return std::nullopt;
+        return lastEventId_;
+    }
+    void setLastEventId(std::string_view id);
+    std::optional<std::chrono::milliseconds> reconnectionDelay() const
+    {
+        return lastRetry_;
+    }
 
   private:
     void feedInternal(
@@ -62,6 +73,7 @@ class DROGON_EXPORT SseParser
     std::string currentData_;
     bool hasData_{false};
     std::optional<int64_t> currentRetry_;
+    std::optional<std::chrono::milliseconds> lastRetry_;
     std::string lastEventId_;
     std::deque<SseEvent> completed_;
 };

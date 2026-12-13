@@ -29,10 +29,7 @@ const char *PostgreSQLResultImpl::columnName(RowSizeType number) const
 
 Result::SizeType PostgreSQLResultImpl::affectedRows() const noexcept
 {
-    char *str = PQcmdTuples(result_.get());
-    if (str == nullptr || str[0] == '\0')
-        return 0;
-    return atol(str);
+    return affectedRows_;
 }
 
 Result::RowSizeType PostgreSQLResultImpl::columnNumber(

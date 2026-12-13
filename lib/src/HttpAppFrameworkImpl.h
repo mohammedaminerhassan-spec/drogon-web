@@ -765,6 +765,10 @@ class HttpAppFrameworkImpl final : public HttpAppFramework
     std::vector<std::string> libFilePaths_;
     std::string libFileOutputPath_;
     std::unique_ptr<SharedLibManager> sharedLibManagerPtr_;
+    bool devHotReloadEnabled_{false};
+    std::vector<std::string> devHotReloadDirs_;
+    double devHotReloadDebounceSeconds_{0.5};
+    void applyDevHotReloadConfig();
 #endif
 
     std::vector<std::pair<std::string, std::string>> sslConfCmds_;

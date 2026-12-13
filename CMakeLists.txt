@@ -26,12 +26,16 @@ CMAKE_DEPENDENT_OPTION(BUILD_POSTGRESQL "Build with postgresql support" ON "BUIL
 CMAKE_DEPENDENT_OPTION(LIBPQ_BATCH_MODE "Use batch mode for libpq" ON "BUILD_POSTGRESQL" OFF)
 CMAKE_DEPENDENT_OPTION(BUILD_MYSQL "Build with mysql support" ON "BUILD_ORM" OFF)
 CMAKE_DEPENDENT_OPTION(BUILD_SQLITE "Build with sqlite3 support" ON "BUILD_ORM" OFF)
+CMAKE_DEPENDENT_OPTION(BUILD_ORACLE "Build with Oracle support through ODBC" OFF "BUILD_ORM" OFF)
+CMAKE_DEPENDENT_OPTION(BUILD_MSSQL "Build with MSSQL support through ODBC" OFF "BUILD_ORM" OFF)
 CMAKE_DEPENDENT_OPTION(BUILD_REDIS "Build with redis support" ON "BUILD_ORM" OFF)
 option(USE_SPDLOG "Allow using the spdlog logging library" OFF)
 option(DROGON_USE_IO_URING "Use the io_uring poller (Linux only, requires liburing)" OFF)
 option(DROGON_USE_HTTP3 "Build the HTTP/3 (QUIC) listener scaffold (Linux only, requires ngtcp2 and nghttp3)" OFF)
 option(DROGON_USE_FFMPEG "Enable optional FFmpeg transcoding hooks for the live-media engine (requires libavformat/libavcodec/libavutil)" OFF)
 option(DROGON_USE_SRT "Enable optional SRT ingest hooks for the live-media engine (requires libsrt)" OFF)
+option(DROGON_USE_WASMTIME "Use the Wasmtime wasm runtime (requires libwasmtime and wasmtime.h)" OFF)
+set(DROGON_WASMTIME_PREFIX "" CACHE PATH "Prefix of a wasmtime C-API install, e.g. $HOME/opt/wasmtime (layout: include/wasmtime.h, lib/libwasmtime.so)")
 option(DROGON_HARDENED_BUILD "Apply hardened compiler and linker flags (Linux, GNU/Clang only)" OFF)
 option(DROGON_ENABLE_BLOCKING_DETECTOR "Enable the event-loop blocking detector (development aid)" OFF)
 option(DROGON_PERF_NATIVE "Build with -march=native -O3 (non-portable; the default build stays portable)" OFF)
@@ -143,6 +147,10 @@ target_include_directories(
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/nosql_lib/clickhouse/inc>
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/nosql_lib/kafka/inc>
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/nosql_lib/rabbitmq/inc>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/nosql_lib/elasticsearch/inc>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/nosql_lib/meilisearch/inc>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/nosql_lib/qdrant/inc>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/nosql_lib/milvus/inc>
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/grpc_lib/inc>
     $<BUILD_INTERFACE:${PROJECT_BINARY_DIR}>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/exports>
@@ -255,6 +263,7 @@ set(TRANTOR_SOURCES
     ${TRANTOR_DIR}/trantor/net/TcpClient.cc
     ${TRANTOR_DIR}/trantor/net/TcpServer.cc
     ${TRANTOR_DIR}/trantor/net/Channel.cc
+    ${TRANTOR_DIR}/trantor/net/TcpConnection.cc
     ${TRANTOR_DIR}/trantor/net/inner/Acceptor.cc
     ${TRANTOR_DIR}/trantor/net/inner/Connector.cc
     ${TRANTOR_DIR}/trantor/net/inner/Poller.cc
@@ -266,6 +275,8 @@ set(TRANTOR_SOURCES
     ${TRANTOR_DIR}/trantor/net/inner/Timer.cc
     ${TRANTOR_DIR}/trantor/net/inner/TimerQueue.cc
     ${TRANTOR_DIR}/trantor/net/inner/poller/EpollPoller.cc
+    ${TRANTOR_DIR}/trantor/net/inner/poller/PollPoller.cc
+    ${TRANTOR_DIR}/trantor/net/inner/poller/KqueuePoller.cc
 )
 set(trantor_private_headers
     ${TRANTOR_DIR}/trantor/net/inner/Acceptor.h
@@ -276,6 +287,8 @@ set(trantor_private_headers
     ${TRANTOR_DIR}/trantor/net/inner/Timer.h
     ${TRANTOR_DIR}/trantor/net/inner/TimerQueue.h
     ${TRANTOR_DIR}/trantor/net/inner/poller/EpollPoller.h
+    ${TRANTOR_DIR}/trantor/net/inner/poller/PollPoller.h
+    ${TRANTOR_DIR}/trantor/net/inner/poller/KqueuePoller.h
 )
 set(TRANTOR_SOURCES ${TRANTOR_SOURCES} ${TRANTOR_DIR}/trantor/net/inner/FileBufferNodeUnix.cc)
 if(DROGON_USE_IO_URING)
@@ -334,23 +347,33 @@ if(DROGON_USE_HTTP3)
         find_path(DROGON_NGTCP2_INCLUDE_DIR NAMES ngtcp2/ngtcp2.h)
         find_library(DROGON_NGHTTP3_LIBRARY NAMES nghttp3)
         find_path(DROGON_NGHTTP3_INCLUDE_DIR NAMES nghttp3/nghttp3.h)
+        find_library(DROGON_NGTCP2_CRYPTO_GNUTLS_LIBRARY NAMES ngtcp2_crypto_gnutls)
+        find_library(DROGON_GNUTLS_LIBRARY NAMES gnutls)
+        find_path(DROGON_GNUTLS_INCLUDE_DIR NAMES gnutls/gnutls.h)
         if(DROGON_NGTCP2_LIBRARY AND DROGON_NGTCP2_INCLUDE_DIR AND
            DROGON_NGHTTP3_LIBRARY AND DROGON_NGHTTP3_INCLUDE_DIR AND
+           DROGON_NGTCP2_CRYPTO_GNUTLS_LIBRARY AND DROGON_GNUTLS_LIBRARY AND
+           DROGON_GNUTLS_INCLUDE_DIR AND
            EXISTS ${PROJECT_SOURCE_DIR}/lib/src/http3/Http3Server.cc)
             target_compile_definitions(${PROJECT_NAME} PUBLIC USE_HTTP3)
             target_include_directories(${PROJECT_NAME} PRIVATE
                 ${DROGON_NGTCP2_INCLUDE_DIR}
-                ${DROGON_NGHTTP3_INCLUDE_DIR})
+                ${DROGON_NGHTTP3_INCLUDE_DIR}
+                ${DROGON_GNUTLS_INCLUDE_DIR})
             target_link_libraries(${PROJECT_NAME} PRIVATE
                 ${DROGON_NGTCP2_LIBRARY}
-                ${DROGON_NGHTTP3_LIBRARY})
+                ${DROGON_NGHTTP3_LIBRARY}
+                ${DROGON_NGTCP2_CRYPTO_GNUTLS_LIBRARY}
+                ${DROGON_GNUTLS_LIBRARY})
             target_sources(${PROJECT_NAME} PRIVATE
-                ${PROJECT_SOURCE_DIR}/lib/src/http3/Http3Server.cc)
+                ${PROJECT_SOURCE_DIR}/lib/src/http3/Http3Server.cc
+                ${PROJECT_SOURCE_DIR}/lib/src/http3/Http3Client.cc)
             install(FILES ${PROJECT_SOURCE_DIR}/lib/src/http3/Http3Server.h
+                            ${PROJECT_SOURCE_DIR}/lib/src/http3/Http3Client.h
                     DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/http3 OPTIONAL)
-            message(STATUS "HTTP/3 scaffold enabled (ngtcp2 + nghttp3 found)")
+            message(STATUS "HTTP/3 enabled (ngtcp2 + nghttp3 + ngtcp2_crypto_gnutls found)")
         else()
-            message(WARNING "DROGON_USE_HTTP3 requested but ngtcp2/nghttp3 were not found; disabling HTTP/3")
+            message(WARNING "DROGON_USE_HTTP3 requested but ngtcp2/nghttp3/ngtcp2_crypto_gnutls were not found; disabling HTTP/3")
             set(DROGON_USE_HTTP3 OFF)
         endif()
     endif()
@@ -386,6 +409,23 @@ if(DROGON_USE_SRT)
     else()
         message(WARNING "DROGON_USE_SRT requested but libsrt was not found; disabling SRT hooks")
         set(DROGON_USE_SRT OFF)
+    endif()
+endif()
+
+if(DROGON_USE_WASMTIME)
+    find_path(DROGON_WASMTIME_INCLUDE_DIR NAMES wasmtime.h
+              HINTS ${DROGON_WASMTIME_PREFIX} PATH_SUFFIXES include)
+    find_library(DROGON_WASMTIME_LIBRARY NAMES wasmtime
+                 HINTS ${DROGON_WASMTIME_PREFIX} PATH_SUFFIXES lib lib64)
+    if(DROGON_WASMTIME_INCLUDE_DIR AND DROGON_WASMTIME_LIBRARY AND
+       EXISTS ${PROJECT_SOURCE_DIR}/lib/src/wasm/WasmRuntime.cc)
+        target_compile_definitions(${PROJECT_NAME} PUBLIC DROGON_WASM_WITH_WASMTIME=1)
+        target_include_directories(${PROJECT_NAME} PRIVATE ${DROGON_WASMTIME_INCLUDE_DIR})
+        target_link_libraries(${PROJECT_NAME} PRIVATE ${DROGON_WASMTIME_LIBRARY})
+        message(STATUS "Wasmtime wasm runtime enabled (libwasmtime found)")
+    else()
+        message(WARNING "DROGON_USE_WASMTIME requested but wasmtime.h/libwasmtime were not found; disabling the Wasmtime wasm runtime")
+        set(DROGON_USE_WASMTIME OFF)
     endif()
 endif()
 
@@ -938,11 +978,22 @@ set(DROGON_SOURCES
     lib/src/Arena.cc
     lib/src/DistLock.cc
     nosql_lib/clickhouse/src/ClickHouseClientImpl.cc
+    nosql_lib/elasticsearch/src/ElasticsearchClientImpl.cc
+    nosql_lib/meilisearch/src/MeilisearchClientImpl.cc
+    nosql_lib/qdrant/src/QdrantClientImpl.cc
+    nosql_lib/milvus/src/MilvusClientImpl.cc
+    lib/src/ai/LlmGateway.cc
+    lib/src/mcp/McpClient.cc
+    lib/src/mcp/McpServer.cc
     lib/src/SimdJsonBridge.cc)
 set(private_headers
     lib/src/AOPAdvice.h
     lib/src/CacheFile.h
     nosql_lib/clickhouse/src/ClickHouseClientImpl.h
+    nosql_lib/elasticsearch/src/ElasticsearchClientImpl.h
+    nosql_lib/meilisearch/src/MeilisearchClientImpl.h
+    nosql_lib/qdrant/src/QdrantClientImpl.h
+    nosql_lib/milvus/src/MilvusClientImpl.h
     lib/src/ConfigLoader.h
     lib/src/ControllerBinderBase.h
     lib/src/MiddlewaresFunction.h
@@ -1010,8 +1061,59 @@ endif()
 if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/PeriodicTask.cc)
     set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/PeriodicTask.cc)
 endif()
+if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/smtp/SmtpClient.cc)
+    set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/smtp/SmtpClient.cc)
+endif()
+if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/jobs/JobQueue.cc)
+    set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/jobs/JobQueue.cc)
+endif()
+if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/graphql/GraphQL.cc)
+    set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/graphql/GraphQL.cc)
+endif()
 if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/media/LiveStreamEngine.cc)
     set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/media/LiveStreamEngine.cc)
+endif()
+if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/media/HlsSegmenter.cc)
+    set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/media/HlsSegmenter.cc)
+endif()
+if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/media/DashManifest.cc)
+    set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/media/DashManifest.cc)
+endif()
+if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/media/MediaIngest.cc)
+    set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/media/MediaIngest.cc)
+endif()
+if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/media/MediaHttpHandler.cc)
+    set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/media/MediaHttpHandler.cc)
+endif()
+if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/s3/GcsClient.cc)
+    set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/s3/GcsClient.cc)
+endif()
+if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/s3/AzureBlobClient.cc)
+    set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/s3/AzureBlobClient.cc)
+endif()
+if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/plugins/DevTools.cc)
+    set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/plugins/DevTools.cc)
+endif()
+if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/notify/NotificationBus.cc)
+    set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/notify/NotificationBus.cc)
+endif()
+if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/notify/WebhookNotifier.cc)
+    set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/notify/WebhookNotifier.cc)
+endif()
+if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/notify/FcmNotifier.cc)
+    set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/notify/FcmNotifier.cc)
+endif()
+if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/notify/ApnsNotifier.cc)
+    set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/notify/ApnsNotifier.cc)
+endif()
+if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/notify/SmsWebhookNotifier.cc)
+    set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/notify/SmsWebhookNotifier.cc)
+endif()
+if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/discovery/Discovery.cc)
+    set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/discovery/Discovery.cc)
+endif()
+if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/wasm/WasmRuntime.cc)
+    set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/wasm/WasmRuntime.cc)
 endif()
 
 if (BUILD_POSTGRESQL)
@@ -1119,6 +1221,27 @@ if (BUILD_SQLITE)
         message(STATUS "sqlite3 was not found.")
     endif (DROGON_FOUND_SQLite3)
 endif (BUILD_SQLITE)
+
+if (BUILD_ORACLE OR BUILD_MSSQL)
+    find_path(ODBC_INCLUDE_DIR NAMES sql.h)
+    find_library(ODBC_LIBRARY NAMES odbc odbc32)
+    if (ODBC_INCLUDE_DIR AND ODBC_LIBRARY)
+        message(STATUS "Ok! We find ODBC!")
+        add_definitions(-DDROGON_USE_ODBC)
+        include_directories(${ODBC_INCLUDE_DIR})
+        target_link_libraries(${PROJECT_NAME} PRIVATE ${ODBC_LIBRARY})
+        set(DROGON_SOURCES
+            ${DROGON_SOURCES}
+            orm_lib/src/odbc_impl/OdbcConnection.cc
+            orm_lib/src/odbc_impl/OdbcResultImpl.cc)
+        set(private_headers
+            ${private_headers}
+            orm_lib/src/odbc_impl/OdbcConnection.h
+            orm_lib/src/odbc_impl/OdbcResultImpl.h)
+    else ()
+        message(STATUS "ODBC was not found, Oracle/MSSQL support disabled.")
+    endif ()
+endif ()
 
 if (BUILD_REDIS)
     find_package(Hiredis)
@@ -1247,15 +1370,18 @@ if (GRPCPP_FOUND AND PROTOBUF_FOUND)
     target_link_libraries(${PROJECT_NAME} PUBLIC PkgConfig::GRPCPP
                                                  PkgConfig::PROTOBUF)
     set(DROGON_SOURCES ${DROGON_SOURCES} grpc_lib/src/GrpcClientImpl.cc)
+    set(DROGON_SOURCES ${DROGON_SOURCES} grpc_lib/src/GrpcServer.cc)
     set(private_headers ${private_headers} grpc_lib/src/GrpcClientImpl.h)
 else ()
-    message(STATUS "libgrpc++ not found, gRPC client support disabled (skipped shim)")
+    message(STATUS "libgrpc++ not found, gRPC client/server support disabled (skipped shim)")
     set(DROGON_SOURCES ${DROGON_SOURCES} grpc_lib/src/GrpcClientSkipped.cc)
+    set(DROGON_SOURCES ${DROGON_SOURCES} grpc_lib/src/GrpcServerSkipped.cc)
 endif ()
 set(GRPC_HEADERS
     grpc_lib/inc/drogon/grpc/GrpcClient.h
     grpc_lib/inc/drogon/grpc/GrpcResult.h
-    grpc_lib/inc/drogon/grpc/GrpcException.h)
+    grpc_lib/inc/drogon/grpc/GrpcException.h
+    grpc_lib/inc/drogon/grpc/GrpcServer.h)
 install(FILES ${GRPC_HEADERS}
         DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/grpc)
 
@@ -1318,14 +1444,19 @@ if (BUILD_CTL)
     set(ctl_sources
         drogon_ctl/cmd.cc
         drogon_ctl/create.cc
+        drogon_ctl/create_client_sdk.cc
         drogon_ctl/create_controller.cc
         drogon_ctl/create_filter.cc
+        drogon_ctl/create_migration.cc
         drogon_ctl/create_model.cc
         drogon_ctl/create_plugin.cc
         drogon_ctl/create_project.cc
         drogon_ctl/create_view.cc
         drogon_ctl/help.cc
+        drogon_ctl/install_plugin.cc
         drogon_ctl/main.cc
+        drogon_ctl/migrate.cc
+        drogon_ctl/package_plugin.cc
         drogon_ctl/press.cc
         drogon_ctl/version.cc)
     add_executable(_drogon_ctl
@@ -1377,6 +1508,14 @@ if (BUILD_CTL)
     set_property(TARGET ${ctl_targets} PROPERTY CXX_EXTENSIONS OFF)
 endif (BUILD_CTL)
 
+if(EXISTS ${PROJECT_SOURCE_DIR}/phase3_tests/phase3_tests.cc)
+    add_executable(phase3_tests phase3_tests/phase3_tests.cc)
+    target_link_libraries(phase3_tests PRIVATE ${PROJECT_NAME})
+    set_property(TARGET phase3_tests PROPERTY CXX_STANDARD ${DROGON_CXX_STANDARD})
+    set_property(TARGET phase3_tests PROPERTY CXX_STANDARD_REQUIRED ON)
+    set_property(TARGET phase3_tests PROPERTY CXX_EXTENSIONS OFF)
+endif()
+
 if (COZ_PROFILING)
     find_package(coz-profiler REQUIRED)
     target_compile_definitions(${PROJECT_NAME} PRIVATE -DCOZ_PROFILING=1)
@@ -1390,6 +1529,8 @@ set(DROGON_SOURCES
     orm_lib/src/DbClient.cc
     orm_lib/src/DbClientImpl.cc
     orm_lib/src/DbClientLockFree.cc
+    orm_lib/src/DbRouting.cc
+    orm_lib/src/QueryCache.cc
     orm_lib/src/DbConnection.cc
     orm_lib/src/DbListener.cc
     orm_lib/src/Exception.cc
@@ -1532,6 +1673,24 @@ if(_drogon_security_headers)
     install(FILES ${_drogon_security_headers}
             DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/security)
 endif()
+file(GLOB _drogon_smtp_headers CONFIGURE_DEPENDS
+     ${PROJECT_SOURCE_DIR}/lib/inc/drogon/smtp/*.h)
+if(_drogon_smtp_headers)
+    install(FILES ${_drogon_smtp_headers}
+            DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/smtp)
+endif()
+file(GLOB _drogon_jobs_headers CONFIGURE_DEPENDS
+     ${PROJECT_SOURCE_DIR}/lib/inc/drogon/jobs/*.h)
+if(_drogon_jobs_headers)
+    install(FILES ${_drogon_jobs_headers}
+            DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/jobs)
+endif()
+file(GLOB _drogon_graphql_headers CONFIGURE_DEPENDS
+     ${PROJECT_SOURCE_DIR}/lib/inc/drogon/graphql/*.h)
+if(_drogon_graphql_headers)
+    install(FILES ${_drogon_graphql_headers}
+            DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/graphql)
+endif()
 
 install(FILES ${DROGON_HEADERS} DESTINATION ${INSTALL_INCLUDE_DIR}/drogon)
 
@@ -1555,6 +1714,10 @@ set(ORM_HEADERS
     orm_lib/inc/drogon/orm/Row.h
     orm_lib/inc/drogon/orm/RowIterator.h
     orm_lib/inc/drogon/orm/SqlBinder.h
+    orm_lib/inc/drogon/orm/Migrations.h
+    orm_lib/inc/drogon/orm/DbRouting.h
+    orm_lib/inc/drogon/orm/QueryCache.h
+    orm_lib/inc/drogon/orm/PgVector.h
     orm_lib/inc/drogon/orm/RestfulController.h)
 install(FILES ${ORM_HEADERS} DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/orm)
 
@@ -1563,6 +1726,8 @@ set(NOSQL_HEADERS
     nosql_lib/redis/inc/drogon/nosql/RedisResult.h
     nosql_lib/redis/inc/drogon/nosql/RedisSubscriber.h
     nosql_lib/redis/inc/drogon/nosql/RedisException.h
+    nosql_lib/redis/inc/drogon/nosql/RedisClusterClient.h
+    nosql_lib/redis/inc/drogon/nosql/RedisSentinelClient.h
     nosql_lib/mongodb/inc/drogon/nosql/MongoClient.h
     nosql_lib/mongodb/inc/drogon/nosql/MongoResult.h
     nosql_lib/mongodb/inc/drogon/nosql/MongoException.h
@@ -1576,7 +1741,19 @@ set(NOSQL_HEADERS
     nosql_lib/rabbitmq/inc/drogon/nosql/RabbitException.h
     nosql_lib/clickhouse/inc/drogon/nosql/ClickHouseClient.h
     nosql_lib/clickhouse/inc/drogon/nosql/ClickHouseResult.h
-    nosql_lib/clickhouse/inc/drogon/nosql/ClickHouseException.h)
+    nosql_lib/clickhouse/inc/drogon/nosql/ClickHouseException.h
+    nosql_lib/elasticsearch/inc/drogon/nosql/ElasticsearchClient.h
+    nosql_lib/elasticsearch/inc/drogon/nosql/ElasticsearchResult.h
+    nosql_lib/elasticsearch/inc/drogon/nosql/ElasticsearchException.h
+    nosql_lib/meilisearch/inc/drogon/nosql/MeilisearchClient.h
+    nosql_lib/meilisearch/inc/drogon/nosql/MeilisearchResult.h
+    nosql_lib/meilisearch/inc/drogon/nosql/MeilisearchException.h
+    nosql_lib/qdrant/inc/drogon/nosql/QdrantClient.h
+    nosql_lib/qdrant/inc/drogon/nosql/QdrantResult.h
+    nosql_lib/qdrant/inc/drogon/nosql/QdrantException.h
+    nosql_lib/milvus/inc/drogon/nosql/MilvusClient.h
+    nosql_lib/milvus/inc/drogon/nosql/MilvusResult.h
+    nosql_lib/milvus/inc/drogon/nosql/MilvusException.h)
 install(FILES ${NOSQL_HEADERS} DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/nosql)
 
 set(DROGON_UTIL_HEADERS
@@ -1635,7 +1812,9 @@ set(DROGON_PLUGIN_HEADERS
     lib/inc/drogon/plugins/OtlpExporter.h
     lib/inc/drogon/plugins/Alerting.h
     lib/inc/drogon/plugins/ErrorInjection.h
-    lib/inc/drogon/plugins/CongestionControl.h)
+    lib/inc/drogon/plugins/CongestionControl.h
+    lib/inc/drogon/plugins/DevTools.h
+    lib/inc/drogon/plugins/SqlTimingHook.h)
 file(GLOB _drogon_security_plugin_headers CONFIGURE_DEPENDS
      ${PROJECT_SOURCE_DIR}/lib/inc/drogon/plugins/*Jwt*.h
      ${PROJECT_SOURCE_DIR}/lib/inc/drogon/plugins/*Csrf*.h
@@ -1649,11 +1828,37 @@ endif()
 
 install(FILES ${DROGON_PLUGIN_HEADERS}
     DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/plugins)
-if(EXISTS ${PROJECT_SOURCE_DIR}/lib/inc/drogon/media/MediaRingBuffer.h)
-    install(FILES
-        ${PROJECT_SOURCE_DIR}/lib/inc/drogon/media/MediaRingBuffer.h
-        ${PROJECT_SOURCE_DIR}/lib/inc/drogon/media/LiveStreamEngine.h
-        DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/media)
+file(GLOB _drogon_media_headers CONFIGURE_DEPENDS
+     ${PROJECT_SOURCE_DIR}/lib/inc/drogon/media/*.h)
+if(_drogon_media_headers)
+    install(FILES ${_drogon_media_headers}
+            DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/media)
+endif()
+file(GLOB _drogon_notify_headers CONFIGURE_DEPENDS
+     ${PROJECT_SOURCE_DIR}/lib/inc/drogon/notify/*.h)
+if(_drogon_notify_headers)
+    install(FILES ${_drogon_notify_headers}
+            DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/notify)
+endif()
+if(EXISTS ${PROJECT_SOURCE_DIR}/lib/inc/drogon/discovery/Discovery.h)
+    install(FILES ${PROJECT_SOURCE_DIR}/lib/inc/drogon/discovery/Discovery.h
+            DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/discovery)
+endif()
+if(EXISTS ${PROJECT_SOURCE_DIR}/lib/inc/drogon/wasm/WasmRuntime.h)
+    install(FILES ${PROJECT_SOURCE_DIR}/lib/inc/drogon/wasm/WasmRuntime.h
+            DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/wasm)
+endif()
+if(EXISTS ${PROJECT_SOURCE_DIR}/lib/inc/drogon/ai/LlmGateway.h)
+    install(FILES ${PROJECT_SOURCE_DIR}/lib/inc/drogon/ai/LlmGateway.h
+            DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/ai)
+endif()
+if(EXISTS ${PROJECT_SOURCE_DIR}/lib/inc/drogon/mcp/McpClient.h)
+    install(FILES ${PROJECT_SOURCE_DIR}/lib/inc/drogon/mcp/McpClient.h
+            DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/mcp)
+endif()
+if(EXISTS ${PROJECT_SOURCE_DIR}/lib/inc/drogon/mcp/McpServer.h)
+    install(FILES ${PROJECT_SOURCE_DIR}/lib/inc/drogon/mcp/McpServer.h
+            DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/mcp)
 endif()
 
 target_sources(${PROJECT_NAME} PRIVATE

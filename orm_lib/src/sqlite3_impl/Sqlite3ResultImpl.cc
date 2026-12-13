@@ -7,12 +7,14 @@ using namespace drogon::orm;
 
 Result::SizeType Sqlite3ResultImpl::size() const noexcept
 {
-    return result_.size();
+    if (columnCount_ == 0)
+        return 0;
+    return cells_.size() / columnCount_;
 }
 
 Result::RowSizeType Sqlite3ResultImpl::columns() const noexcept
 {
-    return result_.empty() ? 0 : result_[0].size();
+    return cells_.empty() ? 0 : static_cast<RowSizeType>(columnCount_);
 }
 
 const char *Sqlite3ResultImpl::columnName(RowSizeType number) const
@@ -42,20 +44,20 @@ Result::RowSizeType Sqlite3ResultImpl::columnNumber(const char colName[]) const
 
 const char *Sqlite3ResultImpl::getValue(SizeType row, RowSizeType column) const
 {
-    auto col = result_[row][column];
-    return col ? col->c_str() : nullptr;
+    const auto &cell = cellAt(row, column);
+    return cell.isNull ? nullptr : arena_.data() + cell.offset;
 }
 
 bool Sqlite3ResultImpl::isNull(SizeType row, RowSizeType column) const
 {
-    return !result_[row][column];
+    return cellAt(row, column).isNull;
 }
 
 Result::FieldSizeType Sqlite3ResultImpl::getLength(SizeType row,
                                                    RowSizeType column) const
 {
-    auto col = result_[row][column];
-    return col ? col->length() : 0;
+    const auto &cell = cellAt(row, column);
+    return cell.isNull ? 0 : cell.length;
 }
 
 unsigned long long Sqlite3ResultImpl::insertId() const noexcept

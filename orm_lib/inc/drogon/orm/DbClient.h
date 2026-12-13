@@ -13,6 +13,7 @@
 #include <functional>
 #include <future>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <trantor/utils/Logger.h>
 #include <trantor/utils/NonCopyable.h>
@@ -103,6 +104,11 @@ class DROGON_EXPORT DbClient : public trantor::NonCopyable
         const std::string &connInfo,
         size_t connNum,
         const std::vector<std::string> &initializationQueries);
+    static std::shared_ptr<DbClient> newOracleClient(
+        const std::string &connInfo,
+        size_t connNum);
+    static std::shared_ptr<DbClient> newMSSqlClient(const std::string &connInfo,
+                                                    size_t connNum);
     template <typename FUNCTION1, typename FUNCTION2, typename... Arguments>
     void execSqlAsync(const std::string &sql,
                       FUNCTION1 &&rCallback,
@@ -110,6 +116,7 @@ class DROGON_EXPORT DbClient : public trantor::NonCopyable
                       Arguments &&...args) noexcept
     {
         auto binder = *this << sql;
+        binder.reserveParameters(sizeof...(Arguments));
         (void)std::initializer_list<int>{
             (binder << std::forward<Arguments>(args), 0)...};
         binder >> std::forward<FUNCTION1>(rCallback);
@@ -120,6 +127,7 @@ class DROGON_EXPORT DbClient : public trantor::NonCopyable
                                            Arguments &&...args) noexcept
     {
         auto binder = *this << sql;
+        binder.reserveParameters(sizeof...(Arguments));
         (void)std::initializer_list<int>{
             (binder << std::forward<Arguments>(args), 0)...};
         std::shared_ptr<std::promise<Result> > prom =
@@ -136,7 +144,9 @@ class DROGON_EXPORT DbClient : public trantor::NonCopyable
     {
         Result r(nullptr);
         {
-            auto binder = *this << sql;
+            auto binder =
+                *this << std::string_view(sql.data(), sql.size());
+            binder.reserveParameters(sizeof...(Arguments));
             (void)std::initializer_list<int>{
                 (binder << std::forward<Arguments>(args), 0)...};
             binder << Mode::Blocking;
@@ -202,6 +212,7 @@ class DROGON_EXPORT DbClient : public trantor::NonCopyable
                                      Arguments &&...args) noexcept
     {
         auto binder = *this << sql;
+        binder.reserveParameters(sizeof...(Arguments));
         (void)std::initializer_list<int>{
             (binder << std::forward<Arguments>(args), 0)...};
         return internal::SqlAwaiter(std::move(binder));
@@ -211,6 +222,7 @@ class DROGON_EXPORT DbClient : public trantor::NonCopyable
                                      const std::vector<T> &args) noexcept
     {
         auto binder = *this << sql;
+        binder.reserveParameters(args.size());
         for (const auto &arg : args)
         {
             binder << arg;
@@ -223,6 +235,7 @@ class DROGON_EXPORT DbClient : public trantor::NonCopyable
                                      Arguments &&...args) noexcept
     {
         auto binder = *this << sql;
+        binder.reserveParameters(sizeof...(Arguments));
         (void)std::initializer_list<int>{
             (binder << std::forward<Arguments>(args), 0)...};
         return internal::SqlAwaiter(std::move(binder), deadline);
@@ -233,6 +246,7 @@ class DROGON_EXPORT DbClient : public trantor::NonCopyable
                                      const std::vector<T> &args) noexcept
     {
         auto binder = *this << sql;
+        binder.reserveParameters(args.size());
         for (const auto &arg : args)
         {
             binder << arg;

@@ -1,6 +1,7 @@
 #include "help.h"
 #include "extension.h"
 #include <drogon/DrClassMap.h>
+#include <algorithm>
 #include <iostream>
 #include <memory>
 using namespace drogon_ctl;
@@ -47,6 +48,7 @@ void help::handleCommand(std::vector<std::string> &parameters)
     else
     {
         auto cmd = std::string("drogon_ctl::") + parameters[0];
+        std::replace(cmd.begin(), cmd.end(), '-', '_');
 
         auto classPtr =
             std::shared_ptr<DrObjectBase>(drogon::DrClassMap::newObject(cmd));

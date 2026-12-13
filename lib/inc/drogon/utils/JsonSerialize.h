@@ -1,5 +1,6 @@
 #pragma once
 #include <drogon/exports.h>
+#include <drogon/JsonValue.h>
 #include <drogon/utils/Arena.h>
 
 #include <charconv>
@@ -7,7 +8,9 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -19,6 +22,16 @@ namespace drogon
 {
 namespace detail
 {
+#if defined(__cpp_lib_to_chars) && (__cpp_lib_to_chars >= 201611L)
+template <typename T>
+inline constexpr bool kJsonHasFloatingToChars =
+    requires(char *first, char *last, T value) {
+        std::to_chars(first, last, value);
+    };
+#else
+template <typename T>
+inline constexpr bool kJsonHasFloatingToChars = false;
+#endif
 template <typename S>
 concept JsonSink = requires(S &sink, const char *data, std::size_t len,
                             std::string_view text) {
@@ -34,25 +47,70 @@ class ArenaJsonSink
 {
   public:
     explicit ArenaJsonSink(utils::Arena &arena) noexcept : arena_(arena) {}
+    void reserveForSize(std::size_t estimate)
+    {
+        if (estimate == 0 || arenaData_ != nullptr || spilled_ ||
+            estimate == (std::numeric_limits<std::size_t>::max)())
+        {
+            return;
+        }
+        arenaData_ = static_cast<char *>(
+            arena_.allocate(estimate + 1, alignof(char)));
+        arenaCapacity_ = estimate;
+    }
     void append(const char *data, std::size_t len)
     {
+        if (arenaData_ != nullptr && !spilled_)
+        {
+            if (len <= arenaCapacity_ - arenaLength_)
+            {
+                if (len > 0)
+                {
+                    std::memcpy(arenaData_ + arenaLength_, data, len);
+                    arenaLength_ += len;
+                }
+                return;
+            }
+            buffer_.append(arenaData_, arenaLength_);
+            arenaLength_ = 0;
+            spilled_ = true;
+        }
         buffer_.append(data, len);
     }
     void append(std::string_view text)
     {
-        buffer_.append(text);
+        append(text.data(), text.size());
     }
     void append(char ch)
     {
-        buffer_.push_back(ch);
+        append(&ch, 1);
+    }
+    std::size_t size() const noexcept
+    {
+        return arenaLength_ + buffer_.size();
+    }
+    void reset() noexcept
+    {
+        arenaLength_ = 0;
+        spilled_ = false;
+        buffer_.clear();
     }
     std::string_view finish()
     {
+        if (arenaData_ != nullptr && !spilled_)
+        {
+            arenaData_[arenaLength_] = '\0';
+            return std::string_view(arenaData_, arenaLength_);
+        }
         return arena_.copyString(buffer_);
     }
 
   private:
     utils::Arena &arena_;
+    char *arenaData_{nullptr};
+    std::size_t arenaCapacity_{0};
+    std::size_t arenaLength_{0};
+    bool spilled_{false};
     std::string buffer_;
 };
 namespace json_escape_detail
@@ -266,7 +324,7 @@ void writeJsonValue(Sink &sink, const T &value)
     }
     else if constexpr (std::integral<U>)
     {
-        char buf[32];
+        char buf[48];
         const auto result = std::to_chars(buf, buf + sizeof(buf), value);
         sink.append(buf, static_cast<std::size_t>(result.ptr - buf));
     }
@@ -276,7 +334,7 @@ void writeJsonValue(Sink &sink, const T &value)
         {
             sink.append("null", 4);
         }
-        else
+        else if constexpr (kJsonHasFloatingToChars<U>)
         {
             char buf[64];
             const auto result =
@@ -286,6 +344,28 @@ void writeJsonValue(Sink &sink, const T &value)
                             static_cast<std::size_t>(result.ptr - buf));
             else
                 sink.append("null", 4);
+        }
+        else
+        {
+            char buf[64];
+            const int len = std::snprintf(buf,
+                                          sizeof(buf),
+                                          "%.*g",
+                                          17,
+                                          static_cast<double>(value));
+            if (len <= 0)
+            {
+                sink.append("null", 4);
+            }
+            else
+            {
+                const std::size_t maxWritten = sizeof(buf) - 1;
+                const std::size_t written =
+                    static_cast<std::size_t>(len) > maxWritten
+                        ? maxWritten
+                        : static_cast<std::size_t>(len);
+                sink.append(buf, written);
+            }
         }
     }
     else if constexpr (std::is_same_v<U, char>)
@@ -322,6 +402,63 @@ void writeJsonValue(Sink &sink, const T &value)
     else if constexpr (HasJsonSerializeTraitsFor<U, Sink>)
     {
         JsonSerializeTraits<U>::write(value, sink);
+    }
+    else if constexpr (std::is_same_v<U, JsonValue>)
+    {
+        switch (value.type())
+        {
+            case JsonValue::Type::Null:
+                sink.append("null", 4);
+                break;
+            case JsonValue::Type::Bool:
+            {
+                const bool flag = value.asBool();
+                sink.append(flag ? "true" : "false", flag ? 4 : 5);
+                break;
+            }
+            case JsonValue::Type::Int:
+                writeJsonValue(sink, value.asInt64());
+                break;
+            case JsonValue::Type::UInt:
+                writeJsonValue(sink, value.asUInt64());
+                break;
+            case JsonValue::Type::Double:
+                writeJsonValue(sink, value.asDouble());
+                break;
+            case JsonValue::Type::String:
+                appendJsonString(sink, value.asStringView());
+                break;
+            case JsonValue::Type::Array:
+            {
+                appendJsonChar(sink, '[');
+                bool first = true;
+                for (const JsonValue &elem : value.elements())
+                {
+                    if (!first)
+                        appendJsonChar(sink, ',');
+                    first = false;
+                    writeJsonValue(sink, elem);
+                }
+                appendJsonChar(sink, ']');
+                break;
+            }
+            case JsonValue::Type::Object:
+            {
+                appendJsonChar(sink, '{');
+                bool first = true;
+                for (const auto &[key, member] : value.members())
+                {
+                    if (!first)
+                        appendJsonChar(sink, ',');
+                    first = false;
+                    appendJsonString(sink, std::string_view(key));
+                    appendJsonChar(sink, ':');
+                    writeJsonValue(sink, member);
+                }
+                appendJsonChar(sink, '}');
+                break;
+            }
+        }
     }
     else if constexpr (JsonMapLike<U>)
     {
@@ -390,6 +527,18 @@ inline std::string toJsonString(const T &value)
     std::string out;
     detail::writeJsonValue(out, value);
     return out;
+}
+template <typename T>
+inline std::string_view toJsonStringThreadLocal(const T &value)
+{
+    thread_local std::string buffer;
+    buffer.clear();
+    detail::writeJsonValue(buffer, value);
+    if (buffer.capacity() > 1024 * 1024)
+    {
+        buffer.shrink_to_fit();
+    }
+    return std::string_view(buffer);
 }
 }
 }

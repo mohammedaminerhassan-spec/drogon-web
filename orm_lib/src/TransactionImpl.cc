@@ -335,7 +335,7 @@ void TransactionImpl::releaseConnection()
 
 void TransactionImpl::failBufferedCommands(const std::exception_ptr &ePtr)
 {
-    std::list<SqlCmdPtr> pendingCmds;
+    std::deque<SqlCmdPtr> pendingCmds;
     pendingCmds.swap(sqlCmdBuffer_);
     for (auto &cmd : pendingCmds)
     {

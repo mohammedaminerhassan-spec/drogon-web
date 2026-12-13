@@ -3,8 +3,12 @@
 #include <bson/bson.h>
 #include <mongoc/mongoc.h>
 #include <trantor/utils/Logger.h>
+#include <drogon/utils/Utilities.h>
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -157,10 +161,575 @@ std::string stringifyJson(const JsonValue &value)
     options.emitUTF8 = true;
     return value.toJsonString(options);
 }
+void validateJsonLimits(const JsonValue &value,
+                        size_t depth,
+                        size_t &nodes,
+                        const char *what)
+{
+    if (depth > kMaxJsonDepth || ++nodes > kMaxJsonNodes)
+    {
+        throw MongoException(
+            MongoErrorCode::kConversionError,
+            std::string(what) + " exceeds maximum JSON depth/node count");
+    }
+    if (value.isObject() || value.isArray())
+    {
+        for (auto it = value.begin(); it != value.end(); ++it)
+        {
+            validateJsonLimits(*it, depth + 1, nodes, what);
+        }
+    }
+}
+[[noreturn]] void throwUnrepresentable(const char *what, const char *detail)
+{
+    throw MongoException(MongoErrorCode::kConversionError,
+                         std::string("value in ") + what +
+                             " cannot be represented in BSON: " + detail);
+}
+
+void requireAppendOk(bool ok, const char *what, const char *key)
+{
+    if (!ok)
+    {
+        throwUnrepresentable(what, key);
+    }
+}
+
+bool parseInt64Strict(std::string_view text, int64_t &out)
+{
+    try
+    {
+        out = drogon::utils::fromString<int64_t>(std::string(text));
+        return true;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+int64_t daysFromCivil(int64_t year, unsigned month, unsigned day)
+{
+    year -= month <= 2;
+    const int64_t era = (year >= 0 ? year : year - 399) / 400;
+    const unsigned yearOfEra = static_cast<unsigned>(year - era * 400);
+    const unsigned dayOfYear =
+        (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+    const unsigned dayOfEra =
+        yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear;
+    return era * 146097 + static_cast<int64_t>(dayOfEra) - 719468;
+}
+
+bool parseIso8601ToMs(std::string_view text, int64_t &outMs)
+{
+    auto digits = [](std::string_view s, size_t pos, size_t count,
+                     int64_t &out) {
+        if (pos + count > s.size())
+        {
+            return false;
+        }
+        int64_t value = 0;
+        for (size_t i = 0; i < count; ++i)
+        {
+            const char c = s[pos + i];
+            if (c < '0' || c > '9')
+            {
+                return false;
+            }
+            value = value * 10 + (c - '0');
+        }
+        out = value;
+        return true;
+    };
+    int64_t year = 0;
+    int64_t month = 0;
+    int64_t day = 0;
+    if (text.size() < 10 || !digits(text, 0, 4, year) || text[4] != '-' ||
+        !digits(text, 5, 2, month) || text[7] != '-' ||
+        !digits(text, 8, 2, day) || month < 1 || month > 12 || day < 1 ||
+        day > 31)
+    {
+        return false;
+    }
+    int64_t hour = 0;
+    int64_t minute = 0;
+    int64_t second = 0;
+    int64_t millis = 0;
+    int64_t offsetMinutes = 0;
+    size_t pos = 10;
+    if (pos < text.size())
+    {
+        if (text[pos] != 'T' && text[pos] != 't')
+        {
+            return false;
+        }
+        ++pos;
+        if (!digits(text, pos, 2, hour) || pos + 2 >= text.size() ||
+            text[pos + 2] != ':' || !digits(text, pos + 3, 2, minute) ||
+            pos + 5 >= text.size() || text[pos + 5] != ':' ||
+            !digits(text, pos + 6, 2, second) || hour > 23 || minute > 59 ||
+            second > 60)
+        {
+            return false;
+        }
+        pos += 8;
+        if (pos < text.size() && text[pos] == '.')
+        {
+            ++pos;
+            int64_t scale = 100;
+            size_t fractionDigits = 0;
+            while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9')
+            {
+                if (scale > 0)
+                {
+                    millis += (text[pos] - '0') * scale;
+                    scale /= 10;
+                }
+                ++pos;
+                ++fractionDigits;
+            }
+            if (fractionDigits == 0)
+            {
+                return false;
+            }
+        }
+        if (pos < text.size() && (text[pos] == 'Z' || text[pos] == 'z'))
+        {
+            ++pos;
+        }
+        else if (pos < text.size() &&
+                 (text[pos] == '+' || text[pos] == '-'))
+        {
+            const bool negative = text[pos] == '-';
+            ++pos;
+            int64_t offsetHour = 0;
+            int64_t offsetMinute = 0;
+            if (!digits(text, pos, 2, offsetHour))
+            {
+                return false;
+            }
+            pos += 2;
+            if (pos < text.size() && text[pos] == ':')
+            {
+                ++pos;
+            }
+            if (!digits(text, pos, 2, offsetMinute) || offsetHour > 23 ||
+                offsetMinute > 59)
+            {
+                return false;
+            }
+            pos += 2;
+            offsetMinutes = offsetHour * 60 + offsetMinute;
+            if (negative)
+            {
+                offsetMinutes = -offsetMinutes;
+            }
+        }
+        else if (pos != text.size())
+        {
+            return false;
+        }
+    }
+    if (pos != text.size())
+    {
+        return false;
+    }
+    const int64_t days = daysFromCivil(year,
+                                       static_cast<unsigned>(month),
+                                       static_cast<unsigned>(day));
+    outMs = (((days * 24 + hour) * 60 + minute) * 60 + second) * 1000 +
+            millis - offsetMinutes * 60000;
+    return true;
+}
+
+bool appendExtendedWrapper(bson_t *doc,
+                           const char *key,
+                           int keyLength,
+                           const JsonValue &value,
+                           const char *what)
+{
+    const auto &members = value.members();
+    auto malformed = [&what](const char *wrapper) {
+        throwUnrepresentable(what, wrapper);
+    };
+    if (members.size() == 1)
+    {
+        const auto it = members.begin();
+        const std::string &name = it->first;
+        const JsonValue &inner = it->second;
+        if (name == "$oid")
+        {
+            const std::string_view hex = inner.asStringView();
+            if (!inner.isString() || hex.size() != 24 ||
+                !bson_oid_is_valid(hex.data(), hex.size()))
+            {
+                malformed("$oid needs a 24 character hex string");
+            }
+            bson_oid_t oid{};
+            bson_oid_init_from_string(&oid, std::string(hex).c_str());
+            requireAppendOk(bson_append_oid(doc, key, keyLength, &oid),
+                            what, key);
+            return true;
+        }
+        if (name == "$numberInt")
+        {
+            int64_t parsed = 0;
+            if (!inner.isString() ||
+                !parseInt64Strict(inner.asStringView(), parsed) ||
+                parsed < (std::numeric_limits<int32_t>::min)() ||
+                parsed > (std::numeric_limits<int32_t>::max)())
+            {
+                malformed("$numberInt needs an int32 string");
+            }
+            requireAppendOk(
+                bson_append_int32(doc, key, keyLength,
+                                  static_cast<int32_t>(parsed)),
+                what, key);
+            return true;
+        }
+        if (name == "$numberLong")
+        {
+            int64_t parsed = 0;
+            if (!inner.isString() ||
+                !parseInt64Strict(inner.asStringView(), parsed))
+            {
+                malformed("$numberLong needs an int64 string");
+            }
+            requireAppendOk(bson_append_int64(doc, key, keyLength, parsed),
+                            what, key);
+            return true;
+        }
+        if (name == "$numberDouble")
+        {
+            if (!inner.isString())
+            {
+                malformed("$numberDouble needs a string");
+            }
+            const std::string_view text = inner.asStringView();
+            double parsed = 0;
+            if (text == "Infinity")
+            {
+                parsed = (std::numeric_limits<double>::infinity)();
+            }
+            else if (text == "-Infinity")
+            {
+                parsed = -(std::numeric_limits<double>::infinity)();
+            }
+            else if (text == "NaN")
+            {
+                parsed = (std::numeric_limits<double>::quiet_NaN)();
+            }
+            else
+            {
+                try
+                {
+                    parsed = drogon::utils::fromString<double>(
+                        std::string(text));
+                }
+                catch (...)
+                {
+                    malformed("$numberDouble needs a double string");
+                }
+            }
+            requireAppendOk(bson_append_double(doc, key, keyLength, parsed),
+                            what, key);
+            return true;
+        }
+        if (name == "$numberDecimal")
+        {
+            bson_decimal128_t dec{};
+            if (!inner.isString() ||
+                !bson_decimal128_from_string(std::string(inner.asStringView()).c_str(),
+                                             &dec))
+            {
+                malformed("$numberDecimal needs a decimal128 string");
+            }
+            requireAppendOk(
+                bson_append_decimal128(doc, key, keyLength, &dec), what, key);
+            return true;
+        }
+        if (name == "$date")
+        {
+            int64_t ms = 0;
+            bool ok = false;
+            if (inner.isString())
+            {
+                ok = parseIso8601ToMs(inner.asStringView(), ms);
+            }
+            else if (inner.isIntegral())
+            {
+                ms = inner.asInt64();
+                ok = true;
+            }
+            else if (inner.isObject() && inner.isMember("$numberLong") &&
+                     inner.members().size() == 1)
+            {
+                const JsonValue &msValue = inner["$numberLong"];
+                ok = msValue.isString() &&
+                     parseInt64Strict(msValue.asStringView(), ms);
+            }
+            if (!ok)
+            {
+                malformed("$date needs an ISO string or millisecond count");
+            }
+            requireAppendOk(bson_append_date_time(doc, key, keyLength, ms),
+                            what, key);
+            return true;
+        }
+        if (name == "$timestamp")
+        {
+            if (!inner.isObject() || inner.members().size() != 2 ||
+                !inner.isMember("t") || !inner.isMember("i") ||
+                !inner["t"].isIntegral() || !inner["i"].isIntegral())
+            {
+                malformed("$timestamp needs integer t and i fields");
+            }
+            requireAppendOk(bson_append_timestamp(
+                                doc, key, keyLength,
+                                static_cast<uint32_t>(inner["t"].asUInt64()),
+                                static_cast<uint32_t>(inner["i"].asUInt64())),
+                            what, key);
+            return true;
+        }
+        if (name == "$undefined")
+        {
+            if (!inner.isBool() || !inner.asBool())
+            {
+                malformed("$undefined needs the value true");
+            }
+            requireAppendOk(
+                bson_append_undefined(doc, key, keyLength), what, key);
+            return true;
+        }
+        if (name == "$binary")
+        {
+            if (!inner.isObject() || inner.members().size() != 2 ||
+                !inner.isMember("base64") || !inner.isMember("subType") ||
+                !inner["base64"].isString() || !inner["subType"].isString())
+            {
+                malformed("$binary needs string base64 and subType fields");
+            }
+            const std::string_view encoded = inner["base64"].asStringView();
+            const std::string_view subtypeText = inner["subType"].asStringView();
+            int64_t subtype = 0;
+            bool subtypeOk = subtypeText.size() == 2;
+            if (subtypeOk)
+            {
+                for (char c : subtypeText)
+                {
+                    subtype *= 16;
+                    if (c >= '0' && c <= '9')
+                    {
+                        subtype += c - '0';
+                    }
+                    else if (c >= 'a' && c <= 'f')
+                    {
+                        subtype += c - 'a' + 10;
+                    }
+                    else if (c >= 'A' && c <= 'F')
+                    {
+                        subtype += c - 'A' + 10;
+                    }
+                    else
+                    {
+                        subtypeOk = false;
+                        break;
+                    }
+                }
+            }
+            bool alphabetOk = subtypeOk;
+            for (char c : encoded)
+            {
+                const bool valid = (c >= 'A' && c <= 'Z') ||
+                                   (c >= 'a' && c <= 'z') ||
+                                   (c >= '0' && c <= '9') || c == '+' ||
+                                   c == '/' || c == '=';
+                if (!valid)
+                {
+                    alphabetOk = false;
+                    break;
+                }
+            }
+            if (!alphabetOk)
+            {
+                malformed("$binary has invalid base64 or subType");
+            }
+            const std::vector<char> decoded =
+                drogon::utils::base64DecodeToVector(encoded);
+            requireAppendOk(bson_append_binary(
+                                doc, key, keyLength,
+                                static_cast<bson_subtype_t>(subtype),
+                                reinterpret_cast<const uint8_t *>(
+                                    decoded.data()),
+                                static_cast<uint32_t>(decoded.size())),
+                            what, key);
+            return true;
+        }
+        return false;
+    }
+    if (members.size() == 2 && value.isMember("$regex") &&
+        value.isMember("$options") && value["$regex"].isString() &&
+        value["$options"].isString())
+    {
+        const std::string pattern(value["$regex"].asString());
+        const std::string options(value["$options"].asString());
+        if (pattern.find('\0') != std::string::npos ||
+            options.find('\0') != std::string::npos)
+        {
+            malformed("$regex pattern and options must not contain NUL");
+        }
+        requireAppendOk(bson_append_regex(doc, key, keyLength,
+                                          pattern.c_str(), options.c_str()),
+                        what, key);
+        return true;
+    }
+    return false;
+}
+
+void appendJsonValue(bson_t *doc,
+                     const char *key,
+                     int keyLength,
+                     const JsonValue &value,
+                     const char *what);
+
+void appendObjectFields(bson_t *doc, const JsonValue &object, const char *what)
+{
+    for (const auto &member : object.members())
+    {
+        const std::string &name = member.first;
+        if (name.find('\0') != std::string::npos)
+        {
+            throwUnrepresentable(what, "object key contains a NUL byte");
+        }
+        appendJsonValue(doc, name.data(),
+                        static_cast<int>(name.size()), member.second, what);
+    }
+}
+
+void appendJsonValue(bson_t *doc,
+                     const char *key,
+                     int keyLength,
+                     const JsonValue &value,
+                     const char *what)
+{
+    switch (value.type())
+    {
+        case JsonValue::Type::Null:
+            requireAppendOk(bson_append_null(doc, key, keyLength), what, key);
+            return;
+        case JsonValue::Type::Bool:
+            requireAppendOk(
+                bson_append_bool(doc, key, keyLength, value.asBool()),
+                what, key);
+            return;
+        case JsonValue::Type::Int:
+        {
+            const int64_t parsed = value.asInt64();
+            if (parsed >= (std::numeric_limits<int32_t>::min)() &&
+                parsed <= (std::numeric_limits<int32_t>::max)())
+            {
+                requireAppendOk(bson_append_int32(doc, key, keyLength,
+                                                  static_cast<int32_t>(parsed)),
+                                what, key);
+            }
+            else
+            {
+                requireAppendOk(bson_append_int64(doc, key, keyLength, parsed),
+                                what, key);
+            }
+            return;
+        }
+        case JsonValue::Type::UInt:
+        {
+            const uint64_t parsed = value.asUInt64();
+            if (parsed <= static_cast<uint64_t>(
+                              (std::numeric_limits<int32_t>::max)()))
+            {
+                requireAppendOk(bson_append_int32(doc, key, keyLength,
+                                                  static_cast<int32_t>(parsed)),
+                                what, key);
+            }
+            else if (parsed <= static_cast<uint64_t>(
+                                   (std::numeric_limits<int64_t>::max)()))
+            {
+                requireAppendOk(bson_append_int64(doc, key, keyLength,
+                                                  static_cast<int64_t>(parsed)),
+                                what, key);
+            }
+            else
+            {
+                throwUnrepresentable(
+                    what, "unsigned integer exceeds the int64 range");
+            }
+            return;
+        }
+        case JsonValue::Type::Double:
+        {
+            const double parsed = value.asDouble();
+            if (!std::isfinite(parsed))
+            {
+                throwUnrepresentable(what,
+                                     "non-finite double has no JSON form");
+            }
+            requireAppendOk(bson_append_double(doc, key, keyLength, parsed),
+                            what, key);
+            return;
+        }
+        case JsonValue::Type::String:
+        {
+            const std::string_view text = value.asStringView();
+            if (text.size() >
+                static_cast<size_t>((std::numeric_limits<int32_t>::max)()) ||
+                !bson_utf8_validate(text.data(), text.size(), false))
+            {
+                throwUnrepresentable(what, "string is not valid UTF-8");
+            }
+            requireAppendOk(bson_append_utf8(doc, key, keyLength, text.data(),
+                                             static_cast<int>(text.size())),
+                            what, key);
+            return;
+        }
+        case JsonValue::Type::Array:
+        {
+            bson_t child{};
+            if (!bson_append_array_begin(doc, key, keyLength, &child))
+            {
+                throwUnrepresentable(what, key);
+            }
+            const auto &elements = value.elements();
+            for (size_t i = 0; i < elements.size(); ++i)
+            {
+                const std::string index = std::to_string(i);
+                appendJsonValue(&child, index.c_str(),
+                                static_cast<int>(index.size()), elements[i],
+                                what);
+            }
+            requireAppendOk(bson_append_array_end(doc, &child), what, key);
+            return;
+        }
+        case JsonValue::Type::Object:
+        {
+            if (appendExtendedWrapper(doc, key, keyLength, value, what))
+            {
+                return;
+            }
+            bson_t child{};
+            if (!bson_append_document_begin(doc, key, keyLength, &child))
+            {
+                throwUnrepresentable(what, key);
+            }
+            appendObjectFields(&child, value, what);
+            requireAppendOk(bson_append_document_end(doc, &child), what, key);
+            return;
+        }
+    }
+    throwUnrepresentable(what, "unsupported JsonValue type");
+}
+
 BsonPtr jsonToBson(const JsonValue &value, const char *what)
 {
-    JsonValue object =
-        value.isNull() ? JsonValue(JsonValue::Type::Object) : value;
+    const JsonValue emptyObject(JsonValue::Type::Object);
+    const JsonValue &object = value.isNull() ? emptyObject : value;
     if (!object.isObject())
     {
         throw MongoException(MongoErrorCode::kInvalidArgument,
@@ -168,68 +737,156 @@ BsonPtr jsonToBson(const JsonValue &value, const char *what)
                                  " must be a JSON object (or null)");
     }
     {
-        std::vector<std::pair<const JsonValue *, size_t>> stack;
-        stack.emplace_back(&object, 1);
         size_t nodes = 0;
-        while (!stack.empty())
-        {
-            auto [value, depth] = stack.back();
-            stack.pop_back();
-            if (depth > kMaxJsonDepth || ++nodes > kMaxJsonNodes)
-            {
-                throw MongoException(
-                    MongoErrorCode::kConversionError,
-                    std::string(what) +
-                        " exceeds maximum JSON depth/node count");
-            }
-            if (value->isObject() || value->isArray())
-            {
-                for (auto it = value->begin(); it != value->end(); ++it)
-                {
-                    stack.emplace_back(&(*it), depth + 1);
-                }
-            }
-        }
+        validateJsonLimits(object, 1, nodes, what);
     }
-    auto text = stringifyJson(object);
-    if (text.size() > kMaxBsonJsonBytes)
+    BsonPtr doc(bson_new());
+    if (!doc)
+    {
+        throw MongoException(MongoErrorCode::kInternalError,
+                             "failed to allocate BSON document");
+    }
+    appendObjectFields(doc.get(), object, what);
+    uint32_t length = 0;
+    std::memcpy(&length, bson_get_data(doc.get()), sizeof(length));
+    if (length > kMaxBsonJsonBytes)
     {
         throw MongoException(
             MongoErrorCode::kConversionError,
             std::string(what) +
                 " exceeds maximum BSON document size (16 MiB)");
     }
-    bson_error_t error{};
-    BsonPtr doc(bson_new_from_json(
-        reinterpret_cast<const uint8_t *>(text.c_str()), -1, &error));
-    if (!doc)
-    {
-        throw MongoException(
-            MongoErrorCode::kConversionError,
-            std::string("failed to convert ") + what + " to BSON: " +
-                (error.message ? error.message : "unknown error"));
-    }
     return doc;
 }
-
-JsonValue bsonToJson(const bson_t *doc)
+JsonValue bsonExtendedJsonFallback(const bson_iter_t *iter)
 {
-    BsonStringPtr text(bson_as_relaxed_extended_json(doc, nullptr));
+    StackBson single;
+    if (!bson_append_iter(single.get(), "v", -1, iter))
+    {
+        throw MongoException(MongoErrorCode::kConversionError,
+                             "failed to copy BSON field for conversion");
+    }
+    BsonStringPtr text(bson_as_relaxed_extended_json(single.get(), nullptr));
     if (!text)
     {
         throw MongoException(MongoErrorCode::kConversionError,
                              "bson_as_relaxed_extended_json failed");
     }
-    JsonValue value;
+    JsonValue parsed;
     std::string errs;
     const char *begin = text.get();
-    const std::size_t len = std::strlen(begin);
-    if (!JsonValue::tryParse(std::string_view(begin, len), value, &errs))
+    if (!JsonValue::tryParse(std::string_view(begin, std::strlen(begin)),
+                             parsed, &errs) ||
+        !parsed.isObject() || !parsed.isMember("v"))
     {
         throw MongoException(MongoErrorCode::kConversionError,
-                             "failed to parse BSON document JSON: " + errs);
+                             "failed to parse BSON field JSON: " + errs);
     }
-    return value;
+    return parsed["v"];
+}
+
+JsonValue bsonValueFromIter(const bson_iter_t *iter,
+                            size_t depth,
+                            size_t &nodes)
+{
+    if (depth > kMaxJsonDepth || ++nodes > kMaxJsonNodes)
+    {
+        throw MongoException(MongoErrorCode::kConversionError,
+                             "BSON document exceeds maximum depth/node count");
+    }
+    switch (bson_iter_type(iter))
+    {
+        case BSON_TYPE_DOUBLE:
+        {
+            const double parsed = bson_iter_double(iter);
+            if (!std::isfinite(parsed))
+            {
+                JsonValue wrapper(JsonValue::Type::Object);
+                wrapper.insertOrAssign(
+                    "$numberDouble",
+                    JsonValue(parsed != parsed
+                                  ? "NaN"
+                                  : (parsed > 0 ? "Infinity" : "-Infinity")));
+                return wrapper;
+            }
+            return JsonValue(parsed);
+        }
+        case BSON_TYPE_INT32:
+            return JsonValue(static_cast<int64_t>(bson_iter_int32(iter)));
+        case BSON_TYPE_INT64:
+            return JsonValue(bson_iter_int64(iter));
+        case BSON_TYPE_UTF8:
+        {
+            uint32_t length = 0;
+            const char *text = bson_iter_utf8(iter, &length);
+            if (!text)
+            {
+                throw MongoException(MongoErrorCode::kConversionError,
+                                     "BSON string field is corrupt");
+            }
+            return JsonValue(std::string(text, length));
+        }
+        case BSON_TYPE_BOOL:
+            return JsonValue(bson_iter_bool(iter));
+        case BSON_TYPE_NULL:
+            return JsonValue();
+        case BSON_TYPE_OID:
+        {
+            char buf[25];
+            bson_oid_to_string(bson_iter_oid(iter), buf);
+            JsonValue wrapper(JsonValue::Type::Object);
+            wrapper.insertOrAssign("$oid", JsonValue(std::string(buf)));
+            return wrapper;
+        }
+        case BSON_TYPE_DOCUMENT:
+        {
+            bson_iter_t child;
+            bson_iter_recurse(iter, &child);
+            JsonValue object(JsonValue::Type::Object);
+            while (bson_iter_next(&child))
+            {
+                JsonValue field =
+                    bsonValueFromIter(&child, depth + 1, nodes);
+                object.insertOrAssign(
+                    std::string_view(bson_iter_key(&child)),
+                    std::move(field));
+            }
+            return object;
+        }
+        case BSON_TYPE_ARRAY:
+        {
+            bson_iter_t child;
+            bson_iter_recurse(iter, &child);
+            JsonValue array(JsonValue::Type::Array);
+            while (bson_iter_next(&child))
+            {
+                array.append(bsonValueFromIter(&child, depth + 1, nodes));
+            }
+            return array;
+        }
+        default:
+            return bsonExtendedJsonFallback(iter);
+    }
+}
+
+JsonValue bsonToJson(const bson_t *doc)
+{
+    if (!doc)
+    {
+        throw MongoException(MongoErrorCode::kConversionError,
+                             "null BSON document");
+    }
+    bson_iter_t iter;
+    bson_iter_init(&iter, doc);
+    JsonValue object(JsonValue::Type::Object);
+    size_t nodes = 0;
+    while (bson_iter_next(&iter))
+    {
+        JsonValue field = bsonValueFromIter(&iter, 2, nodes);
+        object.insertOrAssign(std::string_view(bson_iter_key(&iter)),
+                              std::move(field));
+    }
+    return object;
 }
 
 int64_t replyCount(const bson_t *reply, const char *key)
@@ -281,15 +938,28 @@ std::string idToString(const bson_t *doc, const char *key)
             return stringifyJson(JsonValue(bson_iter_double(&iter)));
         case BSON_TYPE_BOOL:
             return bson_iter_bool(&iter) ? "true" : "false";
+        case BSON_TYPE_DOCUMENT:
+        case BSON_TYPE_ARRAY:
+        {
+            size_t nodes = 0;
+            JsonValue parsed = bsonValueFromIter(&iter, 2, nodes);
+            if (parsed.isObject() && parsed.isMember("$oid") &&
+                parsed["$oid"].isString())
+            {
+                return parsed["$oid"].asString();
+            }
+            return stringifyJson(parsed);
+        }
         default:
         {
-            JsonValue parsed = bsonToJson(doc);
-            const JsonValue &id = parsed[key];
-            if (id.isObject() && id.isMember("$oid"))
+            size_t nodes = 0;
+            JsonValue parsed = bsonValueFromIter(&iter, 2, nodes);
+            if (parsed.isObject() && parsed.isMember("$oid") &&
+                parsed["$oid"].isString())
             {
-                return id["$oid"].asString();
+                return parsed["$oid"].asString();
             }
-            return stringifyJson(id);
+            return stringifyJson(parsed);
         }
     }
 }
@@ -510,10 +1180,14 @@ void MongoClientImpl::launch(MongoResultCallback &&resultCallback,
     auto self = shared_from_this();
     try
     {
-        std::thread([self, resultCallback, exceptionCallback, operation]() mutable {
-            self->runPooled(std::move(resultCallback),
-                            std::move(exceptionCallback), operation);
-        }).detach();
+        std::thread(
+            [self,
+             resultCallback = std::move(resultCallback),
+             exceptionCallback = std::move(exceptionCallback),
+             operation = std::move(operation)]() mutable {
+                self->runPooled(std::move(resultCallback),
+                                std::move(exceptionCallback), operation);
+            }).detach();
     }
     catch (const std::exception &e)
     {
@@ -716,7 +1390,7 @@ MongoResult MongoClientImpl::doInsert(mongoc_client_t *client,
     if (!id.empty())
     {
         result.setInsertedIds({id});
-        result.setInsertedId(id);
+        result.setInsertedId(std::move(id));
     }
     return result;
 }
@@ -823,6 +1497,10 @@ MongoResult MongoClientImpl::doFind(mongoc_client_t *client,
                              "null cursor");
     }
     std::vector<JsonValue> documents;
+    if (maxDocs > 0)
+    {
+        documents.reserve((std::min)(maxDocs, size_t{4096}));
+    }
     const bson_t *doc = nullptr;
     bool capped = false;
     while (mongoc_cursor_next(cursor.get(), &doc))

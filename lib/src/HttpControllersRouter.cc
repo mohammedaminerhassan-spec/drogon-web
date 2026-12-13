@@ -6,8 +6,73 @@
 #include <drogon/HttpSimpleController.h>
 #include <drogon/WebSocketController.h>
 #include <algorithm>
+#include <functional>
+#include <optional>
+#include <utility>
 
 using namespace drogon;
+
+namespace
+{
+inline char asciiLowerByte(char c)
+{
+    return static_cast<char>(tolower(static_cast<unsigned char>(c)));
+}
+bool radixLiteralMatches(std::string_view edge,
+                         std::string_view path,
+                         size_t pos)
+{
+    if (edge.size() > path.size() - pos)
+        return false;
+    for (size_t i = 0; i < edge.size(); ++i)
+    {
+        if (asciiLowerByte(edge[i]) != asciiLowerByte(path[pos + i]))
+            return false;
+    }
+    return true;
+}
+size_t radixCommonPrefix(std::string_view a, std::string_view b)
+{
+    const size_t limit = (std::min)(a.size(), b.size());
+    size_t i = 0;
+    while (i < limit && asciiLowerByte(a[i]) == asciiLowerByte(b[i]))
+        ++i;
+    return i;
+}
+bool radixIsRegexMeta(char c)
+{
+    switch (c)
+    {
+        case '.':
+        case '^':
+        case '$':
+        case '*':
+        case '+':
+        case '?':
+        case '(':
+        case ')':
+        case '[':
+        case ']':
+        case '{':
+        case '}':
+        case '|':
+        case '\\':
+            return true;
+        default:
+            return false;
+    }
+}
+uint64_t staticCtrlHash(std::string_view key)
+{
+    uint64_t h = 1469598103934665603ULL;
+    for (const char ch : key)
+    {
+        h ^= static_cast<unsigned char>(ch);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+}
 
 void HttpControllersRouter::init(
     const std::vector<trantor::EventLoop *> & )
@@ -61,9 +126,11 @@ void HttpControllersRouter::init(
         initMiddlewaresAndCorsMethods(router);
     }
 
-    for (auto &p : ctrlMap_)
+    for (auto &slot : staticCtrlSlots_)
     {
-        auto &router = p.second;
+        if (!slot.occupied_)
+            continue;
+        auto &router = slot.item_;
         router.regex_ = std::regex(router.pathParameterPattern_,
                                    std::regex_constants::icase);
         initMiddlewaresAndCorsMethods(router);
@@ -73,10 +140,69 @@ void HttpControllersRouter::init(
 void HttpControllersRouter::reset()
 {
     simpleCtrlMap_.clear();
-    ctrlMap_.clear();
+    staticCtrlSlots_.clear();
+    staticCtrlCount_ = 0;
+    radixNodes_.clear();
+    radixRoutes_.clear();
     ctrlVector_.clear();
     wsCtrlMap_.clear();
     wsCtrlVector_.clear();
+}
+
+auto HttpControllersRouter::findStaticCtrl(std::string_view key)
+    -> HttpControllerRouterItem *
+{
+    if (staticCtrlSlots_.empty())
+        return nullptr;
+    const size_t mask = staticCtrlSlots_.size() - 1;
+    size_t idx = static_cast<size_t>(staticCtrlHash(key)) & mask;
+    while (staticCtrlSlots_[idx].occupied_)
+    {
+        if (staticCtrlSlots_[idx].key_ == key)
+            return &staticCtrlSlots_[idx].item_;
+        idx = (idx + 1) & mask;
+    }
+    return nullptr;
+}
+
+auto HttpControllersRouter::insertStaticCtrl(const std::string &key,
+                                             HttpControllerRouterItem &&item)
+    -> HttpControllerRouterItem &
+{
+    if (staticCtrlSlots_.empty() ||
+        (staticCtrlCount_ + 1) * 10 > staticCtrlSlots_.size() * 7)
+    {
+        size_t newSize = staticCtrlSlots_.empty()
+                             ? 64
+                             : staticCtrlSlots_.size() * 2;
+        std::vector<StaticCtrlSlot> grown(newSize);
+        const size_t mask = newSize - 1;
+        for (auto &slot : staticCtrlSlots_)
+        {
+            if (!slot.occupied_)
+                continue;
+            size_t idx = static_cast<size_t>(staticCtrlHash(slot.key_)) & mask;
+            while (grown[idx].occupied_)
+                idx = (idx + 1) & mask;
+            grown[idx].key_ = std::move(slot.key_);
+            grown[idx].item_ = std::move(slot.item_);
+            grown[idx].occupied_ = true;
+        }
+        staticCtrlSlots_ = std::move(grown);
+    }
+    const size_t mask = staticCtrlSlots_.size() - 1;
+    size_t idx = static_cast<size_t>(staticCtrlHash(key)) & mask;
+    while (staticCtrlSlots_[idx].occupied_)
+    {
+        if (staticCtrlSlots_[idx].key_ == key)
+            return staticCtrlSlots_[idx].item_;
+        idx = (idx + 1) & mask;
+    }
+    staticCtrlSlots_[idx].key_ = key;
+    staticCtrlSlots_[idx].item_ = std::move(item);
+    staticCtrlSlots_[idx].occupied_ = true;
+    ++staticCtrlCount_;
+    return staticCtrlSlots_[idx].item_;
 }
 
 std::vector<HttpHandlerInfo> HttpControllersRouter::getHandlersInfo() const
@@ -127,9 +253,10 @@ std::vector<HttpHandlerInfo> HttpControllersRouter::getHandlersInfo() const
     {
         gatherInfo(item.pathPattern_, item);
     }
-    for (auto &[key, item] : ctrlMap_)
+    for (auto &slot : staticCtrlSlots_)
     {
-        gatherInfo(item.pathPattern_, item);
+        if (slot.occupied_)
+            gatherInfo(slot.item_.pathPattern_, slot.item_);
     }
     for (auto &[path, item] : wsCtrlMap_)
     {
@@ -536,10 +663,12 @@ void HttpControllersRouter::addHttpPath(
         std::regex_replace(originPath, regex, "([^/]*)");
     if (originPath != pathParameterPattern)
     {
-        addRegexCtrlBinder(binderInfo,
-                           path,
-                           pathParameterPattern,
-                           validMethods);
+        const size_t ctrlIndex = addRegexCtrlBinder(binderInfo,
+                                                    path,
+                                                    pathParameterPattern,
+                                                    validMethods);
+        if (radixRegisterRoute(ctrlIndex, originPath))
+            ctrlVector_[ctrlIndex].inRadix_ = true;
         return;
     }
 
@@ -549,65 +678,531 @@ void HttpControllersRouter::addHttpPath(
                    std::back_inserter(loweredPath),
                    [](unsigned char c) { return tolower(c); });
 
-    HttpControllerRouterItem *routerItemPtr;
-    auto it = ctrlMap_.find(loweredPath);
-    if (it != ctrlMap_.end())
+    HttpControllerRouterItem router;
+    router.pathParameterPattern_ = pathParameterPattern;
+    router.pathPattern_ = path;
+    auto &routerItem = insertStaticCtrl(loweredPath, std::move(router));
+
+    addCtrlBinderToRouterItem(binderInfo, routerItem, validMethods);
+}
+
+bool HttpControllersRouter::radixRegisterRoute(size_t ctrlIndex,
+                                               const std::string &originPath)
+{
+    for (const auto &existing : radixRoutes_)
     {
-        routerItemPtr = &it->second;
+        if (existing->ctrlIndex_ == ctrlIndex)
+            return true;
+    }
+    auto record = std::make_unique<RadixRoute>();
+    record->templateText_ = originPath;
+    record->ctrlIndex_ = ctrlIndex;
+    {
+        const std::string &tpl = record->templateText_;
+        std::vector<RadixToken> tokens;
+        size_t litStart = 0;
+        size_t i = 0;
+        bool eligible = true;
+        auto flushLiteral = [&](size_t upto) {
+            if (!eligible || upto <= litStart)
+                return;
+            for (size_t k = litStart; k < upto; ++k)
+            {
+                if (radixIsRegexMeta(tpl[k]))
+                {
+                    eligible = false;
+                    return;
+                }
+            }
+            tokens.push_back(RadixToken{
+                false,
+                std::string_view(tpl.data() + litStart, upto - litStart)});
+        };
+        while (i < tpl.size() && eligible)
+        {
+            if (tpl[i] != '{')
+            {
+                ++i;
+                continue;
+            }
+            size_t j = i + 1;
+            while (j < tpl.size() && tpl[j] != '}' && tpl[j] != '/' &&
+                   tpl[j] != '{')
+                ++j;
+            if (j >= tpl.size() || tpl[j] != '}')
+            {
+                eligible = false;
+                break;
+            }
+            flushLiteral(i);
+            if (!eligible)
+                break;
+            tokens.push_back(RadixToken{
+                true,
+                std::string_view(tpl.data() + i + 1, j - i - 1)});
+            i = j + 1;
+            litStart = i;
+        }
+        if (eligible)
+            flushLiteral(tpl.size());
+        if (!eligible)
+            return false;
+        record->tokens_ = std::move(tokens);
+    }
+    const int32_t routeIndex = static_cast<int32_t>(radixRoutes_.size());
+    radixRoutes_.push_back(std::move(record));
+    if (radixNodes_.empty())
+        radixNodes_.push_back(RadixNode{});
+    const RadixRoute &route = *radixRoutes_.back();
+    std::function<void(int32_t, std::string_view, size_t)> insertLiteral =
+        [&](int32_t nodeIdx, std::string_view text, size_t nextTok) {
+            int32_t bestChild = -1;
+            size_t bestCommon = 0;
+            for (const int32_t childIdx :
+                 radixNodes_[nodeIdx].literalChildren_)
+            {
+                const size_t common = radixCommonPrefix(
+                    radixNodes_[childIdx].edge_, text);
+                if (common > bestCommon)
+                {
+                    bestCommon = common;
+                    bestChild = childIdx;
+                }
+            }
+            if (bestChild < 0)
+            {
+                const int32_t childIdx =
+                    static_cast<int32_t>(radixNodes_.size());
+                RadixNode fresh;
+                fresh.edge_ = std::string(text);
+                radixNodes_.push_back(std::move(fresh));
+                radixNodes_[nodeIdx].literalChildren_.push_back(childIdx);
+                std::function<void(int32_t, size_t)> insertTokens =
+                    [&](int32_t atNode, size_t tokIdx) {
+                        if (tokIdx >= route.tokens_.size())
+                        {
+                            if (radixNodes_[atNode].terminalRoute_ < 0)
+                                radixNodes_[atNode].terminalRoute_ = routeIndex;
+                            return;
+                        }
+                        const RadixToken &tok = route.tokens_[tokIdx];
+                        if (tok.isParam)
+                        {
+                            if (radixNodes_[atNode].paramChild_ < 0)
+                            {
+                                const int32_t paramIdx = static_cast<int32_t>(
+                                    radixNodes_.size());
+                                radixNodes_.push_back(RadixNode{});
+                                radixNodes_[atNode].paramChild_ = paramIdx;
+                            }
+                            insertTokens(radixNodes_[atNode].paramChild_,
+                                         tokIdx + 1);
+                        }
+                        else
+                        {
+                            insertLiteral(atNode, tok.text, tokIdx + 1);
+                        }
+                    };
+                insertTokens(childIdx, nextTok);
+                return;
+            }
+            RadixNode &child = radixNodes_[bestChild];
+            if (bestCommon == child.edge_.size())
+            {
+                if (bestCommon == text.size())
+                {
+                    if (nextTok >= route.tokens_.size())
+                    {
+                        if (child.terminalRoute_ < 0)
+                            child.terminalRoute_ = routeIndex;
+                        return;
+                    }
+                    const RadixToken &tok = route.tokens_[nextTok];
+                    if (tok.isParam)
+                    {
+                        if (radixNodes_[bestChild].paramChild_ < 0)
+                        {
+                            const int32_t paramIdx = static_cast<int32_t>(
+                                radixNodes_.size());
+                            radixNodes_.push_back(RadixNode{});
+                            radixNodes_[bestChild].paramChild_ = paramIdx;
+                        }
+                        std::function<void(int32_t, size_t)> walkTokens =
+                            [&](int32_t atNode, size_t tokIdx) {
+                                if (tokIdx >= route.tokens_.size())
+                                {
+                                    if (radixNodes_[atNode].terminalRoute_ < 0)
+                                        radixNodes_[atNode].terminalRoute_ =
+                                            routeIndex;
+                                    return;
+                                }
+                                const RadixToken &next =
+                                    route.tokens_[tokIdx];
+                                if (next.isParam)
+                                {
+                                    if (radixNodes_[atNode].paramChild_ < 0)
+                                    {
+                                        const int32_t paramIdx =
+                                            static_cast<int32_t>(
+                                                radixNodes_.size());
+                                        radixNodes_.push_back(RadixNode{});
+                                        radixNodes_[atNode].paramChild_ =
+                                            paramIdx;
+                                    }
+                                    walkTokens(
+                                        radixNodes_[atNode].paramChild_,
+                                        tokIdx + 1);
+                                }
+                                else
+                                {
+                                    insertLiteral(atNode,
+                                                  next.text,
+                                                  tokIdx + 1);
+                                }
+                            };
+                        walkTokens(radixNodes_[bestChild].paramChild_,
+                                   nextTok + 1);
+                    }
+                    else
+                    {
+                        insertLiteral(bestChild, tok.text, nextTok + 1);
+                    }
+                    return;
+                }
+                insertLiteral(bestChild,
+                              text.substr(bestCommon),
+                              nextTok);
+                return;
+            }
+            RadixNode suffix;
+            suffix.edge_ = child.edge_.substr(bestCommon);
+            suffix.paramChild_ = child.paramChild_;
+            suffix.literalChildren_ = child.literalChildren_;
+            suffix.terminalRoute_ = child.terminalRoute_;
+            const int32_t suffixIdx =
+                static_cast<int32_t>(radixNodes_.size());
+            radixNodes_.push_back(std::move(suffix));
+            RadixNode &splitNode = radixNodes_[bestChild];
+            splitNode.edge_ = splitNode.edge_.substr(0, bestCommon);
+            splitNode.paramChild_ = -1;
+            splitNode.terminalRoute_ = -1;
+            splitNode.literalChildren_ = {suffixIdx};
+            if (bestCommon == text.size())
+            {
+                if (nextTok >= route.tokens_.size())
+                {
+                    radixNodes_[bestChild].terminalRoute_ = routeIndex;
+                    return;
+                }
+                const RadixToken &tok = route.tokens_[nextTok];
+                if (tok.isParam)
+                {
+                    const int32_t paramIdx =
+                        static_cast<int32_t>(radixNodes_.size());
+                    radixNodes_.push_back(RadixNode{});
+                    radixNodes_[bestChild].paramChild_ = paramIdx;
+                    std::function<void(int32_t, size_t)> walkTokens =
+                        [&](int32_t atNode, size_t tokIdx) {
+                            if (tokIdx >= route.tokens_.size())
+                            {
+                                if (radixNodes_[atNode].terminalRoute_ < 0)
+                                    radixNodes_[atNode].terminalRoute_ =
+                                        routeIndex;
+                                return;
+                            }
+                            const RadixToken &next = route.tokens_[tokIdx];
+                            if (next.isParam)
+                            {
+                                if (radixNodes_[atNode].paramChild_ < 0)
+                                {
+                                    const int32_t pIdx =
+                                        static_cast<int32_t>(radixNodes_.size());
+                                    radixNodes_.push_back(RadixNode{});
+                                    radixNodes_[atNode].paramChild_ = pIdx;
+                                }
+                                walkTokens(radixNodes_[atNode].paramChild_,
+                                           tokIdx + 1);
+                            }
+                            else
+                            {
+                                insertLiteral(atNode,
+                                              next.text,
+                                              tokIdx + 1);
+                            }
+                        };
+                    walkTokens(paramIdx, nextTok + 1);
+                }
+                else
+                {
+                    insertLiteral(bestChild, tok.text, nextTok + 1);
+                }
+                return;
+            }
+            const int32_t freshIdx =
+                static_cast<int32_t>(radixNodes_.size());
+            RadixNode fresh;
+            fresh.edge_ = std::string(text.substr(bestCommon));
+            radixNodes_.push_back(std::move(fresh));
+            radixNodes_[bestChild].literalChildren_.push_back(freshIdx);
+            if (nextTok >= route.tokens_.size())
+            {
+                radixNodes_[freshIdx].terminalRoute_ = routeIndex;
+                return;
+            }
+            const RadixToken &tok = route.tokens_[nextTok];
+            if (tok.isParam)
+            {
+                const int32_t paramIdx =
+                    static_cast<int32_t>(radixNodes_.size());
+                radixNodes_.push_back(RadixNode{});
+                radixNodes_[freshIdx].paramChild_ = paramIdx;
+                std::function<void(int32_t, size_t)> walkTokens =
+                    [&](int32_t atNode, size_t tokIdx) {
+                        if (tokIdx >= route.tokens_.size())
+                        {
+                            if (radixNodes_[atNode].terminalRoute_ < 0)
+                                radixNodes_[atNode].terminalRoute_ = routeIndex;
+                            return;
+                        }
+                        const RadixToken &next = route.tokens_[tokIdx];
+                        if (next.isParam)
+                        {
+                            if (radixNodes_[atNode].paramChild_ < 0)
+                            {
+                                const int32_t pIdx = static_cast<int32_t>(
+                                    radixNodes_.size());
+                                radixNodes_.push_back(RadixNode{});
+                                radixNodes_[atNode].paramChild_ = pIdx;
+                            }
+                            walkTokens(radixNodes_[atNode].paramChild_,
+                                       tokIdx + 1);
+                        }
+                        else
+                        {
+                            insertLiteral(atNode, next.text, tokIdx + 1);
+                        }
+                    };
+                walkTokens(paramIdx, nextTok + 1);
+            }
+            else
+            {
+                insertLiteral(freshIdx, tok.text, nextTok + 1);
+            }
+        };
+    if (route.tokens_.empty())
+    {
+        radixNodes_.front().terminalRoute_ = routeIndex;
+    }
+    else if (route.tokens_.front().isParam)
+    {
+        const int32_t paramIdx = static_cast<int32_t>(radixNodes_.size());
+        radixNodes_.push_back(RadixNode{});
+        radixNodes_.front().paramChild_ = paramIdx;
+        std::function<void(int32_t, size_t)> walkTokens =
+            [&](int32_t atNode, size_t tokIdx) {
+                if (tokIdx >= route.tokens_.size())
+                {
+                    if (radixNodes_[atNode].terminalRoute_ < 0)
+                        radixNodes_[atNode].terminalRoute_ = routeIndex;
+                    return;
+                }
+                const RadixToken &tok = route.tokens_[tokIdx];
+                if (tok.isParam)
+                {
+                    if (radixNodes_[atNode].paramChild_ < 0)
+                    {
+                        const int32_t pIdx =
+                            static_cast<int32_t>(radixNodes_.size());
+                        radixNodes_.push_back(RadixNode{});
+                        radixNodes_[atNode].paramChild_ = pIdx;
+                    }
+                    walkTokens(radixNodes_[atNode].paramChild_, tokIdx + 1);
+                }
+                else
+                {
+                    insertLiteral(atNode, tok.text, tokIdx + 1);
+                }
+            };
+        walkTokens(paramIdx, 1);
     }
     else
     {
-        struct HttpControllerRouterItem router;
-        router.pathParameterPattern_ = pathParameterPattern;
-        router.pathPattern_ = path;
-        routerItemPtr =
-            &ctrlMap_.emplace(loweredPath, std::move(router)).first->second;
+        insertLiteral(0, route.tokens_.front().text, 1);
     }
+    return true;
+}
 
-    addCtrlBinderToRouterItem(binderInfo, *routerItemPtr, validMethods);
+bool HttpControllersRouter::radixLookup(std::string_view path,
+                                        HttpMethod method,
+                                        size_t &winnerCtrlIndex,
+                                        int32_t &winnerRouteIndex)
+{
+    winnerCtrlIndex = ctrlVector_.size();
+    winnerRouteIndex = -1;
+    if (radixNodes_.empty() || path.size() > 0xffffffffULL)
+        return false;
+    struct Frame
+    {
+        int32_t node;
+        uint32_t pos;
+    };
+    Frame stack[256];
+    size_t stackSize = 0;
+    uint64_t visited[1024];
+    size_t visitedCount = 0;
+    int32_t candidates[64];
+    size_t candidateCount = 0;
+    bool overflow = false;
+    auto pushFrame = [&](int32_t node, size_t pos) {
+        const uint64_t code =
+            (static_cast<uint64_t>(static_cast<uint32_t>(node)) << 32) |
+            static_cast<uint32_t>(pos);
+        for (size_t i = 0; i < visitedCount; ++i)
+        {
+            if (visited[i] == code)
+                return true;
+        }
+        if (visitedCount >= 1024 || stackSize >= 256)
+            return false;
+        visited[visitedCount++] = code;
+        stack[stackSize++] = Frame{node, static_cast<uint32_t>(pos)};
+        return true;
+    };
+    if (!pushFrame(0, 0))
+        return true;
+    while (stackSize > 0 && !overflow)
+    {
+        const Frame frame = stack[--stackSize];
+        const RadixNode &node = radixNodes_[frame.node];
+        const size_t pos = frame.pos;
+        if (pos == path.size() && node.terminalRoute_ >= 0)
+        {
+            bool seen = false;
+            for (size_t i = 0; i < candidateCount; ++i)
+            {
+                if (candidates[i] == node.terminalRoute_)
+                {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen)
+            {
+                if (candidateCount >= 64)
+                {
+                    overflow = true;
+                    break;
+                }
+                candidates[candidateCount++] = node.terminalRoute_;
+            }
+        }
+        if (node.paramChild_ >= 0)
+        {
+            size_t maxRun = 0;
+            while (pos + maxRun < path.size() && path[pos + maxRun] != '/')
+                ++maxRun;
+            for (size_t split = 0; split <= maxRun; ++split)
+            {
+                if (!pushFrame(node.paramChild_, pos + split))
+                {
+                    overflow = true;
+                    break;
+                }
+            }
+            if (overflow)
+                break;
+        }
+        for (const int32_t childIdx : node.literalChildren_)
+        {
+            const RadixNode &child = radixNodes_[childIdx];
+            if (radixLiteralMatches(child.edge_, path, pos))
+            {
+                if (!pushFrame(childIdx, pos + child.edge_.size()))
+                {
+                    overflow = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (overflow)
+        return true;
+    for (size_t i = 0; i < candidateCount; ++i)
+    {
+        const int32_t routeIdx = candidates[i];
+        const RadixRoute &rec =
+            *radixRoutes_[static_cast<size_t>(routeIdx)];
+        const auto &item = ctrlVector_[rec.ctrlIndex_];
+        if (item.binders_[method] && rec.ctrlIndex_ < winnerCtrlIndex)
+        {
+            winnerCtrlIndex = rec.ctrlIndex_;
+            winnerRouteIndex = routeIdx;
+        }
+    }
+    return false;
 }
 
 RouteResult HttpControllersRouter::route(const HttpRequestImplPtr &req)
 {
     const std::string &path = req->path();
-    std::string loweredPath;
-    const std::string *pathKey = &path;
-    if (std::any_of(path.begin(), path.end(), [](unsigned char c) {
-            return c != tolower(c);
-        }))
-    {
-        loweredPath.resize(path.size());
-        std::transform(path.begin(),
-                       path.end(),
-                       loweredPath.begin(),
-                       [](unsigned char c) { return tolower(c); });
-        pathKey = &loweredPath;
-    }
-    {
-        auto it = simpleCtrlMap_.find(*pathKey);
-        if (it != simpleCtrlMap_.end())
+    RouteResult routeResult{RouteResult::NotFound, nullptr};
+    const auto checkSimpleMap = [&](const std::string &key) {
+        auto it = simpleCtrlMap_.find(key);
+        if (it == simpleCtrlMap_.end())
+            return false;
+        auto &ctrlInfo = it->second;
+        req->setMatchedPathPattern(it->first);
+        auto &binder = ctrlInfo.binders_[req->method()];
+        if (!binder) [[unlikely]]
         {
-            auto &ctrlInfo = it->second;
-            req->setMatchedPathPattern(it->first);
-            auto &binder = ctrlInfo.binders_[req->method()];
-            if (!binder) [[unlikely]]
-            {
-                return {RouteResult::MethodNotAllowed, nullptr};
-            }
-            return {RouteResult::Success, binder};
+            routeResult = {RouteResult::MethodNotAllowed, nullptr};
         }
-    }
+        else
+        {
+            routeResult = {RouteResult::Success, binder};
+        }
+        return true;
+    };
+    if (checkSimpleMap(path))
+        return routeResult;
     HttpControllerRouterItem *routerItemPtr = nullptr;
     std::smatch result;
-    auto it = ctrlMap_.find(*pathKey);
-    if (it != ctrlMap_.end())
+    bool radixSelected = false;
+    int32_t radixWinnerRoute = -1;
+    if (auto *staticItem = findStaticCtrl(path))
+        routerItemPtr = staticItem;
+    if (!routerItemPtr)
     {
-        routerItemPtr = &it->second;
-    }
-    else
-    {
-        for (auto &item : ctrlVector_)
+        std::string loweredPath;
+        if (std::any_of(path.begin(), path.end(), [](unsigned char c) {
+                return c != tolower(c);
+            }))
         {
+            loweredPath.resize(path.size());
+            std::transform(path.begin(),
+                           path.end(),
+                           loweredPath.begin(),
+                           [](unsigned char c) { return tolower(c); });
+            if (checkSimpleMap(loweredPath))
+                return routeResult;
+            if (auto *staticItem = findStaticCtrl(loweredPath))
+                routerItemPtr = staticItem;
+        }
+    }
+    if (!routerItemPtr)
+    {
+        size_t radixWinnerIndex = ctrlVector_.size();
+        const bool radixOverflow = radixLookup(path,
+                                                req->method(),
+                                                radixWinnerIndex,
+                                                radixWinnerRoute);
+        const size_t scanLimit =
+            radixOverflow ? ctrlVector_.size() : radixWinnerIndex;
+        for (size_t i = 0; i < scanLimit; ++i)
+        {
+            auto &item = ctrlVector_[i];
+            if (!radixOverflow && item.inRadix_)
+                continue;
             const auto &ctrlRegex = item.regex_;
             if (item.binders_[req->method()] &&
                 std::regex_match(path, result, ctrlRegex))
@@ -615,6 +1210,12 @@ RouteResult HttpControllersRouter::route(const HttpRequestImplPtr &req)
                 routerItemPtr = &item;
                 break;
             }
+        }
+        if (!routerItemPtr && !radixOverflow &&
+            radixWinnerIndex < ctrlVector_.size())
+        {
+            routerItemPtr = &ctrlVector_[radixWinnerIndex];
+            radixSelected = true;
         }
     }
     if (!routerItemPtr) [[unlikely]]
@@ -630,7 +1231,66 @@ RouteResult HttpControllersRouter::route(const HttpRequestImplPtr &req)
         return {RouteResult::MethodNotAllowed, nullptr};
     }
     std::vector<std::string> params;
-    for (size_t j = 1; j < result.size(); ++j)
+    bool radixParamsDone = false;
+    if (radixSelected && radixWinnerRoute >= 0)
+    {
+        const RadixRoute &routeRec =
+            *radixRoutes_[static_cast<size_t>(radixWinnerRoute)];
+        size_t paramCount = 0;
+        for (const auto &tok : routeRec.tokens_)
+        {
+            if (tok.isParam)
+                ++paramCount;
+        }
+        std::vector<std::string_view> captures(paramCount);
+        uint64_t steps = 0;
+        const uint64_t stepBudget = 100000;
+        std::function<bool(size_t, size_t, size_t)> matchFrom =
+            [&](size_t tokIdx, size_t pos, size_t paramOrd) -> bool {
+            if (++steps > stepBudget)
+                return false;
+            if (tokIdx >= routeRec.tokens_.size())
+                return pos == path.size();
+            const RadixToken &tok = routeRec.tokens_[tokIdx];
+            if (!tok.isParam)
+            {
+                return radixLiteralMatches(tok.text, path, pos) &&
+                       matchFrom(tokIdx + 1, pos + tok.text.size(), paramOrd);
+            }
+            size_t maxRun = 0;
+            while (pos + maxRun < path.size() && path[pos + maxRun] != '/')
+                ++maxRun;
+            for (size_t split = maxRun + 1; split-- > 0;)
+            {
+                captures[paramOrd] =
+                    std::string_view(path.data() + pos, split);
+                if (matchFrom(tokIdx + 1, pos + split, paramOrd + 1))
+                    return true;
+                if (steps > stepBudget)
+                    return false;
+            }
+            return false;
+        };
+        if (matchFrom(0, 0, 0))
+        {
+            for (size_t c = 0; c < captures.size(); ++c)
+            {
+                size_t place = c + 1;
+                if (c < binder->parameterPlaces_.size())
+                    place = binder->parameterPlaces_[c];
+                if (place > params.size())
+                    params.resize(place);
+                params[place - 1] = std::string(captures[c]);
+            }
+            radixParamsDone = true;
+        }
+        else
+        {
+            std::regex_match(path, result, routerItem.regex_);
+        }
+    }
+    if (!radixParamsDone)
+        for (size_t j = 1; j < result.size(); ++j)
     {
         if (!result[j].matched)
             continue;
@@ -674,32 +1334,38 @@ RouteResult HttpControllersRouter::routeWs(const HttpRequestImplPtr &req)
     if (!wsKey.empty())
     {
         const std::string &path = req->path();
-        std::string loweredPath;
-        const std::string *pathKey = &path;
-        if (std::any_of(path.begin(), path.end(), [](unsigned char c) {
-                return c != tolower(c);
-            }))
-        {
-            loweredPath.resize(path.size());
-            std::transform(path.begin(),
-                           path.end(),
-                           loweredPath.begin(),
-                           [](unsigned char c) { return tolower(c); });
-            pathKey = &loweredPath;
-        }
-        auto iter = wsCtrlMap_.find(*pathKey);
-        if (iter != wsCtrlMap_.end())
-        {
+        RouteResult routeResult{RouteResult::NotFound, nullptr};
+        const auto checkWsMap = [&](const std::string &key) {
+            auto iter = wsCtrlMap_.find(key);
+            if (iter == wsCtrlMap_.end())
+                return false;
             auto &ctrlInfo = iter->second;
             req->setMatchedPathPattern(iter->first);
             auto &binder = ctrlInfo.binders_[req->method()];
             if (!binder) [[unlikely]]
             {
-                return {RouteResult::MethodNotAllowed, nullptr};
+                routeResult = {RouteResult::MethodNotAllowed, nullptr};
             }
-            return {RouteResult::Success, binder};
+            else
+            {
+                routeResult = {RouteResult::Success, binder};
+            }
+            return true;
+        };
+        if (checkWsMap(path))
+            return routeResult;
+        if (std::any_of(path.begin(), path.end(), [](unsigned char c) {
+                return c != tolower(c);
+            }))
+        {
+            std::string loweredPath(path.size(), '\0');
+            std::transform(path.begin(),
+                           path.end(),
+                           loweredPath.begin(),
+                           [](unsigned char c) { return tolower(c); });
+            if (checkWsMap(loweredPath))
+                return routeResult;
         }
-        else
         {
             for (auto &ctrlInfo : wsCtrlVector_)
             {
@@ -721,31 +1387,32 @@ RouteResult HttpControllersRouter::routeWs(const HttpRequestImplPtr &req)
     return {RouteResult::NotFound, nullptr};
 }
 
-void HttpControllersRouter::addRegexCtrlBinder(
+size_t HttpControllersRouter::addRegexCtrlBinder(
     const std::shared_ptr<HttpControllerBinder> &binderPtr,
     const std::string &pathPattern,
     const std::string &pathParameterPattern,
     const std::vector<HttpMethod> &methods)
 {
-    HttpControllerRouterItem *routerItemPtr;
     auto existRouter = std::find_if(ctrlVector_.begin(),
                                     ctrlVector_.end(),
                                     [&pathParameterPattern](const auto &item) {
                                         return item.pathParameterPattern_ ==
                                                pathParameterPattern;
                                     });
+    size_t index;
     if (existRouter == ctrlVector_.end())
     {
         struct HttpControllerRouterItem router;
         router.pathParameterPattern_ = pathParameterPattern;
         router.pathPattern_ = pathPattern;
         ctrlVector_.push_back(std::move(router));
-        routerItemPtr = &ctrlVector_.back();
+        index = ctrlVector_.size() - 1;
     }
     else
     {
-        routerItemPtr = &(*existRouter);
+        index = static_cast<size_t>(existRouter - ctrlVector_.begin());
     }
 
-    addCtrlBinderToRouterItem(binderPtr, *routerItemPtr, methods);
+    addCtrlBinderToRouterItem(binderPtr, ctrlVector_[index], methods);
+    return index;
 }

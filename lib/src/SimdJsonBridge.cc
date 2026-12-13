@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <utility>
 
 namespace drogon::detail
@@ -25,6 +26,7 @@ bool failWith(std::string *errorOut, std::string message)
 std::string simdErrorString(simdjson::error_code error)
 {
     std::string message{"simdjson error "};
+    message.reserve(48);
     message.append(std::to_string(static_cast<int>(error)));
     message.append(": ");
     const char *text = simdjson::error_message(error);
@@ -128,6 +130,7 @@ bool convertElementToOwn(const simdjson::dom::element &element,
                 return failWith(errorOut, simdErrorString(error));
             }
             JsonValue array(JsonValue::Type::Array);
+            array.reserveArray(domArray.size());
             for (const auto child : domArray)
             {
                 JsonValue converted;
@@ -168,7 +171,7 @@ bool convertElementToOwn(const simdjson::dom::element &element,
                 {
                     return false;
                 }
-                object[field.key] = std::move(converted);
+                object.insertOrAssign(field.key, std::move(converted));
             }
             out = std::move(object);
             return true;
@@ -179,6 +182,300 @@ bool convertElementToOwn(const simdjson::dom::element &element,
     }
     return failWith(errorOut, "simdjson bridge: unknown element type");
 }
+simdjson::dom::parser &threadLocalParser()
+{
+    thread_local simdjson::dom::parser parser;
+    return parser;
+}
+
+bool parseDomToOwn(simdjson::padded_string_view view,
+                   JsonValue &out,
+                   std::string *errorOut,
+                   const SimdJsonParseOptions &options)
+{
+    try
+    {
+        auto document = threadLocalParser().parse(view);
+        simdjson::dom::element root;
+        const auto error = std::move(document).get(root);
+        if (error)
+        {
+            return failWith(errorOut, simdErrorString(error));
+        }
+        JsonValue converted;
+        size_t count = 0;
+        if (!convertElementToOwn(root,
+                                 converted,
+                                 0,
+                                 count,
+                                 options,
+                                 errorOut))
+        {
+            return false;
+        }
+        out = std::move(converted);
+        return true;
+    }
+    catch (const std::exception &ex)
+    {
+        return failWith(errorOut,
+                        std::string{"simdjson bridge: "} + ex.what());
+    }
+}
+
+simdjson::ondemand::parser &threadLocalOnDemandParser()
+{
+    thread_local simdjson::ondemand::parser parser;
+    return parser;
+}
+bool convertValueToOwn(simdjson::ondemand::value &value,
+                       JsonValue &out,
+                       size_t depth,
+                       size_t &count,
+                       const SimdJsonParseOptions &options,
+                       std::string *errorOut)
+{
+    if (++count > options.maxElements)
+    {
+        return failWith(errorOut, "simdjson bridge: element count limit exceeded");
+    }
+    if (depth > options.maxDepth)
+    {
+        return failWith(errorOut, "simdjson bridge: depth limit exceeded");
+    }
+
+    simdjson::ondemand::json_type type{};
+    const auto typeError = value.type().get(type);
+    if (typeError)
+    {
+        return failWith(errorOut, simdErrorString(typeError));
+    }
+
+    switch (type)
+    {
+        case simdjson::ondemand::json_type::null:
+        {
+            bool isNull = false;
+            const auto error = value.is_null().get(isNull);
+            if (error)
+            {
+                return failWith(errorOut, simdErrorString(error));
+            }
+            out = JsonValue();
+            return true;
+        }
+
+        case simdjson::ondemand::json_type::boolean:
+        {
+            bool flag = false;
+            const auto error = value.get_bool().get(flag);
+            if (error)
+            {
+                return failWith(errorOut, simdErrorString(error));
+            }
+            out = JsonValue(flag);
+            return true;
+        }
+
+        case simdjson::ondemand::json_type::number:
+        {
+            simdjson::ondemand::number number{};
+            const auto error = value.get_number().get(number);
+            if (error)
+            {
+                if (error == simdjson::BIGINT_ERROR)
+                {
+                    return failWith(errorOut,
+                                    "simdjson bridge: integer out of range");
+                }
+                return failWith(errorOut, simdErrorString(error));
+            }
+            switch (number.get_number_type())
+            {
+                case simdjson::ondemand::number_type::signed_integer:
+                    out = JsonValue(number.get_int64());
+                    return true;
+                case simdjson::ondemand::number_type::unsigned_integer:
+                    out = JsonValue(number.get_uint64());
+                    return true;
+                case simdjson::ondemand::number_type::floating_point_number:
+                    out = JsonValue(number.get_double());
+                    return true;
+                default:
+                    return failWith(errorOut,
+                                    "simdjson bridge: integer out of range");
+            }
+        }
+
+        case simdjson::ondemand::json_type::string:
+        {
+            std::string_view text;
+            const auto error = value.get_string().get(text);
+            if (error)
+            {
+                return failWith(errorOut, simdErrorString(error));
+            }
+            out = JsonValue(text);
+            return true;
+        }
+
+        case simdjson::ondemand::json_type::array:
+        {
+            auto arrayResult = value.get_array();
+            simdjson::ondemand::array odArray;
+            const auto arrayError = std::move(arrayResult).get(odArray);
+            if (arrayError)
+            {
+                return failWith(errorOut, simdErrorString(arrayError));
+            }
+            JsonValue array(JsonValue::Type::Array);
+            auto beginResult = odArray.begin();
+            simdjson::ondemand::array_iterator it{};
+            const auto beginError = std::move(beginResult).get(it);
+            if (beginError)
+            {
+                return failWith(errorOut, simdErrorString(beginError));
+            }
+            auto endResult = odArray.end();
+            simdjson::ondemand::array_iterator endIt{};
+            const auto endError = std::move(endResult).get(endIt);
+            if (endError)
+            {
+                return failWith(errorOut, simdErrorString(endError));
+            }
+            for (; it != endIt; ++it)
+            {
+                auto elemResult = *it;
+                simdjson::ondemand::value elem{};
+                const auto elemError = std::move(elemResult).get(elem);
+                if (elemError)
+                {
+                    return failWith(errorOut, simdErrorString(elemError));
+                }
+                JsonValue converted;
+                if (!convertValueToOwn(elem,
+                                       converted,
+                                       depth + 1,
+                                       count,
+                                       options,
+                                       errorOut))
+                {
+                    return false;
+                }
+                array.append(std::move(converted));
+            }
+            out = std::move(array);
+            return true;
+        }
+
+        case simdjson::ondemand::json_type::object:
+        {
+            auto objectResult = value.get_object();
+            simdjson::ondemand::object odObject;
+            const auto objectError = std::move(objectResult).get(odObject);
+            if (objectError)
+            {
+                return failWith(errorOut, simdErrorString(objectError));
+            }
+            JsonValue object(JsonValue::Type::Object);
+            auto beginResult = odObject.begin();
+            simdjson::ondemand::object_iterator it{};
+            const auto beginError = std::move(beginResult).get(it);
+            if (beginError)
+            {
+                return failWith(errorOut, simdErrorString(beginError));
+            }
+            auto endResult = odObject.end();
+            simdjson::ondemand::object_iterator endIt{};
+            const auto endError = std::move(endResult).get(endIt);
+            if (endError)
+            {
+                return failWith(errorOut, simdErrorString(endError));
+            }
+            for (; it != endIt; ++it)
+            {
+                auto fieldResult = *it;
+                std::string_view key;
+                const auto keyError = fieldResult.unescaped_key().get(key);
+                if (keyError)
+                {
+                    return failWith(errorOut, simdErrorString(keyError));
+                }
+                simdjson::ondemand::value fieldValue{};
+                const auto valueError = fieldResult.value().get(fieldValue);
+                if (valueError)
+                {
+                    return failWith(errorOut, simdErrorString(valueError));
+                }
+                JsonValue converted;
+                if (!convertValueToOwn(fieldValue,
+                                       converted,
+                                       depth + 1,
+                                       count,
+                                       options,
+                                       errorOut))
+                {
+                    return false;
+                }
+                object.insertOrAssign(key, std::move(converted));
+            }
+            out = std::move(object);
+            return true;
+        }
+
+        default:
+            return failWith(errorOut, "simdjson bridge: unknown element type");
+    }
+}
+
+bool parseOnDemandToOwn(simdjson::padded_string_view view,
+                        JsonValue &out,
+                        std::string *errorOut,
+                        const SimdJsonParseOptions &options)
+{
+    try
+    {
+        auto documentResult = threadLocalOnDemandParser().iterate(view);
+        simdjson::ondemand::document document;
+        const auto documentError =
+            std::move(documentResult).get(document);
+        if (documentError)
+        {
+            return failWith(errorOut, simdErrorString(documentError));
+        }
+        auto valueResult = document.get_value();
+        simdjson::ondemand::value root{};
+        const auto valueError = std::move(valueResult).get(root);
+        if (valueError)
+        {
+            return failWith(errorOut, simdErrorString(valueError));
+        }
+        JsonValue converted;
+        size_t count = 0;
+        if (!convertValueToOwn(root,
+                               converted,
+                               0,
+                               count,
+                               options,
+                               errorOut))
+        {
+            return false;
+        }
+        const auto validateError = document.validate();
+        if (validateError)
+        {
+            return failWith(errorOut, simdErrorString(validateError));
+        }
+        out = std::move(converted);
+        return true;
+    }
+    catch (const std::exception &ex)
+    {
+        return failWith(errorOut,
+                        std::string{"simdjson bridge: "} + ex.what());
+    }
+}
+
 unsigned utf8ToCodepointFast(const char *&s, const char *e)
 {
     const unsigned replacement = 0xFFFD;
@@ -244,92 +541,174 @@ void appendHexEscape(std::string &out, unsigned cp)
     out.push_back(hex[cp & 0xF]);
 }
 
+constexpr std::uint64_t kSwarOnes = 0x0101010101010101ULL;
+constexpr std::uint64_t kSwarHighs = 0x8080808080808080ULL;
+
+inline bool wordHasByteLessThan(std::uint64_t word, std::uint64_t limit) noexcept
+{
+    return ((word - kSwarOnes * limit) & ~word & kSwarHighs) != 0;
+}
+
+inline bool wordHasByteEqual(std::uint64_t word, std::uint64_t byte) noexcept
+{
+    const std::uint64_t xored = word ^ (kSwarOnes * byte);
+    return ((xored - kSwarOnes) & ~xored & kSwarHighs) != 0;
+}
+inline bool wordNeedsEscape(std::uint64_t word, bool emitUTF8) noexcept
+{
+    if (wordHasByteLessThan(word, 0x20) || wordHasByteEqual(word, '"') ||
+        wordHasByteEqual(word, '\\'))
+    {
+        return true;
+    }
+    return !emitUTF8 && (word & kSwarHighs) != 0;
+}
 void appendQuotedStringFast(std::string &out,
                             const char *data,
                             size_t len,
                             bool emitUTF8)
 {
-    bool needsEscape = false;
-    for (size_t i = 0; i < len; ++i)
-    {
-        const auto c = static_cast<unsigned char>(data[i]);
-        if (c == '\\' || c == '"' || c < 0x20 || c > 0x7F)
-        {
-            needsEscape = true;
-            break;
-        }
-    }
     out.push_back('"');
-    if (!needsEscape)
+    if (len == 0)
     {
-        out.append(data, len);
         out.push_back('"');
         return;
     }
     const char *end = data + len;
-    for (const char *c = data; c != end; ++c)
-    {
-        switch (*c)
+    std::size_t chunkStart = 0;
+    const auto flushChunk = [&](std::size_t chunkEnd) {
+        if (chunkEnd > chunkStart)
+        {
+            out.append(data + chunkStart, chunkEnd - chunkStart);
+        }
+    };
+    const auto escapeAt = [&](std::size_t pos, std::size_t &advance) {
+        const auto c = static_cast<unsigned char>(data[pos]);
+        switch (c)
         {
             case '"':
-                out.append("\\\"");
+                flushChunk(pos);
+                out.append("\\\"", 2);
+                chunkStart = pos + 1;
+                advance = 1;
                 break;
             case '\\':
-                out.append("\\\\");
+                flushChunk(pos);
+                out.append("\\\\", 2);
+                chunkStart = pos + 1;
+                advance = 1;
                 break;
             case '\b':
-                out.append("\\b");
+                flushChunk(pos);
+                out.append("\\b", 2);
+                chunkStart = pos + 1;
+                advance = 1;
                 break;
             case '\f':
-                out.append("\\f");
+                flushChunk(pos);
+                out.append("\\f", 2);
+                chunkStart = pos + 1;
+                advance = 1;
                 break;
             case '\n':
-                out.append("\\n");
+                flushChunk(pos);
+                out.append("\\n", 2);
+                chunkStart = pos + 1;
+                advance = 1;
                 break;
             case '\r':
-                out.append("\\r");
+                flushChunk(pos);
+                out.append("\\r", 2);
+                chunkStart = pos + 1;
+                advance = 1;
                 break;
             case '\t':
-                out.append("\\t");
+                flushChunk(pos);
+                out.append("\\t", 2);
+                chunkStart = pos + 1;
+                advance = 1;
                 break;
             default:
             {
-                if (emitUTF8)
+                advance = 1;
+                if (c < 0x20)
                 {
-                    const auto byte = static_cast<unsigned char>(*c);
-                    if (byte < 0x20)
+                    flushChunk(pos);
+                    appendHexEscape(out, c);
+                    chunkStart = pos + 1;
+                }
+                else if (c >= 0x80 && !emitUTF8)
+                {
+                    flushChunk(pos);
+                    const char *cursor = data + pos;
+                    unsigned cp = utf8ToCodepointFast(cursor, end);
+                    advance = static_cast<std::size_t>(cursor - (data + pos)) + 1;
+                    if (cp < 0x20)
                     {
-                        appendHexEscape(out, byte);
+                        appendHexEscape(out, cp);
+                    }
+                    else if (cp < 0x80)
+                    {
+                        out.push_back(static_cast<char>(cp));
+                    }
+                    else if (cp < 0x10000)
+                    {
+                        appendHexEscape(out, cp);
                     }
                     else
                     {
-                        out.push_back(*c);
+                        cp -= 0x10000;
+                        appendHexEscape(out, 0xD800 + ((cp >> 10) & 0x3FF));
+                        appendHexEscape(out, 0xDC00 + (cp & 0x3FF));
                     }
-                    break;
-                }
-                unsigned cp = utf8ToCodepointFast(c, end);
-                if (cp < 0x20)
-                {
-                    appendHexEscape(out, cp);
-                }
-                else if (cp < 0x80)
-                {
-                    out.push_back(static_cast<char>(cp));
-                }
-                else if (cp < 0x10000)
-                {
-                    appendHexEscape(out, cp);
-                }
-                else
-                {
-                    cp -= 0x10000;
-                    appendHexEscape(out, 0xD800 + ((cp >> 10) & 0x3FF));
-                    appendHexEscape(out, 0xDC00 + (cp & 0x3FF));
+                    chunkStart = pos + advance;
                 }
             }
             break;
         }
+    };
+    const auto needsEscapeByte = [&](unsigned char c) {
+        return c < 0x20 || c == '"' || c == '\\' ||
+               (!emitUTF8 && c >= 0x80);
+    };
+    std::size_t i = 0;
+    while (i + 8 <= len)
+    {
+        std::uint64_t word = 0;
+        std::memcpy(&word, data + i, sizeof(word));
+        if (!wordNeedsEscape(word, emitUTF8))
+        {
+            i += 8;
+            continue;
+        }
+        std::size_t k = 0;
+        while (k < 8)
+        {
+            std::size_t advance = 1;
+            const auto c = static_cast<unsigned char>(data[i + k]);
+            if (needsEscapeByte(c))
+            {
+                escapeAt(i + k, advance);
+            }
+            k += advance;
+        }
+        i += 8;
+        if (chunkStart > i)
+        {
+            i = chunkStart;
+        }
     }
+    while (i < len)
+    {
+        std::size_t advance = 1;
+        const auto c = static_cast<unsigned char>(data[i]);
+        if (needsEscapeByte(c))
+        {
+            escapeAt(i, advance);
+        }
+        i += advance;
+    }
+    flushChunk(len);
     out.push_back('"');
 }
 void stripTrailingDecimalZeros(std::string &buffer, unsigned precision)
@@ -351,10 +730,22 @@ void stripTrailingDecimalZeros(std::string &buffer, unsigned precision)
     buffer.resize(end);
 }
 
-void appendDoubleFast(std::string &out,
-                      double value,
-                      unsigned precision,
-                      bool decimalPlaces)
+#if defined(__cpp_lib_to_chars) && (__cpp_lib_to_chars >= 201611L)
+template <typename Float>
+inline constexpr bool kHasFloatingToChars =
+    requires(char *first, char *last, Float value) {
+        std::to_chars(first, last, value);
+    };
+#else
+template <typename Float>
+inline constexpr bool kHasFloatingToChars = false;
+#endif
+
+template <typename Float>
+void appendDoubleFastImpl(std::string &out,
+                          Float value,
+                          unsigned precision,
+                          bool decimalPlaces)
 {
     if (!std::isfinite(value))
     {
@@ -371,6 +762,59 @@ void appendDoubleFast(std::string &out,
             out.append("1e+9999");
         }
         return;
+    }
+    if constexpr (kHasFloatingToChars<Float>)
+    {
+        if (precision <= 1000)
+        {
+            char buffer[64];
+            std::to_chars_result result;
+            if (decimalPlaces)
+            {
+                result = std::to_chars(buffer,
+                                       buffer + sizeof(buffer),
+                                       value,
+                                       std::chars_format::fixed,
+                                       static_cast<int>(precision));
+            }
+            else if (precision == 17)
+            {
+                result = std::to_chars(buffer, buffer + sizeof(buffer), value);
+            }
+            else
+            {
+                result = std::to_chars(buffer,
+                                       buffer + sizeof(buffer),
+                                       value,
+                                       std::chars_format::general,
+                                       static_cast<int>(precision));
+            }
+            if (result.ec == std::errc{})
+            {
+                std::size_t len =
+                    static_cast<std::size_t>(result.ptr - buffer);
+                if (decimalPlaces)
+                {
+                    std::size_t end = len;
+                    while (end > 0 && buffer[end - 1] == '0')
+                    {
+                        if (end >= 2 && end - 2 > 0 && buffer[end - 2] == '.')
+                        {
+                            if (precision > 0)
+                            {
+                                break;
+                            }
+                            end -= 2;
+                            break;
+                        }
+                        --end;
+                    }
+                    len = end;
+                }
+                out.append(buffer, len);
+                return;
+            }
+        }
     }
     char stackBuffer[512];
     const int stackLen = std::snprintf(stackBuffer,
@@ -462,6 +906,14 @@ void appendDoubleFast(std::string &out,
     out.append(buffer);
 }
 
+void appendDoubleFast(std::string &out,
+                      double value,
+                      unsigned precision,
+                      bool decimalPlaces)
+{
+    appendDoubleFastImpl<double>(out, value, precision, decimalPlaces);
+}
+
 }
 
 bool tryParseJsonFastPadded(const char *data,
@@ -478,39 +930,10 @@ bool tryParseJsonFastPadded(const char *data,
     {
         return failWith(errorOut, "simdjson bridge: empty JSON input");
     }
-
-    try
-    {
-        thread_local simdjson::dom::parser parser;
-
-        auto document = parser.parse(
-            reinterpret_cast<const uint8_t *>(data), len);
-        simdjson::dom::element root;
-        const auto error = std::move(document).get(root);
-        if (error)
-        {
-            return failWith(errorOut, simdErrorString(error));
-        }
-
-        JsonValue converted;
-        size_t count = 0;
-        if (!convertElementToOwn(root,
-                                 converted,
-                                 0,
-                                 count,
-                                 options,
-                                 errorOut))
-        {
-            return false;
-        }
-        out = std::move(converted);
-        return true;
-    }
-    catch (const std::exception &ex)
-    {
-        return failWith(errorOut,
-                        std::string{"simdjson bridge: "} + ex.what());
-    }
+    return tryParseJsonFastToOwn(std::string_view(data, len),
+                                 out,
+                                 errorOut,
+                                 options);
 }
 
 bool tryParseJsonFast(std::string_view utf8Json,
@@ -518,20 +941,7 @@ bool tryParseJsonFast(std::string_view utf8Json,
                       std::string *errorOut,
                       const SimdJsonParseOptions &options)
 {
-    if (errorOut != nullptr)
-    {
-        errorOut->clear();
-    }
-    if (utf8Json.empty())
-    {
-        return failWith(errorOut, "simdjson bridge: empty JSON input");
-    }
-    const simdjson::padded_string padded(utf8Json.data(), utf8Json.size());
-    return tryParseJsonFastPadded(padded.data(),
-                                  padded.size(),
-                                  out,
-                                  errorOut,
-                                  options);
+    return tryParseJsonFastToOwn(utf8Json, out, errorOut, options);
 }
 
 JsonValue parseJsonFast(std::string_view utf8Json,
@@ -584,38 +994,11 @@ bool tryParseJsonFastToOwn(std::string_view utf8Json,
     {
         return failWith(errorOut, "simdjson bridge: empty JSON input");
     }
-    try
-    {
-        thread_local simdjson::dom::parser parser;
-        const simdjson::padded_string padded(utf8Json.data(),
-                                              utf8Json.size());
-        auto document = parser.parse(
-            reinterpret_cast<const uint8_t *>(padded.data()), padded.size());
-        simdjson::dom::element root;
-        const auto error = std::move(document).get(root);
-        if (error)
-        {
-            return failWith(errorOut, simdErrorString(error));
-        }
-        JsonValue converted;
-        size_t count = 0;
-        if (!convertElementToOwn(root,
-                                 converted,
-                                 0,
-                                 count,
-                                 options,
-                                 errorOut))
-        {
-            return false;
-        }
-        out = std::move(converted);
-        return true;
-    }
-    catch (const std::exception &ex)
-    {
-        return failWith(errorOut,
-                        std::string{"simdjson bridge: "} + ex.what());
-    }
+    const simdjson::padded_input input(utf8Json);
+    return parseDomToOwn(static_cast<simdjson::padded_string_view>(input),
+                         out,
+                         errorOut,
+                         options);
 }
 
 JsonValue parseJsonFastToOwn(std::string_view utf8Json,
@@ -625,6 +1008,26 @@ JsonValue parseJsonFastToOwn(std::string_view utf8Json,
     JsonValue result;
     (void)tryParseJsonFastToOwn(utf8Json, result, errorOut, options);
     return result;
+}
+
+bool tryParseJsonFastOnDemand(std::string_view utf8Json,
+                              JsonValue &out,
+                              std::string *errorOut,
+                              const SimdJsonParseOptions &options)
+{
+    if (errorOut != nullptr)
+    {
+        errorOut->clear();
+    }
+    if (utf8Json.empty())
+    {
+        return failWith(errorOut, "simdjson bridge: empty JSON input");
+    }
+    const simdjson::padded_input input(utf8Json);
+    return parseOnDemandToOwn(static_cast<simdjson::padded_string_view>(input),
+                              out,
+                              errorOut,
+                              options);
 }
 
 unsigned simdjsonBridgeVersion() noexcept

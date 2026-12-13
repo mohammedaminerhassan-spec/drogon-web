@@ -50,12 +50,13 @@ RedisTransactionImpl::RedisTransactionImpl(RedisConnectionPtr connPtr) noexcept
 {
 }
 
-void RedisTransactionImpl::handleCommandError(const std::string &command,
-                                              const RedisException &err)
+void RedisTransactionImpl::handleCommandError(
+    bool isTransactionEndCommandFlag,
+    const RedisException &err)
 {
     LOG_ERROR << err.what();
     if (err.code() == RedisErrorCode::kRedisError &&
-        !isTransactionEndCommand(command))
+        !isTransactionEndCommandFlag)
     {
         if (!isExecutedOrCancelled_.exchange(true))
         {
@@ -146,16 +147,17 @@ void RedisTransactionImpl::execCommandAsync(
     }
     if (!effectiveTimeout)
     {
+        const bool isEndCommand = isTransactionEndCommand(command);
         va_list args;
         va_start(args, command);
         connPtr_->sendvCommand(
             command,
             std::move(resultCallback),
             [thisPtr = shared_from_this(),
-             command,
+             isEndCommand,
              exceptionCallback =
                  std::move(exceptionCallback)](const RedisException &err) {
-                thisPtr->handleCommandError(command, err);
+                thisPtr->handleCommandError(isEndCommand, err);
                 if (exceptionCallback)
                 {
                     exceptionCallback(err);
@@ -178,6 +180,7 @@ void RedisTransactionImpl::execCommandAsync(
                                                "Command execution timeout"));
                 }
             });
+        const bool isEndCommand = isTransactionEndCommand(command);
         va_list args;
         va_start(args, command);
         connPtr_->sendvCommand(
@@ -194,14 +197,14 @@ void RedisTransactionImpl::execCommandAsync(
                 }
             },
             [thisPtr = shared_from_this(),
-             command,
+             isEndCommand,
              expCbPtr,
              timeoutFlagPtr](const RedisException &err) {
                 if (timeoutFlagPtr->done())
                 {
                     return;
                 }
-                thisPtr->handleCommandError(command, err);
+                thisPtr->handleCommandError(isEndCommand, err);
                 if (*expCbPtr)
                     (*expCbPtr)(err);
             },

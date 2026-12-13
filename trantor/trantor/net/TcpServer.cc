@@ -1,5 +1,8 @@
 #include <trantor/net/TcpServer.h>
 #include <trantor/utils/Logger.h>
+#if defined(__linux__)
+#include <sys/socket.h>
+#endif
 #include <functional>
 #include <vector>
 #include "Acceptor.h"
@@ -14,6 +17,7 @@ TcpServer::TcpServer(EventLoop *loop,
                      bool reUsePort)
     : loop_(loop),
       acceptorPtr_(new Acceptor(loop, address, reUseAddr, reUsePort)),
+      reUsePortSaved_(reUsePort),
       serverName_(std::move(name)),
       recvMessageCallback_([](const TcpConnectionPtr &, MsgBuffer *buffer) {
           LOG_ERROR << "unhandled recv message [" << buffer->readableBytes()
@@ -44,16 +48,31 @@ void TcpServer::setAfterAcceptSockOptCallback(SockOptCallback cb)
 
 void TcpServer::newConnection(int sockfd, const InetAddress &peer)
 {
-    LOG_TRACE << "new connection:fd=" << sockfd
-              << " address=" << peer.toIpPort();
-    loop_->assertInLoopThread();
-    if (acceptCallback_)
-        acceptCallback_(sockfd, peer);
     EventLoop *ioLoop = ioLoops_[nextLoopIdx_];
     if (++nextLoopIdx_ >= numIoLoops_)
     {
         nextLoopIdx_ = 0;
     }
+    newConnectionOnLoop(ioLoop, sockfd, peer);
+}
+
+void TcpServer::onReusePortAccept(EventLoop *ioLoop,
+                                  int fd,
+                                  const InetAddress &peer)
+{
+    loop_->queueInLoop(
+        [this, ioLoop, fd, peer]() { newConnectionOnLoop(ioLoop, fd, peer); });
+}
+
+void TcpServer::newConnectionOnLoop(EventLoop *ioLoop,
+                                    int sockfd,
+                                    const InetAddress &peer)
+{
+    LOG_TRACE << "new connection:fd=" << sockfd
+              << " address=" << peer.toIpPort();
+    loop_->assertInLoopThread();
+    if (acceptCallback_)
+        acceptCallback_(sockfd, peer);
     TcpConnectionImplPtr newImplPtr;
     if (policyPtr_)
     {
@@ -85,8 +104,10 @@ void TcpServer::newConnection(int sockfd, const InetAddress &peer)
 
     if (idleTimeout_ > 0)
     {
-        assert(timingWheelMap_[ioLoop]);
-        newPtr->enableKickingOff(idleTimeout_, timingWheelMap_[ioLoop]);
+        auto wheelIt = timingWheelMap_.find(ioLoop);
+        assert(wheelIt != timingWheelMap_.end() && wheelIt->second);
+        if (wheelIt != timingWheelMap_.end() && wheelIt->second)
+            newPtr->enableKickingOff(idleTimeout_, wheelIt->second);
     }
     newPtr->setRecvMsgCallback(recvMessageCallback_);
 
@@ -128,12 +149,69 @@ void TcpServer::start()
         }
         LOG_TRACE << "map size=" << timingWheelMap_.size();
         acceptorPtr_->listen();
+        startReusePortAcceptorsInLoop();
     });
 }
+void TcpServer::startReusePortAcceptorsInLoop()
+{
+    loop_->assertInLoopThread();
+    if (!reusePortAcceptorsEnabled_ || numIoLoops_ <= 1)
+        return;
+#if defined(__linux__) && defined(SO_REUSEPORT)
+    if (!reUsePortSaved_)
+    {
+        LOG_WARN << "TcpServer: per-loop reuseport acceptors need the "
+                    "constructor reusePort argument; skipping";
+        return;
+    }
+    ioAcceptors_.clear();
+    ioAcceptors_.reserve(ioLoops_.size());
+    for (EventLoop *ioLoop : ioLoops_)
+    {
+        auto acceptor = std::make_unique<Acceptor>(ioLoop,
+                                                   acceptorPtr_->addr(),
+                                                   true,
+                                                   true);
+        acceptor->setNewConnectionCallback(
+            [this, ioLoop](int fd, const InetAddress &peer) {
+                onReusePortAccept(ioLoop, fd, peer);
+            });
+        Acceptor *raw = acceptor.get();
+        ioAcceptors_.push_back(std::move(acceptor));
+        ioLoop->runInLoop([raw]() { raw->listen(); });
+    }
+#else
+    LOG_WARN << "TcpServer: per-loop reuseport acceptors unsupported "
+                "on this platform; using base acceptor only";
+#endif
+}
+
+void TcpServer::stopReusePortAcceptorsInLoop()
+{
+    loop_->assertInLoopThread();
+    if (ioAcceptors_.empty())
+        return;
+    for (std::size_t i = 0; i < ioAcceptors_.size(); ++i)
+    {
+        Acceptor *raw = ioAcceptors_[i].get();
+        EventLoop *ioLoop =
+            i < ioLoops_.size() ? ioLoops_[i] : loop_;
+        std::promise<void> pro;
+        auto future = pro.get_future();
+        ioLoop->runInLoop([raw, &pro]() {
+            raw->disableAccepting();
+            pro.set_value();
+        });
+        future.get();
+    }
+    ioAcceptors_.clear();
+}
+
 void TcpServer::stop()
 {
     if (loop_->isInLoopThread())
     {
+        stopReusePortAcceptorsInLoop();
         if (acceptorPtr_)
         {
             acceptorPtr_->disableAccepting();
@@ -155,6 +233,7 @@ void TcpServer::stop()
         std::promise<void> pro;
         auto f = pro.get_future();
         loop_->queueInLoop([this, &pro]() {
+            stopReusePortAcceptorsInLoop();
             acceptorPtr_.reset();
             std::vector<TcpConnectionPtr> connPtrs;
             connPtrs.reserve(connSet_.size());

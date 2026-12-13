@@ -12,59 +12,128 @@ using namespace trantor;
 namespace trantor
 {
 static constexpr size_t kBufferOffset{8};
-static constexpr size_t kShrinkMinBufferSize{64 * 1024};
+static constexpr size_t kShrinkMinBufferSize{16 * 1024};
 }
 
 MsgBuffer::MsgBuffer(size_t len)
-    : head_(kBufferOffset), initCap_(len), tail_(head_)
+    : head_(kBufferOffset), tail_(head_), bufferData_(nullptr), capacity_(0),
+      initCap_(len)
 {
+}
+
+MsgBuffer::~MsgBuffer()
+{
+    delete[] bufferData_;
+}
+
+MsgBuffer::MsgBuffer(const MsgBuffer &other)
+    : head_(other.head_), tail_(other.tail_), bufferData_(nullptr),
+      capacity_(other.capacity_), initCap_(other.initCap_)
+{
+    if (capacity_ > 0)
+    {
+        bufferData_ = new char[capacity_];
+        std::memcpy(bufferData_, other.bufferData_, capacity_);
+    }
+}
+
+MsgBuffer &MsgBuffer::operator=(const MsgBuffer &other)
+{
+    if (this == &other)
+        return *this;
+    char *fresh = nullptr;
+    if (other.capacity_ > 0)
+    {
+        fresh = new char[other.capacity_];
+        std::memcpy(fresh, other.bufferData_, other.capacity_);
+    }
+    delete[] bufferData_;
+    bufferData_ = fresh;
+    capacity_ = other.capacity_;
+    head_ = other.head_;
+    tail_ = other.tail_;
+    initCap_ = other.initCap_;
+    return *this;
+}
+
+MsgBuffer::MsgBuffer(MsgBuffer &&other) noexcept
+    : head_(other.head_), tail_(other.tail_), bufferData_(other.bufferData_),
+      capacity_(other.capacity_), initCap_(other.initCap_)
+{
+    other.bufferData_ = nullptr;
+    other.capacity_ = 0;
+    other.head_ = other.tail_ = kBufferOffset;
+}
+
+MsgBuffer &MsgBuffer::operator=(MsgBuffer &&other) noexcept
+{
+    if (this == &other)
+        return *this;
+    delete[] bufferData_;
+    bufferData_ = other.bufferData_;
+    capacity_ = other.capacity_;
+    head_ = other.head_;
+    tail_ = other.tail_;
+    initCap_ = other.initCap_;
+    other.bufferData_ = nullptr;
+    other.capacity_ = 0;
+    other.head_ = other.tail_ = kBufferOffset;
+    return *this;
 }
 
 void MsgBuffer::ensureWritableBytes(size_t len)
 {
     if (writableBytes() >= len)
         return;
-    if (head_ + writableBytes() >=
-        (len + kBufferOffset))
+    if (head_ + writableBytes() >= (len + kBufferOffset))
     {
-        std::copy(begin() + head_, begin() + tail_, begin() + kBufferOffset);
-        tail_ = kBufferOffset + (tail_ - head_);
+        if (readableBytes() > 0)
+        {
+            std::memmove(begin() + kBufferOffset, begin() + head_,
+                         readableBytes());
+        }
+        tail_ = kBufferOffset + readableBytes();
         head_ = kBufferOffset;
         return;
     }
     const size_t readable = readableBytes();
-    size_t newSize = buffer_.size() * 2;
-    if (newSize < readable + len + kBufferOffset)
-        newSize = readable + len + kBufferOffset;
-    std::vector<char> fresh(newSize);
+    const size_t needed = readable + len + kBufferOffset;
+    size_t newSize = capacity_ + capacity_ / 2;
+    if (newSize < needed || newSize < capacity_)
+        newSize = needed;
+    char *fresh = new char[newSize];
     if (readable > 0)
     {
-        std::memcpy(fresh.data() + kBufferOffset, begin() + head_, readable);
+        std::memcpy(fresh + kBufferOffset, begin() + head_, readable);
     }
-    buffer_.swap(fresh);
+    delete[] bufferData_;
+    bufferData_ = fresh;
+    capacity_ = newSize;
     head_ = kBufferOffset;
     tail_ = kBufferOffset + readable;
 }
 void MsgBuffer::swap(MsgBuffer &buf) noexcept
 {
-    buffer_.swap(buf.buffer_);
+    std::swap(bufferData_, buf.bufferData_);
+    std::swap(capacity_, buf.capacity_);
     std::swap(head_, buf.head_);
     std::swap(tail_, buf.tail_);
 }
 void MsgBuffer::append(const MsgBuffer &buf)
 {
-    if (buf.readableBytes() == 0)
+    const size_t len = buf.readableBytes();
+    if (len == 0)
         return;
-    ensureWritableBytes(buf.readableBytes());
-    memcpy(&buffer_[tail_], buf.peek(), buf.readableBytes());
-    tail_ += buf.readableBytes();
+    ensureWritableBytes(len);
+    std::memcpy(bufferData_ + tail_, buf.peek(), len);
+    tail_ += len;
 }
 void MsgBuffer::append(const char *buf, size_t len)
 {
     if (len == 0)
         return;
     ensureWritableBytes(len);
-    memcpy(&buffer_[tail_], buf, len);
+    std::memcpy(bufferData_ + tail_, buf, len);
     tail_ += len;
 }
 #ifndef _WIN32
@@ -84,7 +153,7 @@ void MsgBuffer::append(const struct iovec *iov, size_t iovcnt)
     {
         if (iov[i].iov_len == 0)
             continue;
-        memcpy(&buffer_[tail_], iov[i].iov_base, iov[i].iov_len);
+        std::memcpy(bufferData_ + tail_, iov[i].iov_base, iov[i].iov_len);
         tail_ += iov[i].iov_len;
     }
 }
@@ -155,22 +224,28 @@ void MsgBuffer::retrieve(size_t len)
 void MsgBuffer::retrieveAll()
 {
     const size_t shrinkThreshold =
-        initCap_ > ((std::numeric_limits<size_t>::max)() / 8)
+        initCap_ > ((std::numeric_limits<size_t>::max)() / 4)
             ? (std::numeric_limits<size_t>::max)()
-            : std::max(initCap_ * 8, kShrinkMinBufferSize);
-    if (buffer_.size() > shrinkThreshold)
+            : std::max(initCap_ * 4, kShrinkMinBufferSize);
+    if (capacity_ > shrinkThreshold)
     {
-        std::vector<char> smaller(initCap_ + kBufferOffset);
-        buffer_.swap(smaller);
+        char *smaller = new char[initCap_ + kBufferOffset];
+        delete[] bufferData_;
+        bufferData_ = smaller;
+        capacity_ = initCap_ + kBufferOffset;
     }
     tail_ = head_ = kBufferOffset;
 }
 ssize_t MsgBuffer::readFd(int fd, int *retErrno)
 {
+    if (capacity_ == 0 && initCap_ > 0)
+    {
+        ensureWritableBytes(initCap_);
+    }
     char extBuffer[8192];
     struct iovec vec[2];
     size_t writable = writableBytes();
-    vec[0].iov_base = begin() + tail_;
+    vec[0].iov_base = bufferData_ != nullptr ? begin() + tail_ : nullptr;
     vec[0].iov_len = static_cast<int>(writable);
     vec[1].iov_base = extBuffer;
     vec[1].iov_len = sizeof(extBuffer);
@@ -227,7 +302,7 @@ uint64_t MsgBuffer::readInt64()
 
 void MsgBuffer::addInFront(const char *buf, size_t len)
 {
-    if (!buffer_.empty() && head_ >= len)
+    if (bufferData_ != nullptr && head_ >= len)
     {
         memcpy(begin() + head_ - len, buf, len);
         head_ -= len;
@@ -235,17 +310,17 @@ void MsgBuffer::addInFront(const char *buf, size_t len)
     }
     if (len <= writableBytes())
     {
-        std::copy(begin() + head_, begin() + tail_, begin() + head_ + len);
+        if (readableBytes() > 0)
+        {
+            std::memmove(begin() + head_ + len, begin() + head_,
+                         readableBytes());
+        }
         memcpy(begin() + head_, buf, len);
         tail_ += len;
         return;
     }
-    size_t newLen;
-    if (len + readableBytes() < initCap_)
-        newLen = initCap_;
-    else
-        newLen = len + readableBytes();
-    MsgBuffer newBuf(newLen);
+    MsgBuffer newBuf;
+    newBuf.ensureWritableBytes(len + readableBytes());
     newBuf.append(buf, len);
     newBuf.append(*this);
     swap(newBuf);

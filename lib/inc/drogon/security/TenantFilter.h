@@ -1,0 +1,42 @@
+#pragma once
+
+#include <drogon/HttpMiddleware.h>
+#include <drogon/exports.h>
+#include <memory>
+#include <string>
+#include <string_view>
+
+namespace drogon
+{
+
+inline constexpr std::string_view kTenantIdAttribute = "drogon.tenant.id";
+class DROGON_EXPORT TenantFilter : public HttpMiddleware<TenantFilter>
+{
+  public:
+    struct Config
+    {
+        std::string headerName{"X-Tenant-Id"};
+        std::string jwtTenantClaim{"tenant_id"};
+        bool allowHeader{true};
+        bool allowJwtClaim{true};
+        bool requireTenant{false};
+    };
+
+    TenantFilter() = default;
+
+    void invoke(const HttpRequestPtr &req,
+                MiddlewareNextCallback &&nextCb,
+                MiddlewareCallback &&mcb) override;
+
+    static void setConfig(Config config);
+    static Config config();
+    static void installAopAdvices();
+    static std::string extractTenantId(const HttpRequestPtr &req,
+                                       const Config &config,
+                                       bool &conflict) noexcept;
+
+  private:
+    static std::shared_ptr<const Config> configSnapshot();
+};
+
+}

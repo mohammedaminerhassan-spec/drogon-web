@@ -7,6 +7,7 @@
 #endif
 #include <string.h>
 #include <iostream>
+#include <limits>
 #ifndef _WIN32
 #include <unistd.h>
 #endif
@@ -23,11 +24,12 @@ static int createTimerfd()
     return timerfd;
 }
 
-static struct timespec howMuchTimeFromNow(const TimePoint &when)
+static struct timespec howMuchTimeFromNow(const TimePoint &when,
+                                          const TimePoint &now)
 {
-    auto microSeconds = std::chrono::duration_cast<std::chrono::microseconds>(
-                            when - std::chrono::steady_clock::now())
-                            .count();
+    auto microSeconds =
+        std::chrono::duration_cast<std::chrono::microseconds>(when - now)
+            .count();
     if (microSeconds < 100)
     {
         microSeconds = 100;
@@ -37,13 +39,15 @@ static struct timespec howMuchTimeFromNow(const TimePoint &when)
     ts.tv_nsec = static_cast<long>((microSeconds % 1000000) * 1000);
     return ts;
 }
-static void resetTimerfd(int timerfd, const TimePoint &expiration)
+static void resetTimerfd(int timerfd,
+                         const TimePoint &expiration,
+                         const TimePoint &now)
 {
     struct itimerspec newValue;
     struct itimerspec oldValue;
     memset(&newValue, 0, sizeof(newValue));
     memset(&oldValue, 0, sizeof(oldValue));
-    newValue.it_value = howMuchTimeFromNow(expiration);
+    newValue.it_value = howMuchTimeFromNow(expiration, now);
     int ret = ::timerfd_settime(timerfd, 0, &newValue, &oldValue);
     if (ret)
     {
@@ -66,19 +70,20 @@ void TimerQueue::handleRead()
     const auto now = std::chrono::steady_clock::now();
     readTimerfd(timerfd_, now);
 
-    std::vector<TimerPtr> expired = getExpired(now);
+    expiredScratch_.clear();
+    getExpired(now, expiredScratch_);
 
     callingExpiredTimers_ = true;
-    for (auto const &timerPtr : expired)
+    for (auto const &timerPtr : expiredScratch_)
     {
-        if (timerIdSet_.find(timerPtr->id()) != timerIdSet_.end())
+        if (timerIdContains(timerPtr->id()))
         {
             timerPtr->run();
         }
     }
     callingExpiredTimers_ = false;
 
-    reset(expired, now);
+    reset(expiredScratch_, now);
 }
 #else
 static int64_t howMuchTimeFromNow(const TimePoint &when)
@@ -97,19 +102,20 @@ void TimerQueue::processTimers()
     loop_->assertInLoopThread();
     const auto now = std::chrono::steady_clock::now();
 
-    std::vector<TimerPtr> expired = getExpired(now);
+    expiredScratch_.clear();
+    getExpired(now, expiredScratch_);
 
     callingExpiredTimers_ = true;
-    for (auto const &timerPtr : expired)
+    for (auto const &timerPtr : expiredScratch_)
     {
-        if (timerIdSet_.find(timerPtr->id()) != timerIdSet_.end())
+        if (timerIdContains(timerPtr->id()))
         {
             timerPtr->run();
         }
     }
     callingExpiredTimers_ = false;
 
-    reset(expired, now);
+    reset(expiredScratch_, now);
 }
 #endif
 TimerQueue::TimerQueue(EventLoop *loop)
@@ -142,7 +148,9 @@ void TimerQueue::reset()
         if (!timers_.empty())
         {
             const auto nextExpire = timers_.top()->when();
-            resetTimerfd(timerfd_, nextExpire);
+            resetTimerfd(timerfd_,
+                         nextExpire,
+                         std::chrono::steady_clock::now());
         }
     });
 }
@@ -183,18 +191,20 @@ TimerId TimerQueue::addTimer(TimerCallback &&cb,
 void TimerQueue::addTimerInLoop(const TimerPtr &timer)
 {
     loop_->assertInLoopThread();
-    timerIdSet_.insert(timer->id());
+    timerIdInsert(timer->id());
     if (insert(timer))
     {
 #ifdef __linux__
-        resetTimerfd(timerfd_, timer->when());
+        resetTimerfd(timerfd_,
+                     timer->when(),
+                     std::chrono::steady_clock::now());
 #endif
     }
 }
 
 void TimerQueue::invalidateTimer(TimerId id)
 {
-    loop_->runInLoop([this, id]() { timerIdSet_.erase(id); });
+    loop_->runInLoop([this, id]() { timerIdErase(id); });
 }
 
 bool TimerQueue::insert(const TimerPtr &timerPtr)
@@ -223,9 +233,9 @@ int64_t TimerQueue::getTimeout() const
 }
 #endif
 
-std::vector<TimerPtr> TimerQueue::getExpired(const TimePoint &now)
+void TimerQueue::getExpired(const TimePoint &now,
+                            std::vector<TimerPtr> &expired)
 {
-    std::vector<TimerPtr> expired;
     while (!timers_.empty())
     {
         if (timers_.top()->when() < now)
@@ -236,7 +246,6 @@ std::vector<TimerPtr> TimerQueue::getExpired(const TimePoint &now)
         else
             break;
     }
-    return expired;
 }
 void TimerQueue::reset(const std::vector<TimerPtr> &expired,
                        const TimePoint &now)
@@ -244,8 +253,7 @@ void TimerQueue::reset(const std::vector<TimerPtr> &expired,
     loop_->assertInLoopThread();
     for (auto const &timerPtr : expired)
     {
-        auto iter = timerIdSet_.find(timerPtr->id());
-        if (iter != timerIdSet_.end())
+        if (timerIdContains(timerPtr->id()))
         {
             if (timerPtr->isRepeat())
             {
@@ -254,7 +262,7 @@ void TimerQueue::reset(const std::vector<TimerPtr> &expired,
             }
             else
             {
-                timerIdSet_.erase(iter);
+                timerIdErase(timerPtr->id());
             }
         }
     }
@@ -262,7 +270,122 @@ void TimerQueue::reset(const std::vector<TimerPtr> &expired,
     if (!timers_.empty())
     {
         const auto nextExpire = timers_.top()->when();
-        resetTimerfd(timerfd_, nextExpire);
+        resetTimerfd(timerfd_, nextExpire, now);
     }
 #endif
+}
+
+namespace
+{
+constexpr uint64_t kTimerIdEmpty = 0;
+constexpr uint64_t kTimerIdTombstone = (std::numeric_limits<uint64_t>::max)();
+inline uint64_t hashTimerId(uint64_t id)
+{
+    id ^= id >> 32;
+    id *= 0x9e3779b97f4a7c15ULL;
+    id ^= id >> 32;
+    return id;
+}
+}
+
+bool TimerQueue::timerIdContains(uint64_t id) const
+{
+    if (timerIdSlots_.empty() || id == kTimerIdEmpty ||
+        id == kTimerIdTombstone)
+        return false;
+    const size_t mask = timerIdSlots_.size() - 1;
+    size_t pos = static_cast<size_t>(hashTimerId(id)) & mask;
+    for (;;)
+    {
+        const uint64_t slot = timerIdSlots_[pos];
+        if (slot == kTimerIdEmpty)
+            return false;
+        if (slot == id)
+            return true;
+        pos = (pos + 1) & mask;
+    }
+}
+
+void TimerQueue::timerIdInsert(uint64_t id)
+{
+    if (id == kTimerIdEmpty || id == kTimerIdTombstone)
+        return;
+    if (timerIdSlots_.empty())
+    {
+        timerIdGrow(64);
+    }
+    else if ((timerIdUsed_ + timerIdTombstones_ + 1) * 10 >
+             timerIdSlots_.size() * 7)
+    {
+        timerIdGrow(timerIdSlots_.size() * 2);
+    }
+    const size_t mask = timerIdSlots_.size() - 1;
+    size_t pos = static_cast<size_t>(hashTimerId(id)) & mask;
+    size_t firstTombstone = mask + 1;
+    for (;;)
+    {
+        uint64_t &slot = timerIdSlots_[pos];
+        if (slot == id)
+            return;
+        if (slot == kTimerIdEmpty)
+        {
+            if (firstTombstone <= mask)
+            {
+                timerIdSlots_[firstTombstone] = id;
+                --timerIdTombstones_;
+            }
+            else
+            {
+                slot = id;
+            }
+            ++timerIdUsed_;
+            return;
+        }
+        if (slot == kTimerIdTombstone && firstTombstone > mask)
+            firstTombstone = pos;
+        pos = (pos + 1) & mask;
+    }
+}
+
+void TimerQueue::timerIdErase(uint64_t id)
+{
+    if (timerIdSlots_.empty() || id == kTimerIdEmpty ||
+        id == kTimerIdTombstone)
+        return;
+    const size_t mask = timerIdSlots_.size() - 1;
+    size_t pos = static_cast<size_t>(hashTimerId(id)) & mask;
+    for (;;)
+    {
+        uint64_t &slot = timerIdSlots_[pos];
+        if (slot == kTimerIdEmpty)
+            return;
+        if (slot == id)
+        {
+            slot = kTimerIdTombstone;
+            --timerIdUsed_;
+            ++timerIdTombstones_;
+            return;
+        }
+        pos = (pos + 1) & mask;
+    }
+}
+
+void TimerQueue::timerIdGrow(size_t minCapacity)
+{
+    size_t capacity = 64;
+    while (capacity < minCapacity)
+        capacity <<= 1;
+    std::vector<uint64_t> fresh(capacity, kTimerIdEmpty);
+    const size_t mask = capacity - 1;
+    for (const uint64_t id : timerIdSlots_)
+    {
+        if (id == kTimerIdEmpty || id == kTimerIdTombstone)
+            continue;
+        size_t pos = static_cast<size_t>(hashTimerId(id)) & mask;
+        while (fresh[pos] != kTimerIdEmpty)
+            pos = (pos + 1) & mask;
+        fresh[pos] = id;
+    }
+    timerIdSlots_.swap(fresh);
+    timerIdTombstones_ = 0;
 }

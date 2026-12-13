@@ -1,6 +1,7 @@
 #include "cmd.h"
 #include "CommandHandler.h"
 #include <drogon/DrClassMap.h>
+#include <algorithm>
 #include <memory>
 using namespace drogon;
 
@@ -15,6 +16,7 @@ void exeCommand(std::vector<std::string> &parameters)
     std::string command = parameters[0];
 
     std::string handlerName = std::string("drogon_ctl::").append(command);
+    std::replace(handlerName.begin(), handlerName.end(), '-', '_');
 
     parameters.erase(parameters.begin());
     auto obj = std::shared_ptr<DrObjectBase>(

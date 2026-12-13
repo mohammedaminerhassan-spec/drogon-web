@@ -1,5 +1,6 @@
 #include "SubscribeContext.h"
-#include <stdio.h>
+#include <cstdio>
+#include <cstring>
 #include <string>
 #include <utility>
 
@@ -15,61 +16,46 @@ enum class SubCommandType
     Punsubscribe
 };
 
+static void appendDecimal(std::string &out, size_t value)
+{
+    char buf[24];
+    const int len =
+        std::snprintf(buf, sizeof(buf), "%zu", value);
+    out.append(buf, static_cast<size_t>(len));
+}
+
 static std::string formatSubscribeCommand(const std::string &channel,
                                           SubCommandType type)
 {
-    static const char *redisSubFmt =
-        "*2\r\n$9\r\nsubscribe\r\n$%zu\r\n%.*s\r\n";
-    static const char *redisUnsubFmt =
-        "*2\r\n$11\r\nunsubscribe\r\n$%zu\r\n%.*s\r\n";
-    static const char *redisPsubFmt =
-        "*2\r\n$10\r\npsubscribe\r\n$%zu\r\n%.*s\r\n";
-    static const char *redisPunsubFmt =
-        "*2\r\n$12\r\npunsubscribe\r\n$%zu\r\n%.*s\r\n";
-
-    const char *fmt;
+    const char *verb = nullptr;
     switch (type)
     {
         case SubCommandType::Subscribe:
-            fmt = redisSubFmt;
+            verb = "subscribe";
             break;
         case SubCommandType::Unsubscribe:
-            fmt = redisUnsubFmt;
+            verb = "unsubscribe";
             break;
         case SubCommandType::Psubscribe:
-            fmt = redisPsubFmt;
+            verb = "psubscribe";
             break;
         case SubCommandType::Punsubscribe:
-            fmt = redisPunsubFmt;
+            verb = "punsubscribe";
             break;
     }
-
+    const size_t verbLen = std::strlen(verb);
     std::string command;
-    if (channel.size() < 32)
-    {
-        char buf[64];
-        size_t bufSize = sizeof(buf);
-        int len = snprintf(buf,
-                           bufSize,
-                           fmt,
-                           channel.size(),
-                           (int)channel.size(),
-                           channel.c_str());
-        command = std::string(buf, len);
-    }
-    else
-    {
-        size_t bufSize = channel.size() + 64;
-        char *buf = static_cast<char *>(malloc(bufSize));
-        int len = snprintf(buf,
-                           bufSize,
-                           fmt,
-                           channel.size(),
-                           (int)channel.size(),
-                           channel.c_str());
-        command = std::string(buf, len);
-        free(buf);
-    }
+    command.reserve(4 + 1 + 2 + 2 + verbLen + 2 + 1 + 20 + 2 +
+                    channel.size() + 2);
+    command.append("*2\r\n$");
+    appendDecimal(command, verbLen);
+    command.append("\r\n");
+    command.append(verb, verbLen);
+    command.append("\r\n$");
+    appendDecimal(command, channel.size());
+    command.append("\r\n");
+    command.append(channel);
+    command.append("\r\n");
     return command;
 }
 
@@ -100,14 +86,32 @@ void SubscribeContext::onMessage(const std::string &channel,
     std::list<RedisMessageCallback> callbacks;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        callbacks = messageCallbacks_;
+        callbacks.splice(callbacks.begin(), messageCallbacks_);
     }
-    for (auto &callback : callbacks)
+    try
     {
-        if (callback)
+        for (auto &callback : callbacks)
         {
-            callback(channel, message);
+            if (callback)
+            {
+                callback(channel, message);
+            }
         }
+    }
+    catch (...)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!disabled_)
+        {
+            messageCallbacks_.splice(messageCallbacks_.begin(),
+                                     callbacks);
+        }
+        throw;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!disabled_)
+    {
+        messageCallbacks_.splice(messageCallbacks_.begin(), callbacks);
     }
 }
 

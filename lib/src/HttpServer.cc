@@ -15,6 +15,7 @@
 #include <string>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 #include "AOPAdvice.h"
 #include "MiddlewaresFunction.h"
 #include "HttpAppFrameworkImpl.h"
@@ -43,6 +44,11 @@ using namespace std::placeholders;
 using namespace drogon;
 using namespace trantor;
 
+namespace drogon::utils
+{
+std::string gzipCompressStreaming(const char *data, std::size_t ndata);
+}
+
 static const std::shared_ptr<std::atomic<size_t>> &requestsInFlight()
 {
     thread_local const auto count = std::make_shared<std::atomic<size_t>>(0);
@@ -50,6 +56,7 @@ static const std::shared_ptr<std::atomic<size_t>> &requestsInFlight()
 }
 static constexpr size_t kDefaultPipeliningLimit = 100;
 static constexpr size_t kHttpHighWaterMarkBytes = 1024 * 1024;
+static constexpr size_t kLargeBodyForStreamingCompress = 64 * 1024;
 static size_t effectivePipeliningLimit()
 {
     const size_t limit =
@@ -156,10 +163,16 @@ bool makeRejectedPeerKeyFromFd(int fd,
     return false;
 #endif
 }
+std::atomic<size_t> &rejectedPeersCount()
+{
+    static std::atomic<size_t> count{0};
+    return count;
+}
 void markRejectedPeer(const std::string &key)
 {
     std::lock_guard<std::mutex> lock(rejectedPeersMutex());
-    rejectedPeers().insert(key);
+    if (rejectedPeers().insert(key).second)
+        rejectedPeersCount().fetch_add(1, std::memory_order_relaxed);
 }
 bool isRejectedPeer(const std::string &key)
 {
@@ -169,7 +182,14 @@ bool isRejectedPeer(const std::string &key)
 bool consumeRejectedPeer(const std::string &key)
 {
     std::lock_guard<std::mutex> lock(rejectedPeersMutex());
-    return rejectedPeers().erase(key) > 0;
+    const size_t erased = rejectedPeers().erase(key);
+    if (erased > 0)
+        rejectedPeersCount().fetch_sub(erased, std::memory_order_relaxed);
+    return erased > 0;
+}
+bool hasRejectedPeers()
+{
+    return rejectedPeersCount().load(std::memory_order_relaxed) > 0;
 }
 }
 
@@ -320,7 +340,8 @@ void HttpServer::onConnection(const TcpConnectionPtr &conn)
 {
     if (conn->connected())
     {
-        if (isRejectedPeer(rejectedPeerKey(conn->localAddr(),
+        if (hasRejectedPeers() &&
+            isRejectedPeer(rejectedPeerKey(conn->localAddr(),
                                            conn->peerAddr())))
         {
             conn->forceClose();
@@ -406,8 +427,11 @@ void HttpServer::onConnection(const TcpConnectionPtr &conn)
         }
         else
         {
-            if (!consumeRejectedPeer(rejectedPeerKey(conn->localAddr(),
-                                                     conn->peerAddr())))
+            const bool consumed =
+                hasRejectedPeers() &&
+                consumeRejectedPeer(rejectedPeerKey(conn->localAddr(),
+                                                    conn->peerAddr()));
+            if (!consumed)
             {
                 HttpConnectionLimit::instance().releaseAcceptedConnection(
                     conn->peerAddr().toIp());
@@ -1326,8 +1350,26 @@ void HttpServer::sendResponse(const TcpConnectionPtr &conn,
     auto respImplPtr = static_cast<HttpResponseImpl *>(response.get());
     if (!isHeadMethod)
     {
-        auto httpString = respImplPtr->renderToBuffer();
-        conn->send(httpString);
+        bool sentViaSendv = false;
+        if (respImplPtr->expiredTime() < 0 &&
+            !respImplPtr->asyncStreamCallback() &&
+            !respImplPtr->streamCallback() &&
+            respImplPtr->sendfileName().empty())
+        {
+            std::vector<trantor::IoSlice> slices;
+            slices.reserve(2);
+            respImplPtr->appendToIovecs(slices);
+            if (!slices.empty())
+            {
+                conn->sendv(std::move(slices));
+                sentViaSendv = true;
+            }
+        }
+        if (!sentViaSendv)
+        {
+            auto httpString = respImplPtr->renderToBuffer();
+            conn->send(httpString);
+        }
         if (!respImplPtr->contentLengthIsAllowed())
             return;
         auto &asyncStreamCallback = respImplPtr->asyncStreamCallback();
@@ -1406,6 +1448,16 @@ void HttpServer::sendResponses(
             !respImplPtr->streamCallback() &&
             respImplPtr->sendfileName().empty())
         {
+            std::vector<trantor::IoSlice> slices;
+            slices.reserve(2);
+            respImplPtr->appendToIovecs(slices);
+            if (!slices.empty())
+            {
+                conn->sendv(std::move(slices));
+                if (responses[0].first->ifCloseConnection())
+                    conn->shutdown();
+                return;
+            }
             respImplPtr->renderToBuffer(buffer);
             conn->send(buffer);
             buffer.retrieveAll();
@@ -1476,8 +1528,7 @@ void HttpServer::sendResponses(
         }
         else
         {
-            auto httpString = respImplPtr->renderHeaderForHeadMethod();
-            buffer.append(httpString->peek(), httpString->readableBytes());
+            respImplPtr->renderHeaderForHeadMethod(buffer);
         }
         if (respImplPtr->ifCloseConnection())
         {
@@ -1648,9 +1699,10 @@ static inline HttpResponsePtr getCompressedResponse(
     {
         return response;
     }
+    const std::string &acceptEncoding = req->getHeaderBy("accept-encoding");
 #ifdef USE_BROTLI
     if (app().isBrotliEnabled() &&
-        req->getHeaderBy("accept-encoding").find("br") != std::string::npos)
+        acceptEncoding.find("br") != std::string::npos)
     {
         auto newResp = response;
         auto strCompress =
@@ -1676,7 +1728,7 @@ static inline HttpResponsePtr getCompressedResponse(
 #endif
 #ifdef USE_ZSTD
     if (app().isZstdEnabled() &&
-        req->getHeaderBy("accept-encoding").find("zstd") != std::string::npos)
+        acceptEncoding.find("zstd") != std::string::npos)
     {
         auto newResp = response;
         auto strCompress =
@@ -1701,12 +1753,16 @@ static inline HttpResponsePtr getCompressedResponse(
     }
 #endif
     if (app().isGzipEnabled() &&
-        req->getHeaderBy("accept-encoding").find("gzip") != std::string::npos)
+        acceptEncoding.find("gzip") != std::string::npos)
     {
         auto newResp = response;
         auto strCompress =
-            drogon::utils::gzipCompress(response->getBody().data(),
-                                        response->getBody().length());
+            response->getBody().length() >= kLargeBodyForStreamingCompress
+                ? drogon::utils::gzipCompressStreaming(
+                      response->getBody().data(),
+                      response->getBody().length())
+                : drogon::utils::gzipCompress(response->getBody().data(),
+                                              response->getBody().length());
         if (!strCompress.empty())
         {
             if (response->expiredTime() >= 0)

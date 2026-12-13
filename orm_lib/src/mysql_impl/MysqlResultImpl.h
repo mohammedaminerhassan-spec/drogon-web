@@ -3,6 +3,8 @@
 #include "../ResultImpl.h"
 #include <trantor/utils/Logger.h>
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <mysql.h>
 #include <optional>
@@ -200,6 +202,31 @@ class MysqlResultImpl : public ResultImpl
         unsigned long length{0};
         unsigned int decimals{0};
     };
+    struct OwnedData
+    {
+        struct Cell
+        {
+            size_t offset{0};
+            uint32_t length{0};
+            bool isNull{true};
+        };
+        std::string arena;
+        std::vector<Cell> cells;
+        void appendNull()
+        {
+            cells.push_back(Cell{});
+        }
+        void appendBytes(const char *data, size_t len)
+        {
+            const size_t offset = arena.size();
+            if (len > 0)
+            {
+                arena.append(data, len);
+            }
+            arena.push_back('\0');
+            cells.push_back(Cell{offset, static_cast<uint32_t>(len), false});
+        }
+    };
 
     MysqlResultImpl(std::shared_ptr<MYSQL_RES> r,
                     SizeType affectedRows,
@@ -230,34 +257,39 @@ class MysqlResultImpl : public ResultImpl
 
         if (size() > 0)
         {
-            rowsPtr_ = std::make_shared<
-                std::vector<std::pair<char **, std::vector<unsigned long>>>>();
-            rowsPtr_->reserve(rowsNumber_);
+            rowPtrs_.reserve(rowsNumber_);
+            if (fieldsNumber_ > 0 &&
+                rowsNumber_ <=
+                    static_cast<SizeType>(-1) / fieldsNumber_)
+            {
+                rowLengths_.reserve(
+                    static_cast<size_t>(rowsNumber_) * fieldsNumber_);
+            }
             MYSQL_ROW row;
-            std::vector<unsigned long> vLens;
-            vLens.resize(fieldsNumber_);
             while ((row = mysql_fetch_row(result_.get())) != NULL)
             {
-                auto lengths = mysql_fetch_lengths(result_.get());
-                memcpy(vLens.data(),
-                       lengths,
-                       sizeof(unsigned long) * fieldsNumber_);
-                rowsPtr_->push_back(std::make_pair(row, vLens));
+                rowPtrs_.push_back(row);
+                const unsigned long *lengths =
+                    mysql_fetch_lengths(result_.get());
+                rowLengths_.insert(rowLengths_.end(),
+                                   lengths,
+                                   lengths + fieldsNumber_);
             }
         }
     }
     MysqlResultImpl(
         std::vector<FieldInfo> fields,
-        std::vector<std::vector<std::optional<std::string>>> rows,
+        OwnedData rows,
         SizeType affectedRows,
         unsigned long long insertId) noexcept
-        : rowsNumber_(rows.size()),
+        : rowsNumber_(fields.empty()
+                          ? 0
+                          : rows.cells.size() / fields.size()),
           fieldsNumber_(fields.size()),
           affectedRows_(affectedRows),
           insertId_(insertId),
-          ownedRowsPtr_(
-              std::make_shared<std::vector<
-                  std::vector<std::optional<std::string>>>>(std::move(rows)))
+          ownedData_(std::move(rows)),
+          owned_(true)
     {
         initFromFields(fields);
     }
@@ -344,10 +376,10 @@ class MysqlResultImpl : public ResultImpl
     const SizeType affectedRows_;
     const unsigned long long insertId_;
     std::shared_ptr<std::unordered_map<std::string, RowSizeType>> fieldsMapPtr_;
-    std::shared_ptr<std::vector<std::pair<char **, std::vector<unsigned long>>>>
-        rowsPtr_;
-    std::shared_ptr<std::vector<std::vector<std::optional<std::string>>>>
-        ownedRowsPtr_;
+    std::vector<char **> rowPtrs_;
+    std::vector<unsigned long> rowLengths_;
+    OwnedData ownedData_;
+    bool owned_{false};
 };
 
 }

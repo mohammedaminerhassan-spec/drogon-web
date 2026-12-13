@@ -5,6 +5,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -16,8 +17,13 @@ namespace
 
 [[noreturn]] void throwTypeError(const char *fn, const char *expected)
 {
-    throw std::runtime_error(std::string{"JsonValue::"} + fn +
-                             "(): requires " + expected);
+    std::string message;
+    message.reserve(24 + std::strlen(fn) + std::strlen(expected));
+    message.append("JsonValue::");
+    message.append(fn);
+    message.append("(): requires ");
+    message.append(expected);
+    throw std::runtime_error(std::move(message));
 }
 
 bool isNumericType(JsonValue::Type type) noexcept
@@ -115,48 +121,109 @@ void appendUInt64(std::string &out, uint64_t value)
         std::to_chars(buffer, buffer + sizeof(buffer), value);
     out.append(buffer, result.ptr);
 }
-void writeJsonValue(const JsonValue &value,
-                    std::string &out,
-                    const JsonValueWriteOptions &options,
-                    std::size_t depth)
+bool jsonValuesEqual(const JsonValue &lhs, const JsonValue &rhs)
+{
+    if (isNumericType(lhs.type()) && isNumericType(rhs.type()))
+    {
+        return compareNumerics(lhs, rhs) == 0;
+    }
+    if (lhs.type() != rhs.type())
+    {
+        return false;
+    }
+    switch (lhs.type())
+    {
+        case JsonValue::Type::Null:
+            return true;
+        case JsonValue::Type::Bool:
+            return lhs.asBool() == rhs.asBool();
+        case JsonValue::Type::String:
+            return lhs.asStringView() == rhs.asStringView();
+        case JsonValue::Type::Array:
+        {
+            const JsonValue::Array &a = lhs.elements();
+            const JsonValue::Array &b = rhs.elements();
+            if (a.size() != b.size())
+            {
+                return false;
+            }
+            for (std::size_t i = 0; i < a.size(); ++i)
+            {
+                if (!jsonValuesEqual(a[i], b[i]))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        case JsonValue::Type::Object:
+        {
+            const JsonValue::Object &a = lhs.members();
+            const JsonValue::Object &b = rhs.members();
+            if (a.size() != b.size())
+            {
+                return false;
+            }
+            auto ia = a.begin();
+            auto ib = b.begin();
+            for (; ia != a.end(); ++ia, ++ib)
+            {
+                if (ia->first != ib->first ||
+                    !jsonValuesEqual(ia->second, ib->second))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+}
+
+void JsonValue::appendJsonTo(std::string &out,
+                             const JsonValueWriteOptions &options,
+                             std::size_t depth) const
 {
     if (depth > 10000)
     {
         throw std::runtime_error("JsonValue writer: nesting too deep");
     }
-    switch (value.type())
+    switch (type())
     {
         case JsonValue::Type::Null:
             out.append("null", 4);
             return;
         case JsonValue::Type::Bool:
-            out.append(value.asBool() ? "true" : "false");
+            out.append(std::get<bool>(storage_) ? "true" : "false");
             return;
         case JsonValue::Type::Int:
-            appendInt64(out, value.asInt64());
+            appendInt64(out, std::get<int64_t>(storage_));
             return;
         case JsonValue::Type::UInt:
-            appendUInt64(out, value.asUInt64());
+            appendUInt64(out, std::get<uint64_t>(storage_));
             return;
         case JsonValue::Type::Double:
             drogon::detail::appendJsonDouble(
                 out,
-                value.asDouble(),
+                std::get<double>(storage_),
                 options.precision,
                 options.precisionType ==
                     JsonValueWriteOptions::FloatPrecisionType::DecimalPlaces);
             return;
         case JsonValue::Type::String:
         {
+            const std::string &text = std::get<std::string>(storage_);
             drogon::detail::appendJsonQuotedString(out,
-                                                  value.asCString(),
-                                                  value.size(),
+                                                  text.data(),
+                                                  text.size(),
                                                   options.emitUTF8);
             return;
         }
         case JsonValue::Type::Array:
         {
-            const JsonValue::Array &elements = value.elements();
+            const JsonValue::Array &elements = std::get<Array>(storage_);
             out.push_back('[');
             const bool pretty =
                 options.pretty && !elements.empty();
@@ -173,7 +240,7 @@ void writeJsonValue(const JsonValue &value,
                     out.push_back('\n');
                     out.append(options.indentSpaces * (depth + 1), ' ');
                 }
-                writeJsonValue(element, out, options, depth + 1);
+                element.appendJsonTo(out, options, depth + 1);
             }
             if (pretty)
             {
@@ -185,7 +252,7 @@ void writeJsonValue(const JsonValue &value,
         }
         case JsonValue::Type::Object:
         {
-            const JsonValue::Object &members = value.members();
+            const JsonValue::Object &members = std::get<Object>(storage_);
             out.push_back('{');
             const bool pretty =
                 options.pretty && !members.empty();
@@ -209,7 +276,7 @@ void writeJsonValue(const JsonValue &value,
                 {
                     out.push_back(' ');
                 }
-                writeJsonValue(member, out, options, depth + 1);
+                member.appendJsonTo(out, options, depth + 1);
             }
             if (pretty)
             {
@@ -222,6 +289,127 @@ void writeJsonValue(const JsonValue &value,
     }
 }
 
+std::size_t JsonValue::estimatedJsonSize(
+    const JsonValueWriteOptions &options,
+    std::size_t depth) const
+{
+    constexpr std::size_t kEstimateLimit = 16 * 1024 * 1024;
+    if (depth > 10000)
+    {
+        return kEstimateLimit;
+    }
+    const auto addSaturated = [kEstimateLimit](std::size_t total,
+                                               std::size_t part) {
+        const std::size_t room = kEstimateLimit - total;
+        return part > room ? kEstimateLimit : total + part;
+    };
+    switch (type())
+    {
+        case Type::Null:
+            return 4;
+        case Type::Bool:
+            return std::get<bool>(storage_) ? 4 : 5;
+        case Type::Int:
+        {
+            char buffer[32];
+            const auto result =
+                std::to_chars(buffer, buffer + sizeof(buffer),
+                              std::get<int64_t>(storage_));
+            return static_cast<std::size_t>(result.ptr - buffer);
+        }
+        case Type::UInt:
+        {
+            char buffer[32];
+            const auto result =
+                std::to_chars(buffer, buffer + sizeof(buffer),
+                              std::get<uint64_t>(storage_));
+            return static_cast<std::size_t>(result.ptr - buffer);
+        }
+        case Type::Double:
+        {
+            if (options.precisionType ==
+                JsonValueWriteOptions::FloatPrecisionType::DecimalPlaces)
+            {
+                return options.precision > 1000
+                           ? 1024
+                           : static_cast<std::size_t>(options.precision) + 24;
+            }
+            const std::size_t allowance =
+                static_cast<std::size_t>(options.precision) + 8;
+            return allowance < 24 ? allowance : 24;
+        }
+        case Type::String:
+            return addSaturated(2, std::get<std::string>(storage_).size());
+        case Type::Array:
+        {
+            const Array &elements = std::get<Array>(storage_);
+            std::size_t total = 2;
+            const std::size_t childIndent =
+                static_cast<std::size_t>(options.indentSpaces) * (depth + 1);
+            bool first = true;
+            for (const JsonValue &element : elements)
+            {
+                if (!first)
+                {
+                    total = addSaturated(total, 1);
+                }
+                first = false;
+                if (options.pretty)
+                {
+                    total = addSaturated(total, 1);
+                    total = addSaturated(total, childIndent);
+                }
+                total = addSaturated(
+                    total, element.estimatedJsonSize(options, depth + 1));
+            }
+            if (options.pretty && !elements.empty())
+            {
+                total = addSaturated(total, 1);
+                total = addSaturated(
+                    total,
+                    static_cast<std::size_t>(options.indentSpaces) * depth);
+            }
+            return total;
+        }
+        case Type::Object:
+        {
+            const Object &members = std::get<Object>(storage_);
+            std::size_t total = 2;
+            const std::size_t childIndent =
+                static_cast<std::size_t>(options.indentSpaces) * (depth + 1);
+            bool first = true;
+            for (const auto &[key, member] : members)
+            {
+                if (!first)
+                {
+                    total = addSaturated(total, 1);
+                }
+                first = false;
+                if (options.pretty)
+                {
+                    total = addSaturated(total, 1);
+                    total = addSaturated(total, childIndent);
+                }
+                total = addSaturated(total, addSaturated(2, key.size()));
+                total = addSaturated(total, 1);
+                if (options.pretty)
+                {
+                    total = addSaturated(total, 1);
+                }
+                total = addSaturated(
+                    total, member.estimatedJsonSize(options, depth + 1));
+            }
+            if (options.pretty && !members.empty())
+            {
+                total = addSaturated(total, 1);
+                total = addSaturated(
+                    total,
+                    static_cast<std::size_t>(options.indentSpaces) * depth);
+            }
+            return total;
+        }
+    }
+    return 0;
 }
 
 JsonValue::JsonValue() noexcept : storage_(std::monostate{})
@@ -303,6 +491,20 @@ bool JsonValue::tryParse(std::string_view utf8Json,
                                                  bridgeOptions);
 }
 
+bool JsonValue::tryParseOnDemand(std::string_view utf8Json,
+                                 JsonValue &out,
+                                 std::string *errorOut,
+                                 const JsonValueParseOptions &options)
+{
+    drogon::detail::SimdJsonParseOptions bridgeOptions;
+    bridgeOptions.maxDepth = options.maxDepth;
+    bridgeOptions.maxElements = options.maxElements;
+    return drogon::detail::tryParseJsonFastOnDemand(utf8Json,
+                                                    out,
+                                                    errorOut,
+                                                    bridgeOptions);
+}
+
 JsonValue JsonValue::parse(std::string_view utf8Json,
                            std::string *errorOut,
                            const JsonValueParseOptions &options)
@@ -323,7 +525,12 @@ std::string JsonValue::toJsonString(
 void JsonValue::writeToString(std::string &out,
                               const JsonValueWriteOptions &options) const
 {
-    writeJsonValue(*this, out, options, 0);
+    const std::size_t estimate = estimatedJsonSize(options, 0);
+    if (estimate > out.capacity() - out.size())
+    {
+        out.reserve(out.size() + estimate);
+    }
+    appendJsonTo(out, options, 0);
     if (options.trailingNewline)
     {
         out.push_back('\n');
@@ -371,53 +578,65 @@ bool JsonValue::isBool() const noexcept
 }
 bool JsonValue::isInt() const noexcept
 {
-    if (type() == Type::Int)
+    switch (storage_.index())
     {
-        const int64_t v = asInt64();
-        return v >= std::numeric_limits<int>::min() &&
-               v <= std::numeric_limits<int>::max();
+        case 2:
+        {
+            const int64_t v = std::get<int64_t>(storage_);
+            return v >= std::numeric_limits<int>::min() &&
+                   v <= std::numeric_limits<int>::max();
+        }
+        case 3:
+            return std::get<uint64_t>(storage_) <=
+                   static_cast<uint64_t>(std::numeric_limits<int>::max());
+        default:
+            return false;
     }
-    if (type() == Type::UInt)
-    {
-        return asUInt64() <=
-               static_cast<uint64_t>(std::numeric_limits<int>::max());
-    }
-    return false;
 }
 bool JsonValue::isUInt() const noexcept
 {
-    if (type() == Type::UInt)
+    switch (storage_.index())
     {
-        return asUInt64() <=
-               static_cast<uint64_t>(std::numeric_limits<unsigned int>::max());
-    }
-    if (type() == Type::Int)
-    {
-        const int64_t v = asInt64();
-        return v >= 0 &&
-               static_cast<uint64_t>(v) <=
+        case 3:
+            return std::get<uint64_t>(storage_) <=
                    static_cast<uint64_t>(
                        std::numeric_limits<unsigned int>::max());
+        case 2:
+        {
+            const int64_t v = std::get<int64_t>(storage_);
+            return v >= 0 &&
+                   static_cast<uint64_t>(v) <=
+                       static_cast<uint64_t>(
+                           std::numeric_limits<unsigned int>::max());
+        }
+        default:
+            return false;
     }
-    return false;
 }
 bool JsonValue::isInt64() const noexcept
 {
-    if (type() == Type::Int)
+    switch (storage_.index())
     {
-        return true;
+        case 2:
+            return true;
+        case 3:
+            return std::get<uint64_t>(storage_) <=
+                   static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+        default:
+            return false;
     }
-    return type() == Type::UInt &&
-           asUInt64() <=
-               static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
 }
 bool JsonValue::isUInt64() const noexcept
 {
-    if (type() == Type::UInt)
+    switch (storage_.index())
     {
-        return true;
+        case 3:
+            return true;
+        case 2:
+            return std::get<int64_t>(storage_) >= 0;
+        default:
+            return false;
     }
-    return type() == Type::Int && asInt64() >= 0;
 }
 bool JsonValue::isIntegral() const noexcept
 {
@@ -596,6 +815,19 @@ const char *JsonValue::asCString() const
     }
 }
 
+std::string_view JsonValue::asStringView() const
+{
+    switch (type())
+    {
+        case Type::Null:
+            return std::string_view{};
+        case Type::String:
+            return std::get<std::string>(storage_);
+        default:
+            throwTypeError("asStringView", "string/null");
+    }
+}
+
 const JsonValue &JsonValue::operator[](std::string_view key) const
 {
     if (isObject())
@@ -621,12 +853,10 @@ JsonValue &JsonValue::operator[](std::string_view key)
         throwTypeError("operator[](key)", "object/null");
     }
     Object &object = std::get<Object>(storage_);
-    const auto it = object.find(key);
-    if (it != object.end())
-    {
-        return it->second;
-    }
-    return object.emplace(std::string(key), JsonValue{}).first->second;
+    auto it = object.lower_bound(key);
+    if (it == object.end() || it->first != key)
+        it = object.emplace_hint(it, std::string(key), JsonValue{});
+    return it->second;
 }
 
 const JsonValue &JsonValue::operator[](int index) const
@@ -719,6 +949,45 @@ JsonValue &JsonValue::append(JsonValue &&value)
     }
     std::get<Array>(storage_).push_back(std::move(value));
     return *this;
+}
+
+JsonValue &JsonValue::insertOrAssign(std::string_view key, JsonValue &&value)
+{
+    if (isNull())
+    {
+        storage_.emplace<Object>();
+    }
+    if (!isObject())
+    {
+        throwTypeError("insertOrAssign", "object/null");
+    }
+    Object &object = std::get<Object>(storage_);
+    auto it = object.lower_bound(key);
+    if (it == object.end() || it->first != key)
+        it = object.emplace_hint(it, std::string(key), std::move(value));
+    else
+        it->second = std::move(value);
+    return it->second;
+}
+
+JsonValue &JsonValue::insertOrAssign(std::string_view key,
+                                     const JsonValue &value)
+{
+    JsonValue copy(value);
+    return insertOrAssign(key, std::move(copy));
+}
+
+void JsonValue::reserveArray(std::size_t count)
+{
+    if (isNull())
+    {
+        storage_.emplace<Array>();
+    }
+    if (!isArray())
+    {
+        throwTypeError("reserveArray", "array/null");
+    }
+    std::get<Array>(storage_).reserve(count);
 }
 
 std::size_t JsonValue::size() const noexcept
@@ -1036,12 +1305,12 @@ int JsonValue::compare(const JsonValue &other) const
 
 bool operator==(const JsonValue &lhs, const JsonValue &rhs)
 {
-    return lhs.compare(rhs) == 0;
+    return jsonValuesEqual(lhs, rhs);
 }
 
 bool operator!=(const JsonValue &lhs, const JsonValue &rhs)
 {
-    return lhs.compare(rhs) != 0;
+    return !jsonValuesEqual(lhs, rhs);
 }
 
 bool operator<(const JsonValue &lhs, const JsonValue &rhs)

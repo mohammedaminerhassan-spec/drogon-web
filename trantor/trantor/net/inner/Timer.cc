@@ -12,7 +12,7 @@ Timer::Timer(const TimerCallback &cb,
       when_(when),
       interval_(interval),
       repeat_(interval.count() > 0),
-      id_(++timersCreated_)
+      id_(timersCreated_.fetch_add(1, std::memory_order_relaxed) + 1)
 {
 }
 Timer::Timer(TimerCallback &&cb,
@@ -22,7 +22,7 @@ Timer::Timer(TimerCallback &&cb,
       when_(when),
       interval_(interval),
       repeat_(interval.count() > 0),
-      id_(++timersCreated_)
+      id_(timersCreated_.fetch_add(1, std::memory_order_relaxed) + 1)
 {
 }
 void Timer::run() const

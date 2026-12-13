@@ -4,6 +4,7 @@
 #include <drogon/orm/DbClient.h>
 #include <trantor/net/EventLoopThreadPool.h>
 #include <chrono>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <queue>
@@ -77,7 +78,7 @@ class DbClientLockFree : public DbClient,
         std::pair<std::shared_ptr<std::function<void(
                       const std::shared_ptr<Transaction> &)>>,
                   TransactionType>;
-    std::list<TransCallbackEntry> transCallbacks_;
+    std::deque<TransCallbackEntry> transCallbacks_;
 
     double timeout_{-1.0};
     double reconnectInterval_{1.0};

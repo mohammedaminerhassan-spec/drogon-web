@@ -383,52 +383,54 @@ void KafkaConsumerImpl::pollOnce()
         callback = messageCallback_;
     }
     bool delivered = callback != nullptr;
-    if (callback)
+    if (callback && loop_)
     {
-        if (loop_)
+        if (delivered)
         {
-            auto msgCopy = out;
-            loop_->queueInLoop(
-                [callback = std::move(callback), msg = std::move(msgCopy)]() mutable {
-                    try
-                    {
-                        callback(msg);
-                    }
-                    catch (const std::exception &e)
-                    {
-                        LOG_ERROR << "kafka message callback threw: "
-                                  << e.what();
-                    }
-                    catch (...)
-                    {
-                        LOG_ERROR << "kafka message callback threw unknown "
-                                     "exception";
-                    }
-                });
+            std::lock_guard<std::mutex> lock(mutex_);
+            storedOffsets_[out.topic][message->partition] =
+                message->offset + 1;
         }
-        else
-        {
-            try
-            {
-                callback(out);
-            }
-            catch (const std::exception &e)
-            {
-                delivered = false;
-                LOG_ERROR << "kafka message callback threw: " << e.what();
-            }
-            catch (...)
-            {
-                delivered = false;
-                LOG_ERROR << "kafka message callback threw unknown exception";
-            }
-        }
+        loop_->queueInLoop(
+            [callback = std::move(callback), msg = std::move(out)]() mutable {
+                try
+                {
+                    callback(msg);
+                }
+                catch (const std::exception &e)
+                {
+                    LOG_ERROR << "kafka message callback threw: "
+                              << e.what();
+                }
+                catch (...)
+                {
+                    LOG_ERROR << "kafka message callback threw unknown "
+                                 "exception";
+                }
+            });
     }
-    if (delivered)
+    else if (callback)
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        storedOffsets_[{out.topic, message->partition}] =
-            message->offset + 1;
+        try
+        {
+            callback(out);
+        }
+        catch (const std::exception &e)
+        {
+            delivered = false;
+            LOG_ERROR << "kafka message callback threw: " << e.what();
+        }
+        catch (...)
+        {
+            delivered = false;
+            LOG_ERROR << "kafka message callback threw unknown exception";
+        }
+        if (delivered)
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            storedOffsets_[out.topic][message->partition] =
+                message->offset + 1;
+        }
     }
     rd_kafka_message_destroy(message);
 }
@@ -441,19 +443,27 @@ KafkaConsumerImpl::buildStoredOffsetList()
     {
         return nullptr;
     }
+    size_t totalPartitions = 0;
+    for (const auto &[topic, partitions] : storedOffsets_)
+    {
+        (void)topic;
+        totalPartitions += partitions.size();
+    }
     TopicPartitionListPtr list(
-        rd_kafka_topic_partition_list_new(storedOffsets_.size()));
+        rd_kafka_topic_partition_list_new(totalPartitions));
     if (!list)
     {
         throw KafkaException(KafkaErrorCode::kInternalError,
                              "rd_kafka_topic_partition_list_new failed");
     }
-    for (const auto &[topicPartition, nextOffset] : storedOffsets_)
+    for (const auto &[topic, partitions] : storedOffsets_)
     {
-        auto *tp = rd_kafka_topic_partition_list_add(
-            list.get(), topicPartition.first.c_str(),
-            topicPartition.second);
-        tp->offset = nextOffset;
+        for (const auto &[partition, nextOffset] : partitions)
+        {
+            auto *tp = rd_kafka_topic_partition_list_add(
+                list.get(), topic.c_str(), partition);
+            tp->offset = nextOffset;
+        }
     }
     return list;
 }

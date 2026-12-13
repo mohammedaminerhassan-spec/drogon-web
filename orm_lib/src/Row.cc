@@ -15,20 +15,21 @@ Row::SizeType Row::size() const
 {
     return end_;
 }
-
 std::string_view Row::valueView(SizeType index) const
 {
-    return (*this)[index].valueView();
+    return result_.valueView(index_,
+                             static_cast<Result::RowSizeType>(index));
 }
 
 std::string_view Row::valueView(const char columnName[]) const
 {
-    return (*this)[columnName].valueView();
+    return result_.valueView(index_, result_.columnNumber(columnName));
 }
 
 std::string_view Row::valueView(const std::string &columnName) const
 {
-    return (*this)[columnName].valueView();
+    return result_.valueView(index_,
+                             result_.columnNumber(columnName.c_str()));
 }
 
 Row::Reference Row::operator[](SizeType index) const noexcept

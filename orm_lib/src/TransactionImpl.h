@@ -3,6 +3,7 @@
 #include "DbConnection.h"
 #include <drogon/orm/DbClient.h>
 #include <chrono>
+#include <deque>
 #include <functional>
 #include <list>
 
@@ -148,7 +149,7 @@ class TransactionImpl : public Transaction,
     };
 
     using SqlCmdPtr = std::shared_ptr<SqlCmd>;
-    std::list<SqlCmdPtr> sqlCmdBuffer_;
+    std::deque<SqlCmdPtr> sqlCmdBuffer_;
     friend class DbClientImpl;
     friend class DbClientLockFree;
     void doBegin();

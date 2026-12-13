@@ -40,17 +40,19 @@ class ObjectPool : public NonCopyable,
             if (self)
             {
                 std::lock_guard<std::mutex> lock(self->mtx_);
-                self->objs_.push_back(ptr);
+                if (self->objs_.size() < kMaxPooledObjects)
+                {
+                    self->objs_.push_back(ptr);
+                    return;
+                }
             }
-            else
-            {
-                delete ptr;
-            }
+            delete ptr;
         });
         return obj;
     }
 
   private:
+    static constexpr size_t kMaxPooledObjects = 32;
     std::vector<T *> objs_;
     std::mutex mtx_;
 };

@@ -37,8 +37,9 @@ Result::RowSizeType MysqlResultImpl::columnNumber(const char colName[]) const
     std::transform(col.begin(), col.end(), col.begin(), [](unsigned char c) {
         return tolower(c);
     });
-    if (fieldsMapPtr_->find(col) != fieldsMapPtr_->end())
-        return (*fieldsMapPtr_)[col];
+    const auto iter = fieldsMapPtr_->find(col);
+    if (iter != fieldsMapPtr_->end())
+        return iter->second;
     throw RangeError(std::string("no column named ") + colName);
 }
 
@@ -48,12 +49,14 @@ const char *MysqlResultImpl::getValue(SizeType row, RowSizeType column) const
         return NULL;
     assert(row < rowsNumber_);
     assert(column < fieldsNumber_);
-    if (ownedRowsPtr_)
+    if (owned_)
     {
-        const auto &value = (*ownedRowsPtr_)[row][column];
-        return value ? value->data() : nullptr;
+        const auto &cell =
+            ownedData_.cells[row * fieldsNumber_ + column];
+        return cell.isNull ? nullptr
+                            : ownedData_.arena.data() + cell.offset;
     }
-    return (*rowsPtr_)[row].first[column];
+    return rowPtrs_[row][column];
 }
 
 bool MysqlResultImpl::isNull(SizeType row, RowSizeType column) const
@@ -68,12 +71,13 @@ Result::FieldSizeType MysqlResultImpl::getLength(SizeType row,
         return 0;
     assert(row < rowsNumber_);
     assert(column < fieldsNumber_);
-    if (ownedRowsPtr_)
+    if (owned_)
     {
-        const auto &value = (*ownedRowsPtr_)[row][column];
-        return value ? value->size() : 0;
+        const auto &cell =
+            ownedData_.cells[row * fieldsNumber_ + column];
+        return cell.isNull ? 0 : cell.length;
     }
-    return (*rowsPtr_)[row].second[column];
+    return rowLengths_[row * fieldsNumber_ + column];
 }
 
 unsigned long long MysqlResultImpl::insertId() const noexcept

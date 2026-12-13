@@ -512,6 +512,33 @@ inline amqp_table_t buildTable(
     table.entries = entriesOut.data();
     return table;
 }
+inline amqp_table_t buildTableInto(
+    const std::map<std::string, RabbitHeaderValue> &headers,
+    amqp_table_entry_t *entries,
+    size_t capacity)
+{
+    if (headers.empty())
+    {
+        return emptyTable();
+    }
+    size_t count = 0;
+    for (const auto &[name, value] : headers)
+    {
+        if (count >= capacity)
+        {
+            break;
+        }
+        amqp_table_entry_t &entry = entries[count];
+        entry = amqp_table_entry_t{};
+        entry.key = bytesFromView(name);
+        fieldFromHeaderValue(entry.value, value);
+        ++count;
+    }
+    amqp_table_t table;
+    table.num_entries = static_cast<int>(count);
+    table.entries = entries;
+    return table;
+}
 inline std::vector<std::pair<std::string, RabbitHeaderValue>>
 headersFromTable(const amqp_table_t &table)
 {

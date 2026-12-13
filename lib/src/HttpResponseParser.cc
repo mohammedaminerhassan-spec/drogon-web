@@ -12,6 +12,182 @@
 
 using namespace trantor;
 using namespace drogon;
+#if defined(__AVX2__) && \
+    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
+     defined(_M_IX86))
+#define DROGON_PARSER_AVX2 1
+#include <immintrin.h>
+#if defined(_MSC_VER) && !defined(__GNUC__) && !defined(__clang__)
+#include <intrin.h>
+#endif
+#endif
+#include <cstdint>
+#include <cstring>
+
+static bool wordHasByte(uint64_t word, char c)
+{
+    const uint64_t needle =
+        uint64_t{0x0101010101010101ULL} *
+        static_cast<uint64_t>(static_cast<unsigned char>(c));
+    const uint64_t x = word ^ needle;
+    return ((x - uint64_t{0x0101010101010101ULL}) & ~x &
+            uint64_t{0x8080808080808080ULL}) != 0;
+}
+static uint64_t loadWordBytes(const char *p)
+{
+    uint64_t word = 0;
+    std::memcpy(&word, p, sizeof(word));
+    return word;
+}
+static const char *findCharSwar(const char *begin, const char *end, char c)
+{
+    const char *p = begin;
+    while (end - p >= 8)
+    {
+        if (wordHasByte(loadWordBytes(p), c))
+        {
+            for (int i = 0; i < 8; ++i)
+            {
+                if (p[i] == c)
+                    return p + i;
+            }
+        }
+        p += 8;
+    }
+    for (; p != end; ++p)
+    {
+        if (*p == c)
+            return p;
+    }
+    return end;
+}
+#if defined(DROGON_PARSER_AVX2)
+static bool parserDetectAvx2()
+{
+#if defined(_MSC_VER) && !defined(__GNUC__) && !defined(__clang__)
+    int regs[4] = {0, 0, 0, 0};
+    __cpuidex(regs, 1);
+    const unsigned int ecx = static_cast<unsigned int>(regs[2]);
+    const bool hasAvx = (ecx & (1u << 28)) != 0;
+    const bool hasOsxSave = (ecx & (1u << 27)) != 0;
+    if (!hasAvx || !hasOsxSave)
+        return false;
+    if ((_xgetbv(0) & 0x6u) != 0x6u)
+        return false;
+    __cpuidex(regs, 7);
+    return (static_cast<unsigned int>(regs[1]) & (1u << 5)) != 0;
+#else
+    return __builtin_cpu_supports("avx2") != 0;
+#endif
+}
+static bool parserCpuHasAvx2()
+{
+    static const bool hasAvx2 = parserDetectAvx2();
+    return hasAvx2;
+}
+static unsigned firstBitIndex(uint32_t mask)
+{
+#if defined(_MSC_VER) && !defined(__GNUC__) && !defined(__clang__)
+    unsigned long idx = 0;
+    _BitScanForward(&idx, mask);
+    return static_cast<unsigned>(idx);
+#else
+    return static_cast<unsigned>(__builtin_ctz(mask));
+#endif
+}
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx2")))
+#endif
+static const char *findCharAvx2Blocks(const char *begin,
+                                      const char *end,
+                                      char c)
+{
+    const __m256i needle = _mm256_set1_epi8(c);
+    for (const char *p = begin; p + 32 <= end; p += 32)
+    {
+        const __m256i chunk = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i *>(p));
+        uint32_t mask = static_cast<uint32_t>(
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, needle)));
+        if (mask != 0)
+            return p + firstBitIndex(mask);
+    }
+    return nullptr;
+}
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx2")))
+#endif
+static const char *findCRLFAvx2Blocks(const char *begin, const char *end)
+{
+    const __m256i needle = _mm256_set1_epi8('\r');
+    for (const char *p = begin; p + 32 <= end; p += 32)
+    {
+        const __m256i chunk = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i *>(p));
+        uint32_t mask = static_cast<uint32_t>(
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, needle)));
+        while (mask != 0)
+        {
+            const char *q = p + firstBitIndex(mask);
+            if (q + 1 < end && q[1] == '\n')
+                return q;
+            mask &= mask - 1;
+        }
+    }
+    return nullptr;
+}
+static const char *avx2BlockBoundary(const char *begin, const char *end)
+{
+    return begin + ((end - begin) / 32) * 32;
+}
+#endif
+static const char *findCharRange(const char *begin, const char *end, char c)
+{
+#if defined(DROGON_PARSER_AVX2)
+    if (parserCpuHasAvx2() && end - begin >= 32)
+    {
+        if (const char *hit = findCharAvx2Blocks(begin, end, c))
+            return hit;
+        begin = avx2BlockBoundary(begin, end);
+    }
+#endif
+    return findCharSwar(begin, end, c);
+}
+static const char *findCRLFRange(const char *begin, const char *end)
+{
+#if defined(DROGON_PARSER_AVX2)
+    if (parserCpuHasAvx2() && end - begin >= 32)
+    {
+        if (const char *hit = findCRLFAvx2Blocks(begin, end))
+            return hit;
+        begin = avx2BlockBoundary(begin, end);
+    }
+#endif
+    const char *p = begin;
+    while (end - p >= 8)
+    {
+        if (wordHasByte(loadWordBytes(p), '\r'))
+        {
+            for (int i = 0; i < 8; ++i)
+            {
+                const char *q = p + i;
+                if (*q == '\r' && q + 1 < end && q[1] == '\n')
+                    return q;
+            }
+        }
+        p += 8;
+    }
+    for (; p < end; ++p)
+    {
+        if (*p == '\r' && p + 1 < end && p[1] == '\n')
+            return p;
+    }
+    return nullptr;
+}
+static const char *findCRLFInBuffer(const trantor::MsgBuffer *buf)
+{
+    return findCRLFRange(buf->peek(), buf->beginWrite());
+}
 
 static bool lastTransferCodingIsChunked(const std::string &value)
 {
@@ -22,17 +198,13 @@ static bool lastTransferCodingIsChunked(const std::string &value)
     auto begin = (comma == std::string::npos) ? 0 : comma + 1;
     while (begin <= lastEnd && (value[begin] == ' ' || value[begin] == '\t'))
         ++begin;
-    std::string coding(value, begin, lastEnd - begin + 1);
+    std::string_view coding(value.data() + begin, lastEnd - begin + 1);
     const auto semicolon = coding.find(';');
-    if (semicolon != std::string::npos)
-        coding.resize(semicolon);
+    if (semicolon != std::string_view::npos)
+        coding = coding.substr(0, semicolon);
     while (!coding.empty() && (coding.back() == ' ' || coding.back() == '\t'))
-        coding.pop_back();
-    std::transform(coding.begin(),
-                   coding.end(),
-                   coding.begin(),
-                   [](unsigned char c) { return tolower(c); });
-    return coding == "chunked";
+        coding.remove_suffix(1);
+    return drogon::utils::ci_equals(coding, "chunked");
 }
 static bool parseChunkSizeLine(std::string_view line, size_t &out)
 {
@@ -128,9 +300,12 @@ HttpResponseParser::HttpResponseParser(const trantor::TcpConnectionPtr &connPtr)
 bool HttpResponseParser::processResponseLine(const char *begin, const char *end)
 {
     std::string_view remain(begin, static_cast<size_t>(end - begin));
-    const auto versionEnd = remain.find(' ');
-    if (versionEnd == std::string_view::npos)
+    const char *spacePtr =
+        findCharRange(remain.data(), remain.data() + remain.size(), ' ');
+    if (spacePtr == remain.data() + remain.size())
         return false;
+    const auto versionEnd =
+        static_cast<size_t>(spacePtr - remain.data());
 
     const auto version = remain.substr(0, versionEnd);
     if (version == "HTTP/1.1")
@@ -181,7 +356,7 @@ bool HttpResponseParser::parseResponse(MsgBuffer *buf, bool forConnect)
     {
         if (status_ == HttpResponseParseStatus::kExpectResponseLine)
         {
-            const char *crlf = buf->findCRLF();
+            const char *crlf = findCRLFInBuffer(buf);
             if (maxHeaderSize_ != 0)
             {
                 const size_t lineSize =
@@ -211,7 +386,7 @@ bool HttpResponseParser::parseResponse(MsgBuffer *buf, bool forConnect)
         }
         else if (status_ == HttpResponseParseStatus::kExpectHeaders)
         {
-            const char *crlf = buf->findCRLF();
+            const char *crlf = findCRLFInBuffer(buf);
             if (maxHeaderSize_ != 0)
             {
                 const size_t lineSize =
@@ -279,15 +454,8 @@ bool HttpResponseParser::parseResponse(MsgBuffer *buf, bool forConnect)
                     }
                     else if (code == k101SwitchingProtocols)
                     {
-                        std::string upgradeValue =
-                            responsePtr_->getHeaderBy("upgrade");
-                        std::transform(upgradeValue.begin(),
-                                       upgradeValue.end(),
-                                       upgradeValue.begin(),
-                                       [](unsigned char c) {
-                                           return tolower(c);
-                                       });
-                        if (upgradeValue == "websocket")
+                        if (drogon::utils::ci_equals(responsePtr_->getHeaderBy("upgrade"),
+                                             "websocket"))
                         {
                             status_ = HttpResponseParseStatus::kGotAll;
                             hasMore = false;
@@ -390,7 +558,7 @@ bool HttpResponseParser::parseResponse(MsgBuffer *buf, bool forConnect)
         }
         else if (status_ == HttpResponseParseStatus::kExpectChunkLen)
         {
-            const char *crlf = buf->findCRLF();
+            const char *crlf = findCRLFInBuffer(buf);
             if (crlf)
             {
                 if (static_cast<size_t>(crlf - buf->peek()) >
@@ -456,7 +624,7 @@ bool HttpResponseParser::parseResponse(MsgBuffer *buf, bool forConnect)
         }
         else if (status_ == HttpResponseParseStatus::kExpectLastEmptyChunk)
         {
-            const char *crlf = buf->findCRLF();
+            const char *crlf = findCRLFInBuffer(buf);
             if (crlf)
             {
                 const bool emptyLine = (crlf == buf->peek());

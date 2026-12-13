@@ -14,6 +14,8 @@ namespace grpc
 {
 namespace
 {
+constexpr std::size_t kMaxPendingWriteBytes = 16u << 20;
+
 struct ChannelCache
 {
     std::mutex mutex;
@@ -901,6 +903,13 @@ bool GrpcClientStreamCallState::enqueueWrite(std::string requestBytes)
         {
             return false;
         }
+        if (pendingWriteBytes_ != 0 &&
+            requestBytes.size() >
+                kMaxPendingWriteBytes - pendingWriteBytes_)
+        {
+            return false;
+        }
+        pendingWriteBytes_ += requestBytes.size();
         pendingWrites_.push_back(std::move(requestBytes));
     }
     drive();
@@ -934,6 +943,7 @@ void GrpcClientStreamCallState::drive()
         }
         if (!pendingWrites_.empty())
         {
+            pendingWriteBytes_ -= pendingWrites_.front().size();
             nextBytes = std::move(pendingWrites_.front());
             pendingWrites_.pop_front();
             writeOutstanding_ = true;
@@ -1180,6 +1190,13 @@ bool GrpcBidiStreamCallState::enqueueWrite(std::string requestBytes)
         {
             return false;
         }
+        if (pendingWriteBytes_ != 0 &&
+            requestBytes.size() >
+                kMaxPendingWriteBytes - pendingWriteBytes_)
+        {
+            return false;
+        }
+        pendingWriteBytes_ += requestBytes.size();
         pendingWrites_.push_back(std::move(requestBytes));
     }
     driveWrite();
@@ -1219,6 +1236,7 @@ void GrpcBidiStreamCallState::driveWrite()
         }
         if (!pendingWrites_.empty())
         {
+            pendingWriteBytes_ -= pendingWrites_.front().size();
             nextBytes = std::move(pendingWrites_.front());
             pendingWrites_.pop_front();
             writeOutstanding_ = true;

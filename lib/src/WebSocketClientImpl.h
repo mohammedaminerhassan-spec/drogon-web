@@ -70,6 +70,8 @@ class WebSocketClientImpl
     bool validateCert_{true};
     bool upgraded_{false};
     std::atomic<bool> stop_{false};
+    std::atomic<size_t> reconnectAttempt_{0};
+    std::atomic<bool> reconnectScheduled_{false};
     std::string wsKey_;
     std::string wsAccept_;
     std::string clientCertPath_;
@@ -94,6 +96,8 @@ class WebSocketClientImpl
     void onRecvWsMessage(const trantor::TcpConnectionPtr &,
                          trantor::MsgBuffer *);
     void reconnect();
+    void scheduleReconnect();
+    double reconnectDelaySeconds();
     void createTcpClient();
     std::shared_ptr<trantor::Resolver> resolver_;
 };

@@ -39,6 +39,8 @@ struct Http2ResponseHolder
         kAsyncStream
     };
     Kind kind{Kind::kEmpty};
+    HttpResponsePtr keepAliveResp;
+    std::string_view bodyView;
     std::string body;
     size_t offset{0};
     std::ifstream file;
@@ -64,9 +66,13 @@ class Http2AsyncStream final : public trantor::AsyncStream
 
     bool send(const char *data, size_t len) override
     {
+        static constexpr size_t kAsyncPendingCap = 16u << 20;
         {
             std::lock_guard<std::mutex> lock(holder_->asyncMutex);
             if (holder_->asyncClosed)
+                return false;
+            if (holder_->asyncPending.size() - holder_->asyncOffset + len >
+                kAsyncPendingCap)
                 return false;
             holder_->asyncPending.append(data, len);
         }
@@ -317,7 +323,13 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
             return;
         }
         p->kind = Http2ResponseHolder::Kind::kEmpty;
+        p->keepAliveResp.reset();
+        p->bodyView = std::string_view{};
         p->body.clear();
+        if (p->body.capacity() > 256 * 1024)
+        {
+            std::string{}.swap(p->body);
+        }
         p->offset = 0;
         if (p->file.is_open())
         {
@@ -331,6 +343,10 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
             p->asyncPending.clear();
             p->asyncOffset = 0;
             p->asyncClosed = false;
+            if (p->asyncPending.capacity() > 256 * 1024)
+            {
+                std::string{}.swap(p->asyncPending);
+            }
         }
         p->storage.clear();
         p->nvs.clear();
@@ -850,12 +866,9 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
         else
         {
             holder->kind = Http2ResponseHolder::Kind::kBuffer;
-            auto view = respPtr->getBody();
-            if (!view.empty())
-            {
-                holder->body.assign(view.data(), view.size());
-            }
-            knownLength = holder->body.size();
+            holder->keepAliveResp = resp;
+            holder->bodyView = respPtr->getBody();
+            knownLength = holder->bodyView.size();
         }
 
         state->responded = true;
@@ -949,6 +962,8 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
         storage.emplace_back(std::to_string(status));
 
         const auto &headers = respPtr->headers();
+        storage.reserve(storage.size() + 2 * (headers.size() +
+                                              respPtr->cookies().size() + 4));
         const bool hasContentType = headers.find("content-type") != headers.end();
         const bool hasContentLength =
             headers.find("content-length") != headers.end();
@@ -1088,16 +1103,16 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
                 return 0;
             case Http2ResponseHolder::Kind::kBuffer:
             {
-                if (holder->offset >= holder->body.size())
+                if (holder->offset >= holder->bodyView.size())
                 {
                     *dataFlags |= NGHTTP2_DATA_FLAG_EOF;
                     return 0;
                 }
-                const size_t n = (std::min)(length,
-                                            holder->body.size() - holder->offset);
-                std::memcpy(buf, holder->body.data() + holder->offset, n);
+                const size_t n =
+                    (std::min)(length, holder->bodyView.size() - holder->offset);
+                std::memcpy(buf, holder->bodyView.data() + holder->offset, n);
                 holder->offset += n;
-                if (holder->offset >= holder->body.size())
+                if (holder->offset >= holder->bodyView.size())
                 {
                     *dataFlags |= NGHTTP2_DATA_FLAG_EOF;
                 }

@@ -79,7 +79,8 @@ void CsrfFilter::doFilter(const HttpRequestPtr &req,
         return;
     }
     auto cfg = configSnapshot();
-    const Config effective = cfg ? *cfg : Config{};
+    static const Config kDefaultConfig;
+    const Config &effective = cfg ? *cfg : kDefaultConfig;
     if (effective.exemptBearerAuthorization &&
         isBearerHeader(req->getHeader("Authorization")))
     {

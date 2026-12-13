@@ -145,19 +145,25 @@ bool decompressPermessage(const std::string &compressed,
                           std::string &out,
                           size_t maxOutput)
 {
-    if (compressed.size() > (std::numeric_limits<uInt>::max)() - 4)
+    if (compressed.size() > (std::numeric_limits<uInt>::max)())
         return false;
-    std::string input = compressed;
-    input.append("\x00\x00\xFF\xFF", 4);
     z_stream zs{};
     if (inflateInit2(&zs, -15) != Z_OK)
         return false;
-    zs.next_in = reinterpret_cast<Bytef *>(input.data());
-    zs.avail_in = static_cast<uInt>(input.size());
+    static constexpr unsigned char kFlushTail[4] = {0x00, 0x00, 0xFF, 0xFF};
+    zs.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(compressed.data()));
+    zs.avail_in = static_cast<uInt>(compressed.size());
+    bool tailFed = false;
     char chunk[8192];
     bool ok = false;
     while (true)
     {
+        if (zs.avail_in == 0 && !tailFed)
+        {
+            zs.next_in = const_cast<Bytef *>(kFlushTail);
+            zs.avail_in = sizeof(kFlushTail);
+            tailFed = true;
+        }
         zs.next_out = reinterpret_cast<Bytef *>(chunk);
         zs.avail_out = sizeof(chunk);
         const int ret = inflate(&zs, Z_NO_FLUSH);
@@ -171,17 +177,25 @@ bool decompressPermessage(const std::string &compressed,
             }
             out.append(chunk, produced);
         }
-        if (ret == Z_STREAM_END ||
-            (zs.avail_in == 0 && ret == Z_OK))
+        if (ret == Z_STREAM_END)
         {
             ok = true;
             break;
         }
-        if (ret != Z_OK || produced == 0)
+        if (ret == Z_OK)
         {
-            ok = false;
-            break;
+            if (zs.avail_in == 0 && tailFed)
+            {
+                ok = true;
+                break;
+            }
+            if (produced == 0 && zs.avail_in != 0)
+                break;
+            continue;
         }
+        if (ret == Z_BUF_ERROR && zs.avail_in == 0 && !tailFed)
+            continue;
+        break;
     }
     inflateEnd(&zs);
     return ok;

@@ -3,26 +3,40 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/C%2B%2B-20%20%2F%2023%20Native-00599C?style=flat-square&logo=cplusplus&logoColor=white" alt="C++20/23" />
-  <img src="https://img.shields.io/badge/Linux-Server%20Only-FCC624?style=flat-square&logo=linux&logoColor=black" alt="Linux Server Only" />
-  <img src="https://img.shields.io/badge/Core-Drogon%20%2B%20Trantor-6E40C9?style=flat-square" alt="Drogon + Trantor" />
-  <img src="https://img.shields.io/badge/I%2FO-io__uring%20%2B%20epoll-10B981?style=flat-square" alt="io_uring + epoll" />
-  <img src="https://img.shields.io/badge/Resilience-userver--inspired-FF6B00?style=flat-square" alt="userver-inspired" />
-  <img src="https://img.shields.io/badge/JSON-simdjson%20%2B%20Zero--DOM-00B4D8?style=flat-square" alt="simdjson" />
-  <img src="https://img.shields.io/badge/HTTP-1.1%20%7C%202%20%7C%203-2563EB?style=flat-square" alt="HTTP/1.1 HTTP/2 HTTP/3" />
-  <img src="https://img.shields.io/badge/WebSocket-AVX2%20SIMD-7C3AED?style=flat-square" alt="WebSocket AVX2" />
-  <img src="https://img.shields.io/badge/gRPC-Native-244C5A?style=flat-square" alt="gRPC" />
-  <img src="https://img.shields.io/badge/PostgreSQL-336791?style=flat-square&logo=postgresql&logoColor=white" alt="PostgreSQL" />
-  <img src="https://img.shields.io/badge/Redis-RESP3-DC382D?style=flat-square&logo=redis&logoColor=white" alt="Redis" />
-  <img src="https://img.shields.io/badge/MongoDB-47A248?style=flat-square&logo=mongodb&logoColor=white" alt="MongoDB" />
-  <img src="https://img.shields.io/badge/ClickHouse-FFCC01?style=flat-square&logo=clickhouse&logoColor=black" alt="ClickHouse" />
-  <img src="https://img.shields.io/badge/Kafka-231F20?style=flat-square&logo=apachekafka&logoColor=white" alt="Kafka" />
-  <img src="https://img.shields.io/badge/RabbitMQ-FF6600?style=flat-square&logo=rabbitmq&logoColor=white" alt="RabbitMQ" />
-  <img src="https://img.shields.io/badge/S3-SigV4-569A31?style=flat-square&logo=amazons3&logoColor=white" alt="S3 SigV4" />
-  <img src="https://img.shields.io/badge/OpenSSL%203-JWT%20%7C%20mTLS-721412?style=flat-square&logo=openssl&logoColor=white" alt="OpenSSL 3" />
-  <img src="https://img.shields.io/badge/CMake-064F8C?style=flat-square&logo=cmake&logoColor=white" alt="CMake" />
-  <img src="https://img.shields.io/badge/Docker-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker" />
-  <img src="https://img.shields.io/badge/License-Apache--2.0%20%2F%20MIT-1E293B?style=flat-square" alt="License" />
+  <a href="https://isocpp.org/"><img src="https://img.shields.io/badge/C%2B%2B-20%20%2F%2023%20Native-00599C?style=flat-square&logo=cplusplus&logoColor=white" alt="C++20/23" /></a>
+  <a href="https://www.kernel.org/"><img src="https://img.shields.io/badge/Linux-Server%20Only-FCC624?style=flat-square&logo=linux&logoColor=black" alt="Linux Server Only" /></a>
+  <a href="https://github.com/drogonframework/drogon"><img src="https://img.shields.io/badge/Core-Drogon%20%2B%20Trantor-6E40C9?style=flat-square" alt="Drogon + Trantor" /></a>
+  <a href="https://kernel.org/doc/html/latest/io_uring/"><img src="https://img.shields.io/badge/I%2FO-io__uring%20%2B%20epoll-10B981?style=flat-square" alt="io_uring + epoll" /></a>
+  <a href="https://userver.tech/"><img src="https://img.shields.io/badge/Resilience-userver--inspired-FF6B00?style=flat-square" alt="userver-inspired" /></a>
+  <a href="https://simdjson.org/"><img src="https://img.shields.io/badge/JSON-simdjson%20%2B%20Zero--DOM-00B4D8?style=flat-square" alt="simdjson" /></a>
+  <a href="https://developer.mozilla.org/en-US/docs/Web/HTTP"><img src="https://img.shields.io/badge/HTTP-1.1%20%7C%202%20%7C%203-2563EB?style=flat-square" alt="HTTP/1.1 HTTP/2 HTTP/3" /></a>
+  <a href="https://developer.mozilla.org/en-US/docs/Web/API/WebSockets"><img src="https://img.shields.io/badge/WebSocket-AVX2%20SIMD-7C3AED?style=flat-square" alt="WebSocket AVX2" /></a>
+  <a href="https://grpc.io/"><img src="https://img.shields.io/badge/gRPC-Client%20%2B%20Server-244C5A?style=flat-square&logo=grpc&logoColor=white" alt="gRPC" /></a>
+  <a href="https://www.postgresql.org/"><img src="https://img.shields.io/badge/PostgreSQL-336791?style=flat-square&logo=postgresql&logoColor=white" alt="PostgreSQL" /></a>
+  <a href="https://www.mysql.com/"><img src="https://img.shields.io/badge/MySQL-MariaDB-4479A1?style=flat-square&logo=mysql&logoColor=white" alt="MySQL / MariaDB" /></a>
+  <a href="https://www.sqlite.org/"><img src="https://img.shields.io/badge/SQLite-003B57?style=flat-square&logo=sqlite&logoColor=white" alt="SQLite" /></a>
+  <a href="https://redis.io/"><img src="https://img.shields.io/badge/Redis-RESP3-DC382D?style=flat-square&logo=redis&logoColor=white" alt="Redis" /></a>
+  <a href="https://www.mongodb.com/"><img src="https://img.shields.io/badge/MongoDB-47A248?style=flat-square&logo=mongodb&logoColor=white" alt="MongoDB" /></a>
+  <a href="https://clickhouse.com/"><img src="https://img.shields.io/badge/ClickHouse-FFCC01?style=flat-square&logo=clickhouse&logoColor=black" alt="ClickHouse" /></a>
+  <a href="https://kafka.apache.org/"><img src="https://img.shields.io/badge/Kafka-231F20?style=flat-square&logo=apachekafka&logoColor=white" alt="Kafka" /></a>
+  <a href="https://www.rabbitmq.com/"><img src="https://img.shields.io/badge/RabbitMQ-FF6600?style=flat-square&logo=rabbitmq&logoColor=white" alt="RabbitMQ" /></a>
+  <a href="https://www.oracle.com/cloud/"><img src="https://img.shields.io/badge/Oracle-Cloud%20%2F%20ODBC-C74634?style=flat-square&logo=oracle&logoColor=white" alt="Oracle Cloud / ODBC" /></a>
+  <a href="https://www.microsoft.com/en-us/sql-server"><img src="https://img.shields.io/badge/SQL%20Server-ODBC-CC2927?style=flat-square&logo=microsoftsqlserver&logoColor=white" alt="Microsoft SQL Server / ODBC" /></a>
+  <a href="https://www.elastic.co/"><img src="https://img.shields.io/badge/Elasticsearch-OpenSearch-005571?style=flat-square&logo=elasticsearch&logoColor=white" alt="Elasticsearch / OpenSearch" /></a>
+  <a href="https://www.meilisearch.com/"><img src="https://img.shields.io/badge/Meilisearch-FF5C00?style=flat-square&logo=meilisearch&logoColor=white" alt="Meilisearch" /></a>
+  <a href="https://qdrant.tech/"><img src="https://img.shields.io/badge/Qdrant-DC244C?style=flat-square&logo=qdrant&logoColor=white" alt="Qdrant" /></a>
+  <a href="https://milvus.io/"><img src="https://img.shields.io/badge/Milvus-00A1EA?style=flat-square&logo=milvus&logoColor=white" alt="Milvus" /></a>
+  <a href="https://aws.amazon.com/s3/"><img src="https://img.shields.io/badge/S3-SigV4-569A31?style=flat-square&logo=amazons3&logoColor=white" alt="S3 SigV4" /></a>
+  <a href="https://azure.microsoft.com/en-us/products/storage/blobs"><img src="https://img.shields.io/badge/Azure%20Blob-0078D4?style=flat-square&logo=microsoftazure&logoColor=white" alt="Microsoft Azure Blob Storage" /></a>
+  <a href="https://cloud.google.com/storage"><img src="https://img.shields.io/badge/Google%20Cloud-4285F4?style=flat-square&logo=googlecloud&logoColor=white" alt="Google Cloud Storage" /></a>
+  <a href="https://graphql.org/"><img src="https://img.shields.io/badge/GraphQL-E10098?style=flat-square&logo=graphql&logoColor=white" alt="GraphQL" /></a>
+  <a href="https://wasmtime.dev/"><img src="https://img.shields.io/badge/Wasmtime-412991?style=flat-square&logo=wasmtime&logoColor=white" alt="Wasmtime" /></a>
+  <a href="https://www.consul.io/"><img src="https://img.shields.io/badge/Consul-000000?style=flat-square&logo=consul&logoColor=white" alt="HashiCorp Consul" /></a>
+  <a href="https://etcd.io/"><img src="https://img.shields.io/badge/etcd-419EDA?style=flat-square&logo=etcd&logoColor=white" alt="etcd" /></a>
+  <a href="https://www.openssl.org/"><img src="https://img.shields.io/badge/OpenSSL%203-JWT%20%7C%20mTLS-721412?style=flat-square&logo=openssl&logoColor=white" alt="OpenSSL 3" /></a>
+  <a href="https://cmake.org/"><img src="https://img.shields.io/badge/CMake-064F8C?style=flat-square&logo=cmake&logoColor=white" alt="CMake" /></a>
+  <a href="https://www.docker.com/"><img src="https://img.shields.io/badge/Docker-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0%20%2F%20MIT-1E293B?style=flat-square" alt="License" /></a>
 </p>
 
 <p align="center">
@@ -46,7 +60,7 @@
 
 Rather than relying on per-request heap allocations or global locks, `drogon-web` runs on a **thread-per-core** architecture (`SO_REUSEPORT` + CPU affinity pinning) powered by **`io_uring`** (with automatic `epoll` fallback), **lazy zero-waste connection buffers**, **`MSG_ZEROCOPY`**, **AVX2-accelerated WebSockets & BLAKE3**, and **100% `simdjson` + zero-DOM `JsonSerialize`** (with `jsoncpp` completely eradicated).
 
-Whether you are building **infinite-scroll social feeds (Reels / Shorts)**, **high-bitrate live media streaming (LL-HLS / DASH / 8K)**, **real-time AI agent & LLM SSE pipelines**, or **mission-critical banking & fintech APIs**, `drogon-web` provides the complete ecosystem out of the box.
+Whether you are building **infinite-scroll social feeds (Reels / Shorts)**, **live media streaming (LL-HLS / DASH)**, **real-time AI agent & LLM SSE pipelines**, or **financial-services APIs**, `drogon-web` provides the complete ecosystem out of the box.
 
 ---
 
@@ -69,8 +83,9 @@ Whether you are building **infinite-scroll social feeds (Reels / Shorts)**, **hi
 - **HTTP/3 (QUIC)** — Modular `Transport.h` seam and `Http3Server` integration (`ngtcp2` / `nghttp3`).
 - **WebSockets** — Server & client with runtime-dispatched **AVX2** frame masking and `simdjson` UTF-8 validation.
 - **Server-Sent Events (SSE)** — Incremental zero-copy `SseParser` & backpressure-aware `SseEmitter` over HTTP/1.1 and HTTP/2.
-- **gRPC** — Native async `GrpcClient` with deadline propagation and W3C `traceparent` metadata injection.
-- **Live Media & Object Storage** — Lock-free SPMC `MediaRingBuffer`, `LiveStreamEngine` (LL-HLS / chunked streaming), optional FFmpeg/SRT hooks, and native async **S3 Client** (`SigV4Signer` + 8 MiB multipart uploads).
+- **gRPC** — Native async `GrpcClient` and `GrpcServer` with deadline propagation and W3C `traceparent` metadata injection.
+- **GraphQL & MCP** — Schema-defined GraphQL server execution and client, plus a Model Context Protocol (MCP) SDK (streamable-HTTP client and stateless server handlers).
+- **Live Media & Object Storage** — Lock-free SPMC `MediaRingBuffer`, `LiveStreamEngine` (LL-HLS / chunked streaming with HLS/DASH manifests), optional FFmpeg/SRT hooks, and native async object-storage clients for **AWS S3**, **Google Cloud Storage**, and **Azure Blob**.
 
 ### Databases, Caches & Message Brokers
 | Technology | Capabilities in `drogon-web` |
@@ -83,62 +98,131 @@ Whether you are building **infinite-scroll social feeds (Reels / Shorts)**, **hi
 | **ClickHouse** (`nosql_lib`) | High-throughput analytical query client for real-time telemetry and event pipelines. |
 | **Apache Kafka** (`nosql_lib`) | Async `KafkaProducer` and `KafkaConsumer` (`librdkafka`) with deadline wrappers. |
 | **RabbitMQ** (`nosql_lib`) | Async `RabbitProducer` and `RabbitConsumer` (`librabbitmq`) for reliable job queues. |
+| **Oracle / Microsoft SQL Server** (`orm_lib`, optional ODBC) | Generic unixODBC backend (`BUILD_ORACLE` / `BUILD_MSSQL`, off by default): prepared statements, transactions, SQLSTATE error mapping. Requires a user-installed ODBC driver. |
+| **Elasticsearch / OpenSearch, Meilisearch** (`nosql_lib`) | Async REST search clients: indexing, bulk ingest, search, health. |
+| **Qdrant / Milvus** (`nosql_lib`) | Vector database REST clients: collections, upsert/search with payload filters. |
+| **Google Cloud Storage / Azure Blob** (`lib/src/s3`) | Async object-storage clients alongside AWS S3 (GCS via S3-interop SigV4, Azure Blob via Shared Key/SAS signing). |
 
 ---
 
 ## Usage Examples by Domain
 
-Choose only the headers your service needs—every subsystem is cleanly modularized under `drogon/`:
+The framework is split into independent subsystems under `drogon/`. Include only the headers a service needs; optional subsystems are disabled by default. Services are listed by area, with the header that exposes each one.
 
-### 1. Live Streaming, 8K / LL-HLS & Reels / Shorts Feeds
-Use the lock-free SPMC media ring buffer, LL-HLS segmenter, and async S3 storage for ultra-low-latency video & feed delivery:
+### Core transport and HTTP
 
-```cpp
-#include <drogon/drogon.h>
-#include <drogon/media/MediaRingBuffer.h>
-#include <drogon/media/LiveStreamEngine.h>
-#include <drogon/s3/S3Client.h>
-```
+1. **HTTP server and routing** — application object, handler registration, filters and AOP advices, listeners. `#include <drogon/HttpAppFramework.h>`
+2. **Static files and range serving** — document-root routes with sendfile and byte-range support, enabled from application configuration. `#include <drogon/drogon.h>`
+3. **HTTP client** — pooled keep-alive connections, HTTP/2 multiplexing, Happy Eyeballs, DNS cache, circuit breaker and per-stream deadlines. `#include <drogon/HttpClient.h>`
+4. **HTTP/3 server** — QUIC listener built on ngtcp2/nghttp3 (Linux, optional). `#include <drogon/http3/Http3Server.h>`
+5. **HTTP/3 client** — one-shot QUIC requests through the pooled client (optional). `#include <drogon/http3/Http3Client.h>`
+6. **WebSocket server** — controllers and connections with runtime-dispatched AVX2 masking. `#include <drogon/WebSocketController.h>`, `#include <drogon/WebSocketConnection.h>`
+7. **WebSocket client** — connections with exponential-backoff reconnect. `#include <drogon/WebSocketClient.h>`
+8. **Server-Sent Events** — emitter with high-water-mark backpressure and incremental parser. `#include <drogon/Sse.h>`
 
-### 2. AI Agents, LLM Streaming & High-Speed JSON APIs
-Use incremental SSE streaming, pooled async `HttpClient`, `simdjson`-backed `JsonValue`, and zero-DOM `JsonSerialize`:
+### RPC, APIs and interoperability
 
-```cpp
-#include <drogon/drogon.h>
-#include <drogon/HttpClient.h>
-#include <drogon/Sse.h>
-#include <drogon/JsonValue.h>
-#include <drogon/utils/JsonSerialize.h>
-```
+9. **gRPC client** — deadlines and W3C `traceparent` propagation. `#include <drogon/grpc/GrpcClient.h>`
+10. **gRPC server** — service hosting with a trace-context interceptor. `#include <drogon/grpc/GrpcServer.h>`
+11. **GraphQL** — schema-defined server execution (queries, mutations, fragments, variables) and client. `#include <drogon/graphql/GraphQL.h>`
+12. **MCP client** — Model Context Protocol client over streamable HTTP. `#include <drogon/mcp/McpClient.h>`
+13. **MCP server** — stateless JSON-RPC tool, resource and prompt handlers over HTTP. `#include <drogon/mcp/McpServer.h>`
+14. **OpenAPI generation** — OpenAPI 3 documents from registered routes. `#include <drogon/utils/OpenApiGenerator.h>`
 
-### 3. Bank-Grade APIs, Fintech & Zero-Trust Microservices
-Combine idempotency keys, JWT/mTLS authentication, post-DNS SSRF protection, deadline propagation, and circuit breakers:
+### JSON
 
-```cpp
-#include <drogon/drogon.h>
-#include <drogon/plugins/IdempotencyFilter.h>
-#include <drogon/plugins/JwtAuth.h>
-#include <drogon/plugins/CsrfFilter.h>
-#include <drogon/plugins/RbacFilter.h>
-#include <drogon/security/SsrfGuard.h>
-#include <drogon/security/Crypto.h>
-#include <drogon/utils/Deadline.h>
-#include <drogon/utils/CircuitBreaker.h>
-```
+15. **JsonValue** — simdjson-backed values, DOM parse and additive On-Demand parse. `#include <drogon/JsonValue.h>`
+16. **Zero-DOM serialization** — serialize user types without building a DOM tree. `#include <drogon/utils/JsonSerialize.h>`
 
-### 4. `userver`-Inspired Observability, Async I/O & Resilience
-Run non-blocking disk operations, lock-free RCU configs, hedged requests, OpenAPI 3.1 generation, and OTLP/Prometheus telemetry:
+### Relational databases (ORM)
 
-```cpp
-#include <drogon/utils/AsyncFile.h>
-#include <drogon/utils/PeriodicTask.h>
-#include <drogon/utils/RcuVariable.h>
-#include <drogon/utils/Resilience.h>
-#include <drogon/utils/BlockingDetector.h>
-#include <drogon/utils/OpenApiGenerator.h>
-#include <drogon/plugins/OtlpExporter.h>
-#include <drogon/plugins/PromExporter.h>
-```
+17. **PostgreSQL** — async libpq client, prepared statements, batch mode. `#include <drogon/orm/DbClient.h>`
+18. **MySQL / MariaDB** — async pooled client with prepared statements. `#include <drogon/orm/DbClient.h>`
+19. **SQLite3** — embedded client with a bounded statement cache. `#include <drogon/orm/DbClient.h>`
+20. **Oracle (optional, ODBC)** — enabled with `BUILD_ORACLE`; requires a user-installed ODBC driver. `#include <drogon/orm/DbClient.h>`
+21. **Microsoft SQL Server (optional, ODBC)** — enabled with `BUILD_MSSQL`; requires a user-installed ODBC driver. `#include <drogon/orm/DbClient.h>`
+22. **Model layer** — Mapper/CoroMapper CRUD and Criteria query building. `#include <drogon/orm/Mapper.h>`, `#include <drogon/orm/Criteria.h>`
+23. **Database migrations** — versioned up/down migrations recorded in `drogon_schema_migrations`, plus `drogon_ctl create-migration` / `migrate`. `#include <drogon/orm/Migrations.h>`
+24. **Query cache** — opt-in L1 (in-process LRU) / L2 (Redis) result caching with tag invalidation. `#include <drogon/orm/QueryCache.h>`
+25. **Read replicas and sharding** — read routing to replicas and shard-key client selection. `#include <drogon/orm/DbRouting.h>`
+26. **pgvector helpers** — vector literal binding and distance-expression builders for PostgreSQL. `#include <drogon/orm/PgVector.h>`
+27. **SQL timing hook** — optional observer registry for statement timings (used by the DevTools slow-query view). `#include <drogon/plugins/SqlTimingHook.h>`
+
+### Key-value, document and streaming data
+
+28. **Redis** — async client, transactions, Pub/Sub, RESP3. `#include <drogon/nosql/RedisClient.h>`
+29. **Redis Cluster** — slot-routed client with MOVED/ASK handling. `#include <drogon/nosql/RedisClusterClient.h>`
+30. **Redis Sentinel** — master discovery and failover refresh. `#include <drogon/nosql/RedisSentinelClient.h>`
+31. **MongoDB** — async document client with direct BSON conversion. `#include <drogon/nosql/MongoClient.h>`
+32. **Apache Kafka** — async producer and consumer (librdkafka). `#include <drogon/nosql/KafkaProducer.h>`, `#include <drogon/nosql/KafkaConsumer.h>`
+33. **RabbitMQ** — async producer/consumer with publisher confirms. `#include <drogon/nosql/RabbitProducer.h>`, `#include <drogon/nosql/RabbitConsumer.h>`
+34. **ClickHouse** — async analytical query client. `#include <drogon/nosql/ClickHouseClient.h>`
+
+### Search and vector databases
+
+35. **Elasticsearch / OpenSearch** — index management, document CRUD, bulk ingest, search. `#include <drogon/nosql/ElasticsearchClient.h>`
+36. **Meilisearch** — index and document management, search. `#include <drogon/nosql/MeilisearchClient.h>`
+37. **Qdrant** — collections, upsert and vector search with payload filters. `#include <drogon/nosql/QdrantClient.h>`
+38. **Milvus** — collections and entity insert/query/search. `#include <drogon/nosql/MilvusClient.h>`
+
+### Object storage
+
+39. **AWS S3** — async client with SigV4 signing and multipart uploads. `#include <drogon/s3/S3Client.h>`
+40. **Google Cloud Storage** — S3-interoperability client. `#include <drogon/s3/GcsClient.h>`
+41. **Azure Blob Storage** — Shared Key / SAS signed client. `#include <drogon/s3/AzureBlobClient.h>`
+
+### Media streaming
+
+42. **Live stream engine** — channel registry, segmentation, HLS/DASH manifest rendering, subscriber fan-out with per-subscriber caps. `#include <drogon/media/LiveStreamEngine.h>`, `#include <drogon/media/HlsSegmenter.h>`, `#include <drogon/media/DashManifest.h>`
+43. **Media ring buffer** — lock-free SPMC segment ring. `#include <drogon/media/MediaRingBuffer.h>`
+44. **Media HTTP handler** — VOD range delivery and live chunk streaming with congestion control and load shedding. `#include <drogon/media/MediaHttpHandler.h>`
+45. **Media ingest** — in-process and TS-over-UDP sources, packetizer contract, FFmpeg transcode command hooks. `#include <drogon/media/MediaIngest.h>`
+
+### Security and identity
+
+46. **JWT** — encode/verify (HS256, ES256, RS256, EdDSA) with algorithm allowlists. `#include <drogon/security/Jwt.h>`
+47. **JWT auth filter** — bearer-token authentication middleware. `#include <drogon/plugins/JwtAuth.h>`
+48. **OIDC client** — discovery, PKCE, token exchange/refresh, JWKS rotation, introspection. `#include <drogon/security/Oidc.h>`
+49. **RBAC** — role-based authorization filter. `#include <drogon/plugins/RbacFilter.h>`
+50. **CSRF protection** — synchronizer-token filter. `#include <drogon/plugins/CsrfFilter.h>`
+51. **SSRF guard** — post-DNS, pre-connect destination validation (disabled by default). `#include <drogon/security/SsrfGuard.h>`
+52. **mTLS** — certificate-based peer authentication helpers. `#include <drogon/security/Mtls.h>`
+53. **SAML 2.0** — service-provider core; signature verification is pluggable and fail-closed by default. `#include <drogon/security/Saml.h>`
+54. **WebAuthn / passkeys** — registration and assertion verification. `#include <drogon/security/WebAuthn.h>`
+55. **ABAC** — attribute-based policy engine with validated, reloadable policies. `#include <drogon/security/Abac.h>`
+56. **API key management** — hashed-at-rest keys with scopes, expiry and rotation. `#include <drogon/security/ApiKey.h>`
+57. **Multi-tenancy** — tenant context propagation (HTTP to ORM cache to Redis keys) and enforcement filter. `#include <drogon/security/MultiTenancy.h>`, `#include <drogon/security/TenantFilter.h>`
+58. **Cryptography and password hashing** — OpenSSL-backed digests/HMAC and Argon2id hashing. `#include <drogon/security/Crypto.h>`, `#include <drogon/utils/PasswordHash.h>`
+
+### Messaging, jobs and notifications
+
+59. **SMTP client** — async mail sender (AUTH PLAIN/LOGIN, implicit TLS). `#include <drogon/smtp/SmtpClient.h>`
+60. **Durable job queue** — workers over in-memory or Redis stores: visibility timeouts, exponential backoff with jitter, dead-letter handling. `#include <drogon/jobs/JobQueue.h>`
+61. **Idempotency** — request deduplication filter (memory/Redis backends). `#include <drogon/plugins/IdempotencyFilter.h>`
+62. **Notification bus and webhooks** — signed webhook delivery with retries. `#include <drogon/notify/NotificationBus.h>`, `#include <drogon/notify/WebhookNotifier.h>`
+63. **Push and SMS providers** — FCM, APNs and SMS-webhook senders. `#include <drogon/notify/FcmNotifier.h>`, `#include <drogon/notify/ApnsNotifier.h>`, `#include <drogon/notify/SmsWebhookNotifier.h>`
+64. **Stripe webhook verification** — signature and tolerance-window validation. `#include <drogon/notify/StripeWebhook.h>`
+
+### Discovery, extensibility and developer tools
+
+65. **Service discovery** — Consul and etcd clients with TTL cache and watch support. `#include <drogon/discovery/Discovery.h>`
+66. **WASM plugin runtime** — Wasmtime-backed sandbox (optional, `DROGON_USE_WASMTIME`) with capability-gated host functions. `#include <drogon/wasm/WasmRuntime.h>`
+67. **DevTools plugin** — admin endpoints for routes, job-queue status, slow SQL and metrics (disabled by default). `#include <drogon/plugins/DevTools.h>`
+68. **Plugin hot reload** — development-mode shared-library watching and staged reload, enabled from application configuration (`dev_hot_reload`). `#include <drogon/drogon.h>`
+
+### Async runtime utilities and observability
+
+69. **Async file I/O** — non-blocking file operations on the event loop. `#include <drogon/utils/AsyncFile.h>`
+70. **Periodic tasks** — recurring coroutine tasks. `#include <drogon/utils/PeriodicTask.h>`
+71. **Deadlines** — cooperative deadline type propagated through HTTP, ORM and Redis calls. `#include <drogon/utils/Deadline.h>`
+72. **Circuit breaker and retry** — per-client breaker configuration with jittered retries. `#include <drogon/utils/CircuitBreaker.h>`
+73. **Rate limiting** — token-bucket limiter. `#include <drogon/RateLimiter.h>`
+74. **Arena allocator** — bump allocation with Linux huge-page hints for per-request data. `#include <drogon/utils/Arena.h>`
+75. **Compression utilities** — gzip (including streaming variants), brotli and zstd helpers. `#include <drogon/utils/Utilities.h>`
+76. **Coroutine support** — `Task<T>`, awaiters and `async_run`. `#include <drogon/utils/coroutine.h>`
+77. **Prometheus exporter** — metrics endpoint plugin. `#include <drogon/plugins/PromExporter.h>`
+78. **OTLP exporter and tracing** — W3C trace-context propagation and OTLP/HTTP export. `#include <drogon/plugins/OtlpExporter.h>`, `#include <drogon/plugins/Tracing.h>`
+79. **Health checks** — readiness/liveness endpoint plugin. `#include <drogon/plugins/HealthCheck.h>`
 
 ---
 

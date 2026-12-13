@@ -12,7 +12,12 @@
 #if USE_SQLITE3
 #include "sqlite3_impl/Sqlite3Connection.h"
 #endif
+#if defined(DROGON_USE_ODBC)
+#include "odbc_impl/OdbcConnection.h"
+#endif
 #include "TransactionImpl.h"
+#include <drogon/plugins/SqlTimingHook.h>
+#include <algorithm>
 #include <drogon/drogon.h>
 #include <drogon/orm/DbClient.h>
 #include <drogon/orm/Exception.h>
@@ -34,6 +39,53 @@
 using namespace drogon;
 using namespace drogon::orm;
 
+namespace
+{
+void eraseConnection(std::vector<DbConnectionPtr> &pool,
+                     const DbConnectionPtr &conn)
+{
+    pool.erase(std::remove(pool.begin(), pool.end(), conn), pool.end());
+}
+
+const char *sqlTimingClientName(ClientType type)
+{
+    switch (type)
+    {
+        case ClientType::PostgreSQL:
+            return "postgresql";
+        case ClientType::Mysql:
+            return "mysql";
+        case ClientType::Sqlite3:
+            return "sqlite3";
+        case ClientType::Oracle:
+            return "oracle";
+        case ClientType::Mssql:
+            return "mssql";
+    }
+    return "unknown";
+}
+
+void recordSqlTiming(
+    const char *clientName,
+    std::string_view statement,
+    std::chrono::steady_clock::time_point start,
+    bool ok)
+{
+    try
+    {
+        drogon::plugin::sqlTimingHook().record(
+            clientName,
+            statement,
+            std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(
+                std::chrono::steady_clock::now() - start),
+            ok);
+    }
+    catch (...)
+    {
+    }
+}
+}
+
 DbClientImpl::DbClientImpl(
     const std::string &connInfo,
     size_t connNum,
@@ -50,7 +102,8 @@ DbClientImpl::DbClientImpl(
 #if LIBPQ_SUPPORTS_BATCH_MODE
       autoBatch_(autoBatch),
 #endif
-      loops_(type == ClientType::Sqlite3
+      loops_(type == ClientType::Sqlite3 || type == ClientType::Oracle ||
+                     type == ClientType::Mssql
                  ? 1
                  : (connNum < std::thread::hardware_concurrency()
                         ? connNum
@@ -65,6 +118,9 @@ DbClientImpl::DbClientImpl(
 
 void DbClientImpl::init()
 {
+    readyConnections_.reserve(numberOfConnections_);
+    busyConnections_.reserve(numberOfConnections_);
+    connections_.reserve(numberOfConnections_);
     loops_.start();
     if (type_ == ClientType::PostgreSQL || type_ == ClientType::Mysql)
     {
@@ -85,6 +141,13 @@ void DbClientImpl::init()
         sharedMutexPtr_ = std::make_shared<SharedMutex>();
         assert(sharedMutexPtr_);
 
+        for (size_t i = 0; i < numberOfConnections_; ++i)
+        {
+            newConnection(nullptr);
+        }
+    }
+    else if (type_ == ClientType::Oracle || type_ == ClientType::Mssql)
+    {
         for (size_t i = 0; i < numberOfConnections_; ++i)
         {
             newConnection(nullptr);
@@ -129,6 +192,32 @@ void DbClientImpl::execSql(
     assert(paraNum == length.size());
     assert(paraNum == format.size());
     assert(rcb);
+    {
+        const auto timingStart = std::chrono::steady_clock::now();
+        const char *timingClientName = sqlTimingClientName(type_);
+        const std::string_view timingStatement{sql, sqlLength};
+        auto timedResultCallback =
+            [orig = std::move(rcb), timingStart, timingClientName,
+             timingStatement](const Result &result) {
+                recordSqlTiming(timingClientName,
+                                timingStatement,
+                                timingStart,
+                                true);
+                orig(result);
+            };
+        auto timedExceptCallback =
+            [orig = std::move(exceptCallback), timingStart,
+             timingClientName,
+             timingStatement](const std::exception_ptr &err) {
+                recordSqlTiming(timingClientName,
+                                timingStatement,
+                                timingStart,
+                                false);
+                orig(err);
+            };
+        rcb = std::move(timedResultCallback);
+        exceptCallback = std::move(timedExceptCallback);
+    }
     auto deadline = drogon::internal::currentQueryDeadline();
     if (drogon::internal::deadlineExpired(deadline))
     {
@@ -192,10 +281,9 @@ void DbClientImpl::execSql(
         }
         else
         {
-            auto iter = readyConnections_.begin();
-            busyConnections_.insert(*iter);
-            conn = *iter;
-            readyConnections_.erase(iter);
+            conn = readyConnections_.back();
+            readyConnections_.pop_back();
+            busyConnections_.push_back(conn);
         }
     }
     if (conn)
@@ -238,10 +326,9 @@ void DbClientImpl::newTransactionAsync(
         }
         else if (!readyConnections_.empty())
         {
-            auto iter = readyConnections_.begin();
-            busyConnections_.insert(*iter);
-            conn = *iter;
-            readyConnections_.erase(iter);
+            conn = readyConnections_.back();
+            readyConnections_.pop_back();
+            busyConnections_.push_back(conn);
         }
         else
         {
@@ -328,9 +415,13 @@ void DbClientImpl::makeTrans(
                 if (thisPtr->connections_.find(conn) ==
                     thisPtr->connections_.end())
                 {
-                    assert(thisPtr->busyConnections_.find(conn) ==
+                    assert(std::find(thisPtr->busyConnections_.begin(),
+                                     thisPtr->busyConnections_.end(),
+                                     conn) ==
                                thisPtr->busyConnections_.end() &&
-                           thisPtr->readyConnections_.find(conn) ==
+                           std::find(thisPtr->readyConnections_.begin(),
+                                     thisPtr->readyConnections_.end(),
+                                     conn) ==
                                thisPtr->readyConnections_.end());
 
                     return;
@@ -416,8 +507,8 @@ void DbClientImpl::handleNewTask(const DbConnectionPtr &connPtr)
             }
             else
             {
-                busyConnections_.erase(connPtr);
-                readyConnections_.insert(connPtr);
+                eraseConnection(busyConnections_, connPtr);
+                readyConnections_.push_back(connPtr);
             }
         }
         if (transCallback)
@@ -486,6 +577,15 @@ DbConnectionPtr DbClientImpl::newConnection(trantor::EventLoop *loop)
         return nullptr;
 #endif
     }
+    else if (type_ == ClientType::Oracle || type_ == ClientType::Mssql)
+    {
+#if defined(DROGON_USE_ODBC)
+        connPtr =
+            std::make_shared<OdbcConnection>(loop, connectionInfo_, type_);
+#else
+        return nullptr;
+#endif
+    }
     else
     {
         return nullptr;
@@ -505,8 +605,8 @@ DbConnectionPtr DbClientImpl::newConnection(trantor::EventLoop *loop)
                 if (thisPtr->connections_.find(closeConnPtr) ==
                     thisPtr->connections_.end())
                     return;
-                thisPtr->readyConnections_.erase(closeConnPtr);
-                thisPtr->busyConnections_.erase(closeConnPtr);
+                eraseConnection(thisPtr->readyConnections_, closeConnPtr);
+                eraseConnection(thisPtr->busyConnections_, closeConnPtr);
                 ++thisPtr->failedSqliteConnections_;
                 if (thisPtr->failedSqliteConnections_ ==
                     thisPtr->numberOfConnections_)
@@ -526,13 +626,18 @@ DbConnectionPtr DbClientImpl::newConnection(trantor::EventLoop *loop)
         }
         {
             std::lock_guard<std::mutex> guard(thisPtr->connectionsMutex_);
-            thisPtr->readyConnections_.erase(closeConnPtr);
-            thisPtr->busyConnections_.erase(closeConnPtr);
+            eraseConnection(thisPtr->readyConnections_, closeConnPtr);
+            eraseConnection(thisPtr->busyConnections_, closeConnPtr);
             assert(thisPtr->connections_.find(closeConnPtr) !=
                    thisPtr->connections_.end());
             thisPtr->connections_.erase(closeConnPtr);
         }
         auto loop = closeConnPtr->loop();
+        if (thisPtr->type_ == ClientType::Oracle ||
+            thisPtr->type_ == ClientType::Mssql)
+        {
+            loop = thisPtr->loops_.getNextLoop();
+        }
         closeConnPtr->disconnect();
         loop->runAfter(thisPtr->reconnectInterval_,
                        [weakPtr, loop, closeConnPtr] {
@@ -550,8 +655,7 @@ DbConnectionPtr DbClientImpl::newConnection(trantor::EventLoop *loop)
             return;
         {
             std::lock_guard<std::mutex> guard(thisPtr->connectionsMutex_);
-            thisPtr->busyConnections_.insert(
-                okConnPtr);
+            thisPtr->busyConnections_.push_back(okConnPtr);
         }
         thisPtr->handleNewTask(okConnPtr);
     });
@@ -672,10 +776,9 @@ void DbClientImpl::execSqlWithTimeout(
         }
         else
         {
-            auto iter = readyConnections_.begin();
-            busyConnections_.insert(*iter);
-            conn = *iter;
-            readyConnections_.erase(iter);
+            conn = readyConnections_.back();
+            readyConnections_.pop_back();
+            busyConnections_.push_back(conn);
         }
     }
     if (conn)

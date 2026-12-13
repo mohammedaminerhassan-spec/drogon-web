@@ -50,7 +50,7 @@ class RedisTransactionImpl final
     ~RedisTransactionImpl() override;
 
   private:
-    void handleCommandError(const std::string &command,
+    void handleCommandError(bool isTransactionEndCommandFlag,
                             const RedisException &err);
     void sendDiscard();
     std::atomic<bool> isExecutedOrCancelled_{false};

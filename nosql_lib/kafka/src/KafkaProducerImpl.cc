@@ -145,7 +145,15 @@ KafkaProducerImpl::~KafkaProducerImpl()
 
 rd_kafka_topic_t *KafkaProducerImpl::topicFor(const std::string &topic)
 {
-    std::lock_guard<std::mutex> lock(topicsMutex_);
+    {
+        std::shared_lock<std::shared_mutex> lock(topicsMutex_);
+        auto it = topics_.find(topic);
+        if (it != topics_.end())
+        {
+            return it->second;
+        }
+    }
+    std::unique_lock<std::shared_mutex> lock(topicsMutex_);
     auto it = topics_.find(topic);
     if (it != topics_.end())
     {
@@ -232,8 +240,7 @@ void KafkaProducerImpl::produce(
         }
     }
     std::unique_ptr<Pending> pending(new Pending{
-        std::move(resultCallback), std::move(exceptionCallback),
-        std::string(key), std::string(value)});
+        std::move(resultCallback), std::move(exceptionCallback)});
     HeadersPtr hdrs;
     if (!headers.empty())
     {
@@ -267,16 +274,16 @@ void KafkaProducerImpl::produce(
         fail(e);
         return;
     }
+    const char *keyData = key.empty() ? "" : key.data();
+    const char *valueData = value.empty() ? "" : value.data();
     rd_kafka_resp_err_t err;
     if (hdrs)
     {
         err = rd_kafka_producev(rk_.get(),
                                 RD_KAFKA_V_RKT(rkt),
-                                RD_KAFKA_V_KEY(pending->key.data(),
-                                               pending->key.size()),
-                                RD_KAFKA_V_VALUE(pending->value.data(),
-                                                 pending->value.size()),
-                                RD_KAFKA_V_MSGFLAGS(0),
+                                RD_KAFKA_V_KEY(const_cast<char *>(keyData), key.size()),
+                                RD_KAFKA_V_VALUE(const_cast<char *>(valueData), value.size()),
+                                RD_KAFKA_V_MSGFLAGS(RD_KAFKA_MSG_F_COPY),
                                 RD_KAFKA_V_HEADERS(hdrs.get()),
                                 RD_KAFKA_V_PARTITION(RD_KAFKA_PARTITION_UA),
                                 RD_KAFKA_V_OPAQUE(pending.get()),
@@ -286,11 +293,9 @@ void KafkaProducerImpl::produce(
     {
         err = rd_kafka_producev(rk_.get(),
                                 RD_KAFKA_V_RKT(rkt),
-                                RD_KAFKA_V_KEY(pending->key.data(),
-                                               pending->key.size()),
-                                RD_KAFKA_V_VALUE(pending->value.data(),
-                                                 pending->value.size()),
-                                RD_KAFKA_V_MSGFLAGS(0),
+                                RD_KAFKA_V_KEY(const_cast<char *>(keyData), key.size()),
+                                RD_KAFKA_V_VALUE(const_cast<char *>(valueData), value.size()),
+                                RD_KAFKA_V_MSGFLAGS(RD_KAFKA_MSG_F_COPY),
                                 RD_KAFKA_V_PARTITION(RD_KAFKA_PARTITION_UA),
                                 RD_KAFKA_V_OPAQUE(pending.get()),
                                 RD_KAFKA_V_END);

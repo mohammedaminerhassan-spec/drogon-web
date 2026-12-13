@@ -1107,6 +1107,126 @@ std::string gzipDecompress(const char *data, const size_t ndata)
         return std::string{};
     }
 }
+std::string gzipCompressStreaming(const char *data, const size_t ndata)
+{
+    if (data == nullptr || ndata == 0)
+        return std::string{};
+    thread_local std::string scratch;
+    if (scratch.size() < 16 * 1024)
+        scratch.resize(16 * 1024);
+    z_stream strm{};
+    if (deflateInit2(&strm,
+                     Z_DEFAULT_COMPRESSION,
+                     Z_DEFLATED,
+                     MAX_WBITS + 16,
+                     8,
+                     Z_DEFAULT_STRATEGY) != Z_OK)
+    {
+        LOG_ERROR << "deflateInit2 error!";
+        return std::string{};
+    }
+    std::string outstr;
+    if (ndata > 64 * 1024)
+        outstr.reserve(64 * 1024);
+    size_t inOff = 0;
+    bool streamEnd = false;
+    while (!streamEnd)
+    {
+        const size_t remaining = ndata - inOff;
+        const size_t chunk = remaining > (size_t{1} << 30)
+                                 ? (size_t{1} << 30)
+                                 : remaining;
+        const bool last = (inOff + chunk == ndata);
+        strm.next_in = reinterpret_cast<Bytef *>(
+            const_cast<char *>(data + inOff));
+        strm.avail_in = static_cast<uInt>(chunk);
+        inOff += chunk;
+        int ret = Z_OK;
+        do
+        {
+            strm.next_out = reinterpret_cast<Bytef *>(scratch.data());
+            strm.avail_out = static_cast<uInt>(scratch.size());
+            ret = deflate(&strm, last ? Z_FINISH : Z_NO_FLUSH);
+            if (ret == Z_STREAM_ERROR || ret == Z_BUF_ERROR)
+            {
+                (void)deflateEnd(&strm);
+                return std::string{};
+            }
+            const size_t produced = scratch.size() - strm.avail_out;
+            outstr.append(scratch.data(), produced);
+            if (last && ret == Z_STREAM_END)
+                streamEnd = true;
+        } while (strm.avail_out == 0 ||
+                 (last && ret != Z_STREAM_END) ||
+                 (!last && strm.avail_in > 0));
+    }
+    if (deflateEnd(&strm) != Z_OK)
+        return std::string{};
+    return outstr;
+}
+
+std::string gzipDecompressStreaming(const char *data,
+                                    const size_t ndata,
+                                    const size_t maxOutputSize)
+{
+    if (data == nullptr || ndata == 0)
+        return std::string{};
+    thread_local std::string scratch;
+    if (scratch.size() < 16 * 1024)
+        scratch.resize(16 * 1024);
+    z_stream strm{};
+    if (inflateInit2(&strm, (15 + 32)) != Z_OK)
+    {
+        LOG_ERROR << "inflateInit2 error!";
+        return std::string{};
+    }
+    std::string outstr;
+    size_t inOff = 0;
+    bool streamEnd = false;
+    bool failed = false;
+    while (!streamEnd && !failed)
+    {
+        const size_t remaining = ndata - inOff;
+        const size_t chunk = remaining > (size_t{1} << 30)
+                                 ? (size_t{1} << 30)
+                                 : remaining;
+        strm.next_in = reinterpret_cast<Bytef *>(
+            const_cast<char *>(data + inOff));
+        strm.avail_in = static_cast<uInt>(chunk);
+        inOff += chunk;
+        int ret = Z_OK;
+        do
+        {
+            strm.next_out = reinterpret_cast<Bytef *>(scratch.data());
+            strm.avail_out = static_cast<uInt>(scratch.size());
+            ret = inflate(&strm, Z_NO_FLUSH);
+            const size_t produced = scratch.size() - strm.avail_out;
+            if (maxOutputSize != 0 &&
+                (outstr.size() > maxOutputSize ||
+                 produced > maxOutputSize - outstr.size()))
+            {
+                failed = true;
+                break;
+            }
+            outstr.append(scratch.data(), produced);
+            if (ret == Z_STREAM_END)
+            {
+                streamEnd = true;
+                break;
+            }
+            if (ret != Z_OK)
+            {
+                failed = true;
+                break;
+            }
+        } while (strm.avail_out == 0 || strm.avail_in > 0);
+    }
+    if (inflateEnd(&strm) != Z_OK)
+        failed = true;
+    if (failed || !streamEnd)
+        return std::string{};
+    return outstr;
+}
 
 static int formatHttpDate(char *buf, size_t len, const trantor::Date &date)
 {

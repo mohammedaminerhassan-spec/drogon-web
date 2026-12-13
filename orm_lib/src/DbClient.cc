@@ -1,6 +1,8 @@
 #include "DbClientImpl.h"
 #include <drogon/config.h>
 #include <drogon/orm/DbClient.h>
+#include <drogon/orm/Exception.h>
+#include <string>
 using namespace drogon::orm;
 using namespace drogon;
 
@@ -92,5 +94,47 @@ std::shared_ptr<DbClient> DbClient::newSqlite3Client(
     (void)(connInfo);
     (void)(connNum);
     (void)(initializationQueries);
+#endif
+}
+
+std::shared_ptr<DbClient> DbClient::newOracleClient(const std::string &connInfo,
+                                                    size_t connNum)
+{
+#if defined(DROGON_USE_ODBC)
+    auto client = std::make_shared<DbClientImpl>(connInfo,
+                                                 connNum,
+#if LIBPQ_SUPPORTS_BATCH_MODE
+                                                 ClientType::Oracle,
+                                                 false);
+#else
+                                                 ClientType::Oracle);
+#endif
+    client->init();
+    return client;
+#else
+    throw Failure(
+        "Oracle ODBC support is not compiled in. Build with BUILD_ORACLE "
+        "ON and install the unixODBC development files.");
+#endif
+}
+
+std::shared_ptr<DbClient> DbClient::newMSSqlClient(const std::string &connInfo,
+                                                   size_t connNum)
+{
+#if defined(DROGON_USE_ODBC)
+    auto client = std::make_shared<DbClientImpl>(connInfo,
+                                                 connNum,
+#if LIBPQ_SUPPORTS_BATCH_MODE
+                                                 ClientType::Mssql,
+                                                 false);
+#else
+                                                 ClientType::Mssql);
+#endif
+    client->init();
+    return client;
+#else
+    throw Failure(
+        "MSSQL ODBC support is not compiled in. Build with BUILD_MSSQL "
+        "ON and install the unixODBC development files.");
 #endif
 }

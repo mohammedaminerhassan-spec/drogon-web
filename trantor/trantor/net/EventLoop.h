@@ -89,6 +89,10 @@ class TRANTOR_EXPORT EventLoop : NonCopyable
     void moveToCurrentThread();
     void updateChannel(Channel *chl);
     void removeChannel(Channel *chl);
+    Poller *poller() const
+    {
+        return poller_.get();
+    }
     size_t index()
     {
         return index_;
@@ -140,6 +144,9 @@ class TRANTOR_EXPORT EventLoop : NonCopyable
     std::unique_ptr<TimerQueue> timerQueue_;
     MpscQueue<Func> funcsOnQuit_;
     bool callingFuncs_{false};
+#ifndef _WIN32
+    alignas(64) std::atomic<bool> wakeupPending_{false};
+#endif
 #ifdef __linux__
     int wakeupFd_;
     std::unique_ptr<Channel> wakeupChannelPtr_;

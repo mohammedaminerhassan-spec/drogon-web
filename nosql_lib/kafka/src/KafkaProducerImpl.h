@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 
@@ -38,8 +39,6 @@ class KafkaProducerImpl final
     {
         KafkaResultCallback resultCallback;
         KafkaExceptionCallback exceptionCallback;
-        std::string key;
-        std::string value;
     };
 
     rd_kafka_topic_t *topicFor(const std::string &topic);
@@ -50,7 +49,7 @@ class KafkaProducerImpl final
     kafka_internal::RdKafkaPtr rk_;
     rd_kafka_queue_t *queue_{nullptr};
     std::map<std::string, rd_kafka_topic_t *> topics_;
-    std::mutex topicsMutex_;
+    std::shared_mutex topicsMutex_;
     std::mutex statsMutex_;
     KafkaStatsCallback statsCallback_;
     std::thread pollThread_;

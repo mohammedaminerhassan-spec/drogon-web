@@ -6,9 +6,12 @@
 #include <drogon/orm/Result.h>
 #include <drogon/orm/Row.h>
 #include <trantor/utils/Logger.h>
+#include <cstdlib>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <vector>
 #ifdef __linux__
 #include <arpa/inet.h>
@@ -77,20 +80,9 @@ class DROGON_EXPORT Field
         if (isNull())
             return T();
         auto data_ = result_.getValue(row_, column_);
-        T value = T();
-        if (data_)
-        {
-            try
-            {
-                std::stringstream ss(data_);
-                ss >> value;
-            }
-            catch (...)
-            {
-                LOG_DEBUG << "Type error";
-            }
-        }
-        return value;
+        if (data_ == nullptr)
+            return T();
+        return parseNumeric<T>(data_);
     }
     ArrayParser getArrayParser() const
     {
@@ -111,10 +103,8 @@ class DROGON_EXPORT Field
             }
             if (arrVal.first == ArrayParser::juncture::string_value)
             {
-                T val;
-                std::stringstream ss(std::move(arrVal.second));
-                ss >> val;
-                ret.push_back(std::shared_ptr<T>(new T(val)));
+                ret.push_back(
+                    std::make_shared<T>(parseNumeric<T>(arrVal.second.c_str())));
             }
             else if (arrVal.first == ArrayParser::juncture::null_value)
             {
@@ -131,6 +121,67 @@ class DROGON_EXPORT Field
     Field(const Row &row, Row::SizeType columnNum) noexcept;
 
   private:
+    template <typename T>
+    static T parseNumeric(const char *data)
+    {
+        if (data == nullptr)
+            return T();
+        if constexpr (std::is_integral_v<T> && sizeof(T) <= sizeof(long long) &&
+                      !std::is_same_v<T, bool> &&
+                      !std::is_same_v<T, char> &&
+                      !std::is_same_v<T, signed char> &&
+                      !std::is_same_v<T, unsigned char> &&
+                      !std::is_same_v<T, wchar_t> &&
+                      !std::is_same_v<T, char16_t> &&
+                      !std::is_same_v<T, char32_t>)
+        {
+            if constexpr (std::is_signed_v<T>)
+            {
+                const long long parsed = std::strtoll(data, nullptr, 10);
+                if (parsed > static_cast<long long>(
+                                 (std::numeric_limits<T>::max)()))
+                {
+                    return (std::numeric_limits<T>::max)();
+                }
+                if (parsed < static_cast<long long>(
+                                 (std::numeric_limits<T>::min)()))
+                {
+                    return (std::numeric_limits<T>::min)();
+                }
+                return static_cast<T>(parsed);
+            }
+            else
+            {
+                const unsigned long long parsed =
+                    std::strtoull(data, nullptr, 10);
+                if (parsed > static_cast<unsigned long long>(
+                                 (std::numeric_limits<T>::max)()))
+                {
+                    return (std::numeric_limits<T>::max)();
+                }
+                return static_cast<T>(parsed);
+            }
+        }
+        else if constexpr (std::is_floating_point_v<T>)
+        {
+            return static_cast<T>(std::strtod(data, nullptr));
+        }
+        else
+        {
+            T value = T();
+            try
+            {
+                std::stringstream ss(data);
+                ss >> value;
+            }
+            catch (...)
+            {
+                LOG_DEBUG << "Type error";
+            }
+            return value;
+        }
+    }
+
     const Result result_;
 };
 
@@ -179,6 +230,10 @@ inline bool Field::as<bool>() const
         return false;
     }
     auto value = result_.getValue(row_, column_);
+    if (value == nullptr)
+    {
+        return false;
+    }
     if (*value == 't' || *value == '1')
         return true;
     return false;

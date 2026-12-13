@@ -15,6 +15,14 @@
 #include <future>
 #include "drogon/HttpBinder.h"
 
+#if defined(__has_include)
+#if __cplusplus >= 202002L && __has_include(<semaphore>)
+#define DROGON_HTTPCLIENT_SYNC_SEMAPHORE 1
+#include <atomic>
+#include <semaphore>
+#endif
+#endif
+
 #ifdef __cpp_impl_coroutine
 #include <drogon/utils/coroutine.h>
 #endif
@@ -43,6 +51,18 @@ struct HttpRespAwaiter : public CallbackAwaiter<HttpResponsePtr>
 
 }
 #endif
+#ifdef DROGON_HTTPCLIENT_SYNC_SEMAPHORE
+namespace internal
+{
+struct SyncRequestState
+{
+    std::binary_semaphore done{0};
+    std::atomic<bool> delivered{false};
+    ReqResult result{ReqResult::NetworkFailure};
+    HttpResponsePtr response;
+};
+}
+#endif
 class DROGON_EXPORT HttpClient : public trantor::NonCopyable
 {
   public:
@@ -58,6 +78,22 @@ class DROGON_EXPORT HttpClient : public trantor::NonCopyable
         assert(!getLoop()->isInLoopThread() &&
                "Deadlock detected! Calling a sync API from the same loop as "
                "the HTTP client processes on will deadlock the event loop");
+#ifdef DROGON_HTTPCLIENT_SYNC_SEMAPHORE
+        auto state = std::make_shared<internal::SyncRequestState>();
+        sendRequest(
+            req,
+            [state](ReqResult r, const HttpResponsePtr &resp) {
+                if (state->delivered.exchange(true,
+                                              std::memory_order_acq_rel))
+                    return;
+                state->result = r;
+                state->response = resp;
+                state->done.release();
+            },
+            timeout);
+        state->done.acquire();
+        return {state->result, state->response};
+#else
         std::promise<std::pair<ReqResult, HttpResponsePtr>> prom;
         auto f = prom.get_future();
         sendRequest(
@@ -67,6 +103,7 @@ class DROGON_EXPORT HttpClient : public trantor::NonCopyable
             },
             timeout);
         return f.get();
+#endif
     }
 
 #ifdef __cpp_impl_coroutine
@@ -143,6 +180,45 @@ class DROGON_EXPORT HttpClient : public trantor::NonCopyable
     virtual void setMaxResponseBodySize(size_t maxBytes) = 0;
     virtual void setHttp2Enabled(bool enabled = true) = 0;
     virtual bool isHttp2Enabled() const = 0;
+    virtual void setConnectionSharing(bool enabled)
+    {
+        (void)enabled;
+    }
+    virtual bool connectionSharingEnabled() const
+    {
+        return false;
+    }
+    virtual void setHttp3Enabled(bool enabled = true)
+    {
+        (void)enabled;
+    }
+    virtual bool http3Enabled() const
+    {
+        return false;
+    }
+    virtual void setDnsCacheTtl(std::chrono::seconds ttl)
+    {
+        (void)ttl;
+    }
+    struct CircuitBreakerConfig
+    {
+        bool enabled{false};
+        size_t failureThreshold{5};
+        std::chrono::seconds cooldown{30};
+    };
+    virtual void setCircuitBreakerConfig(const CircuitBreakerConfig &config)
+    {
+        (void)config;
+    }
+    struct StreamDeadlineConfig
+    {
+        std::chrono::seconds maxDuration{0};
+        std::chrono::seconds idleTimeout{0};
+    };
+    virtual void setStreamDeadlines(const StreamDeadlineConfig &config)
+    {
+        (void)config;
+    }
     static HttpClientPtr newHttpClient(const std::string &hostString,
                                        trantor::EventLoop *loop = nullptr,
                                        bool validateCert = true);
@@ -159,6 +235,10 @@ class DROGON_EXPORT HttpClient : public trantor::NonCopyable
   protected:
     HttpClient() = default;
 };
+
+#ifdef DROGON_HTTPCLIENT_SYNC_SEMAPHORE
+#undef DROGON_HTTPCLIENT_SYNC_SEMAPHORE
+#endif
 
 #ifdef __cpp_impl_coroutine
 

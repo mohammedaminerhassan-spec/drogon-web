@@ -433,11 +433,6 @@ std::optional<std::string> decodeStrictImpl(std::string_view input)
 {
     if (input.size() % 4 == 1)
         return std::nullopt;
-    for (char ch : input)
-    {
-        if (base64UrlValue(static_cast<unsigned char>(ch)) < 0)
-            return std::nullopt;
-    }
     const std::size_t remainder = input.size() % 4;
     const std::size_t outLength = (input.size() / 4) * 3 +
                                   (remainder == 0 ? 0 : remainder - 1);
@@ -445,17 +440,19 @@ std::optional<std::string> decodeStrictImpl(std::string_view input)
     unsigned char *bytes = reinterpret_cast<unsigned char *>(out.data());
     std::size_t inPos = 0;
     std::size_t outPos = 0;
+    auto valueAt = [&input](std::size_t pos) -> int {
+        return base64UrlValue(static_cast<unsigned char>(input[pos]));
+    };
     while (inPos + 4 <= input.size())
     {
-        const uint32_t v0 =
-            static_cast<uint32_t>(base64UrlValue(static_cast<unsigned char>(input[inPos])));
-        const uint32_t v1 = static_cast<uint32_t>(
-            base64UrlValue(static_cast<unsigned char>(input[inPos + 1])));
-        const uint32_t v2 = static_cast<uint32_t>(
-            base64UrlValue(static_cast<unsigned char>(input[inPos + 2])));
-        const uint32_t v3 = static_cast<uint32_t>(
-            base64UrlValue(static_cast<unsigned char>(input[inPos + 3])));
-        bytes[outPos++] = static_cast<unsigned char>((v0 << 2) | (v1 >> 4));
+        const int v0 = valueAt(inPos);
+        const int v1 = valueAt(inPos + 1);
+        const int v2 = valueAt(inPos + 2);
+        const int v3 = valueAt(inPos + 3);
+        if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0)
+            return std::nullopt;
+        bytes[outPos++] =
+            static_cast<unsigned char>((v0 << 2) | (v1 >> 4));
         bytes[outPos++] =
             static_cast<unsigned char>(((v1 & 0xF) << 4) | (v2 >> 2));
         bytes[outPos++] =
@@ -464,26 +461,25 @@ std::optional<std::string> decodeStrictImpl(std::string_view input)
     }
     if (remainder == 2)
     {
-        const uint32_t v0 =
-            static_cast<uint32_t>(base64UrlValue(static_cast<unsigned char>(input[inPos])));
-        const uint32_t v1 = static_cast<uint32_t>(
-            base64UrlValue(static_cast<unsigned char>(input[inPos + 1])));
-        bytes[outPos++] = static_cast<unsigned char>((v0 << 2) | (v1 >> 4));
+        const int v0 = valueAt(inPos);
+        const int v1 = valueAt(inPos + 1);
+        if (v0 < 0 || v1 < 0 || (v1 & 0xF) != 0)
+            return std::nullopt;
+        bytes[outPos++] =
+            static_cast<unsigned char>((v0 << 2) | (v1 >> 4));
     }
     else if (remainder == 3)
     {
-        const uint32_t v0 =
-            static_cast<uint32_t>(base64UrlValue(static_cast<unsigned char>(input[inPos])));
-        const uint32_t v1 = static_cast<uint32_t>(
-            base64UrlValue(static_cast<unsigned char>(input[inPos + 1])));
-        const uint32_t v2 = static_cast<uint32_t>(
-            base64UrlValue(static_cast<unsigned char>(input[inPos + 2])));
-        bytes[outPos++] = static_cast<unsigned char>((v0 << 2) | (v1 >> 4));
+        const int v0 = valueAt(inPos);
+        const int v1 = valueAt(inPos + 1);
+        const int v2 = valueAt(inPos + 2);
+        if (v0 < 0 || v1 < 0 || v2 < 0 || (v2 & 0x3) != 0)
+            return std::nullopt;
+        bytes[outPos++] =
+            static_cast<unsigned char>((v0 << 2) | (v1 >> 4));
         bytes[outPos++] =
             static_cast<unsigned char>(((v1 & 0xF) << 4) | (v2 >> 2));
     }
-    if (encodeSegment(out) != input)
-        return std::nullopt;
     return out;
 }
 
@@ -780,9 +776,12 @@ JwtEncodeResult encode(const JsonValue::Object &claims,
     return encode(value, key, kid);
 }
 
-JwtVerifyResult decodeAndVerify(std::string_view token,
-                                const JwtKeyResolver &resolver,
-                                const JwtExpected &expected) noexcept
+namespace
+{
+template <typename ResolveKeyFn>
+JwtVerifyResult decodeAndVerifyCore(std::string_view token,
+                                    ResolveKeyFn &&resolveKey,
+                                    const JwtExpected &expected) noexcept
 {
     JwtVerifyResult result;
     try
@@ -875,12 +874,7 @@ JwtVerifyResult decodeAndVerify(std::string_view token,
             }
             kid = *kidValue;
         }
-        if (!resolver)
-        {
-            result.error = "unknown kid";
-            return result;
-        }
-        std::optional<JwtKey> key = resolver(kid, *algorithm);
+        const JwtKey *key = resolveKey(kid, *algorithm);
         if (!key || key->empty() || key->algorithm != *algorithm)
         {
             result.error = "unknown kid";
@@ -893,7 +887,7 @@ JwtVerifyResult decodeAndVerify(std::string_view token,
             result.error = "signature is malformed";
             return result;
         }
-        const std::string signingInput(token.substr(0, dot2));
+        const std::string_view signingInput = token.substr(0, dot2);
         bool signatureOk = false;
         if (*algorithm == JwtAlgorithm::HS256)
         {
@@ -1046,11 +1040,33 @@ JwtVerifyResult decodeAndVerify(std::string_view token,
     }
 }
 
+}
+
+JwtVerifyResult decodeAndVerify(std::string_view token,
+                                const JwtKeyResolver &resolver,
+                                const JwtExpected &expected) noexcept
+{
+    std::optional<JwtKey> holder;
+    auto resolveKey = [&resolver,
+                       &holder](std::string_view kid,
+                                JwtAlgorithm algorithm) -> const JwtKey * {
+        if (!resolver)
+            return nullptr;
+        holder = resolver(kid, algorithm);
+        return holder ? &*holder : nullptr;
+    };
+    return decodeAndVerifyCore(token, resolveKey, expected);
+}
+
 JwtVerifyResult decodeAndVerify(std::string_view token,
                                 const JwtKey &key,
                                 const JwtExpected &expected) noexcept
 {
-    return decodeAndVerify(token, resolverForSingleKey(key), expected);
+    auto resolveKey = [&key](std::string_view,
+                             JwtAlgorithm algorithm) -> const JwtKey * {
+        return key.algorithm == algorithm ? &key : nullptr;
+    };
+    return decodeAndVerifyCore(token, resolveKey, expected);
 }
 
 std::vector<std::string> jwtRoles(const JsonValue &claims,
@@ -1079,12 +1095,24 @@ bool hasAnyRole(const JsonValue &claims,
                 const std::set<std::string> &requiredRoles,
                 std::string_view claimName)
 {
-    if (requiredRoles.empty())
+    if (requiredRoles.empty() || !claims.isObject() ||
+        !claims.isMember(claimName))
         return false;
-    for (const std::string &role : jwtRoles(claims, claimName))
+    const JsonValue &value = claims[claimName];
+    auto matches = [&requiredRoles](const JsonValue &candidate) {
+        return candidate.isString() &&
+               requiredRoles.find(candidate.asString()) !=
+                   requiredRoles.end();
+    };
+    if (value.isString())
+        return matches(value);
+    if (value.isArray())
     {
-        if (requiredRoles.find(role) != requiredRoles.end())
-            return true;
+        for (const JsonValue &element : value.elements())
+        {
+            if (matches(element))
+                return true;
+        }
     }
     return false;
 }

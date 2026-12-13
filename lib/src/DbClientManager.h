@@ -2,6 +2,7 @@
 
 #include <drogon/orm/DbClient.h>
 #include <drogon/orm/DbConfig.h>
+#include <drogon/orm/DbRouting.h>
 #include <drogon/HttpAppFramework.h>
 #include <drogon/IOThreadStorage.h>
 #include <trantor/utils/NonCopyable.h>
@@ -45,6 +46,31 @@ class DbClientManager : public trantor::NonCopyable
 
     void addDbClient(const DbConfig &config);
     bool areAllDbClientsAvailable() const noexcept;
+    void registerDbReplica(const std::string &logicalName, DbClientPtr client)
+    {
+        DbRouting::instance().registerReplica(logicalName,
+                                              std::move(client));
+    }
+    bool hasDbReplica(const std::string &logicalName) const
+    {
+        return DbRouting::instance().hasReplica(logicalName);
+    }
+    DbClientPtr getReadDbClient(const std::string &name)
+    {
+        DbClientPtr readClient = DbRouting::instance().getReadClient(name);
+        return readClient ? readClient : getDbClient(name);
+    }
+    void setDbShardRouter(DbRouting::ShardRouter router)
+    {
+        DbRouting::instance().setShardRouter(std::move(router));
+    }
+    DbClientPtr getShardDbClient(const std::string &logicalName,
+                                 std::string_view shardKey)
+    {
+        DbClientPtr shardClient =
+            DbRouting::instance().getShardClient(logicalName, shardKey);
+        return shardClient ? shardClient : getDbClient(logicalName);
+    }
 
   private:
     std::map<std::string, DbClientPtr> dbClientsMap_;

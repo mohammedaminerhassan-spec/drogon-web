@@ -204,6 +204,9 @@ class MysqlConnection : public DbConnection,
     static bool isStmtGoneError(unsigned int errorNo);
     std::deque<std::string> stmtCacheOrder_;
     std::unordered_map<std::string_view, CachedStmt> stmtCache_;
+    std::vector<size_t> placeholderPositions_;
+    size_t quotedQuestionMarks_{0};
+    std::vector<int> compactFormats_;
     bool stmtFromCache_{false};
     std::string activeStmtCacheKey_;
     unsigned long stmtCacheParamCount_{0};

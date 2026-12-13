@@ -2,6 +2,7 @@
 #include <drogon/orm/Criteria.h>
 #include <drogon/orm/BaseBuilder.h>
 #include <drogon/orm/DbClient.h>
+#include <drogon/orm/DbRouting.h>
 #include <drogon/utils/Utilities.h>
 #include <string>
 #include <type_traits>
@@ -76,6 +77,23 @@ class Mapper
   public:
     explicit Mapper(DbClientPtr client) : client_(std::move(client))
     {
+    }
+    Mapper(DbClientPtr client, DbClientPtr replica)
+        : client_(std::move(client)), replica_(std::move(replica))
+    {
+    }
+    Mapper<T> &setReplicaClient(DbClientPtr replica)
+    {
+        replica_ = std::move(replica);
+        return *this;
+    }
+    const DbClientPtr &replicaClient() const noexcept
+    {
+        return replica_;
+    }
+    const DbClientPtr &primaryClient() const noexcept
+    {
+        return client_;
     }
     Mapper<T> &limit(size_t limit);
     Mapper<T> &offset(size_t offset);
@@ -154,10 +172,11 @@ class Mapper
             {
                 sql += " for update";
             }
+            auto readPtr = readClient();
             clear();
             Result r(nullptr);
             {
-                auto binder = *client_ << std::move(sql);
+                auto binder = *readPtr << std::move(sql);
                 outputPrimaryKeyToBinder(key, binder);
                 binder << Mode::Blocking;
                 binder >> [&r](const Result &result) { r = result; };
@@ -199,8 +218,9 @@ class Mapper
             {
                 sql += " for update";
             }
+            auto readPtr = readClient();
             clear();
-            auto binder = *client_ << std::move(sql);
+            auto binder = *readPtr << std::move(sql);
             outputPrimaryKeyToBinder(key, binder);
             binder >> [ecb, rcb](const Result &r) {
                 if (r.size() == 0)
@@ -242,8 +262,9 @@ class Mapper
             {
                 sql += " for update";
             }
+            auto readPtr = readClient();
             clear();
-            auto binder = *client_ << std::move(sql);
+            auto binder = *readPtr << std::move(sql);
             outputPrimaryKeyToBinder(key, binder);
 
             std::shared_ptr<std::promise<T>> prom =
@@ -353,6 +374,19 @@ class Mapper
 
   protected:
     DbClientPtr client_;
+    DbClientPtr replica_;
+    DbClientPtr readClient() const
+    {
+        if (forUpdate_ || DbRouting::readFromPrimaryActive())
+        {
+            return client_;
+        }
+        if (replica_)
+        {
+            return replica_;
+        }
+        return DbRouting::instance().readClientFor(client_);
+    }
     size_t limit_{0};
     size_t offset_{0};
     std::string orderByString_;
@@ -476,7 +510,7 @@ inline T Mapper<T>::findOne(const Criteria &criteria) noexcept(false)
     if (criteria)
     {
         sql += " where ";
-        sql += criteria.criteriaString();
+        sql += criteria.criteriaStringRef();
         hasParameters = true;
     }
     sql.append(orderByString_);
@@ -498,7 +532,7 @@ inline T Mapper<T>::findOne(const Criteria &criteria) noexcept(false)
     }
     Result r(nullptr);
     {
-        auto binder = *client_ << std::move(sql);
+        auto binder = *readClient() << std::move(sql);
         if (criteria)
             criteria.outputArgs(binder);
         if (limit_ > 0)
@@ -534,7 +568,7 @@ inline void Mapper<T>::findOne(const Criteria &criteria,
     if (criteria)
     {
         sql += " where ";
-        sql += criteria.criteriaString();
+        sql += criteria.criteriaStringRef();
         hasParameters = true;
     }
     sql.append(orderByString_);
@@ -554,7 +588,7 @@ inline void Mapper<T>::findOne(const Criteria &criteria,
     {
         sql += " for update";
     }
-    auto binder = *client_ << std::move(sql);
+    auto binder = *readClient() << std::move(sql);
     if (criteria)
         criteria.outputArgs(binder);
     if (limit_ > 0)
@@ -590,7 +624,7 @@ inline std::future<T> Mapper<T>::findFutureOne(
     if (criteria)
     {
         sql += " where ";
-        sql += criteria.criteriaString();
+        sql += criteria.criteriaStringRef();
         hasParameters = true;
     }
     sql.append(orderByString_);
@@ -610,7 +644,7 @@ inline std::future<T> Mapper<T>::findFutureOne(
     {
         sql += " for update";
     }
-    auto binder = *client_ << std::move(sql);
+    auto binder = *readClient() << std::move(sql);
     if (criteria)
         criteria.outputArgs(binder);
     if (limit_ > 0)
@@ -652,7 +686,7 @@ inline std::vector<T> Mapper<T>::findBy(const Criteria &criteria) noexcept(
     {
         hasParameters = true;
         sql += " where ";
-        sql += criteria.criteriaString();
+        sql += criteria.criteriaStringRef();
     }
     sql.append(orderByString_);
     if (limit_ > 0)
@@ -673,7 +707,7 @@ inline std::vector<T> Mapper<T>::findBy(const Criteria &criteria) noexcept(
     }
     Result r(nullptr);
     {
-        auto binder = *client_ << std::move(sql);
+        auto binder = *readClient() << std::move(sql);
         if (criteria)
             criteria.outputArgs(binder);
         if (limit_ > 0)
@@ -707,7 +741,7 @@ inline void Mapper<T>::findBy(const Criteria &criteria,
     {
         hasParameters = true;
         sql += " where ";
-        sql += criteria.criteriaString();
+        sql += criteria.criteriaStringRef();
     }
     sql.append(orderByString_);
     if (limit_ > 0)
@@ -726,7 +760,7 @@ inline void Mapper<T>::findBy(const Criteria &criteria,
     {
         sql += " for update";
     }
-    auto binder = *client_ << std::move(sql);
+    auto binder = *readClient() << std::move(sql);
     if (criteria)
         criteria.outputArgs(binder);
     if (limit_ > 0)
@@ -758,7 +792,7 @@ inline std::future<std::vector<T>> Mapper<T>::findFutureBy(
     {
         hasParameters = true;
         sql += " where ";
-        sql += criteria.criteriaString();
+        sql += criteria.criteriaStringRef();
     }
     sql.append(orderByString_);
     if (limit_ > 0)
@@ -777,7 +811,7 @@ inline std::future<std::vector<T>> Mapper<T>::findFutureBy(
     {
         sql += " for update";
     }
-    auto binder = *client_ << std::move(sql);
+    auto binder = *readClient() << std::move(sql);
     if (criteria)
         criteria.outputArgs(binder);
     if (limit_ > 0)
@@ -829,13 +863,14 @@ inline size_t Mapper<T>::count(const Criteria &criteria) noexcept(false)
     if (criteria)
     {
         sql += " where ";
-        sql += criteria.criteriaString();
+        sql += criteria.criteriaStringRef();
         sql = replaceSqlPlaceHolder(sql, "$?");
     }
+    auto readPtr = readClient();
     clear();
     Result r(nullptr);
     {
-        auto binder = *client_ << std::move(sql);
+        auto binder = *readPtr << std::move(sql);
         if (criteria)
             criteria.outputArgs(binder);
         binder << Mode::Blocking;
@@ -857,11 +892,12 @@ inline void Mapper<T>::count(const Criteria &criteria,
     if (criteria)
     {
         sql += " where ";
-        sql += criteria.criteriaString();
+        sql += criteria.criteriaStringRef();
         sql = replaceSqlPlaceHolder(sql, "$?");
     }
+    auto readPtr = readClient();
     clear();
-    auto binder = *client_ << std::move(sql);
+    auto binder = *readPtr << std::move(sql);
     if (criteria)
         criteria.outputArgs(binder);
     binder >> [rcb](const Result &r) {
@@ -881,11 +917,12 @@ inline std::future<size_t> Mapper<T>::countFuture(
     if (criteria)
     {
         sql += " where ";
-        sql += criteria.criteriaString();
+        sql += criteria.criteriaStringRef();
         sql = replaceSqlPlaceHolder(sql, "$?");
     }
+    auto readPtr = readClient();
     clear();
-    auto binder = *client_ << std::move(sql);
+    auto binder = *readPtr << std::move(sql);
     if (criteria)
         criteria.outputArgs(binder);
 
@@ -928,6 +965,7 @@ inline void Mapper<T>::insert(T &obj) noexcept(false)
         obj.updateId(id);
         if (needSelection)
         {
+            DbRouting::ScopedReadFromPrimary primaryGuard;
             obj = findByPrimaryKey(obj.getPrimaryKey());
         }
     }
@@ -1086,7 +1124,7 @@ size_t Mapper<T>::updateBy(const std::vector<std::string> &colNames,
     if (criteria)
     {
         sql += " where ";
-        sql += criteria.criteriaString();
+        sql += criteria.criteriaStringRef();
     }
 
     sql = replaceSqlPlaceHolder(sql, "$?");
@@ -1175,7 +1213,7 @@ void Mapper<T>::updateBy(const std::vector<std::string> &colNames,
     if (criteria)
     {
         sql += " where ";
-        sql += criteria.criteriaString();
+        sql += criteria.criteriaStringRef();
     }
 
     sql = replaceSqlPlaceHolder(sql, "$?");
@@ -1264,7 +1302,7 @@ inline std::future<size_t> Mapper<T>::updateFutureBy(
     if (criteria)
     {
         sql += " where ";
-        sql += criteria.criteriaString();
+        sql += criteria.criteriaStringRef();
     }
 
     sql = replaceSqlPlaceHolder(sql, "$?");
@@ -1296,6 +1334,7 @@ inline size_t Mapper<T>::increment(const std::vector<std::string> &colNames,
     sql += " set ";
 
     std::vector<const char *> temps;
+    temps.reserve(sizeof...(args));
     (void)std::initializer_list<int>{(
         [&args, &temps] {
             args = (args < 0) ? (temps.push_back(" - $?,"), -args)
@@ -1317,7 +1356,7 @@ inline size_t Mapper<T>::increment(const std::vector<std::string> &colNames,
     if (criteria)
     {
         sql += " where ";
-        sql += criteria.criteriaString();
+        sql += criteria.criteriaStringRef();
     }
 
     sql = replaceSqlPlaceHolder(sql, "$?");
@@ -1363,6 +1402,7 @@ inline void Mapper<T>::increment(const std::vector<std::string> &colNames,
     sql += " set ";
 
     std::vector<const char *> temps;
+    temps.reserve(sizeof...(args));
     (void)std::initializer_list<int>{(
         [&args, &temps] {
             args = args < 0 ? (temps.push_back(" - $?,"), -args)
@@ -1383,7 +1423,7 @@ inline void Mapper<T>::increment(const std::vector<std::string> &colNames,
     if (criteria)
     {
         sql += " where ";
-        sql += criteria.criteriaString();
+        sql += criteria.criteriaStringRef();
     }
 
     sql = replaceSqlPlaceHolder(sql, "$?");
@@ -1425,6 +1465,7 @@ inline std::future<size_t> Mapper<T>::incrementFuture(
     sql += " set ";
 
     std::vector<const char *> temps;
+    temps.reserve(sizeof...(args));
     (void)std::initializer_list<int>{(
         [&args, &temps] {
             args = args < 0 ? (temps.push_back(" - $?,"), -args)
@@ -1445,7 +1486,7 @@ inline std::future<size_t> Mapper<T>::incrementFuture(
     if (criteria)
     {
         sql += " where ";
-        sql += criteria.criteriaString();
+        sql += criteria.criteriaStringRef();
     }
 
     sql = replaceSqlPlaceHolder(sql, "$?");
@@ -1545,7 +1586,7 @@ inline size_t Mapper<T>::deleteBy(const Criteria &criteria) noexcept(false)
     if (criteria)
     {
         sql += " where ";
-        sql += criteria.criteriaString();
+        sql += criteria.criteriaStringRef();
         sql = replaceSqlPlaceHolder(sql, "$?");
     }
 
@@ -1577,7 +1618,7 @@ inline void Mapper<T>::deleteBy(const Criteria &criteria,
     if (criteria)
     {
         sql += " where ";
-        sql += criteria.criteriaString();
+        sql += criteria.criteriaStringRef();
         sql = replaceSqlPlaceHolder(sql, "$?");
     }
 
@@ -1602,7 +1643,7 @@ inline std::future<size_t> Mapper<T>::deleteFutureBy(
     if (criteria)
     {
         sql += " where ";
-        sql += criteria.criteriaString();
+        sql += criteria.criteriaStringRef();
         sql = replaceSqlPlaceHolder(sql, "$?");
     }
     auto binder = *client_ << std::move(sql);
@@ -1689,42 +1730,48 @@ inline std::string Mapper<T>::replaceSqlPlaceHolder(
 {
     if (client_->type() == ClientType::PostgreSQL)
     {
+        std::string ret;
+        ret.reserve(sqlStr.size() + 8);
         std::string::size_type startPos = 0;
         std::string::size_type pos;
-        std::stringstream ret;
         size_t phCount = 1;
-        do
+        for (;;)
         {
             pos = sqlStr.find(holderStr, startPos);
             if (pos == std::string::npos)
             {
-                ret << sqlStr.substr(startPos);
-                return ret.str();
+                ret.append(sqlStr.data() + startPos,
+                           sqlStr.size() - startPos);
+                return ret;
             }
-            ret << sqlStr.substr(startPos, pos - startPos);
-            ret << "$";
-            ret << phCount++;
+            ret.append(sqlStr.data() + startPos, pos - startPos);
+            ret.push_back('$');
+            ret.append(std::to_string(phCount++));
             startPos = pos + holderStr.length();
-        } while (1);
+        }
     }
     else if (client_->type() == ClientType::Mysql ||
-             client_->type() == ClientType::Sqlite3)
+             client_->type() == ClientType::Sqlite3 ||
+             client_->type() == ClientType::Oracle ||
+             client_->type() == ClientType::Mssql)
     {
+        std::string ret;
+        ret.reserve(sqlStr.size() + 8);
         std::string::size_type startPos = 0;
         std::string::size_type pos;
-        std::stringstream ret;
-        do
+        for (;;)
         {
             pos = sqlStr.find(holderStr, startPos);
             if (pos == std::string::npos)
             {
-                ret << sqlStr.substr(startPos);
-                return ret.str();
+                ret.append(sqlStr.data() + startPos,
+                           sqlStr.size() - startPos);
+                return ret;
             }
-            ret << sqlStr.substr(startPos, pos - startPos);
-            ret << "?";
+            ret.append(sqlStr.data() + startPos, pos - startPos);
+            ret.push_back('?');
             startPos = pos + holderStr.length();
-        } while (1);
+        }
     }
     else
     {

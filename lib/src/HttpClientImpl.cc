@@ -5,6 +5,15 @@
 #include "HttpResponseImpl.h"
 #include "HttpResponseParser.h"
 
+#ifdef USE_HTTP3
+#if defined(__has_include)
+#if __has_include("http3/Http3Client.h")
+#define DROGON_HTTPCLIENT_HAVE_HTTP3_CLIENT 1
+#include "http3/Http3Client.h"
+#endif
+#endif
+#endif
+
 #include <drogon/config.h>
 #include <drogon/plugins/Tracing.h>
 #include <drogon/plugins/HeaderPropagator.h>
@@ -17,12 +26,100 @@
 #include <unordered_map>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 using namespace trantor;
 using namespace drogon;
 using namespace std::placeholders;
 
+namespace
+{
+template <typename ReqImpl, typename = void>
+struct AppendToIovecs4Trait : std::false_type
+{
+};
+template <typename ReqImpl>
+struct AppendToIovecs4Trait<
+    ReqImpl,
+    std::void_t<decltype(std::declval<const ReqImpl &>().appendToIovecs(
+        std::declval<std::vector<trantor::IoSlice> &>(),
+        std::declval<std::string_view>(),
+        std::declval<bool>(),
+        std::declval<const std::string *>()))>> : std::true_type
+{
+};
+template <typename ReqImpl, typename = void>
+struct AppendToIovecs1Trait : std::false_type
+{
+};
+template <typename ReqImpl>
+struct AppendToIovecs1Trait<
+    ReqImpl,
+    std::void_t<decltype(std::declval<const ReqImpl &>().appendToIovecs(
+        std::declval<std::vector<trantor::IoSlice> &>()))>> : std::true_type
+{
+};
+
+template <typename ReqImpl, typename ConnPtr>
+bool trySendRequestGathered(ReqImpl *reqImpl,
+                            const ConnPtr &connPtr,
+                            std::string_view proxyTarget,
+                            bool tunneled,
+                            const std::string *proxyAuthorization,
+                            size_t &totalBytes)
+{
+    totalBytes = 0;
+    if constexpr (AppendToIovecs4Trait<ReqImpl>::value)
+    {
+        std::vector<trantor::IoSlice> slices;
+        reqImpl->appendToIovecs(slices,
+                                proxyTarget,
+                                tunneled,
+                                proxyAuthorization);
+        if (slices.empty())
+            return false;
+        for (const auto &slice : slices)
+        {
+            if (slice.data != nullptr)
+                totalBytes += slice.size;
+        }
+        if (totalBytes == 0)
+            return false;
+        connPtr->sendv(std::move(slices));
+        return true;
+    }
+    else if constexpr (AppendToIovecs1Trait<ReqImpl>::value)
+    {
+        if (!proxyTarget.empty() || tunneled || proxyAuthorization != nullptr)
+            return false;
+        std::vector<trantor::IoSlice> slices;
+        reqImpl->appendToIovecs(slices);
+        if (slices.empty())
+            return false;
+        for (const auto &slice : slices)
+        {
+            if (slice.data != nullptr)
+                totalBytes += slice.size;
+        }
+        if (totalBytes == 0)
+            return false;
+        connPtr->sendv(std::move(slices));
+        return true;
+    }
+    else
+    {
+        (void)reqImpl;
+        (void)connPtr;
+        (void)proxyTarget;
+        (void)tunneled;
+        (void)proxyAuthorization;
+        return false;
+    }
+}
+}
+
+static bool isIdempotentMethod(HttpMethod method);
 TLSPolicyPtr HttpClientImpl::makeTlsPolicy() const
 {
     auto policy = TLSPolicy::defaultClientPolicy();
@@ -40,24 +137,70 @@ TLSPolicyPtr HttpClientImpl::makeTlsPolicy() const
     return policy;
 }
 
-std::string HttpClientImpl::connectionKey() const
+const std::string &HttpClientImpl::connectionKey()
 {
-    std::string key = connectAddress().toIpPort();
-    key += useSSL_ ? "|tls" : "|plain";
-    if (http2Enabled_.load(std::memory_order_relaxed))
+    loop_->assertInLoopThread();
+    const bool h2 = http2Enabled_.load(std::memory_order_relaxed);
+    if (!keyCacheValid_ || keyCacheHttp2_ != h2)
     {
-        key += useSSL_ ? "|h2cand" : (proxy_ ? "" : "|h2c");
+        std::string key = connectAddress().toIpPort();
+        key += useSSL_ ? "|tls" : "|plain";
+        if (h2)
+        {
+            key += useSSL_ ? "|h2cand" : (proxy_ ? "" : "|h2c");
+        }
+        if (proxy_)
+            key += "|proxy:" + proxy_->targetAuthority;
+        key += "|host:" + domain_;
+        if (useSSL_)
+        {
+            key += validateCert_ ? "|vcert:1" : "|vcert:0";
+            key += "|cert:" + clientCertPath_ + "|" + clientKeyPath_;
+            uint64_t confHash = 1469598103934665603ULL;
+            const auto mixBytes = [&confHash](const std::string &text) {
+                for (const unsigned char ch : text)
+                {
+                    confHash ^= ch;
+                    confHash *= 1099511628211ULL;
+                }
+                confHash ^= 0xffULL;
+                confHash *= 1099511628211ULL;
+            };
+            for (const auto &cmd : sslConfCmds_)
+            {
+                mixBytes(cmd.first);
+                mixBytes(cmd.second);
+            }
+            key += "|sslconf:" + std::to_string(sslConfCmds_.size()) + ":" +
+                   std::to_string(confHash);
+        }
+        keyCache_ = std::move(key);
+        keyCacheHttp2_ = h2;
+        keyCacheValid_ = true;
     }
-    if (proxy_)
-        key += "|proxy:" + proxy_->targetAuthority;
-    key += "|host:" + domain_;
-    return key;
+    return keyCache_;
+}
+
+void HttpClientImpl::refreshHostCache()
+{
+    auto snapshot = std::make_shared<const std::string>(
+        domain_.empty() ? serverAddr_.toIp() : domain_);
+    {
+        std::lock_guard<std::mutex> lock(hostMutex_);
+        hostCache_ = std::move(snapshot);
+    }
+    cachedPort_.store(serverAddr_.toPort(), std::memory_order_relaxed);
 }
 
 HttpClientImpl::ConnectionPtr HttpClientImpl::createConnection(
-    const InetAddress &address)
+    const InetAddress &address,
+    uint64_t happyEyeballsGeneration)
 {
     auto conn = std::make_shared<Connection>();
+    conn->tracked = true;
+    conn->owner = weak_from_this();
+    conn->happyEyeballsGeneration = happyEyeballsGeneration;
+    conn->socketOptionsApplied = sockOptCallback_ != nullptr;
     conn->key = connectionKey();
     conn->http2CleartextCandidate =
         http2Enabled_.load(std::memory_order_relaxed) && !useSSL_ && !proxy_;
@@ -75,18 +218,14 @@ HttpClientImpl::ConnectionPtr HttpClientImpl::createConnection(
     std::weak_ptr<HttpClientImpl> weakPtr = shared_from_this();
     std::weak_ptr<Connection> weakConn = conn;
     auto resolve =
-        [weakPtr, weakConn]() -> std::pair<HttpClientImplPtr, ConnectionPtr> {
-        auto self = weakPtr.lock();
+        [weakConn]() -> std::pair<HttpClientImplPtr, ConnectionPtr> {
         auto state = weakConn.lock();
-        if (!self || !state)
+        if (!state || !state->tracked)
             return {};
-        for (const auto &c : self->activeConns_)
-            if (c == state)
-                return {self, state};
-        for (const auto &c : self->idleConns_)
-            if (c == state)
-                return {self, state};
-        return {};
+        auto self = state->owner.lock();
+        if (!self)
+            return {};
+        return {self, state};
     };
     conn->tcpClient->setSockOptCallback([weakPtr](int fd) {
         auto thisPtr = weakPtr.lock();
@@ -103,6 +242,11 @@ HttpClientImpl::ConnectionPtr HttpClientImpl::createConnection(
             if (connPtr->connected())
             {
                 conn->established = true;
+                if (conn->happyEyeballsGeneration != 0 &&
+                    !thisPtr->handleHappyEyeballsEstablished(conn))
+                {
+                    return;
+                }
                 LOG_TRACE << "Connection established!";
                 bool wantHttp2 = false;
                 if (thisPtr->http2Enabled_.load(std::memory_order_relaxed) &&
@@ -154,7 +298,8 @@ HttpClientImpl::ConnectionPtr HttpClientImpl::createConnection(
                                        "\r\n";
                         }
                         request += "\r\n";
-                        thisPtr->bytesSent_ += request.size();
+                        thisPtr->bytesSent_.fetch_add(request.size(),
+                                                      std::memory_order_relaxed);
                         connPtr->send(std::move(request));
                     }
                     else
@@ -209,7 +354,8 @@ void HttpClientImpl::onProxyConnectResponse(const ConnectionPtr &conn,
     {
         const auto size = msg->readableBytes();
         const bool parsed = parser->parseResponse(msg, true);
-        bytesReceived_ += size - msg->readableBytes();
+        bytesReceived_.fetch_add(size - msg->readableBytes(),
+                                 std::memory_order_relaxed);
         if (!parsed)
         {
             failConnection(conn, ReqResult::BadResponse);
@@ -278,6 +424,7 @@ HttpClientImpl::HttpClientImpl(trantor::EventLoop *loop,
         domain_ = addr.toIp();
         isDomainName_ = false;
     }
+    refreshHostCache();
 }
 
 HttpClientImpl::HttpClientImpl(trantor::EventLoop *loop,
@@ -302,6 +449,7 @@ HttpClientImpl::HttpClientImpl(trantor::EventLoop *loop,
     }
     else
     {
+        refreshHostCache();
         return;
     }
     {
@@ -312,6 +460,7 @@ HttpClientImpl::HttpClientImpl(trantor::EventLoop *loop,
         {
             LOG_WARN << "HttpClient host string contains unsupported "
                         "userinfo; rejecting";
+            refreshHostCache();
             return;
         }
     }
@@ -385,6 +534,7 @@ HttpClientImpl::HttpClientImpl(trantor::EventLoop *loop,
     {
         isDomainName_ = true;
     }
+    refreshHostCache();
     LOG_TRACE << "userSSL=" << useSSL_ << " domain=" << domain_;
 }
 
@@ -465,11 +615,12 @@ HttpClientImpl::HttpClientImpl(trantor::EventLoop *loop,
 
     auto authority = serverAddr_.isIpV6() ? "[" + domain_ + "]" : domain_;
     if (destination.portSpecified)
-        authority += ":" + std::to_string(port());
+        authority += ":" + std::to_string(serverAddr_.toPort());
     proxy_.emplace(Proxy{std::move(proxy.host),
                          proxy.address,
                          std::move(authority),
                          destination.portSpecified});
+    refreshHostCache();
 }
 
 HttpClientImpl::~HttpClientImpl()
@@ -478,6 +629,40 @@ HttpClientImpl::~HttpClientImpl()
     if (resolverPtr_ && !(loop_->isInLoopThread()))
     {
         loop_->queueInLoop([resolverPtr = std::move(resolverPtr_)]() {});
+    }
+    if (loop_)
+    {
+        auto *loopPtr = loop_;
+        loop_->queueInLoop([loopPtr]() {
+            auto &pool = HttpClientImpl::sharedPoolForLoop(loopPtr);
+            const auto now = std::chrono::steady_clock::now();
+            for (auto it = pool.begin(); it != pool.end();)
+            {
+                auto &entries = it->second;
+                for (auto eit = entries.begin(); eit != entries.end();)
+                {
+                    const auto &conn = eit->conn;
+                    const auto tcpConn =
+                        conn && conn->tcpClient ? conn->tcpClient->connection()
+                                                : TcpConnectionPtr{};
+                    if (!conn || eit->expiresAt <= now || !tcpConn ||
+                        !tcpConn->connected())
+                    {
+                        if (conn)
+                            conn->tracked = false;
+                        eit = entries.erase(eit);
+                    }
+                    else
+                    {
+                        ++eit;
+                    }
+                }
+                if (entries.empty())
+                    it = pool.erase(it);
+                else
+                    ++it;
+            }
+        });
     }
 }
 
@@ -528,6 +713,72 @@ bool ssrfBlocksDestinationLiteral(
         return true;
     }
     return false;
+}
+struct DnsCacheEntry
+{
+    std::shared_ptr<const std::vector<InetAddress>> addresses;
+    std::chrono::steady_clock::time_point expiresAt{};
+};
+
+std::mutex &dnsCacheMutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::unordered_map<std::string, DnsCacheEntry> &dnsCacheMap()
+{
+    static std::unordered_map<std::string, DnsCacheEntry> cache;
+    return cache;
+}
+
+std::shared_ptr<const std::vector<InetAddress>> dnsCacheLookup(
+    const std::string &host,
+    size_t ttlSeconds)
+{
+    if (ttlSeconds == 0 || host.empty())
+        return nullptr;
+    std::lock_guard<std::mutex> lock(dnsCacheMutex());
+    auto &cache = dnsCacheMap();
+    auto it = cache.find(host);
+    if (it == cache.end())
+        return nullptr;
+    if (it->second.expiresAt <= std::chrono::steady_clock::now())
+    {
+        cache.erase(it);
+        return nullptr;
+    }
+    return it->second.addresses;
+}
+
+void dnsCacheStore(const std::string &host,
+                   const std::vector<InetAddress> &addresses,
+                   size_t ttlSeconds)
+{
+    if (ttlSeconds == 0 || host.empty() || addresses.empty())
+        return;
+    auto stored = std::make_shared<const std::vector<InetAddress>>(addresses);
+    std::lock_guard<std::mutex> lock(dnsCacheMutex());
+    auto &cache = dnsCacheMap();
+    constexpr size_t kMaxDnsCacheEntries = 1024;
+    if (cache.size() >= kMaxDnsCacheEntries && cache.count(host) == 0)
+    {
+        const auto now = std::chrono::steady_clock::now();
+        for (auto it = cache.begin();
+             it != cache.end() && cache.size() >= kMaxDnsCacheEntries;)
+        {
+            if (it->second.expiresAt <= now)
+                it = cache.erase(it);
+            else
+                ++it;
+        }
+        if (cache.size() >= kMaxDnsCacheEntries)
+            cache.erase(cache.begin());
+    }
+    cache[host] = DnsCacheEntry{
+        std::move(stored),
+        std::chrono::steady_clock::now() +
+            std::chrono::seconds(static_cast<long long>(ttlSeconds))};
 }
 
 void injectTraceHeaders(const HttpRequestPtr &req)
@@ -711,17 +962,6 @@ void HttpClientImpl::sendRequestInLoop(const drogon::HttpRequestPtr &req,
             });
         callback = TimedRequestCallback{std::move(callbackParamsPtr)};
     }
-    else
-    {
-        auto thisPtr = shared_from_this();
-        auto userCallback = std::move(callback);
-        callback = [thisPtr,
-                    userCallback = std::move(userCallback)](
-                       ReqResult result,
-                       const HttpResponsePtr &response) {
-            userCallback(result, response);
-        };
-    }
     const auto inFlightLimit = maxInFlightRequests_.load(
         std::memory_order_relaxed);
     if (inFlightLimit > 0 &&
@@ -730,6 +970,13 @@ void HttpClientImpl::sendRequestInLoop(const drogon::HttpRequestPtr &req,
     {
         LOG_WARN << "HttpClient in-flight request limit (" << inFlightLimit
                  << ") reached; rejecting request";
+        finishClientSpanForRequest(req, 0);
+        callback(ReqResult::NetworkFailure, nullptr);
+        return;
+    }
+    if (!breakerAllowsRequest())
+    {
+        LOG_TRACE << "HttpClient circuit breaker is open; failing fast";
         finishClientSpanForRequest(req, 0);
         callback(ReqResult::NetworkFailure, nullptr);
         return;
@@ -766,20 +1013,112 @@ void HttpClientImpl::sendRequestInLoop(const drogon::HttpRequestPtr &req,
         }
         else
         {
-            req->addHeader("host", host() + ":" + std::to_string(port()));
+            std::string hostHeader =
+                domain_.empty() ? serverAddr_.toIp() : domain_;
+            hostHeader.push_back(':');
+            char portBuf[8];
+            const auto portResult = std::to_chars(portBuf,
+                                                  portBuf + sizeof(portBuf),
+                                                  port());
+            hostHeader.append(portBuf,
+                              static_cast<size_t>(portResult.ptr -
+                                                  portBuf));
+            req->addHeader("host", hostHeader);
         }
     }
 
+    const auto cookieNow = trantor::Date::now();
     for (auto &cookie : validCookies_)
     {
         if ((cookie.expiresDate().microSecondsSinceEpoch() == 0 ||
-             cookie.expiresDate() > trantor::Date::now()) &&
+             cookie.expiresDate() > cookieNow) &&
             (cookie.path().empty() || req->path().find(cookie.path()) == 0))
         {
             req->addCookie(cookie.key(), cookie.value());
         }
     }
 
+#ifdef DROGON_HTTPCLIENT_HAVE_HTTP3_CLIENT
+#ifdef __cpp_impl_coroutine
+    if (http3Enabled_.load(std::memory_order_relaxed) && useSSL_ && !proxy_ &&
+        !streamCallback_ &&
+        !ssrfPolicySnapshot(ssrfPolicyMutex_, ssrfPolicy_) &&
+        req->getHeader("upgrade").empty() &&
+        dynamic_cast<HttpFileUploadRequest *>(req.get()) == nullptr &&
+        !static_cast<drogon::HttpRequestImpl *>(req.get())->passThrough())
+    {
+        std::shared_ptr<drogon::http3::Http3Client> client3;
+        try
+        {
+            client3 = drogon::http3::makeHttp3Client(loop_);
+        }
+        catch (...)
+        {
+            LOG_TRACE << "HttpClient HTTP/3 setup failed; using "
+                         "HTTP/1.1 and HTTP/2 path";
+            client3.reset();
+        }
+        if (client3)
+        {
+            auto launchHttp3 =
+                [](std::shared_ptr<drogon::http3::Http3Client> h3Client,
+                   HttpRequestPtr h3Req,
+                   std::string h3Host,
+                   uint16_t h3Port,
+                   double h3Timeout,
+                   HttpReqCallback h3Callback,
+                   trantor::EventLoop *h3Loop,
+                   std::weak_ptr<HttpClientImpl> weakSelf,
+                   bool h3Idempotent) mutable -> drogon::AsyncTask {
+                HttpResponsePtr h3Resp;
+                bool h3Threw = false;
+                try
+                {
+                    h3Resp = co_await h3Client->sendRequest(
+                        h3Req, std::move(h3Host), h3Port, h3Timeout);
+                }
+                catch (...)
+                {
+                    h3Threw = true;
+                }
+                h3Loop->runInLoop(
+                    [weakSelf, h3Req = std::move(h3Req),
+                     h3Callback = std::move(h3Callback),
+                     h3Resp = std::move(h3Resp), h3Threw, h3Timeout,
+                     h3Idempotent]() mutable {
+                        if (auto self = weakSelf.lock())
+                        {
+                            self->completeHttp3Attempt(h3Req,
+                                                       std::move(h3Callback),
+                                                       h3Resp,
+                                                       h3Threw,
+                                                       h3Timeout,
+                                                       h3Idempotent);
+                        }
+                        else if (h3Callback)
+                        {
+                            h3Callback(h3Resp ? ReqResult::Ok
+                                              : ReqResult::NetworkFailure,
+                                       h3Resp);
+                        }
+                    });
+            };
+            auto http3Task = launchHttp3(client3,
+                                         req,
+                                         domain_.empty() ? serverAddr_.toIp()
+                                                       : domain_,
+                                         port(),
+                                         timeout,
+                                         std::move(callback),
+                                         loop_,
+                                         weak_from_this(),
+                                         isIdempotentMethod(req->method()));
+            (void)http3Task;
+            return;
+        }
+    }
+#endif
+#endif
     enqueueRequest(req, std::move(callback), timeout);
     dispatchRequests();
 }
@@ -809,8 +1148,10 @@ void HttpClientImpl::connectToEndpoint()
         failPendingRequests(ReqResult::BadServerAddress, false);
         return;
     }
+    const bool literalFastPath =
+        !address.isUnspecified() && address.toIp() == connectHost;
     if (proxy_ ? !address.isUnspecified()
-               : (connectHost.empty() || !isDomainName_))
+               : (connectHost.empty() || !isDomainName_ || literalFastPath))
     {
         if (isValidIpAddr(address))
         {
@@ -829,44 +1170,301 @@ void HttpClientImpl::connectToEndpoint()
         return;
     }
     dns_ = true;
+    const auto dnsTtl =
+        dnsCacheTimeout_.load(std::memory_order_relaxed);
+    if (auto cached = dnsCacheLookup(connectHost, dnsTtl))
+    {
+        handleResolvedAddresses(*cached);
+        return;
+    }
     if (!resolverPtr_)
     {
-        resolverPtr_ = trantor::Resolver::newResolver(
-            loop_, dnsCacheTimeout_.load(std::memory_order_relaxed));
+        resolverPtr_ = trantor::Resolver::newResolver(loop_, dnsTtl);
     }
     auto thisPtr = shared_from_this();
-    resolverPtr_->resolve(
-        connectHost, [thisPtr, connectHost](const trantor::InetAddress &addr) {
-            thisPtr->loop_->runInLoop(
-                [thisPtr, addr, connectHost = connectHost]() {
-                auto address = addr;
-                address.setPortNetEndian(
-                    thisPtr->connectAddress().portNetEndian());
-                if (!thisPtr->proxy_)
-                    thisPtr->serverAddr_ = address;
-                LOG_TRACE << "dns:ip=" << address.toIp();
-                thisPtr->dns_ = false;
-
-                if (thisPtr->requestsBuffer_.empty())
-                    return;
-
-                if (isValidIpAddr(address))
-                {
-                    if (ssrfBlocksDestination(thisPtr->ssrfPolicyMutex_,
-                                               thisPtr->ssrfPolicy_,
-                                               address,
-                                               connectHost))
+    const std::string resolveHost = connectHost;
+    try
+    {
+        resolverPtr_->resolve(
+            resolveHost,
+            [thisPtr, resolveHost, dnsTtl](
+                const std::vector<InetAddress> &addresses) {
+                thisPtr->loop_->runInLoop(
+                    [thisPtr, resolveHost, dnsTtl, addresses]() {
+                        thisPtr->dns_ = false;
+                        dnsCacheStore(resolveHost, addresses, dnsTtl);
+                        thisPtr->handleResolvedAddresses(addresses);
+                    });
+            });
+    }
+    catch (...)
+    {
+        LOG_TRACE << "HttpClient multi-address resolve failed; "
+                     "falling back to single-address resolve";
+        resolverPtr_->resolve(
+            resolveHost, [thisPtr](const InetAddress &addr) {
+                thisPtr->loop_->runInLoop([thisPtr, addr]() {
+                    thisPtr->dns_ = false;
+                    if (thisPtr->requestsBuffer_.empty())
+                        return;
+                    const std::string &resolvedHost =
+                        thisPtr->proxy_ ? thisPtr->proxy_->host
+                                        : thisPtr->domain_;
+                    auto address = addr;
+                    address.setPortNetEndian(
+                        thisPtr->connectAddress().portNetEndian());
+                    if (!thisPtr->proxy_)
                     {
-                        thisPtr->failPendingRequests(
-                            ReqResult::BadServerAddress, false);
+                        thisPtr->serverAddr_ = address;
+                        thisPtr->keyCacheValid_ = false;
+                        thisPtr->refreshHostCache();
+                    }
+                    if (isValidIpAddr(address))
+                    {
+                        if (ssrfBlocksDestination(thisPtr->ssrfPolicyMutex_,
+                                                   thisPtr->ssrfPolicy_,
+                                                   address,
+                                                   resolvedHost))
+                        {
+                            thisPtr->failPendingRequests(
+                                ReqResult::BadServerAddress, false);
+                            return;
+                        }
+                        thisPtr->createConnection(address);
                         return;
                     }
-                    thisPtr->createConnection(address);
-                    return;
-                }
-                thisPtr->failPendingRequests(ReqResult::BadServerAddress);
+                    thisPtr->failPendingRequests(ReqResult::BadServerAddress);
+                });
             });
-        });
+    }
+}
+
+void HttpClientImpl::handleResolvedAddresses(
+    std::vector<InetAddress> addresses)
+{
+    loop_->assertInLoopThread();
+    dns_ = false;
+    if (requestsBuffer_.empty())
+        return;
+    const std::string &resolvedHost =
+        proxy_ ? proxy_->host : domain_;
+    const auto portNetEndian = connectAddress().portNetEndian();
+    std::vector<InetAddress> candidates;
+    candidates.reserve(addresses.size());
+    for (auto &addr : addresses)
+    {
+        addr.setPortNetEndian(portNetEndian);
+        if (!isValidIpAddr(addr))
+            continue;
+        const auto ipPort = addr.toIpPort();
+        bool duplicate = false;
+        for (const auto &seen : candidates)
+        {
+            if (seen.toIpPort() == ipPort)
+            {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate)
+            candidates.push_back(addr);
+    }
+    if (candidates.empty())
+    {
+        failPendingRequests(ReqResult::BadServerAddress);
+        return;
+    }
+    if (!proxy_)
+    {
+        serverAddr_ = candidates.front();
+        keyCacheValid_ = false;
+        refreshHostCache();
+    }
+    LOG_TRACE << "dns: candidates=" << candidates.size();
+    if (candidates.size() == 1)
+    {
+        const auto &address = candidates.front();
+        if (ssrfBlocksDestination(ssrfPolicyMutex_,
+                                  ssrfPolicy_,
+                                  address,
+                                  resolvedHost))
+        {
+            failPendingRequests(ReqResult::BadServerAddress, false);
+            return;
+        }
+        createConnection(address);
+        return;
+    }
+    std::vector<InetAddress> ipv6;
+    std::vector<InetAddress> ipv4;
+    for (const auto &candidate : candidates)
+    {
+        if (candidate.isIpV6())
+            ipv6.push_back(candidate);
+        else
+            ipv4.push_back(candidate);
+    }
+    std::vector<InetAddress> ordered;
+    ordered.reserve(candidates.size());
+    for (size_t i = 0; i < ipv6.size() || i < ipv4.size(); ++i)
+    {
+        if (i < ipv6.size())
+            ordered.push_back(ipv6[i]);
+        if (i < ipv4.size())
+            ordered.push_back(ipv4[i]);
+    }
+    auto race = std::make_shared<HappyEyeballsRace>();
+    race->generation = ++happyEyeballsGenerationCounter_;
+    race->candidates = std::move(ordered);
+    happyEyeballsRace_ = race;
+    launchHappyEyeballsAttempt(race);
+}
+
+void HttpClientImpl::launchHappyEyeballsAttempt(
+    const std::shared_ptr<HappyEyeballsRace> &race)
+{
+    loop_->assertInLoopThread();
+    const std::string &resolvedHost =
+        proxy_ ? proxy_->host : domain_;
+    while (race->nextIndex < race->candidates.size())
+    {
+        const auto candidate = race->candidates[race->nextIndex++];
+        if (ssrfBlocksDestination(ssrfPolicyMutex_,
+                                  ssrfPolicy_,
+                                  candidate,
+                                  resolvedHost))
+        {
+            if (race->attempts.empty() &&
+                race->nextIndex >= race->candidates.size())
+            {
+                race->finished = true;
+                if (race->staggerTimer != trantor::InvalidTimerId)
+                {
+                    loop_->invalidateTimer(race->staggerTimer);
+                    race->staggerTimer = trantor::InvalidTimerId;
+                }
+                if (happyEyeballsRace_ == race)
+                    happyEyeballsRace_.reset();
+                failPendingRequests(ReqResult::BadServerAddress, false);
+                return;
+            }
+            continue;
+        }
+        if (!proxy_)
+        {
+            serverAddr_ = candidate;
+            keyCacheValid_ = false;
+            refreshHostCache();
+        }
+        auto conn = createConnection(candidate, race->generation);
+        race->attempts.push_back(conn);
+        break;
+    }
+    if (!race->finished && !race->winnerChosen &&
+        race->nextIndex < race->candidates.size() &&
+        !requestsBuffer_.empty())
+    {
+        if (race->staggerTimer != trantor::InvalidTimerId)
+        {
+            loop_->invalidateTimer(race->staggerTimer);
+            race->staggerTimer = trantor::InvalidTimerId;
+        }
+        race->staggerTimer = loop_->runAfter(
+            0.25, [weakPtr = weak_from_this(), race]() {
+                auto self = weakPtr.lock();
+                if (!self)
+                    return;
+                if (self->happyEyeballsRace_ != race || race->finished ||
+                    race->winnerChosen)
+                    return;
+                if (self->requestsBuffer_.empty())
+                    return;
+                self->launchHappyEyeballsAttempt(race);
+            });
+    }
+}
+
+void HttpClientImpl::cancelHappyEyeballsConnection(const ConnectionPtr &conn)
+{
+    loop_->assertInLoopThread();
+    dropConnection(conn);
+    teardownHttp2Connection(conn);
+    if (conn->tcpClient)
+    {
+        conn->tcpClient->stop();
+        conn->tcpClient->disconnect();
+    }
+}
+
+bool HttpClientImpl::handleHappyEyeballsEstablished(
+    const ConnectionPtr &conn)
+{
+    loop_->assertInLoopThread();
+    auto race = happyEyeballsRace_;
+    if (!race || race->generation != conn->happyEyeballsGeneration ||
+        race->finished || race->winnerChosen)
+    {
+        cancelHappyEyeballsConnection(conn);
+        return false;
+    }
+    race->winnerChosen = true;
+    race->finished = true;
+    if (race->staggerTimer != trantor::InvalidTimerId)
+    {
+        loop_->invalidateTimer(race->staggerTimer);
+        race->staggerTimer = trantor::InvalidTimerId;
+    }
+    for (const auto &attempt : race->attempts)
+    {
+        if (attempt != conn)
+            cancelHappyEyeballsConnection(attempt);
+    }
+    race->attempts.clear();
+    happyEyeballsRace_.reset();
+    return true;
+}
+
+bool HttpClientImpl::handleHappyEyeballsAttemptFailed(
+    const ConnectionPtr &conn,
+    ReqResult result)
+{
+    loop_->assertInLoopThread();
+    auto race = happyEyeballsRace_;
+    if (!race || race->generation != conn->happyEyeballsGeneration ||
+        race->finished || race->winnerChosen)
+        return false;
+    std::erase(race->attempts, conn);
+    dropConnection(conn);
+    teardownHttp2Connection(conn);
+    if (conn->tcpClient)
+        conn->tcpClient->stop();
+    if (requestsBuffer_.empty())
+    {
+        race->finished = true;
+        if (race->staggerTimer != trantor::InvalidTimerId)
+        {
+            loop_->invalidateTimer(race->staggerTimer);
+            race->staggerTimer = trantor::InvalidTimerId;
+        }
+        happyEyeballsRace_.reset();
+        return true;
+    }
+    if (race->nextIndex < race->candidates.size())
+    {
+        launchHappyEyeballsAttempt(race);
+        return true;
+    }
+    if (!race->attempts.empty())
+        return true;
+    race->finished = true;
+    if (race->staggerTimer != trantor::InvalidTimerId)
+    {
+        loop_->invalidateTimer(race->staggerTimer);
+        race->staggerTimer = trantor::InvalidTimerId;
+    }
+    happyEyeballsRace_.reset();
+    failPendingRequests(result);
+    return true;
 }
 
 void HttpClientImpl::dispatchRequests()
@@ -956,6 +1554,8 @@ void HttpClientImpl::dispatchRequests()
         entry.retriesUsed = pending.retriesUsed;
         entry.sentOnReusedConnection = fromPool;
         entry.timeout = pending.timeout;
+        entry.clientRef = std::move(pending.clientRef);
+        armStreamTotalTimer(conn, entry, false, 0);
         conn->inflight.push(std::move(entry));
     }
 }
@@ -963,9 +1563,12 @@ void HttpClientImpl::dispatchRequests()
 HttpClientImpl::ConnectionPtr HttpClientImpl::checkoutIdleConnection()
 {
     loop_->assertInLoopThread();
+    ConnectionPtr sharedConn;
+    if (tryCheckoutSharedConnection(sharedConn))
+        return sharedConn;
     if (idleConns_.empty())
         return nullptr;
-    const auto key = connectionKey();
+    const std::string &key = connectionKey();
     for (auto it = idleConns_.begin(); it != idleConns_.end();)
     {
         auto conn = *it;
@@ -976,6 +1579,7 @@ HttpClientImpl::ConnectionPtr HttpClientImpl::checkoutIdleConnection()
             (conn->http2Session &&
              conn->http2Session->isUnavailable()))
         {
+            conn->tracked = false;
             teardownHttp2Connection(conn);
             it = idleConns_.erase(it);
             continue;
@@ -1013,6 +1617,7 @@ HttpClientImpl::ConnectionPtr HttpClientImpl::findPipeliningConnection()
 void HttpClientImpl::dropConnection(const ConnectionPtr &conn)
 {
     loop_->assertInLoopThread();
+    conn->tracked = false;
     const auto eraseFrom = [](std::vector<ConnectionPtr> &list,
                               const ConnectionPtr &conn) {
         std::erase(list, conn);
@@ -1042,21 +1647,33 @@ void HttpClientImpl::releaseConnection(const ConnectionPtr &conn)
         teardownHttp2Connection(conn);
         return;
     }
-    size_t idleForKey = 0;
-    for (const auto &idle : idleConns_)
-        if (idle->key == conn->key)
-            ++idleForKey;
-    if (idleForKey >= maxIdle)
+    if (sharingEligible() && !conn->socketOptionsApplied)
     {
+        if (releaseConnectionToSharedPool(conn))
+            return;
         dropConnection(conn);
         teardownHttp2Connection(conn);
         return;
+    }
+    if (idleConns_.size() >= maxIdle)
+    {
+        size_t idleForKey = 0;
+        for (const auto &idle : idleConns_)
+            if (idle->key == conn->key)
+                ++idleForKey;
+        if (idleForKey >= maxIdle)
+        {
+            dropConnection(conn);
+            teardownHttp2Connection(conn);
+            return;
+        }
     }
     dropConnection(conn);
     conn->fromPool = false;
     conn->idleSince = std::chrono::steady_clock::now();
     conn->retainedBytes = samplePooledConnectionBytes(conn);
     idleConns_.push_back(conn);
+    conn->tracked = true;
     auto maxTotal =
         maxPooledConnections_.load(std::memory_order_relaxed);
     if (maxTotal == 0)
@@ -1064,9 +1681,7 @@ void HttpClientImpl::releaseConnection(const ConnectionPtr &conn)
     while (idleConns_.size() > maxTotal)
     {
         auto oldest = idleConns_.begin();
-        for (auto it = idleConns_.begin(); it != idleConns_.end(); ++it)
-            if ((*it)->idleSince < (*oldest)->idleSince)
-                oldest = it;
+        (*oldest)->tracked = false;
         teardownHttp2Connection(*oldest);
         idleConns_.erase(oldest);
     }
@@ -1083,9 +1698,7 @@ void HttpClientImpl::schedulePoolTimer()
         poolIdleTimeoutSeconds_.load(std::memory_order_relaxed);
     if (timeoutSeconds == 0)
         return;
-    auto oldest = idleConns_.front()->idleSince;
-    for (const auto &conn : idleConns_)
-        oldest = (std::min)(oldest, conn->idleSince);
+    const auto oldest = idleConns_.front()->idleSince;
     const auto deadline =
         oldest + std::chrono::seconds(static_cast<long long>(timeoutSeconds));
     double delay = std::chrono::duration<double>(
@@ -1111,7 +1724,10 @@ void HttpClientImpl::sweepIdleConnections()
     if (timeoutSeconds == 0)
     {
         for (const auto &idle : idleConns_)
+        {
+            idle->tracked = false;
             teardownHttp2Connection(idle);
+        }
         idleConns_.clear();
         return;
     }
@@ -1122,11 +1738,14 @@ void HttpClientImpl::sweepIdleConnections()
     {
         if (now - (*it)->idleSince >= timeout)
         {
+            (*it)->tracked = false;
             teardownHttp2Connection(*it);
             it = idleConns_.erase(it);
         }
         else
-            ++it;
+        {
+            break;
+        }
     }
     schedulePoolTimer();
 }
@@ -1149,6 +1768,17 @@ static bool isIdempotentMethod(HttpMethod method)
 bool HttpClientImpl::scheduleRetryOrFail(InflightRequest entry,
                                          ReqResult result)
 {
+    disarmStreamTimer(entry);
+    const bool retried =
+        scheduleRetryOrFailInternal(std::move(entry), result);
+    if (!retried)
+        recordRequestFailure();
+    return retried;
+}
+
+bool HttpClientImpl::scheduleRetryOrFailInternal(InflightRequest entry,
+                                                 ReqResult result)
+{
     if (!entry.req || entry.responseStarted || entry.streamedBytes > 0)
         return false;
     if (result != ReqResult::BadServerAddress &&
@@ -1165,8 +1795,11 @@ bool HttpClientImpl::scheduleRetryOrFail(InflightRequest entry,
                            result == ReqResult::NetworkFailure;
     if (!staleFree && entry.retriesUsed >= budget)
         return false;
-    PendingRequest pending{entry.req, std::move(entry.callback),
-                           entry.retriesUsed + 1, 0};
+    PendingRequest pending{entry.req,
+                           std::move(entry.callback),
+                           entry.retriesUsed + 1,
+                           0,
+                           std::move(entry.clientRef)};
     scheduleRetry(std::move(pending));
     return true;
 }
@@ -1178,6 +1811,7 @@ bool HttpClientImpl::scheduleRetryOrFail(PendingRequest entry,
     inflight.req = entry.req;
     inflight.callback = std::move(entry.callback);
     inflight.retriesUsed = entry.retriesUsed;
+    inflight.clientRef = std::move(entry.clientRef);
     return scheduleRetryOrFail(std::move(inflight), result);
 }
 
@@ -1190,9 +1824,11 @@ void HttpClientImpl::scheduleRetry(PendingRequest &&entry)
     uint32_t rand32 = 0;
     if (utils::secureRandomBytes(&rand32, sizeof(rand32)))
     {
-        delay += capped * 0.5 *
-                 (static_cast<double>(rand32) /
-                  static_cast<double>((std::numeric_limits<uint32_t>::max)()));
+        delay = capped * (static_cast<double>(rand32) /
+                          static_cast<double>(
+                              (std::numeric_limits<uint32_t>::max)()));
+        if (delay < 0.01)
+            delay = 0.01;
     }
     auto pending = std::make_shared<PendingRequest>(std::move(entry));
     loop_->runAfter(delay,
@@ -1221,6 +1857,7 @@ void HttpClientImpl::scheduleRetry(PendingRequest &&entry)
 void HttpClientImpl::failPendingRequests(ReqResult result, bool allowRetry)
 {
     loop_->assertInLoopThread();
+    [[maybe_unused]] auto selfGuard = weak_from_this().lock();
     auto buffered = std::move(requestsBuffer_);
     requestsBuffer_.clear();
     requestsBufferSize_.fetch_sub(buffered.size(),
@@ -1246,6 +1883,12 @@ void HttpClientImpl::failConnection(const ConnectionPtr &conn,
                                     ReqResult result)
 {
     loop_->assertInLoopThread();
+    [[maybe_unused]] auto selfGuard = weak_from_this().lock();
+    if (conn->happyEyeballsGeneration != 0 && !conn->established &&
+        handleHappyEyeballsAttemptFailed(conn, result))
+    {
+        return;
+    }
     std::queue<InflightRequest> drained;
     drained.swap(conn->inflight);
     std::vector<Http2ClientSession::DrainedStream> drainedH2;
@@ -1403,7 +2046,6 @@ std::string redactCredentialHeadersForLog(std::string_view buf)
 void HttpClientImpl::sendReq(const trantor::TcpConnectionPtr &connPtr,
                              const HttpRequestPtr &req)
 {
-    trantor::MsgBuffer buffer;
     assert(req);
     auto implPtr = static_cast<HttpRequestImpl *>(req.get());
     std::string_view proxyTarget;
@@ -1415,6 +2057,28 @@ void HttpClientImpl::sendReq(const trantor::TcpConnectionPtr &connPtr,
         if (header != headers_.end())
             proxyAuthorization = &header->second;
     }
+    size_t gatheredBytes = 0;
+    if (trySendRequestGathered(implPtr,
+                               connPtr,
+                               proxyTarget,
+                               usesTunnel(),
+                               proxyAuthorization,
+                               gatheredBytes))
+    {
+        bytesSent_.fetch_add(gatheredBytes, std::memory_order_relaxed);
+        if (!proxyTarget.empty())
+        {
+            LOG_TRACE << "Send proxy request: " << gatheredBytes << " bytes";
+        }
+        else
+        {
+            LOG_TRACE << "Send request: " << gatheredBytes
+                      << " bytes (gathered)";
+        }
+        return;
+    }
+    auto &buffer = sendScratch_;
+    buffer.retrieveAll();
     implPtr->appendToBuffer(&buffer,
                             proxyTarget,
                             usesTunnel(),
@@ -1431,8 +2095,10 @@ void HttpClientImpl::sendReq(const trantor::TcpConnectionPtr &connPtr,
                          std::string_view(buffer.peek(),
                                           buffer.readableBytes()));
     }
-    bytesSent_ += buffer.readableBytes();
-    connPtr->send(std::move(buffer));
+    bytesSent_.fetch_add(buffer.readableBytes(),
+                         std::memory_order_relaxed);
+    connPtr->send(buffer);
+    buffer.retrieveAll();
 }
 
 bool HttpClientImpl::handleResponse(const HttpResponseImplPtr &resp,
@@ -1441,9 +2107,13 @@ bool HttpClientImpl::handleResponse(const HttpResponseImplPtr &resp,
                                     const trantor::TcpConnectionPtr &connPtr)
 {
     loop_->assertInLoopThread();
+    [[maybe_unused]] auto selfGuard = weak_from_this().lock();
+    disarmStreamTimer(entry);
     const bool overCap = !prepareClientResponse(resp, entry.streamedBytes);
     const auto finalResult =
         overCap ? ReqResult::BadResponse : ReqResult::Ok;
+    if (!overCap)
+        recordRequestSuccess();
     outstandingRequests_.fetch_sub(1, std::memory_order_relaxed);
     handleCookies(resp);
     auto callback = std::move(entry.callback);
@@ -1526,7 +2196,8 @@ void HttpClientImpl::onRecvMessage(const ConnectionPtr &conn,
                                   std::memory_order_relaxed));
         if (!responseParser->parseResponse(msg))
         {
-            bytesReceived_ += (msgSize - msg->readableBytes());
+            bytesReceived_.fetch_add(msgSize - msg->readableBytes(),
+                                     std::memory_order_relaxed);
             failConnection(conn, ReqResult::BadResponse);
             return;
         }
@@ -1541,7 +2212,10 @@ void HttpClientImpl::onRecvMessage(const ConnectionPtr &conn,
         if (!informational)
         {
             if (code != 0)
+            {
                 front.responseStarted = true;
+                noteStreamProgress(conn, front, false, 0);
+            }
             if (streamCallback_)
             {
                 const auto bodyLen = respImpl->getBodyLength();
@@ -1549,6 +2223,7 @@ void HttpClientImpl::onRecvMessage(const ConnectionPtr &conn,
                 {
                     front.streamedBytes += bodyLen;
                     front.responseStarted = true;
+                    noteStreamProgress(conn, front, false, 0);
                     try
                     {
                         streamCallback_(respImpl->getBodyData(), bodyLen);
@@ -1557,7 +2232,8 @@ void HttpClientImpl::onRecvMessage(const ConnectionPtr &conn,
                     {
                         LOG_ERROR << "HttpClient stream callback threw: "
                                   << e.what();
-                        bytesReceived_ += (msgSize - msg->readableBytes());
+                        bytesReceived_.fetch_add(msgSize - msg->readableBytes(),
+                                 std::memory_order_relaxed);
                         failConnection(conn, ReqResult::NetworkFailure);
                         return;
                     }
@@ -1565,7 +2241,8 @@ void HttpClientImpl::onRecvMessage(const ConnectionPtr &conn,
                     {
                         LOG_ERROR << "HttpClient stream callback threw "
                                      "an unknown exception";
-                        bytesReceived_ += (msgSize - msg->readableBytes());
+                        bytesReceived_.fetch_add(msgSize - msg->readableBytes(),
+                                 std::memory_order_relaxed);
                         failConnection(conn, ReqResult::NetworkFailure);
                         return;
                     }
@@ -1583,7 +2260,8 @@ void HttpClientImpl::onRecvMessage(const ConnectionPtr &conn,
             auto resp = responseParser->responseImpl();
             resp->setPeerCertificate(connPtr->peerCertificate());
             responseParser->reset();
-            bytesReceived_ += (msgSize - msg->readableBytes());
+            bytesReceived_.fetch_add(msgSize - msg->readableBytes(),
+                                 std::memory_order_relaxed);
             msgSize = msg->readableBytes();
             if (informational)
             {
@@ -1596,7 +2274,8 @@ void HttpClientImpl::onRecvMessage(const ConnectionPtr &conn,
         }
         else
         {
-            bytesReceived_ += (msgSize - msg->readableBytes());
+            bytesReceived_.fetch_add(msgSize - msg->readableBytes(),
+                                 std::memory_order_relaxed);
             break;
         }
     }
@@ -1665,41 +2344,76 @@ void HttpClientImpl::handleCookies(const HttpResponseImplPtr &resp)
     }
 }
 
-void HttpClientImpl::setCertPath(const std::string &cert,
-                                 const std::string &key)
-{
-    clientCertPath_ = cert;
-    clientKeyPath_ = key;
-}
-
-void HttpClientImpl::addSSLConfigs(
+void HttpClientImpl::applyAddSSLConfigs(
     const std::vector<std::pair<std::string, std::string>> &sslConfCmds)
 {
     for (const auto &cmd : sslConfCmds)
     {
         sslConfCmds_.push_back(cmd);
     }
+    keyCacheValid_ = false;
+}
+void HttpClientImpl::setCertPath(const std::string &cert,
+                                 const std::string &key)
+{
+    if (!loop_ || loop_->isInLoopThread())
+    {
+        clientCertPath_ = cert;
+        clientKeyPath_ = key;
+        keyCacheValid_ = false;
+        return;
+    }
+    loop_->queueInLoop(
+        [weakPtr = weak_from_this(), cert, key]() mutable {
+            if (auto self = weakPtr.lock())
+            {
+                self->clientCertPath_ = std::move(cert);
+                self->clientKeyPath_ = std::move(key);
+                self->keyCacheValid_ = false;
+            }
+        });
+}
+
+void HttpClientImpl::addSSLConfigs(
+    const std::vector<std::pair<std::string, std::string>> &sslConfCmds)
+{
+    if (!loop_ || loop_->isInLoopThread())
+    {
+        applyAddSSLConfigs(sslConfCmds);
+        return;
+    }
+    loop_->queueInLoop(
+        [weakPtr = weak_from_this(), sslConfCmds]() mutable {
+            if (auto self = weakPtr.lock())
+                self->applyAddSSLConfigs(sslConfCmds);
+        });
 }
 
 void HttpClientImpl::setStreamCallback(StreamCallback callback)
 {
-    streamCallback_ = std::move(callback);
+    if (!loop_ || loop_->isInLoopThread())
+    {
+        streamCallback_ = std::move(callback);
+        return;
+    }
+    loop_->queueInLoop(
+        [weakPtr = weak_from_this(),
+         callback = std::move(callback)]() mutable {
+            if (auto self = weakPtr.lock())
+                self->streamCallback_ = std::move(callback);
+        });
 }
 auto HttpClientImpl::resolveTrackedConnection(
     const std::weak_ptr<Connection> &weakConn)
     -> std::pair<HttpClientImplPtr, ConnectionPtr>
 {
-    auto self = weak_from_this().lock();
     auto state = weakConn.lock();
-    if (!self || !state)
+    if (!state || !state->tracked)
         return {};
-    for (const auto &c : self->activeConns_)
-        if (c == state)
-            return {self, state};
-    for (const auto &c : self->idleConns_)
-        if (c == state)
-            return {self, state};
-    return {};
+    auto self = state->owner.lock();
+    if (!self)
+        return {};
+    return {self, state};
 }
 
 void HttpClientImpl::teardownHttp2Connection(const ConnectionPtr &conn)
@@ -1740,7 +2454,7 @@ bool HttpClientImpl::installHttp2Session(
     std::weak_ptr<Connection> weakConn = conn;
     Http2ClientSession::Callbacks callbacks;
     callbacks.onData =
-        [weakPtr = weak_from_this(), weakConn](int32_t,
+        [weakPtr = weak_from_this(), weakConn](int32_t streamId,
                                                const char *data,
                                                size_t len) {
             auto self = weakPtr.lock();
@@ -1749,6 +2463,14 @@ bool HttpClientImpl::installHttp2Session(
             auto resolved = self->resolveTrackedConnection(weakConn);
             if (!resolved.first || !resolved.second)
                 return false;
+            auto entryIt = resolved.second->http2Inflight.find(streamId);
+            if (entryIt != resolved.second->http2Inflight.end())
+            {
+                self->noteStreamProgress(resolved.second,
+                                         entryIt->second,
+                                         true,
+                                         streamId);
+            }
             if (!self->streamCallback_)
                 return false;
             try
@@ -1799,11 +2521,16 @@ bool HttpClientImpl::installHttp2Session(
                                        streamedBytes);
         };
     callbacks.onWireBytes =
-        [weakPtr = weak_from_this()](size_t sent, size_t received) {
-            if (auto self = weakPtr.lock())
+        [weakConn](size_t sent, size_t received) {
+            auto state = weakConn.lock();
+            if (!state)
+                return;
+            if (auto self = state->owner.lock())
             {
-                self->bytesSent_ += sent;
-                self->bytesReceived_ += received;
+                self->bytesSent_.fetch_add(sent,
+                                           std::memory_order_relaxed);
+                self->bytesReceived_.fetch_add(received,
+                                               std::memory_order_relaxed);
             }
         };
     callbacks.onGoAway =
@@ -1867,6 +2594,7 @@ void HttpClientImpl::sendHttp2Request(const ConnectionPtr &conn,
     entry.retriesUsed = pending.retriesUsed;
     entry.sentOnReusedConnection = fromPool;
     entry.timeout = pending.timeout;
+    entry.clientRef = std::move(pending.clientRef);
     int32_t streamId = 0;
     const bool ok = conn->http2Session &&
                     connPtr &&
@@ -1884,7 +2612,9 @@ void HttpClientImpl::sendHttp2Request(const ConnectionPtr &conn,
                              0);
         return;
     }
-    conn->http2Inflight.emplace(streamId, std::move(entry));
+    auto inserted = conn->http2Inflight.emplace(streamId, std::move(entry));
+    if (inserted.second)
+        armStreamTotalTimer(conn, inserted.first->second, true, streamId);
 }
 
 bool HttpClientImpl::prepareClientResponse(const HttpResponseImplPtr &resp,
@@ -1933,6 +2663,8 @@ void HttpClientImpl::completeHttp2Request(const ConnectionPtr &conn,
                                           size_t streamedBytes)
 {
     loop_->assertInLoopThread();
+    [[maybe_unused]] auto selfGuard = weak_from_this().lock();
+    disarmStreamTimer(entry);
     entry.responseStarted = entry.responseStarted || responseStarted;
     if (streamedBytes > 0)
         entry.streamedBytes = streamedBytes;
@@ -1944,6 +2676,7 @@ void HttpClientImpl::completeHttp2Request(const ConnectionPtr &conn,
         overCap = !prepareClientResponse(resp, entry.streamedBytes);
     if (result == ReqResult::Ok && resp && !overCap)
     {
+        recordRequestSuccess();
         if (connPtr && !resp->peerCertificate())
             resp->setPeerCertificate(connPtr->peerCertificate());
         outstandingRequests_.fetch_sub(1, std::memory_order_relaxed);
@@ -1966,17 +2699,7 @@ void HttpClientImpl::completeHttp2Request(const ConnectionPtr &conn,
                 callback(failResult, nullptr);
         }
     }
-    bool stillTracked = false;
-    for (const auto &c : activeConns_)
-        if (c == conn)
-            stillTracked = true;
-    if (!stillTracked)
-    {
-        for (const auto &c : idleConns_)
-            if (c == conn)
-                stillTracked = true;
-    }
-    if (stillTracked && conn->http2Inflight.empty() &&
+    if (conn->tracked && conn->http2Inflight.empty() &&
         (!conn->http2Session ||
          conn->http2Session->activeStreams() == 0))
     {
@@ -2033,6 +2756,464 @@ void HttpClientImpl::setHttp2Enabled(bool enabled)
 {
     http2Enabled_.store(enabled, std::memory_order_relaxed);
 }
+
+void HttpClientImpl::setConnectionSharing(bool enabled)
+{
+    auto apply = [weakPtr = weak_from_this(), enabled]() {
+        if (auto self = weakPtr.lock())
+            self->connectionSharing_.store(enabled,
+                                           std::memory_order_relaxed);
+    };
+    if (!loop_ || loop_->isInLoopThread())
+        apply();
+    else
+        loop_->queueInLoop(std::move(apply));
+}
+
+void HttpClientImpl::setHttp3Enabled(bool enabled)
+{
+    auto apply = [weakPtr = weak_from_this(), enabled]() {
+        if (auto self = weakPtr.lock())
+            self->http3Enabled_.store(enabled, std::memory_order_relaxed);
+    };
+    if (!loop_ || loop_->isInLoopThread())
+        apply();
+    else
+        loop_->queueInLoop(std::move(apply));
+}
+
+void HttpClientImpl::setDnsCacheTtl(std::chrono::seconds ttl)
+{
+    setDnsCacheTimeout(ttl.count() < 0
+                           ? size_t{0}
+                           : static_cast<size_t>(ttl.count()));
+}
+
+void HttpClientImpl::setCircuitBreakerConfig(
+    const CircuitBreakerConfig &config)
+{
+    auto apply = [weakPtr = weak_from_this(), config]() {
+        if (auto self = weakPtr.lock())
+        {
+            self->breakerEnabled_.store(config.enabled,
+                                        std::memory_order_relaxed);
+            self->breakerFailureThreshold_.store(config.failureThreshold,
+                                                  std::memory_order_relaxed);
+            self->breakerCooldownSeconds_.store(
+                config.cooldown.count() < 0
+                    ? size_t{0}
+                    : static_cast<size_t>(config.cooldown.count()),
+                std::memory_order_relaxed);
+            self->breakerState_ = CircuitBreakerState{};
+        }
+    };
+    if (!loop_ || loop_->isInLoopThread())
+        apply();
+    else
+        loop_->queueInLoop(std::move(apply));
+}
+
+void HttpClientImpl::setStreamDeadlines(const StreamDeadlineConfig &config)
+{
+    auto apply = [weakPtr = weak_from_this(), config]() {
+        if (auto self = weakPtr.lock())
+        {
+            self->streamMaxDurationSeconds_.store(
+                config.maxDuration.count() < 0
+                    ? size_t{0}
+                    : static_cast<size_t>(config.maxDuration.count()),
+                std::memory_order_relaxed);
+            self->streamIdleTimeoutSeconds_.store(
+                config.idleTimeout.count() < 0
+                    ? size_t{0}
+                    : static_cast<size_t>(config.idleTimeout.count()),
+                std::memory_order_relaxed);
+        }
+    };
+    if (!loop_ || loop_->isInLoopThread())
+        apply();
+    else
+        loop_->queueInLoop(std::move(apply));
+}
+
+bool HttpClientImpl::hasSsrfPolicy() const
+{
+    return ssrfPolicySnapshot(ssrfPolicyMutex_, ssrfPolicy_) != nullptr;
+}
+
+bool HttpClientImpl::sharingEligible() const
+{
+    if (!connectionSharing_.load(std::memory_order_relaxed))
+        return false;
+    if (hasSsrfPolicy())
+        return false;
+    if (sockOptCallback_)
+        return false;
+    return true;
+}
+
+std::unordered_map<std::string, std::deque<HttpClientImpl::SharedPoolEntry>> &
+HttpClientImpl::sharedPoolForLoop(trantor::EventLoop *loop)
+{
+    static thread_local std::unordered_map<
+        trantor::EventLoop *,
+        std::unordered_map<std::string, std::deque<SharedPoolEntry>>>
+        pools;
+    return pools[loop];
+}
+
+bool HttpClientImpl::tryCheckoutSharedConnection(ConnectionPtr &out)
+{
+    out.reset();
+    loop_->assertInLoopThread();
+    if (!sharingEligible())
+        return false;
+    auto &pool = sharedPoolForLoop(loop_);
+    auto keyIt = pool.find(connectionKey());
+    if (keyIt == pool.end())
+        return false;
+    auto &entries = keyIt->second;
+    const auto now = std::chrono::steady_clock::now();
+    for (auto it = entries.begin(); it != entries.end();)
+    {
+        const auto &conn = it->conn;
+        const auto tcpConn = conn && conn->tcpClient
+                                 ? conn->tcpClient->connection()
+                                 : TcpConnectionPtr{};
+        const bool http2Busy =
+            conn && conn->http2Session &&
+            (conn->http2Session->activeStreams() > 0 ||
+             !conn->http2Inflight.empty());
+        const bool http2Unavailable =
+            conn && conn->http2Session && conn->http2Session->isUnavailable();
+        if (!conn || it->expiresAt <= now || !conn->established ||
+            conn->closing || !tcpConn || !tcpConn->connected() ||
+            http2Unavailable)
+        {
+            if (conn)
+            {
+                conn->tracked = false;
+                teardownHttp2Connection(conn);
+            }
+            it = entries.erase(it);
+            continue;
+        }
+        if (http2Busy)
+        {
+            ++it;
+            continue;
+        }
+        out = conn;
+        entries.erase(it);
+        if (entries.empty())
+            pool.erase(keyIt);
+        out->owner = weak_from_this();
+        out->tracked = true;
+        out->fromPool = true;
+        activeConns_.push_back(out);
+        return true;
+    }
+    if (entries.empty())
+        pool.erase(keyIt);
+    return false;
+}
+
+bool HttpClientImpl::releaseConnectionToSharedPool(
+    const ConnectionPtr &conn)
+{
+    loop_->assertInLoopThread();
+    const auto maxIdle =
+        maxIdleConnections_.load(std::memory_order_relaxed);
+    const auto idleTimeout =
+        poolIdleTimeoutSeconds_.load(std::memory_order_relaxed);
+    if (maxIdle == 0 || idleTimeout == 0)
+        return false;
+    auto &pool = sharedPoolForLoop(loop_);
+    auto &entries = pool[conn->key];
+    const auto now = std::chrono::steady_clock::now();
+    for (auto it = entries.begin(); it != entries.end();)
+    {
+        const auto &idle = it->conn;
+        const auto tcpConn = idle && idle->tcpClient
+                                 ? idle->tcpClient->connection()
+                                 : TcpConnectionPtr{};
+        if (!idle || it->expiresAt <= now || !tcpConn ||
+            !tcpConn->connected())
+        {
+            if (idle)
+            {
+                idle->tracked = false;
+                teardownHttp2Connection(idle);
+            }
+            it = entries.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+    if (entries.size() >= maxIdle)
+        return false;
+    dropConnection(conn);
+    conn->fromPool = false;
+    conn->idleSince = now;
+    conn->retainedBytes = samplePooledConnectionBytes(conn);
+    conn->tracked = true;
+    conn->owner = weak_from_this();
+    entries.push_back(
+        SharedPoolEntry{conn,
+                        now + std::chrono::seconds(
+                                  static_cast<long long>(idleTimeout))});
+    return true;
+}
+
+bool HttpClientImpl::breakerAllowsRequest()
+{
+    loop_->assertInLoopThread();
+    if (!breakerEnabled_.load(std::memory_order_relaxed) ||
+        breakerFailureThreshold_.load(std::memory_order_relaxed) == 0)
+        return true;
+    auto &state = breakerState_;
+    if (state.phase == CircuitBreakerState::Phase::Open)
+    {
+        const auto cooldown = std::chrono::seconds(static_cast<long long>(
+            breakerCooldownSeconds_.load(std::memory_order_relaxed)));
+        if (std::chrono::steady_clock::now() - state.openedAt < cooldown)
+            return false;
+        state.phase = CircuitBreakerState::Phase::HalfOpen;
+        state.probeInFlight = false;
+    }
+    if (state.phase == CircuitBreakerState::Phase::HalfOpen)
+    {
+        if (state.probeInFlight)
+            return false;
+        state.probeInFlight = true;
+    }
+    return true;
+}
+
+void HttpClientImpl::recordRequestSuccess()
+{
+    loop_->assertInLoopThread();
+    auto &state = breakerState_;
+    if (state.phase == CircuitBreakerState::Phase::HalfOpen)
+    {
+        state.phase = CircuitBreakerState::Phase::Closed;
+        state.consecutiveFailures = 0;
+        state.probeInFlight = false;
+    }
+    else if (state.phase == CircuitBreakerState::Phase::Closed)
+    {
+        state.consecutiveFailures = 0;
+    }
+}
+
+void HttpClientImpl::recordRequestFailure()
+{
+    loop_->assertInLoopThread();
+    if (!breakerEnabled_.load(std::memory_order_relaxed) ||
+        breakerFailureThreshold_.load(std::memory_order_relaxed) == 0)
+        return;
+    auto &state = breakerState_;
+    if (state.phase == CircuitBreakerState::Phase::HalfOpen)
+    {
+        state.phase = CircuitBreakerState::Phase::Open;
+        state.openedAt = std::chrono::steady_clock::now();
+        state.probeInFlight = false;
+        state.consecutiveFailures = 0;
+        return;
+    }
+    if (state.phase == CircuitBreakerState::Phase::Open)
+        return;
+    ++state.consecutiveFailures;
+    if (state.consecutiveFailures >=
+        breakerFailureThreshold_.load(std::memory_order_relaxed))
+    {
+        state.phase = CircuitBreakerState::Phase::Open;
+        state.openedAt = std::chrono::steady_clock::now();
+        state.consecutiveFailures = 0;
+    }
+}
+
+void HttpClientImpl::disarmStreamTimer(InflightRequest &entry)
+{
+    if (entry.streamTimerId != trantor::InvalidTimerId)
+    {
+        if (loop_)
+            loop_->invalidateTimer(entry.streamTimerId);
+        entry.streamTimerId = trantor::InvalidTimerId;
+    }
+    ++entry.streamTimerGeneration;
+    if (entry.streamIdleTimerId != trantor::InvalidTimerId)
+    {
+        if (loop_)
+            loop_->invalidateTimer(entry.streamIdleTimerId);
+        entry.streamIdleTimerId = trantor::InvalidTimerId;
+    }
+    ++entry.streamIdleGeneration;
+}
+
+void HttpClientImpl::armStreamTotalTimer(const ConnectionPtr &conn,
+                                         InflightRequest &entry,
+                                         bool isHttp2,
+                                         int32_t http2StreamId)
+{
+    loop_->assertInLoopThread();
+    const auto limit =
+        streamMaxDurationSeconds_.load(std::memory_order_relaxed);
+    if (limit == 0 || entry.streamTotalArmed)
+        return;
+    entry.streamTotalArmed = true;
+    if (entry.streamTag == 0)
+        entry.streamTag = ++streamSequence_;
+    if (entry.streamTimerId != trantor::InvalidTimerId)
+        loop_->invalidateTimer(entry.streamTimerId);
+    ++entry.streamTimerGeneration;
+    const uint64_t generation = entry.streamTimerGeneration;
+    const uint64_t tag = entry.streamTag;
+    entry.streamTimerId = loop_->runAfter(
+        static_cast<double>(limit),
+        [weakPtr = weak_from_this(),
+         weakConn = std::weak_ptr<Connection>(conn),
+         generation,
+         tag,
+         isHttp2,
+         http2StreamId]() {
+            if (auto self = weakPtr.lock())
+                self->onStreamDeadlineFired(weakConn.lock(),
+                                            generation,
+                                            tag,
+                                            isHttp2,
+                                            http2StreamId,
+                                            false);
+        });
+}
+
+void HttpClientImpl::rearmStreamIdleTimer(const ConnectionPtr &conn,
+                                          InflightRequest &entry,
+                                          bool isHttp2,
+                                          int32_t http2StreamId)
+{
+    loop_->assertInLoopThread();
+    const auto limit =
+        streamIdleTimeoutSeconds_.load(std::memory_order_relaxed);
+    if (limit == 0)
+        return;
+    if (entry.streamTag == 0)
+        entry.streamTag = ++streamSequence_;
+    if (entry.streamIdleTimerId != trantor::InvalidTimerId)
+        loop_->invalidateTimer(entry.streamIdleTimerId);
+    ++entry.streamIdleGeneration;
+    const uint64_t generation = entry.streamIdleGeneration;
+    const uint64_t tag = entry.streamTag;
+    entry.streamIdleTimerId = loop_->runAfter(
+        static_cast<double>(limit),
+        [weakPtr = weak_from_this(),
+         weakConn = std::weak_ptr<Connection>(conn),
+         generation,
+         tag,
+         isHttp2,
+         http2StreamId]() {
+            if (auto self = weakPtr.lock())
+                self->onStreamDeadlineFired(weakConn.lock(),
+                                            generation,
+                                            tag,
+                                            isHttp2,
+                                            http2StreamId,
+                                            true);
+        });
+}
+
+void HttpClientImpl::noteStreamProgress(const ConnectionPtr &conn,
+                                        InflightRequest &entry,
+                                        bool isHttp2,
+                                        int32_t http2StreamId)
+{
+    loop_->assertInLoopThread();
+    armStreamTotalTimer(conn, entry, isHttp2, http2StreamId);
+    rearmStreamIdleTimer(conn, entry, isHttp2, http2StreamId);
+}
+
+void HttpClientImpl::onStreamDeadlineFired(const ConnectionPtr &conn,
+                                           uint64_t generation,
+                                           uint64_t tag,
+                                           bool isHttp2,
+                                           int32_t http2StreamId,
+                                           bool idlePhase)
+{
+    loop_->assertInLoopThread();
+    if (!conn || !conn->tracked)
+        return;
+    auto resolvedOwner = conn->owner.lock();
+    if (!resolvedOwner || resolvedOwner.get() != this)
+        return;
+    if (isHttp2)
+    {
+        if (!conn->http2Session)
+            return;
+        auto it = conn->http2Inflight.find(http2StreamId);
+        if (it == conn->http2Inflight.end())
+            return;
+        const uint64_t entryGeneration =
+            idlePhase ? it->second.streamIdleGeneration
+                      : it->second.streamTimerGeneration;
+        if (entryGeneration != generation || it->second.streamTag != tag)
+            return;
+        conn->http2Session->cancelStream(http2StreamId,
+                                         ReqResult::Timeout);
+        return;
+    }
+    if (conn->inflight.empty())
+        return;
+    auto &front = conn->inflight.front();
+    const uint64_t entryGeneration =
+        idlePhase ? front.streamIdleGeneration : front.streamTimerGeneration;
+    if (entryGeneration != generation || front.streamTag != tag)
+        return;
+    failConnection(conn, ReqResult::Timeout);
+}
+
+void HttpClientImpl::completeHttp3Attempt(const HttpRequestPtr &req,
+                                          HttpReqCallback &&callback,
+                                          const HttpResponsePtr &resp,
+                                          bool threw,
+                                          double timeout,
+                                          bool idempotent)
+{
+    loop_->assertInLoopThread();
+    if (!threw && resp)
+    {
+        auto respImpl = std::dynamic_pointer_cast<HttpResponseImpl>(resp);
+        const bool overCap =
+            respImpl && !prepareClientResponse(respImpl, 0);
+        recordRequestSuccess();
+        outstandingRequests_.fetch_sub(1, std::memory_order_relaxed);
+        if (respImpl)
+            handleCookies(respImpl);
+        finishClientSpanForRequest(
+            req, resp ? static_cast<uint16_t>(resp->statusCode()) : 0);
+        if (callback)
+        {
+            callback(overCap ? ReqResult::BadResponse : ReqResult::Ok,
+                     overCap ? nullptr : resp);
+        }
+        if (!requestsBuffer_.empty())
+            dispatchRequests();
+        return;
+    }
+    const bool mayFallback = !threw || idempotent;
+    if (mayFallback)
+    {
+        enqueueRequest(req, std::move(callback), timeout);
+        dispatchRequests();
+        return;
+    }
+    recordRequestFailure();
+    outstandingRequests_.fetch_sub(1, std::memory_order_relaxed);
+    finishClientSpanForRequest(req, 0);
+    if (callback)
+        callback(ReqResult::NetworkFailure, nullptr);
+}
 void HttpClientImpl::trimIdlePool()
 {
     loop_->assertInLoopThread();
@@ -2042,11 +3223,15 @@ void HttpClientImpl::trimIdlePool()
         maxPooledConnections_.load(std::memory_order_relaxed);
     if (maxTotal == 0)
         maxTotal = 1;
-    std::unordered_map<std::string, size_t> idlePerKey;
     for (auto it = idleConns_.begin(); it != idleConns_.end();)
     {
-        if (idlePerKey[(*it)->key]++ >= maxIdle)
+        size_t predecessors = 0;
+        for (auto jt = idleConns_.begin(); jt != it; ++jt)
+            if ((*jt)->key == (*it)->key)
+                ++predecessors;
+        if (predecessors >= maxIdle)
         {
+            (*it)->tracked = false;
             teardownHttp2Connection(*it);
             it = idleConns_.erase(it);
         }
@@ -2056,9 +3241,7 @@ void HttpClientImpl::trimIdlePool()
     while (idleConns_.size() > maxTotal)
     {
         auto oldest = idleConns_.begin();
-        for (auto it = idleConns_.begin(); it != idleConns_.end(); ++it)
-            if ((*it)->idleSince < (*oldest)->idleSince)
-                oldest = it;
+        (*oldest)->tracked = false;
         teardownHttp2Connection(*oldest);
         idleConns_.erase(oldest);
     }
@@ -2121,13 +3304,17 @@ void HttpClientImpl::evictIdleByBytes()
     const auto cap = maxPooledBytes_.load(std::memory_order_relaxed);
     if (cap == 0)
         return;
-    while (!idleConns_.empty() && idlePooledBytesEstimate() > cap)
+    size_t total = idlePooledBytesEstimate();
+    while (!idleConns_.empty() && total > cap)
     {
         auto oldest = idleConns_.begin();
-        for (auto it = idleConns_.begin(); it != idleConns_.end(); ++it)
-            if ((*it)->idleSince < (*oldest)->idleSince)
-                oldest = it;
-        teardownHttp2Connection(*oldest);
+        const auto &conn = *oldest;
+        const size_t bytes = conn->retainedBytes != 0
+                                 ? conn->retainedBytes
+                                 : samplePooledConnectionBytes(conn);
+        total = bytes >= total ? 0 : total - bytes;
+        conn->tracked = false;
+        teardownHttp2Connection(conn);
         idleConns_.erase(oldest);
     }
 }
@@ -2223,4 +3410,112 @@ void HttpClientImpl::setMaxPooledBytes(size_t maxBytes)
 void HttpClientImpl::setMaxResponseBodySize(size_t maxBytes)
 {
     maxResponseBodySize_.store(maxBytes, std::memory_order_relaxed);
+}
+
+void HttpClientImpl::applyAddHeader(std::string field,
+                                    const std::string &value)
+{
+    std::transform(field.begin(),
+                   field.end(),
+                   field.begin(),
+                   [](unsigned char c) { return tolower(c); });
+    headers_[std::move(field)] = value;
+}
+
+void HttpClientImpl::addHeader(std::string field, const std::string &value)
+{
+    if (!loop_ || loop_->isInLoopThread())
+    {
+        applyAddHeader(std::move(field), value);
+        return;
+    }
+    loop_->queueInLoop([weakPtr = weak_from_this(),
+                        field = std::move(field),
+                        value]() mutable {
+        if (auto self = weakPtr.lock())
+            self->applyAddHeader(std::move(field), value);
+    });
+}
+
+void HttpClientImpl::addCookie(const std::string &key,
+                               const std::string &value)
+{
+    if (!loop_ || loop_->isInLoopThread())
+    {
+        validCookies_.emplace_back(Cookie(key, value));
+        return;
+    }
+    loop_->queueInLoop(
+        [weakPtr = weak_from_this(), key, value]() mutable {
+            if (auto self = weakPtr.lock())
+                self->validCookies_.emplace_back(Cookie(key, value));
+        });
+}
+
+void HttpClientImpl::addCookie(const Cookie &cookie)
+{
+    if (!loop_ || loop_->isInLoopThread())
+    {
+        validCookies_.emplace_back(cookie);
+        return;
+    }
+    loop_->queueInLoop(
+        [weakPtr = weak_from_this(), cookie]() mutable {
+            if (auto self = weakPtr.lock())
+                self->validCookies_.emplace_back(cookie);
+        });
+}
+
+void HttpClientImpl::enableCookies(bool flag)
+{
+    if (!loop_ || loop_->isInLoopThread())
+    {
+        enableCookies_ = flag;
+        return;
+    }
+    loop_->queueInLoop([weakPtr = weak_from_this(), flag]() {
+        if (auto self = weakPtr.lock())
+            self->enableCookies_ = flag;
+    });
+}
+
+void HttpClientImpl::setUserAgent(const std::string &userAgent)
+{
+    if (!loop_ || loop_->isInLoopThread())
+    {
+        userAgent_ = userAgent;
+        return;
+    }
+    loop_->queueInLoop(
+        [weakPtr = weak_from_this(), userAgent]() mutable {
+            if (auto self = weakPtr.lock())
+                self->userAgent_ = std::move(userAgent);
+        });
+}
+
+void HttpClientImpl::setSockOptCallback(std::function<void(int)> cb)
+{
+    if (!loop_ || loop_->isInLoopThread())
+    {
+        sockOptCallback_ = std::move(cb);
+        return;
+    }
+    loop_->queueInLoop(
+        [weakPtr = weak_from_this(), cb = std::move(cb)]() mutable {
+            if (auto self = weakPtr.lock())
+                self->sockOptCallback_ = std::move(cb);
+        });
+}
+
+void HttpClientImpl::setPipeliningDepth(size_t depth)
+{
+    if (!loop_ || loop_->isInLoopThread())
+    {
+        pipeliningDepth_ = depth;
+        return;
+    }
+    loop_->queueInLoop([weakPtr = weak_from_this(), depth]() {
+        if (auto self = weakPtr.lock())
+            self->pipeliningDepth_ = depth;
+    });
 }

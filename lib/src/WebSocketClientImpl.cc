@@ -6,7 +6,9 @@
 #include "WebSocketConnectionImpl.h"
 #include "HttpAppFrameworkImpl.h"
 #include <drogon/utils/Utilities.h>
+#include <algorithm>
 #include <cctype>
+#include <limits>
 #include <drogon/config.h>
 #include <trantor/net/InetAddress.h>
 #include <trantor/utils/Utilities.h>
@@ -26,6 +28,7 @@ WebSocketConnectionPtr WebSocketClientImpl::getConnection()
 void WebSocketClientImpl::stop()
 {
     stop_.store(true, std::memory_order_relaxed);
+    reconnectScheduled_.store(false, std::memory_order_relaxed);
     if (websockConnPtr_)
     {
         websockConnPtr_->shutdown();
@@ -71,12 +74,7 @@ void WebSocketClientImpl::createTcpClient()
                 LOG_TRACE << "connection disconnect";
                 thisPtr->connectionClosedCallback_(thisPtr);
                 thisPtr->websockConnPtr_.reset();
-                if (!thisPtr->stop_.load(std::memory_order_relaxed))
-                {
-                    thisPtr->loop_->runAfter(1.0, [thisPtr]() {
-                        thisPtr->reconnect();
-                    });
-                }
+                thisPtr->scheduleReconnect();
             }
         });
     tcpClientPtr_->setConnectionErrorCallback([weakPtr]() {
@@ -85,11 +83,7 @@ void WebSocketClientImpl::createTcpClient()
             return;
         LOG_TRACE << "error connecting to server";
         thisPtr->requestCallback_(ReqResult::NetworkFailure, nullptr, thisPtr);
-        if (!thisPtr->stop_.load(std::memory_order_relaxed))
-        {
-            thisPtr->loop_->runAfter(1.0,
-                                     [thisPtr]() { thisPtr->reconnect(); });
-        }
+        thisPtr->scheduleReconnect();
     });
     tcpClientPtr_->setMessageCallback(
         [weakPtr](const trantor::TcpConnectionPtr &connPtr,
@@ -274,6 +268,7 @@ void WebSocketClientImpl::onRecvMessage(
         }
 #endif
         upgraded_ = true;
+        reconnectAttempt_.store(0, std::memory_order_relaxed);
         websockConnPtr_ =
             std::make_shared<WebSocketConnectionImpl>(connPtr, false);
         websockConnPtr_->setPingMessage("", std::chrono::seconds{30});
@@ -303,6 +298,45 @@ void WebSocketClientImpl::onRecvMessage(
     {
         return;
     }
+}
+
+double WebSocketClientImpl::reconnectDelaySeconds()
+{
+    const size_t attempt =
+        reconnectAttempt_.load(std::memory_order_relaxed);
+    const size_t shift = (std::min)(attempt, size_t{5});
+    const double capped =
+        (std::min)(30.0, 1.0 * static_cast<double>(1u << shift));
+    double delay = capped;
+    uint32_t rand32 = 0;
+    if (drogon::utils::secureRandomBytes(&rand32, sizeof(rand32)))
+    {
+        const double fraction =
+            static_cast<double>(rand32) /
+            static_cast<double>((std::numeric_limits<uint32_t>::max)());
+        delay = capped * (0.5 + 0.5 * fraction);
+    }
+    return delay;
+}
+
+void WebSocketClientImpl::scheduleReconnect()
+{
+    if (stop_.load(std::memory_order_relaxed))
+        return;
+    if (reconnectScheduled_.exchange(true, std::memory_order_acq_rel))
+        return;
+    const double delay = reconnectDelaySeconds();
+    reconnectAttempt_.fetch_add(1, std::memory_order_relaxed);
+    loop_->runAfter(delay,
+                    [weakPtr = std::weak_ptr<WebSocketClientImpl>(
+                         shared_from_this())]() {
+                        auto self = weakPtr.lock();
+                        if (!self)
+                            return;
+                        self->reconnectScheduled_.store(
+                            false, std::memory_order_relaxed);
+                        self->reconnect();
+                    });
 }
 
 void WebSocketClientImpl::reconnect()
@@ -493,6 +527,7 @@ void WebSocketClientImpl::connectToServer(
     const WebSocketRequestCallback &callback)
 {
     assert(callback);
+    reconnectAttempt_.store(0, std::memory_order_relaxed);
     if (loop_->isInLoopThread())
     {
         upgradeRequest_ = request;

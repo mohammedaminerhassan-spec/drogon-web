@@ -30,6 +30,16 @@ inline bool startsWith(const std::string_view &a, const std::string_view &b)
     }
     return true;
 }
+inline char asciiToLowerChar(unsigned char c) noexcept
+{
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a')
+                                  : static_cast<char>(c);
+}
+inline void lowercaseAsciiInPlace(std::string &str)
+{
+    for (auto &c : str)
+        c = asciiToLowerChar(static_cast<unsigned char>(c));
+}
 inline bool startsWithIgnoreCase(const std::string_view &a,
                                  const std::string_view &b)
 {

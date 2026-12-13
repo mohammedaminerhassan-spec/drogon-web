@@ -602,12 +602,12 @@ bool RabbitConsumerImpl::pollTick()
         return false;
     }
     outstandingTags_.insert(message.deliveryTag);
-    deliverMessage(message);
+    deliverMessage(std::move(message));
     drainAckQueue();
     return true;
 }
 
-void RabbitConsumerImpl::deliverMessage(const RabbitMessage &message)
+void RabbitConsumerImpl::deliverMessage(RabbitMessage &&message)
 {
     RabbitMessageCallback callback;
     {
@@ -628,7 +628,8 @@ void RabbitConsumerImpl::deliverMessage(const RabbitMessage &message)
         const uint64_t tag = message.deliveryTag;
         loop_->queueInLoop(
             [weak = weak_from_this(), callback = std::move(callback),
-             message, ackOnSuccess, requeueOnThrow, tag]() mutable {
+             message = std::move(message),
+             ackOnSuccess, requeueOnThrow, tag]() mutable {
                 auto self = weak.lock();
                 bool threw = false;
                 try

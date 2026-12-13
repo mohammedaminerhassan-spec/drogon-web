@@ -19,12 +19,18 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 #include <string_view>
 #include <future>
 #include <unordered_map>
 #include <assert.h>
 #include <stdio.h>
 class HttpRequestImplCacheFileTestAccess;
+
+namespace trantor
+{
+struct IoSlice;
+}
 
 namespace drogon
 {
@@ -53,8 +59,6 @@ class HttpRequestImpl : public HttpRequest
     explicit HttpRequestImpl(trantor::EventLoop *loop)
         : creationDate_(trantor::Date::now()), loop_(loop)
     {
-        headers_.reserve(16);
-        cookies_.reserve(4);
     }
 
     void reset()
@@ -69,10 +73,16 @@ class HttpRequestImpl : public HttpRequest
         realContentLength_ = 0;
         flagForParsingParameters_ = false;
         path_.clear();
+        if (path_.capacity() > 4096)
+            std::string().swap(path_);
         originalPath_.clear();
+        if (originalPath_.capacity() > 4096)
+            std::string().swap(originalPath_);
         pathEncode_ = true;
         matchedPathPattern_ = "";
         query_.clear();
+        if (query_.capacity() > 4096)
+            std::string().swap(query_);
         parameters_.clear();
         arena_.reset();
         jsonPtr_.reset();
@@ -81,6 +91,8 @@ class HttpRequestImpl : public HttpRequest
         cacheFilePtr_.reset();
         expectPtr_.reset();
         content_.clear();
+        if (content_.capacity() > 8192)
+            std::string().swap(content_);
         contentType_ = CT_TEXT_PLAIN;
         flagForParsingContentType_ = false;
         contentTypeString_.clear();
@@ -90,6 +102,10 @@ class HttpRequestImpl : public HttpRequest
         jsonParsingErrorPtr_.reset();
         peerCertificate_.reset();
         routingParams_.clear();
+        iovHeaderBuffer_.clear();
+        if (iovHeaderBuffer_.capacity() > 4096)
+            std::string().swap(iovHeaderBuffer_);
+        iovRenderBuffer_.retrieveAll();
         streamStatus_ = ReqStreamStatus::None;
         streamReaderPtr_.reset();
         streamFinishCb_ = nullptr;
@@ -334,9 +350,7 @@ class HttpRequestImpl : public HttpRequest
 
     void removeHeader(std::string key) override
     {
-        transform(key.begin(), key.end(), key.begin(), [](unsigned char c) {
-            return tolower(c);
-        });
+        internal::lowercaseAsciiInPlace(key);
         removeHeaderBy(key);
     }
 
@@ -352,10 +366,7 @@ class HttpRequestImpl : public HttpRequest
 
     const std::string &getHeader(std::string field) const override
     {
-        std::transform(field.begin(),
-                       field.end(),
-                       field.begin(),
-                       [](unsigned char c) { return tolower(c); });
+        internal::lowercaseAsciiInPlace(field);
         return getHeaderBy(field);
     }
 
@@ -454,10 +465,7 @@ class HttpRequestImpl : public HttpRequest
     {
         if (!isValidHeader(field, value))
             return;
-        transform(field.begin(),
-                  field.end(),
-                  field.begin(),
-                  [](unsigned char c) { return tolower(c); });
+        internal::lowercaseAsciiInPlace(field);
         headers_[std::move(field)] = value;
     }
 
@@ -465,10 +473,7 @@ class HttpRequestImpl : public HttpRequest
     {
         if (!isValidHeader(field, value))
             return;
-        transform(field.begin(),
-                  field.end(),
-                  field.begin(),
-                  [](unsigned char c) { return tolower(c); });
+        internal::lowercaseAsciiInPlace(field);
         headers_[std::move(field)] = std::move(value);
     }
 
@@ -493,6 +498,7 @@ class HttpRequestImpl : public HttpRequest
                         std::string_view proxyTargetAuthority = {},
                         bool tunneled = false,
                         const std::string *proxyAuthorization = nullptr) const;
+    void appendToIovecs(std::vector<trantor::IoSlice> &out) const;
 
     const SessionPtr &session() const override
     {
@@ -727,6 +733,8 @@ class HttpRequestImpl : public HttpRequest
     size_t realContentLength_{0};
     mutable SafeStringMap<std::string> parameters_;
     mutable utils::Arena arena_;
+    mutable std::string iovHeaderBuffer_;
+    mutable trantor::MsgBuffer iovRenderBuffer_;
     mutable std::shared_ptr<JsonValue> jsonPtr_;
     SessionPtr sessionPtr_;
     mutable AttributesPtr attributesPtr_;

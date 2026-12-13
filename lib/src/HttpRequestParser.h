@@ -118,7 +118,9 @@ class HttpRequestParser : public trantor::NonCopyable,
     }
 
   private:
+    static constexpr size_t kMaxPooledRequests = 64;
     HttpRequestImplPtr makeRequestForPool(HttpRequestImpl *p);
+    void recyclePooledRequest(HttpRequestImpl *p);
     bool processRequestLine(const char *begin, const char *end);
     int parseRequestInternal(trantor::MsgBuffer *buf);
     void armRequestDeadline();

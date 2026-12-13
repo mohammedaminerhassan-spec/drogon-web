@@ -5,9 +5,11 @@
 #include <trantor/net/inner/TLSProvider.h>
 #include <trantor/net/inner/BufferNode.h>
 #include <chrono>
-#include <list>
+#include <cstdint>
 #include <mutex>
-#include <unordered_map>
+#include <vector>
+#include <utility>
+#include <cassert>
 #ifndef _WIN32
 #include <unistd.h>
 #endif
@@ -25,6 +27,123 @@ class TcpConnectionImpl : public TcpConnection,
 {
     friend class TcpServer;
     friend class TcpClient;
+
+  private:
+    template <typename T>
+    class NodeQueue
+    {
+      public:
+        using iterator = typename std::vector<T>::iterator;
+        using const_iterator = typename std::vector<T>::const_iterator;
+        bool empty() const
+        {
+            return head_ >= storage_.size();
+        }
+        size_t size() const
+        {
+            return storage_.size() - head_;
+        }
+        T &front()
+        {
+            assert(!empty());
+            return storage_[head_];
+        }
+        const T &front() const
+        {
+            assert(!empty());
+            return storage_[head_];
+        }
+        T &back()
+        {
+            assert(!empty());
+            return storage_.back();
+        }
+        const T &back() const
+        {
+            assert(!empty());
+            return storage_.back();
+        }
+        void push_back(T &&value)
+        {
+            preparePush();
+            storage_.push_back(std::move(value));
+        }
+        void push_back(const T &value)
+        {
+            preparePush();
+            storage_.push_back(value);
+        }
+        void pop_front()
+        {
+            assert(!empty());
+            storage_[head_] = T{};
+            ++head_;
+            if (head_ == storage_.size())
+                releaseStorage();
+        }
+        void clear()
+        {
+            releaseStorage();
+        }
+        bool eraseAt(size_t index)
+        {
+            if (index >= size())
+                return false;
+            const size_t pos = head_ + index;
+            for (size_t i = pos; i + 1 < storage_.size(); ++i)
+                storage_[i] = std::move(storage_[i + 1]);
+            storage_.pop_back();
+            if (empty())
+                releaseStorage();
+            return true;
+        }
+        iterator begin()
+        {
+            return storage_.begin() + static_cast<std::ptrdiff_t>(head_);
+        }
+        const_iterator begin() const
+        {
+            return storage_.begin() + static_cast<std::ptrdiff_t>(head_);
+        }
+        iterator end()
+        {
+            return storage_.end();
+        }
+        const_iterator end() const
+        {
+            return storage_.end();
+        }
+        void appendAll(NodeQueue &other)
+        {
+            if (this == &other)
+                return;
+            for (auto &item : other)
+                push_back(std::move(item));
+            other.clear();
+        }
+
+      private:
+        void preparePush()
+        {
+            if (head_ > 0 && storage_.size() == storage_.capacity())
+            {
+                const size_t count = storage_.size() - head_;
+                for (size_t i = 0; i < count; ++i)
+                    storage_[i] = std::move(storage_[head_ + i]);
+                storage_.resize(count);
+                head_ = 0;
+            }
+            if (storage_.capacity() == 0)
+                storage_.reserve(8);
+        }
+        void releaseStorage()
+        {
+            std::vector<T>().swap(storage_);
+            head_ = 0;
+        }
+        std::vector<T> storage_;
+        size_t head_{0};
+    };
 
   public:
     class KickoffEntry
@@ -59,6 +178,11 @@ class TcpConnectionImpl : public TcpConnection,
                       SSLContextPtr ctx = nullptr,
                       size_t readBufferInitCap = 512);
     ~TcpConnectionImpl() override;
+    void sendv(std::vector<IoSlice> &&slices) override;
+    std::size_t sendPendingBytes() const noexcept override
+    {
+        return queuedMemBytes();
+    }
     void send(const char *msg, size_t len) override;
     void send(const void *msg, size_t len) override;
     void send(const std::string &msg) override;
@@ -116,6 +240,7 @@ class TcpConnectionImpl : public TcpConnection,
     void pauseReading() override;
     void resumeReading() override;
     void setTcpNoDelay(bool on) override;
+    int socketFd() const override;
     void shutdown() override;
     void forceClose() override;
     EventLoop *getLoop() override
@@ -219,14 +344,11 @@ class TcpConnectionImpl : public TcpConnection,
     }
 
   private:
-    std::weak_ptr<KickoffEntry> kickoffEntry_;
-    std::weak_ptr<TimingWheel> timingWheelWeakPtr_;
-    size_t idleTimeout_{0};
-    size_t idleTimeoutBackup_{0};
-    Date lastTimingWheelUpdateTime_;
     void extendLife();
     void sendFile(BufferNodePtr &&fileNode);
-    bool streamRetryPending_{false};
+    size_t zcInFlightCount(BufferNode *node) const;
+    void zcInFlightInc(BufferNode *node);
+    void zcInFlightDec(BufferNode *node);
 
   protected:
     enum class ConnStatus
@@ -240,26 +362,62 @@ class TcpConnectionImpl : public TcpConnection,
     std::unique_ptr<Channel> ioChannelPtr_;
     std::unique_ptr<Socket> socketPtr_;
     MsgBuffer readBuffer_;
-    std::list<BufferNodePtr> writeBufferList_;
+    NodeQueue<BufferNodePtr> writeBufferList_;
+    ConnStatus status_{ConnStatus::Connecting};
+    size_t bytesSent_{0};
+    size_t bytesReceived_{0};
+    size_t highWaterMarkLen_{0};
+    bool readPaused_{false};
+    bool closeOnEmpty_{false};
+    bool streamRetryPending_{false};
+    bool forceCloseDeferred_{false};
+    bool zeroCopyEnabled_{false};
+    bool zeroCopyFailed_{false};
+    bool zeroCopyTimerArmed_{false};
     struct ZeroCopyPending
     {
         BufferNodePtr node;
         std::chrono::steady_clock::time_point sentAt;
     };
     static constexpr size_t kZeroCopyMinBytes = 64 * 1024;
-    bool zeroCopyEnabled_{false};
-    bool zeroCopyFailed_{false};
-    bool zeroCopyTimerArmed_{false};
-    std::list<ZeroCopyPending> zcPending_;
-    std::unordered_map<BufferNode *, size_t> zcInFlight_;
+    NodeQueue<ZeroCopyPending> zcPending_;
+    std::vector<std::pair<BufferNode *, size_t>> zcInFlight_;
+    InetAddress localAddr_, peerAddr_;
+    std::shared_ptr<TLSProvider> tlsProviderPtr_;
+    std::function<void(const TcpConnectionPtr &)> upgradeCallback_;
+    NodeQueue<BufferNodePtr> pendingTlsWriteBufferList_;
+    TLSPolicyPtr pendingTlsPolicy_;
+    std::function<void(const TcpConnectionPtr &)> pendingUpgradeCallback_;
+    size_t tlsHandshakeTimeout_{0};
+    uint64_t tlsHandshakeGeneration_{0};
+    TimerId tlsHandshakeTimer_{0};
+    bool pendingTlsIsServer_{false};
+    bool encryptionPending_{false};
+    bool tlsHandshakePending_{false};
+    bool tlsHandshakeTimerArmed_{false};
+    static constexpr size_t kMaxQueuedMemWriteBytes = 16 * 1024 * 1024;
+    void sendvInLoop(const IoSlice *slices, std::size_t count);
+    void queueSlicesInLoop(const IoSlice *slices,
+                           std::size_t count,
+                           std::size_t skipBytes);
+    bool drainMultishotStaged();
+    void disarmMultishotRecv();
+    struct UringSendPending
+    {
+        BufferNodePtr node;
+        std::size_t submittedLen{0};
+    };
+    NodeQueue<UringSendPending> uringSendPending_;
+    bool uringSendEnabled_{false};
+    bool uringSendChecked_{false};
+    bool uringSendFailed_{false};
+    void onUringSendComplete(BufferNodePtr node, std::int64_t res);
     void readCallback();
     void writeCallback();
     void startPendingEncryption();
     void finishEncryptionHandshake();
     void armTlsHandshakeTimer();
     void disarmTlsHandshakeTimer();
-    InetAddress localAddr_, peerAddr_;
-    ConnStatus status_{ConnStatus::Connecting};
     void handleClose();
     void handleError();
     void sendAsyncDataInLoop(const BufferNodePtr &node,
@@ -272,7 +430,6 @@ class TcpConnectionImpl : public TcpConnection,
     size_t queuedMemBytes() const;
     bool checkQueuedWriteHardCap();
     void deferForceClose();
-    bool forceCloseDeferred_{false};
 #ifndef _WIN32
     void sendInLoop(const void *buffer, size_t length);
     ssize_t writeRaw(const void *buffer, size_t length);
@@ -282,25 +439,6 @@ class TcpConnectionImpl : public TcpConnection,
     ssize_t writeRaw(const char *buffer, size_t length);
     ssize_t writeInLoop(const char *buffer, size_t length);
 #endif
-    size_t highWaterMarkLen_{0};
-    bool readPaused_{false};
-    static constexpr size_t kMaxQueuedMemWriteBytes = 16 * 1024 * 1024;
-    alignas(64) size_t bytesSent_{0};
-    alignas(64) size_t bytesReceived_{0};
-    std::shared_ptr<TLSProvider> tlsProviderPtr_;
-    std::function<void(const TcpConnectionPtr &)> upgradeCallback_;
-    std::list<BufferNodePtr> pendingTlsWriteBufferList_;
-    TLSPolicyPtr pendingTlsPolicy_;
-    std::function<void(const TcpConnectionPtr &)> pendingUpgradeCallback_;
-    bool pendingTlsIsServer_{false};
-    bool encryptionPending_{false};
-    bool tlsHandshakePending_{false};
-    size_t tlsHandshakeTimeout_{0};
-    uint64_t tlsHandshakeGeneration_{0};
-    bool tlsHandshakeTimerArmed_{false};
-    TimerId tlsHandshakeTimer_{0};
-
-    bool closeOnEmpty_{false};
 
     static void onSslError(TcpConnection *self, SSLError err);
     static void onHandshakeFinished(TcpConnection *self);
@@ -309,6 +447,13 @@ class TcpConnectionImpl : public TcpConnection,
                               const void *data,
                               size_t len);
     static void onSslCloseAlert(TcpConnection *self);
+
+  private:
+    std::weak_ptr<KickoffEntry> kickoffEntry_;
+    std::weak_ptr<TimingWheel> timingWheelWeakPtr_;
+    size_t idleTimeout_{0};
+    size_t idleTimeoutBackup_{0};
+    Date lastTimingWheelUpdateTime_;
 };
 
 using TcpConnectionImplPtr = std::shared_ptr<TcpConnectionImpl>;

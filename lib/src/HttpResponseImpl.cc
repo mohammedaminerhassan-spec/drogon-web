@@ -6,6 +6,7 @@
 #include <drogon/HttpViewData.h>
 #include <drogon/IOThreadStorage.h>
 #include <charconv>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -20,6 +21,7 @@
 #include <cerrno>
 #endif
 #include <trantor/utils/Logger.h>
+#include <trantor/net/TcpConnection.h>
 
 using namespace trantor;
 using namespace drogon;
@@ -65,6 +67,54 @@ static std::optional<std::string> contentDispositionAttachment(
     }
     value.push_back('"');
     return value;
+}
+static std::pair<std::string_view, std::string_view> parseHeaderLineSwar(
+    const char *begin,
+    const char *end)
+{
+    const char *p = begin;
+    const uint64_t needle =
+        uint64_t{0x0101010101010101ULL} *
+        static_cast<uint64_t>(static_cast<unsigned char>(':'));
+    while (end - p >= 8)
+    {
+        uint64_t word = 0;
+        std::memcpy(&word, p, sizeof(word));
+        const uint64_t x = word ^ needle;
+        if (((x - uint64_t{0x0101010101010101ULL}) & ~x &
+             uint64_t{0x8080808080808080ULL}) != 0)
+        {
+            for (int i = 0; i < 8; ++i)
+            {
+                if (p[i] != ':')
+                    continue;
+                const char *colon = p + i;
+                if (colon + 1 != end && *(colon + 1) == ' ')
+                {
+                    return std::make_pair(
+                        std::string_view(begin, colon - begin),
+                        std::string_view(colon + 2, end - colon - 2));
+                }
+                return std::make_pair(
+                    std::string_view(begin, colon - begin),
+                    std::string_view(colon + 1, end - colon - 1));
+            }
+        }
+        p += 8;
+    }
+    for (; p != end; ++p)
+    {
+        if (*p != ':')
+            continue;
+        if (p + 1 != end && *(p + 1) == ' ')
+        {
+            return std::make_pair(std::string_view(begin, p - begin),
+                                  std::string_view(p + 2, end - p - 2));
+        }
+        return std::make_pair(std::string_view(begin, p - begin),
+                              std::string_view(p + 1, end - p - 1));
+    }
+    return std::make_pair(std::string_view(), std::string_view());
 }
 
 void HttpResponseImpl::setAllowCompression(bool allow)
@@ -1007,7 +1057,13 @@ std::shared_ptr<trantor::MsgBuffer> HttpResponseImpl::renderToBuffer()
                     httpStringDate_ = now.microSecondsSinceEpoch() /
                                       trantor::Date::MICRO_SECONDS_PER_SEC;
                     auto newDate = utils::getHttpFullDate(now);
-
+                    if (httpString_.unique())
+                    {
+                        memcpy((void *)&(*httpString_)[datePos_],
+                               newDate,
+                               httpFullDateStringLength);
+                        return httpString_;
+                    }
                     httpString_ =
                         std::make_shared<trantor::MsgBuffer>(*httpString_);
                     memcpy((void *)&(*httpString_)[datePos_],
@@ -1067,54 +1123,83 @@ std::shared_ptr<trantor::MsgBuffer> HttpResponseImpl::renderToBuffer()
     return httpString;
 }
 
-std::shared_ptr<trantor::MsgBuffer> HttpResponseImpl::
-    renderHeaderForHeadMethod()
+void HttpResponseImpl::renderHeaderForHeadMethod(trantor::MsgBuffer &buffer)
 {
-    auto httpString = std::make_shared<trantor::MsgBuffer>(256);
     if (!fullHeaderString_)
     {
-        makeHeaderString(*httpString);
+        makeHeaderString(buffer);
     }
     else
     {
-        httpString->append(*fullHeaderString_);
+        buffer.append(*fullHeaderString_);
     }
     if (!cookies_.empty())
     {
         for (auto it = cookies_.begin(); it != cookies_.end(); ++it)
         {
-            httpString->append(it->second.cookieString());
+            buffer.append(it->second.cookieString());
         }
     }
     if (!passThrough_ &&
         drogon::HttpAppFrameworkImpl::instance().sendDateHeader())
     {
-        httpString->append("date: ");
-        httpString->append(utils::getHttpFullDate(trantor::Date::date()),
-                           httpFullDateStringLength);
-        httpString->append("\r\n\r\n");
+        buffer.append("date: ");
+        buffer.append(utils::getHttpFullDate(trantor::Date::date()),
+                      httpFullDateStringLength);
+        buffer.append("\r\n\r\n");
     }
     else
     {
-        httpString->append("\r\n");
+        buffer.append("\r\n");
     }
+}
 
+std::shared_ptr<trantor::MsgBuffer> HttpResponseImpl::
+    renderHeaderForHeadMethod()
+{
+    auto httpString = std::make_shared<trantor::MsgBuffer>(256);
+    renderHeaderForHeadMethod(*httpString);
     return httpString;
+}
+
+void HttpResponseImpl::appendToIovecs(std::vector<trantor::IoSlice> &out)
+{
+    if (expriedTime_ >= 0 || streamCallback_ || asyncStreamCallback_ ||
+        !sendfileName_.empty())
+    {
+        auto httpString = renderToBuffer();
+        if (httpString && httpString->readableBytes() > 0)
+        {
+            out.push_back(trantor::IoSlice{httpString->peek(),
+                                           httpString->readableBytes()});
+        }
+        return;
+    }
+    iovHeaderBuffer_.retrieveAll();
+    renderHeaderForHeadMethod(iovHeaderBuffer_);
+    if (iovHeaderBuffer_.readableBytes() > 0)
+    {
+        out.push_back(trantor::IoSlice{iovHeaderBuffer_.peek(),
+                                       iovHeaderBuffer_.readableBytes()});
+    }
+    if (bodyPtr_ && contentLengthIsAllowed() && bodyPtr_->length() > 0)
+    {
+        out.push_back(
+            trantor::IoSlice{bodyPtr_->data(), bodyPtr_->length()});
+    }
 }
 
 bool HttpResponseImpl::addHeader(std::string_view line)
 {
     auto [fieldView, valueView] =
-        internal::parseLine(line.data(), line.data() + line.size());
+        parseHeaderLineSwar(line.data(), line.data() + line.size());
     if (valueView.data() == nullptr)
         return false;
     if (!isValidHeader(fieldView, valueView))
         return false;
     fullHeaderString_.reset();
     std::string field(fieldView);
-    transform(field.begin(), field.end(), field.begin(), [](unsigned char c) {
-        return tolower(c);
-    });
+    internal::lowercaseAsciiInPlace(field);
     while (!valueView.empty() &&
            (valueView.front() == ' ' || valueView.front() == '\t'))
         valueView.remove_prefix(1);
@@ -1134,48 +1219,43 @@ bool HttpResponseImpl::addHeader(std::string_view line)
         {
             if (parameter.name.empty() && !parameter.hasValue)
                 continue;
-            std::string cookie_name(parameter.name);
-            std::string cookie_value(parameter.value);
             if (i++ == 0)
             {
-                cookie.setKey(cookie_name);
-                cookie.setValue(cookie_value);
+                cookie.setKey(std::string(parameter.name));
+                cookie.setValue(std::string(parameter.value));
             }
             else
             {
-                std::transform(cookie_name.begin(),
-                               cookie_name.end(),
-                               cookie_name.begin(),
-                               [](unsigned char c) { return tolower(c); });
-                if (cookie_name == "path")
+                if (utils::ci_equals(parameter.name, "path"))
                 {
-                    cookie.setPath(cookie_value);
+                    cookie.setPath(std::string(parameter.value));
                 }
-                else if (cookie_name == "domain")
+                else if (utils::ci_equals(parameter.name, "domain"))
                 {
-                    cookie.setDomain(cookie_value);
+                    cookie.setDomain(std::string(parameter.value));
                 }
-                else if (cookie_name == "expires")
+                else if (utils::ci_equals(parameter.name, "expires"))
                 {
-                    cookie.setExpiresDate(utils::getHttpDate(cookie_value));
+                    cookie.setExpiresDate(
+                        utils::getHttpDate(std::string(parameter.value)));
                 }
-                else if (cookie_name == "secure")
+                else if (utils::ci_equals(parameter.name, "secure"))
                 {
                     cookie.setSecure(true);
                 }
-                else if (cookie_name == "httponly")
+                else if (utils::ci_equals(parameter.name, "httponly"))
                 {
                     cookie.setHttpOnly(true);
                 }
-                else if (cookie_name == "samesite")
+                else if (utils::ci_equals(parameter.name, "samesite"))
                 {
                     cookie.setSameSite(
-                        cookie.convertString2SameSite(cookie_value));
+                        cookie.convertString2SameSite(parameter.value));
                 }
-                else if (cookie_name == "max-age")
+                else if (utils::ci_equals(parameter.name, "max-age"))
                 {
                     const std::string_view maxAgeValue =
-                        utils::trim(std::string_view(cookie_value));
+                        utils::trim(parameter.value);
                     int maxAge;
                     const char *begin = maxAgeValue.data();
                     const char *valueEnd = begin + maxAgeValue.size();
@@ -1204,15 +1284,6 @@ bool HttpResponseImpl::addHeader(std::string_view line)
     }
     else
     {
-        if (field == "transfer-encoding" &&
-            headers_.find(field) != headers_.end())
-        {
-            return false;
-        }
-        if (field == "content-length" && headers_.find(field) != headers_.end())
-        {
-            return false;
-        }
         if (field == "connection")
         {
             auto it = headers_.find(field);
@@ -1221,6 +1292,12 @@ bool HttpResponseImpl::addHeader(std::string_view line)
                 it->second.append(", ").append(value);
                 return true;
             }
+        }
+        if (field == "transfer-encoding" || field == "content-length")
+        {
+            auto inserted =
+                headers_.emplace(std::move(field), std::move(value));
+            return inserted.second;
         }
         headers_[std::move(field)] = std::move(value);
     }
@@ -1260,6 +1337,8 @@ void HttpResponseImpl::swap(HttpResponseImpl &that) noexcept
     swap(contentTypeString_, that.contentTypeString_);
     swap(passThrough_, that.passThrough_);
     swap(allowCompression_, that.allowCompression_);
+    iovHeaderBuffer_.retrieveAll();
+    that.iovHeaderBuffer_.retrieveAll();
 }
 
 HttpResponseImpl::~HttpResponseImpl()
@@ -1341,6 +1420,7 @@ HttpResponseImpl &HttpResponseImpl::operator=(const HttpResponseImpl &other)
     contentTypeString_ = other.contentTypeString_;
     passThrough_ = other.passThrough_;
     dupSendfileFdFrom(other);
+    iovHeaderBuffer_.retrieveAll();
     return *this;
 }
 
@@ -1403,14 +1483,24 @@ void HttpResponseImpl::setSendfileFd(int fd)
 void HttpResponseImpl::clear()
 {
     statusCode_ = kUnknown;
+    customStatusCode_ = -1;
     version_ = Version::kHttp11;
     statusMessage_ = std::string_view{};
     closeConnection_ = false;
     closeConnectionSetByUser_ = false;
+    passThrough_ = false;
+    allowCompression_ = true;
+    asyncStreamDisableKickoff_ = false;
+    creationDate_ = trantor::Date::now();
+    peerCertificate_.reset();
+    contentType_ = CT_TEXT_PLAIN;
+    contentTypeString_ = "text/html; charset=utf-8";
+    flagForSerializingJson_ = true;
     invalidateRenderCache();
     jsonParsingErrorPtr_.reset();
     closeSendfileFd();
     sendfileName_.clear();
+    sendfileRange_ = SendfileRange{0, 0};
     if (streamCallback_)
     {
         LOG_TRACE << "Cleanup HttpResponse stream callback";
@@ -1423,6 +1513,7 @@ void HttpResponseImpl::clear()
     }
     headers_.clear();
     cookies_.clear();
+    iovHeaderBuffer_.retrieveAll();
     bodyPtr_.reset();
     jsonPtr_.reset();
     expriedTime_ = -1;

@@ -50,18 +50,16 @@ class ClickHouseClientImpl final
     ClickHouseResult doPing();
     ClickHouseResult doInsertRows(const std::string &table,
                                   const std::vector<JsonValue> &rows);
-    ClickHouseResult doSelect(const std::string &query, size_t maxRows);
-    ClickHouseResult doSelectStream(const std::string &query,
+    ClickHouseResult doSelect(std::string query, size_t maxRows);
+    ClickHouseResult doSelectStream(std::string query,
                                     ClickHouseRowCallback &&rowCallback,
                                     size_t maxRows);
-    ClickHouseResult doExec(const std::string &query);
+    ClickHouseResult doExec(std::string query);
     std::pair<ReqResult, HttpResponsePtr> sendSync(
         const HttpRequestPtr &req, const HttpClientPtr &client);
     HttpRequestPtr makeRequest(
         HttpMethod method,
         const std::map<std::string, std::string> &extraParams) const;
-    void applyCommonParams(
-        std::map<std::string, std::string> &params) const;
     void configureClient(const HttpClientPtr &client) const;
 
     std::string baseUrl_;

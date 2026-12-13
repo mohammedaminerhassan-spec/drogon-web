@@ -103,6 +103,7 @@ RedisConnectionPtr RedisClientImpl::newConnection(trantor::EventLoop *loop)
             thisPtr->handleNextTask(connPtr);
         }
     });
+    conn->startConnection();
     return conn;
 }
 
@@ -159,6 +160,7 @@ RedisConnectionPtr RedisClientImpl::newSubscribeConnection(
             return;
         subPtr->subscribeNext();
     });
+    conn->startConnection();
     return conn;
 }
 
@@ -231,9 +233,22 @@ void RedisClientImpl::execCommandAsync(
     else
     {
         LOG_TRACE << "no connection available, push command to buffer";
+        std::string formattedCmd;
         va_list args;
         va_start(args, command);
-        auto formattedCmd = RedisConnection::getFormattedCommand(command, args);
+        try
+        {
+            formattedCmd = RedisConnection::getFormattedCommand(command, args);
+        }
+        catch (const RedisException &err)
+        {
+            va_end(args);
+            if (exceptionCallback)
+            {
+                exceptionCallback(err);
+            }
+            return;
+        }
         va_end(args);
         std::lock_guard<std::mutex> lock(connectionsMutex_);
         tasks_.emplace_back(
@@ -543,7 +558,19 @@ void RedisClientImpl::execCommandAsyncWithTimeout(
     else
     {
         LOG_TRACE << "no connection available, push command to buffer";
-        auto formattedCmd = RedisConnection::getFormattedCommand(command, ap);
+        std::string formattedCmd;
+        try
+        {
+            formattedCmd = RedisConnection::getFormattedCommand(command, ap);
+        }
+        catch (const RedisException &err)
+        {
+            if (*expCbPtr)
+            {
+                (*expCbPtr)(err);
+            }
+            return;
+        }
         auto bfCbPtr =
             std::make_shared<std::function<void(const RedisConnectionPtr &)>>(
                 [resultCallback = std::move(newResultCallback),
