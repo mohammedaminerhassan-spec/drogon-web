@@ -41,7 +41,7 @@ auto namespaceVector=@@.get<std::vector<std::string>>("namespaceVector");
 for(auto &name:namespaceVector)
 {
 %>
-namespace {%name%} 
+namespace {%name%}
 {
 <%c++}%>
 /**
@@ -75,7 +75,7 @@ class [[className]]Base : public RestfulController
 //  void update(const HttpRequestPtr &req,
 //              std::function<void(const HttpResponsePtr &)> &&callback);
 
-    orm::DbClientPtr getDbClient() 
+    orm::DbClientPtr getDbClient()
     {
         return drogon::app().get{%(@@.get<bool>("isFastDbClient")?"Fast":"")%}DbClient(dbClientName_);
     }

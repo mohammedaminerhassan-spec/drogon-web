@@ -18,7 +18,7 @@ class DROGON_EXPORT Hodor : public drogon::Plugin<Hodor>
     {
     }
 
-    void initAndStart(const Json::Value &config) override;
+    void initAndStart(const JsonValue &config) override;
     void shutdown() override;
     void setUserIdGetter(
         std::function<std::optional<std::string>(const HttpRequestPtr &)> func)
@@ -45,7 +45,7 @@ class DROGON_EXPORT Hodor : public drogon::Plugin<Hodor>
             userLimiterMapPtr;
     };
 
-    LimitStrategy makeLimitStrategy(const Json::Value &config);
+    LimitStrategy makeLimitStrategy(const JsonValue &config);
     std::vector<LimitStrategy> limitStrategies_;
     RateLimiterType algorithm_{RateLimiterType::kTokenBucket};
     std::chrono::duration<double> timeUnit_{1.0};

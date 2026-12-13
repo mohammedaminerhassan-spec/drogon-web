@@ -2,8 +2,7 @@
 
 #include "drogon/plugins/Plugin.h"
 #include "drogon/utils/FunctionTraits.h"
-#include <json/value.h>
-
+#include <drogon/JsonValue.h>
 namespace drogon::plugin
 {
 class DROGON_EXPORT SlashRemover : public drogon::Plugin<SlashRemover>
@@ -13,7 +12,7 @@ class DROGON_EXPORT SlashRemover : public drogon::Plugin<SlashRemover>
     {
     }
 
-    void initAndStart(const Json::Value &config) override;
+    void initAndStart(const JsonValue &config) override;
     void shutdown() override;
 
   private:

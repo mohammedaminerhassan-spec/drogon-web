@@ -58,7 +58,7 @@ void [[className]]Base::getOne(const HttpRequestPtr &req,
                 return;
             }
             LOG_ERROR<<e.base().what();
-            Json::Value ret;
+            JsonValue ret;
             ret["error"] = "database error";
             auto resp = HttpResponse::newHttpJsonResponse(ret);
             resp->setStatusCode(k500InternalServerError);
@@ -74,7 +74,7 @@ void [[className]]Base::updateOne(const HttpRequestPtr &req,
     auto jsonPtr=req->jsonObject();
     if(!jsonPtr)
     {
-        Json::Value ret;
+        JsonValue ret;
         ret["error"]="No json object is found in the request";
         auto resp= HttpResponse::newHttpJsonResponse(ret);
         resp->setStatusCode(k400BadRequest);
@@ -85,7 +85,7 @@ void [[className]]Base::updateOne(const HttpRequestPtr &req,
     std::string err;
     if(!doCustomValidations(*jsonPtr, err))
     {
-        Json::Value ret;
+        JsonValue ret;
         ret["error"] = err;
         auto resp= HttpResponse::newHttpJsonResponse(ret);
         resp->setStatusCode(k400BadRequest);
@@ -98,7 +98,7 @@ void [[className]]Base::updateOne(const HttpRequestPtr &req,
         {
             if(!{%modelName%}::validateMasqueradedJsonForUpdate(*jsonPtr, masqueradingVector(), err))
             {
-                Json::Value ret;
+                JsonValue ret;
                 ret["error"] = err;
                 auto resp= HttpResponse::newHttpJsonResponse(ret);
                 resp->setStatusCode(k400BadRequest);
@@ -111,7 +111,7 @@ void [[className]]Base::updateOne(const HttpRequestPtr &req,
         {
             if(!{%modelName%}::validateJsonForUpdate(*jsonPtr, err))
             {
-                Json::Value ret;
+                JsonValue ret;
                 ret["error"] = err;
                 auto resp= HttpResponse::newHttpJsonResponse(ret);
                 resp->setStatusCode(k400BadRequest);
@@ -121,10 +121,10 @@ void [[className]]Base::updateOne(const HttpRequestPtr &req,
             object.updateByJson(*jsonPtr);
         }
     }
-    catch(const Json::Exception &e)
+    catch(const std::exception &e)
     {
         LOG_ERROR << e.what();
-        Json::Value ret;
+        JsonValue ret;
         ret["error"]="Field type error";
         auto resp= HttpResponse::newHttpJsonResponse(ret);
         resp->setStatusCode(k400BadRequest);
@@ -133,7 +133,7 @@ void [[className]]Base::updateOne(const HttpRequestPtr &req,
     }
     if(object.getPrimaryKey() != id)
     {
-        Json::Value ret;
+        JsonValue ret;
         ret["error"]="Bad primary key";
         auto resp= HttpResponse::newHttpJsonResponse(ret);
         resp->setStatusCode(k400BadRequest);
@@ -159,7 +159,7 @@ void [[className]]Base::updateOne(const HttpRequestPtr &req,
             }
             else if(count == 0)
             {
-                Json::Value ret;
+                JsonValue ret;
                 ret["error"]="No resources are updated";
                 auto resp = HttpResponse::newHttpJsonResponse(ret);
                 resp->setStatusCode(k404NotFound);
@@ -168,7 +168,7 @@ void [[className]]Base::updateOne(const HttpRequestPtr &req,
             else
             {
                 LOG_FATAL << "More than one resource is updated: " << count;
-                Json::Value ret;
+                JsonValue ret;
                 ret["error"] = "database error";
                 auto resp = HttpResponse::newHttpJsonResponse(ret);
                 resp->setStatusCode(k500InternalServerError);
@@ -177,7 +177,7 @@ void [[className]]Base::updateOne(const HttpRequestPtr &req,
         },
         [callbackPtr](const DrogonDbException &e) {
             LOG_ERROR << e.base().what();
-            Json::Value ret;
+            JsonValue ret;
             ret["error"] = "database error";
             auto resp = HttpResponse::newHttpJsonResponse(ret);
             resp->setStatusCode(k500InternalServerError);
@@ -207,7 +207,7 @@ void [[className]]Base::deleteOne(const HttpRequestPtr &req,
             }
             else if(count == 0)
             {
-                Json::Value ret;
+                JsonValue ret;
                 ret["error"] = "No resources deleted";
                 auto resp = HttpResponse::newHttpJsonResponse(ret);
                 resp->setStatusCode(k404NotFound);
@@ -216,7 +216,7 @@ void [[className]]Base::deleteOne(const HttpRequestPtr &req,
             else
             {
                 LOG_FATAL << "Delete more than one records: " << count;
-                Json::Value ret;
+                JsonValue ret;
                 ret["error"] = "Database error";
                 auto resp = HttpResponse::newHttpJsonResponse(ret);
                 resp->setStatusCode(k500InternalServerError);
@@ -225,7 +225,7 @@ void [[className]]Base::deleteOne(const HttpRequestPtr &req,
         },
         [callbackPtr](const DrogonDbException &e) {
             LOG_ERROR << e.base().what();
-            Json::Value ret;
+            JsonValue ret;
             ret["error"] = "database error";
             auto resp = HttpResponse::newHttpJsonResponse(ret);
             resp->setStatusCode(k500InternalServerError);
@@ -309,7 +309,7 @@ void [[className]]Base::get(const HttpRequestPtr &req,
             auto criteria = makeCriteria((*jsonPtr)["filter"]);
             mapper.findBy(criteria,
                 [req, callbackPtr, this](const std::vector<{%modelName%}> &v) {
-                    Json::Value ret;
+                    JsonValue ret;
                     ret.resize(0);
                     for (auto &obj : v)
                     {
@@ -319,7 +319,7 @@ void [[className]]Base::get(const HttpRequestPtr &req,
                 },
                 [callbackPtr](const DrogonDbException &e) {
                     LOG_ERROR << e.base().what();
-                    Json::Value ret;
+                    JsonValue ret;
                     ret["error"] = "database error";
                     auto resp = HttpResponse::newHttpJsonResponse(ret);
                     resp->setStatusCode(k500InternalServerError);
@@ -329,7 +329,7 @@ void [[className]]Base::get(const HttpRequestPtr &req,
         catch(const std::exception &e)
         {
             LOG_ERROR << e.what();
-            Json::Value ret;
+            JsonValue ret;
             ret["error"] = e.what();
             auto resp = HttpResponse::newHttpJsonResponse(ret);
             resp->setStatusCode(k400BadRequest);
@@ -340,7 +340,7 @@ void [[className]]Base::get(const HttpRequestPtr &req,
     else
     {
         mapper.findAll([req, callbackPtr, this](const std::vector<{%modelName%}> &v) {
-                Json::Value ret;
+                JsonValue ret;
                 ret.resize(0);
                 for (auto &obj : v)
                 {
@@ -350,7 +350,7 @@ void [[className]]Base::get(const HttpRequestPtr &req,
             },
             [callbackPtr](const DrogonDbException &e) {
                 LOG_ERROR << e.base().what();
-                Json::Value ret;
+                JsonValue ret;
                 ret["error"] = "database error";
                 auto resp = HttpResponse::newHttpJsonResponse(ret);
                 resp->setStatusCode(k500InternalServerError);
@@ -365,7 +365,7 @@ void [[className]]Base::create(const HttpRequestPtr &req,
     auto jsonPtr=req->jsonObject();
     if(!jsonPtr)
     {
-        Json::Value ret;
+        JsonValue ret;
         ret["error"]="No json object is found in the request";
         auto resp= HttpResponse::newHttpJsonResponse(ret);
         resp->setStatusCode(k400BadRequest);
@@ -375,7 +375,7 @@ void [[className]]Base::create(const HttpRequestPtr &req,
     std::string err;
     if(!doCustomValidations(*jsonPtr, err))
     {
-        Json::Value ret;
+        JsonValue ret;
         ret["error"] = err;
         auto resp= HttpResponse::newHttpJsonResponse(ret);
         resp->setStatusCode(k400BadRequest);
@@ -386,7 +386,7 @@ void [[className]]Base::create(const HttpRequestPtr &req,
     {
         if(!{%modelName%}::validateMasqueradedJsonForCreation(*jsonPtr, masqueradingVector(), err))
         {
-            Json::Value ret;
+            JsonValue ret;
             ret["error"] = err;
             auto resp= HttpResponse::newHttpJsonResponse(ret);
             resp->setStatusCode(k400BadRequest);
@@ -398,7 +398,7 @@ void [[className]]Base::create(const HttpRequestPtr &req,
     {
         if(!{%modelName%}::validateJsonForCreation(*jsonPtr, err))
         {
-            Json::Value ret;
+            JsonValue ret;
             ret["error"] = err;
             auto resp= HttpResponse::newHttpJsonResponse(ret);
             resp->setStatusCode(k400BadRequest);
@@ -425,17 +425,17 @@ void [[className]]Base::create(const HttpRequestPtr &req,
             },
             [callbackPtr](const DrogonDbException &e){
                 LOG_ERROR << e.base().what();
-                Json::Value ret;
+                JsonValue ret;
                 ret["error"] = "database error";
                 auto resp = HttpResponse::newHttpJsonResponse(ret);
                 resp->setStatusCode(k500InternalServerError);
                 (*callbackPtr)(resp);
             });
     }
-    catch(const Json::Exception &e)
+    catch(const std::exception &e)
     {
         LOG_ERROR << e.what();
-        Json::Value ret;
+        JsonValue ret;
         ret["error"]="Field type error";
         auto resp= HttpResponse::newHttpJsonResponse(ret);
         resp->setStatusCode(k400BadRequest);

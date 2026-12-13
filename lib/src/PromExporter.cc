@@ -9,7 +9,7 @@ using namespace drogon;
 using namespace drogon::monitoring;
 using namespace drogon::plugin;
 
-void PromExporter::initAndStart(const Json::Value &config)
+void PromExporter::initAndStart(const JsonValue &config)
 {
     path_ = config.get("path", path_).asString();
     LOG_TRACE << path_;

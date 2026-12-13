@@ -183,9 +183,9 @@ class DROGON_EXPORT HttpAppFramework : public trantor::NonCopyable
     virtual HttpAppFramework &setupFileLogger() = 0;
     virtual HttpAppFramework &loadConfigFile(
         const std::string &fileName) noexcept(false) = 0;
-    virtual HttpAppFramework &loadConfigJson(const Json::Value &data) noexcept(
+    virtual HttpAppFramework &loadConfigJson(const JsonValue &data) noexcept(
         false) = 0;
-    virtual HttpAppFramework &loadConfigJson(Json::Value &&data) noexcept(
+    virtual HttpAppFramework &loadConfigJson(JsonValue &&data) noexcept(
         false) = 0;
     virtual HttpAppFramework &registerHttpSimpleController(
         const std::string &pathName,
@@ -328,7 +328,7 @@ class DROGON_EXPORT HttpAppFramework : public trantor::NonCopyable
     }
 #endif
     virtual std::vector<HttpHandlerInfo> getHandlersInfo() const = 0;
-    virtual const Json::Value &getCustomConfig() const = 0;
+    virtual const JsonValue &getCustomConfig() const = 0;
     virtual HttpAppFramework &setThreadNum(size_t threadNum) = 0;
     virtual size_t getThreadNum() const = 0;
     virtual HttpAppFramework &setSSLFiles(const std::string &certPath,
@@ -337,10 +337,10 @@ class DROGON_EXPORT HttpAppFramework : public trantor::NonCopyable
         const std::vector<std::pair<std::string, std::string>>
             &sslConfCmds) = 0;
     virtual HttpAppFramework &reloadSSLFiles() = 0;
-    virtual void addPlugins(const Json::Value &configs) = 0;
+    virtual void addPlugins(const JsonValue &configs) = 0;
     virtual void addPlugin(const std::string &name,
                            const std::vector<std::string> &dependencies,
-                           const Json::Value &config) = 0;
+                           const JsonValue &config) = 0;
     virtual HttpAppFramework &addListener(
         const std::string &ip,
         uint16_t port,

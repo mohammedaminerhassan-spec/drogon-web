@@ -1,6 +1,7 @@
 #include <trantor/net/EventLoopThread.h>
 #include <trantor/net/EventLoopThreadPool.h>
 #include <trantor/utils/Logger.h>
+#include <trantor/utils/ThreadAffinity.h>
 #ifdef __linux__
 #include <sys/prctl.h>
 #include <sched.h>
@@ -23,29 +24,25 @@ std::atomic<size_t> gAffinityNextIndex{0};
 std::atomic<bool> gAffinityErrorLogged{false};
 
 #ifdef __linux__
-std::vector<int> onlineCpuIds()
-{
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    if (::sched_getaffinity(0, sizeof(set), &set) == 0)
-    {
-        std::vector<int> cpus;
-        for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
-            if (CPU_ISSET(cpu, &set))
-                cpus.push_back(cpu);
-        if (!cpus.empty())
-            return cpus;
-    }
-    const unsigned count = std::thread::hardware_concurrency();
-    std::vector<int> cpus;
-    for (unsigned cpu = 0; cpu < count; ++cpu)
-        cpus.push_back(static_cast<int>(cpu));
-    return cpus;
-}
-
 void applyCpuAffinityIfEnabled()
 {
+    // Called twice per loop thread: once before its EventLoop is
+    // created and once right before EventLoop::loop() starts.
+    // The second call makes configuration applied after the
+    // thread was spawned (the usual pool order) still take
+    // effect, and lets a disable between the two calls undo an
+    // early pin.  pinnedCpu records the state of this thread.
+    static thread_local int pinnedCpu = -1;
     if (!gAffinityEnabled.load(std::memory_order_relaxed))
+    {
+        if (pinnedCpu >= 0)
+        {
+            if (clearCurrentThreadAffinity())
+                pinnedCpu = -1;
+        }
+        return;
+    }
+    if (pinnedCpu >= 0)
         return;
     std::shared_ptr<const std::vector<int>> mask;
     {
@@ -63,15 +60,15 @@ void applyCpuAffinityIfEnabled()
     const size_t index =
         gAffinityNextIndex.fetch_add(1, std::memory_order_relaxed);
     const int cpu = valid[index % valid.size()];
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    CPU_SET(cpu, &set);
-    if (::sched_setaffinity(0, sizeof(set), &set) != 0 &&
-        !gAffinityErrorLogged.exchange(true, std::memory_order_relaxed))
+    if (pinCurrentThreadToCpu(cpu))
     {
-        LOG_ERROR << "sched_setaffinity(cpu=" << cpu
-                  << ") failed: " << std::strerror(errno)
-                  << " (continuing without affinity)";
+        pinnedCpu = cpu;
+    }
+    else if (!gAffinityErrorLogged.exchange(true,
+                                            std::memory_order_relaxed))
+    {
+        LOG_ERROR << "pinCurrentThreadToCpu(cpu=" << cpu
+                  << ") failed (continuing without affinity)";
     }
 }
 #else
@@ -132,6 +129,9 @@ void EventLoopThread::loopFuncs()
     promiseForLoopPointer_.set_value(loop);
     auto f = promiseForRun_.get_future();
     (void)f.get();
+    // Re-check affinity now that the pool had its chance to
+    // configure it in start(); see applyCpuAffinityIfEnabled().
+    applyCpuAffinityIfEnabled();
     loop->loop();
 }
 

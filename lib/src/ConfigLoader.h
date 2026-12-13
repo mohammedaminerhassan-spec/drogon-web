@@ -1,6 +1,6 @@
 #pragma once
 
-#include <json/json.h>
+#include <drogon/JsonValue.h>
 #include <string>
 #include <trantor/utils/NonCopyable.h>
 
@@ -10,11 +10,11 @@ class ConfigLoader : public trantor::NonCopyable
 {
   public:
     explicit ConfigLoader(const std::string &configFile) noexcept(false);
-    explicit ConfigLoader(const Json::Value &data);
-    explicit ConfigLoader(Json::Value &&data);
+    explicit ConfigLoader(const JsonValue &data);
+    explicit ConfigLoader(JsonValue &&data);
     ~ConfigLoader();
 
-    const Json::Value &jsonValue() const
+    const JsonValue &jsonValue() const
     {
         return configJsonRoot_;
     }
@@ -23,6 +23,6 @@ class ConfigLoader : public trantor::NonCopyable
 
   private:
     std::string configFile_;
-    Json::Value configJsonRoot_;
+    JsonValue configJsonRoot_;
 };
 }

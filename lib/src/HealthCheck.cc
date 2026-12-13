@@ -50,11 +50,11 @@ void tryFinish(const std::shared_ptr<ReadinessState> &state, bool timedOut)
         state->finished = true;
         callback = std::move(state->callback);
 
-        Json::Value checks(Json::objectValue);
+        JsonValue checks(JsonValue::Type::Object);
         bool allOk = true;
         for (const auto &name : state->names)
         {
-            Json::Value entry(Json::objectValue);
+            JsonValue entry(JsonValue::Type::Object);
             auto iter = state->results.find(name);
             if (iter == state->results.end())
             {
@@ -74,7 +74,7 @@ void tryFinish(const std::shared_ptr<ReadinessState> &state, bool timedOut)
             checks[name] = std::move(entry);
         }
 
-        Json::Value body(Json::objectValue);
+        JsonValue body(JsonValue::Type::Object);
         body["status"] = allOk ? "ok" : "error";
         body["checks"] = std::move(checks);
         resp = HttpResponse::newHttpJsonResponse(body);
@@ -108,7 +108,7 @@ void recordCompletion(const std::shared_ptr<ReadinessState> &state,
     tryFinish(state, false);
 }
 
-std::string readPath(const Json::Value &config,
+std::string readPath(const JsonValue &config,
                      const char *key,
                      const std::string &fallback)
 {
@@ -134,7 +134,7 @@ std::string readPath(const Json::Value &config,
     return path;
 }
 
-int readTimeoutMs(const Json::Value &config)
+int readTimeoutMs(const JsonValue &config)
 {
     if (!config.isMember("timeout_ms"))
     {
@@ -164,7 +164,7 @@ int readTimeoutMs(const Json::Value &config)
     return static_cast<int>(ms);
 }
 
-std::vector<std::string> readNameList(const Json::Value &config,
+std::vector<std::string> readNameList(const JsonValue &config,
                                       const char *key)
 {
     std::vector<std::string> names;
@@ -298,7 +298,7 @@ HealthCheck::AsyncChecker HealthCheck::makeRedisChecker(
     };
 }
 
-void HealthCheck::initAndStart(const Json::Value &config)
+void HealthCheck::initAndStart(const JsonValue &config)
 {
     livenessPath_ = readPath(config, "liveness_path", "/healthz");
     readinessPath_ = readPath(config, "readiness_path", "/readyz");
@@ -344,7 +344,7 @@ void HealthCheck::initAndStart(const Json::Value &config)
                 callback(HttpResponse::newNotFoundResponse(req));
                 return;
             }
-            Json::Value body(Json::objectValue);
+            JsonValue body(JsonValue::Type::Object);
             body["status"] = "ok";
             auto resp = HttpResponse::newHttpJsonResponse(body);
             resp->addHeader("Cache-Control", "no-store");

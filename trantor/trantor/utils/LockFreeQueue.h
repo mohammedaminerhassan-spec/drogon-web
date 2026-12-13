@@ -44,8 +44,7 @@ class MpscQueue : public NonCopyable
         {
             return false;
         }
-        output = std::move(*(next->dataPtr_));
-        delete next->dataPtr_;
+        output = std::move(next->data_);
         tail_.store(next, std::memory_order_release);
         delete tail;
         return true;
@@ -62,18 +61,24 @@ class MpscQueue : public NonCopyable
     struct BufferNode
     {
         BufferNode() = default;
-        BufferNode(const T &data) : dataPtr_(new T(data))
+        explicit BufferNode(const T &data) : data_(data)
         {
         }
-        BufferNode(T &&data) : dataPtr_(new T(std::move(data)))
+        explicit BufferNode(T &&data) : data_(std::move(data))
         {
         }
-        T *dataPtr_;
+        // The payload lives inside the queue node itself: one
+        // heap allocation per cell instead of two (node plus a
+        // separately allocated T).
+        T data_;
         std::atomic<BufferNode *> next_{nullptr};
     };
 
-    std::atomic<BufferNode *> head_;
-    std::atomic<BufferNode *> tail_;
+    // head_ is written by producers and tail_ by the single
+    // consumer; separate cache lines keep the two sides from
+    // false-sharing the same line on every enqueue/dequeue.
+    alignas(64) std::atomic<BufferNode *> head_;
+    alignas(64) std::atomic<BufferNode *> tail_;
 };
 
 }

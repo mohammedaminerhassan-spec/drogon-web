@@ -41,7 +41,7 @@ class DROGON_EXPORT RestfulController : trantor::NonCopyable
 
     void registerAJsonValidator(
         const std::string &fieldName,
-        const std::function<bool(const Json::Value &, std::string &)>
+        const std::function<bool(const JsonValue &, std::string &)>
             &validator)
     {
         validators_.emplace_back(fieldName, validator);
@@ -49,11 +49,11 @@ class DROGON_EXPORT RestfulController : trantor::NonCopyable
 
     void registerAJsonValidator(
         const std::string &fieldName,
-        std::function<bool(const Json::Value &, std::string &)> &&validator)
+        std::function<bool(const JsonValue &, std::string &)> &&validator)
     {
         validators_.emplace_back(fieldName, std::move(validator));
     }
-    orm::Criteria makeCriteria(const Json::Value &pJson) noexcept(false);
+    orm::Criteria makeCriteria(const JsonValue &pJson) noexcept(false);
 
   protected:
     RestfulController(const std::vector<std::string> &columnsVector)
@@ -94,7 +94,7 @@ class DROGON_EXPORT RestfulController : trantor::NonCopyable
     }
 
     template <typename T>
-    Json::Value makeJson(const HttpRequestPtr &req, const T &obj)
+    JsonValue makeJson(const HttpRequestPtr &req, const T &obj)
     {
         auto &queryParams = req->parameters();
         auto iter = queryParams.find("fields");
@@ -124,7 +124,7 @@ class DROGON_EXPORT RestfulController : trantor::NonCopyable
         }
     }
 
-    bool doCustomValidations(const Json::Value &pJson, std::string &err)
+    bool doCustomValidations(const JsonValue &pJson, std::string &err)
     {
         for (auto &validator : validators_)
         {
@@ -154,7 +154,7 @@ class DROGON_EXPORT RestfulController : trantor::NonCopyable
     std::vector<std::string> masqueradingVector_;
     std::vector<
         std::pair<std::string,
-                  std::function<bool(const Json::Value &, std::string &)>>>
+                  std::function<bool(const JsonValue &, std::string &)>>>
         validators_;
     std::unordered_map<std::string, size_t> masqueradingMap_;
     const std::vector<std::string> columnsVector_;

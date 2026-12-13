@@ -86,7 +86,7 @@ static trantor::InetAddress parseAddress(const std::string &addr)
     return trantor::InetAddress(ip, port, true);
 }
 
-void RealIpResolver::initAndStart(const Json::Value &config)
+void RealIpResolver::initAndStart(const JsonValue &config)
 {
     fromHeader_ = config.get("from_header", "x-forwarded-for").asString();
     attributeKey_ = config.get("attribute_key", "real-ip").asString();
@@ -100,7 +100,7 @@ void RealIpResolver::initAndStart(const Json::Value &config)
         useXForwardedFor_ = true;
     }
 
-    const Json::Value &trustIps = config["trust_ips"];
+    const JsonValue &trustIps = config["trust_ips"];
     if (!trustIps.isNull() && !trustIps.isArray())
     {
         throw std::runtime_error("Invalid trusted_ips. Should be array.");

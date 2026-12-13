@@ -19,7 +19,7 @@ class DROGON_EXPORT GlobalFilters
     {
     }
 
-    void initAndStart(const Json::Value &config) override;
+    void initAndStart(const JsonValue &config) override;
     void shutdown() override;
 
   private:

@@ -891,7 +891,8 @@ void MysqlConnection::execSqlInLoop(
     std::vector<int> &&length,
     std::vector<int> &&format,
     ResultCallback &&rcb,
-    std::function<void(const std::exception_ptr &)> &&exceptCallback)
+    std::function<void(const std::exception_ptr &)> &&exceptCallback,
+    Deadline deadline)
 {
     LOG_TRACE << sql;
     assert(paraNum == parameters.size());
@@ -906,6 +907,21 @@ void MysqlConnection::execSqlInLoop(
         auto exceptPtr =
             std::make_exception_ptr(drogon::orm::BrokenConnection());
         exceptCallback(exceptPtr);
+        return;
+    }
+    if (drogon::internal::deadlineExpired(deadline))
+    {
+        // Checked before the statement starts. There is no
+        // in-flight cancellation here: no second connection is kept
+        // for KILL QUERY, so a statement that already started runs
+        // to completion on the server while the client layer has
+        // already reported the timeout to the caller.
+        exceptCallback(std::make_exception_ptr(TimeoutError(
+            "SQL execution deadline exceeded before dispatch")));
+        if (idleCb_)
+        {
+            idleCb_();
+        }
         return;
     }
     callback_ = std::move(rcb);

@@ -29,7 +29,6 @@ class Sqlite3ResultImpl : public ResultImpl
   private:
     friend class Sqlite3Connection;
     std::vector<std::vector<std::shared_ptr<std::string>>> result_;
-    std::string query_;
     std::vector<std::string> columnNames_;
     std::unordered_map<std::string, size_t> columnNamesMap_;
     size_t affectedRows_{0};

@@ -4,7 +4,9 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -31,6 +33,8 @@ struct JsonValueWriteOptions
     unsigned precision = 17;
     FloatPrecisionType precisionType = FloatPrecisionType::SignificantDigits;
     bool trailingNewline = false;
+    bool pretty = false;
+    unsigned indentSpaces = 2;
     static JsonValueWriteOptions fastWriterDefaults()
     {
         JsonValueWriteOptions options;
@@ -60,7 +64,13 @@ class DROGON_EXPORT JsonValue
     JsonValue() noexcept;
     JsonValue(std::nullptr_t) noexcept;
     JsonValue(Type type);
-    JsonValue(bool value) noexcept;
+    // Constrained to bool so that a string literal cannot select this
+    // constructor through a standard pointer-to-bool conversion.
+    template <typename T>
+        requires std::same_as<T, bool>
+    JsonValue(T value) noexcept : storage_(static_cast<bool>(value))
+    {
+    }
 
     template <typename T>
         requires(std::integral<T> && !std::same_as<T, bool>)
@@ -100,6 +110,7 @@ class DROGON_EXPORT JsonValue
         const JsonValueWriteOptions &options = {}) const;
     void writeToString(std::string &out,
                        const JsonValueWriteOptions &options = {}) const;
+    std::string toStyledString() const;
     Type type() const noexcept;
     bool isNull() const noexcept;
     bool isBool() const noexcept;
@@ -120,11 +131,55 @@ class DROGON_EXPORT JsonValue
     unsigned int asUInt() const;
     uint64_t asUInt64() const;
     double asDouble() const;
+    float asFloat() const;
     std::string asString() const;
+    const char *asCString() const;
     const JsonValue &operator[](std::string_view key) const;
     JsonValue &operator[](std::string_view key);
     const JsonValue &operator[](int index) const;
     JsonValue &operator[](int index);
+    // Integral index access for index types other than int, so that
+    // size_t and 64-bit indices do not narrow through the int overload.
+    template <typename T>
+        requires(std::integral<T> && !std::same_as<T, bool> &&
+                 !std::same_as<T, int>)
+    const JsonValue &operator[](T index) const
+    {
+        if constexpr (std::is_signed_v<T>)
+        {
+            if (index < 0)
+            {
+                return nullSingleton();
+            }
+        }
+        if (static_cast<uint64_t>(index) >
+            static_cast<uint64_t>((std::numeric_limits<int>::max)()))
+        {
+            return nullSingleton();
+        }
+        return operator[](static_cast<int>(index));
+    }
+    template <typename T>
+        requires(std::integral<T> && !std::same_as<T, bool> &&
+                 !std::same_as<T, int>)
+    JsonValue &operator[](T index)
+    {
+        if constexpr (std::is_signed_v<T>)
+        {
+            if (index < 0)
+            {
+                throw std::out_of_range(
+                    "JsonValue::operator[](index): negative index");
+            }
+        }
+        if (static_cast<uint64_t>(index) >
+            static_cast<uint64_t>((std::numeric_limits<int>::max)()))
+        {
+            throw std::out_of_range(
+                "JsonValue::operator[](index): index out of range");
+        }
+        return operator[](static_cast<int>(index));
+    }
     JsonValue get(std::string_view key, const JsonValue &defaultValue) const;
     JsonValue get(int index, const JsonValue &defaultValue) const;
     JsonValue &append(const JsonValue &value);
@@ -150,7 +205,7 @@ class DROGON_EXPORT JsonValue
         std::variant<ArrayIter, ObjectIter> iter_;
 
       public:
-        using iterator_category = std::forward_iterator_tag;
+        using iterator_category = std::bidirectional_iterator_tag;
         using difference_type = std::ptrdiff_t;
         using value_type = JsonValue;
         using reference =
@@ -175,6 +230,8 @@ class DROGON_EXPORT JsonValue
         }
         IteratorT &operator++();
         IteratorT operator++(int);
+        IteratorT &operator--();
+        IteratorT operator--(int);
         bool operator==(const IteratorT &other) const
         {
             return iter_ == other.iter_;
@@ -197,6 +254,9 @@ class DROGON_EXPORT JsonValue
     friend bool operator==(const JsonValue &lhs, const JsonValue &rhs);
     friend bool operator!=(const JsonValue &lhs, const JsonValue &rhs);
     friend bool operator<(const JsonValue &lhs, const JsonValue &rhs);
+    friend bool operator>(const JsonValue &lhs, const JsonValue &rhs);
+    friend bool operator<=(const JsonValue &lhs, const JsonValue &rhs);
+    friend bool operator>=(const JsonValue &lhs, const JsonValue &rhs);
     int compare(const JsonValue &other) const;
 
     static const JsonValue &nullSingleton();

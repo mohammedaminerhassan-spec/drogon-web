@@ -35,6 +35,11 @@ class TRANTOR_EXPORT EventLoopThreadPool : NonCopyable
     std::vector<std::shared_ptr<EventLoopThread>> loopThreadVector_;
     std::atomic<size_t> loopIndex_{0};
     std::atomic<bool> cpuAffinityEnabled_{false};
+    // True once the caller explicitly invoked setCpuAffinity().
+    // start() uses it to apply the default per-core pinning on
+    // Linux only when the caller never expressed a preference,
+    // so an explicit setCpuAffinity(false) is never overridden.
+    std::atomic<bool> cpuAffinityConfigured_{false};
     std::mutex cpuAffinityMutex_;
     std::shared_ptr<const std::vector<int>> cpuAffinityMask_;
 };

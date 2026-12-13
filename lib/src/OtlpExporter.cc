@@ -86,7 +86,7 @@ int64_t nowUnixNano()
     return trantor::Date::now().microSecondsSinceEpoch() * 1000;
 }
 
-double readDouble(const Json::Value &config,
+double readDouble(const JsonValue &config,
                     const char *key,
                     double fallback,
                     double minValue,
@@ -112,7 +112,7 @@ double readDouble(const Json::Value &config,
     return value;
 }
 
-size_t readSize(const Json::Value &config,
+size_t readSize(const JsonValue &config,
                 const char *key,
                 size_t fallback,
                 size_t minValue,
@@ -137,7 +137,7 @@ size_t readSize(const Json::Value &config,
     return static_cast<size_t>(value);
 }
 
-bool readBool(const Json::Value &config, const char *key, bool fallback)
+bool readBool(const JsonValue &config, const char *key, bool fallback)
 {
     if (!config.isMember(key))
         return fallback;
@@ -151,7 +151,7 @@ bool readBool(const Json::Value &config, const char *key, bool fallback)
     return v.asBool();
 }
 
-std::string readString(const Json::Value &config,
+std::string readString(const JsonValue &config,
                        const char *key,
                        const std::string &fallback)
 {
@@ -167,63 +167,56 @@ std::string readString(const Json::Value &config,
     return v.asString();
 }
 
-Json::Value stringAttribute(const std::string &key, const std::string &value)
+JsonValue stringAttribute(const std::string &key, const std::string &value)
 {
-    Json::Value attr(Json::objectValue);
+    JsonValue attr(JsonValue::Type::Object);
     attr["key"] = key;
-    Json::Value val(Json::objectValue);
+    JsonValue val(JsonValue::Type::Object);
     val["stringValue"] = value;
     attr["value"] = std::move(val);
     return attr;
 }
 
-Json::Value labelsToAttributes(
+JsonValue labelsToAttributes(
     const std::vector<std::pair<std::string, std::string>> &labels)
 {
-    Json::Value attrs(Json::arrayValue);
+    JsonValue attrs(JsonValue::Type::Array);
     for (const auto &label : labels)
         attrs.append(stringAttribute(label.first, label.second));
     return attrs;
 }
-Json::Value toOtlpValue(const Json::Value &v)
+JsonValue toOtlpValue(const JsonValue &v)
 {
-    Json::Value val(Json::objectValue);
+    JsonValue val(JsonValue::Type::Object);
     switch (v.type())
     {
-        case Json::intValue:
+        case JsonValue::Type::Int:
             val["intValue"] = std::to_string(v.asInt64());
             break;
-        case Json::uintValue:
+        case JsonValue::Type::UInt:
             val["intValue"] = std::to_string(v.asUInt64());
             break;
-        case Json::realValue:
+        case JsonValue::Type::Double:
             val["doubleValue"] = v.asDouble();
             break;
-        case Json::booleanValue:
+        case JsonValue::Type::Bool:
             val["boolValue"] = v.asBool();
             break;
-        case Json::stringValue:
+        case JsonValue::Type::String:
             val["stringValue"] = v.asString();
             break;
         default:
         {
-            Json::FastWriter writer;
-            std::string text = writer.write(v);
-            while (!text.empty() && (text.back() == '\n' || text.back() == '\r'))
-                text.pop_back();
-            val["stringValue"] = text;
+            val["stringValue"] = v.toJsonString();
             break;
         }
     }
     return val;
 }
 
-std::string serializeJson(const Json::Value &root)
+std::string serializeJson(const JsonValue &root)
 {
-    Json::StreamWriterBuilder builder;
-    builder["commentStyle"] = "None";
-    builder["indentation"] = "";
-    return Json::writeString(builder, root);
+    return root.toJsonString();
 }
 
 double retryDelaySeconds(double base, int attempt)
@@ -258,7 +251,7 @@ void OtlpExporter::shutdown()
     LOG_TRACE << "OtlpExporter plugin is shutdown!";
 }
 
-void OtlpExporter::initAndStart(const Json::Value &config)
+void OtlpExporter::initAndStart(const JsonValue &config)
 {
     endpoint_ = readString(config, "endpoint", "http://127.0.0.1:4318");
     while (!endpoint_.empty() && endpoint_.back() == '/')
@@ -353,7 +346,7 @@ void OtlpExporter::initAndStart(const Json::Value &config)
               << " traces=" << tracesEnabled_;
 }
 
-void OtlpExporter::scheduleCollectorConfig(const Json::Value &config)
+void OtlpExporter::scheduleCollectorConfig(const JsonValue &config)
 {
     if (!config.isMember("collectors"))
         return;
@@ -462,7 +455,7 @@ size_t OtlpExporter::pendingTraces()
 void OtlpExporter::logRecord(int severityNumber,
                              std::string severityText,
                              std::string body,
-                             std::vector<std::pair<std::string, Json::Value>>
+                             std::vector<std::pair<std::string, JsonValue>>
                                  attributes)
 {
     if (!active_ || !logsEnabled_)
@@ -515,9 +508,9 @@ void OtlpExporter::logMessage(trantor::Logger::LogLevel level,
     logRecord(number, text != nullptr ? text : "INFO", std::move(body));
 }
 
-Json::Value OtlpExporter::resourceJson() const
+JsonValue OtlpExporter::resourceJson() const
 {
-    Json::Value attrs(Json::arrayValue);
+    JsonValue attrs(JsonValue::Type::Array);
     attrs.append(stringAttribute("telemetry.sdk.language", "cpp"));
     attrs.append(stringAttribute("telemetry.sdk.name", "drogon"));
     attrs.append(stringAttribute("service.name", serviceName_));
@@ -525,7 +518,7 @@ Json::Value OtlpExporter::resourceJson() const
         attrs.append(stringAttribute("service.version", serviceVersion_));
     for (const auto &kv : resourceAttributes_)
         attrs.append(stringAttribute(kv.first, kv.second));
-    Json::Value resource(Json::objectValue);
+    JsonValue resource(JsonValue::Type::Object);
     resource["attributes"] = std::move(attrs);
     return resource;
 }
@@ -533,24 +526,24 @@ Json::Value OtlpExporter::resourceJson() const
 std::string OtlpExporter::buildLogsPayload(
     const std::vector<LogRecord> &batch)
 {
-    Json::Value records(Json::arrayValue);
+    JsonValue records(JsonValue::Type::Array);
     const std::string observed = std::to_string(nowUnixNano());
     for (const auto &record : batch)
     {
-        Json::Value rec(Json::objectValue);
+        JsonValue rec(JsonValue::Type::Object);
         rec["timeUnixNano"] = std::to_string(record.timeUnixNano);
         rec["observedTimeUnixNano"] = observed;
         rec["severityNumber"] = record.severityNumber;
         rec["severityText"] = record.severityText;
-        Json::Value body(Json::objectValue);
+        JsonValue body(JsonValue::Type::Object);
         body["stringValue"] = record.body;
         rec["body"] = std::move(body);
-        Json::Value attrs(Json::arrayValue);
+        JsonValue attrs(JsonValue::Type::Array);
         for (const auto &attr : record.attributes)
         {
             if (attr.second.isNull())
                 continue;
-            Json::Value entry(Json::objectValue);
+            JsonValue entry(JsonValue::Type::Object);
             entry["key"] = attr.first;
             entry["value"] = toOtlpValue(attr.second);
             attrs.append(std::move(entry));
@@ -562,18 +555,18 @@ std::string OtlpExporter::buildLogsPayload(
             rec["spanId"] = record.spanIdHex;
         records.append(std::move(rec));
     }
-    Json::Value scope(Json::objectValue);
-    Json::Value scopeObj(Json::objectValue);
+    JsonValue scope(JsonValue::Type::Object);
+    JsonValue scopeObj(JsonValue::Type::Object);
     scopeObj["name"] = "drogon.otlp-exporter";
     scope["scope"] = std::move(scopeObj);
     scope["logRecords"] = std::move(records);
-    Json::Value resourceLogs(Json::objectValue);
+    JsonValue resourceLogs(JsonValue::Type::Object);
     resourceLogs["resource"] = resourceJson();
-    Json::Value scopes(Json::arrayValue);
+    JsonValue scopes(JsonValue::Type::Array);
     scopes.append(std::move(scope));
     resourceLogs["scopeLogs"] = std::move(scopes);
-    Json::Value root(Json::objectValue);
-    Json::Value entries(Json::arrayValue);
+    JsonValue root(JsonValue::Type::Object);
+    JsonValue entries(JsonValue::Type::Array);
     entries.append(std::move(resourceLogs));
     root["resourceLogs"] = std::move(entries);
     return serializeJson(root);
@@ -594,18 +587,18 @@ std::string OtlpExporter::buildMetricsPayload()
             collectors = prom->collectors();
     }
     const std::string nowNano = std::to_string(nowUnixNano());
-    Json::Value metrics(Json::arrayValue);
+    JsonValue metrics(JsonValue::Type::Array);
     for (const auto &collector : collectors)
     {
         const std::string type(collector->type());
         const auto groups = collector->collect();
-        Json::Value metric(Json::objectValue);
+        JsonValue metric(JsonValue::Type::Object);
         metric["name"] = collector->name();
         metric["description"] = collector->help();
         metric["unit"] = "";
         if (type == "counter" || type == "gauge")
         {
-            Json::Value points(Json::arrayValue);
+            JsonValue points(JsonValue::Type::Array);
             for (const auto &group : groups)
             {
                 for (const auto &sample : group.samples)
@@ -617,7 +610,7 @@ std::string OtlpExporter::buildMetricsPayload()
                     labels.insert(labels.end(),
                                   sample.exLabels.begin(),
                                   sample.exLabels.end());
-                    Json::Value point(Json::objectValue);
+                    JsonValue point(JsonValue::Type::Object);
                     point["attributes"] = labelsToAttributes(labels);
                     point["timeUnixNano"] =
                         sample.timestamp.microSecondsSinceEpoch() > 0
@@ -631,7 +624,7 @@ std::string OtlpExporter::buildMetricsPayload()
             }
             if (type == "counter")
             {
-                Json::Value sum(Json::objectValue);
+                JsonValue sum(JsonValue::Type::Object);
                 sum["dataPoints"] = std::move(points);
                 sum["aggregationTemporality"] = 2;
                 sum["isMonotonic"] = true;
@@ -639,7 +632,7 @@ std::string OtlpExporter::buildMetricsPayload()
             }
             else
             {
-                Json::Value gauge(Json::objectValue);
+                JsonValue gauge(JsonValue::Type::Object);
                 gauge["dataPoints"] = std::move(points);
                 metric["gauge"] = std::move(gauge);
             }
@@ -647,7 +640,7 @@ std::string OtlpExporter::buildMetricsPayload()
         }
         else if (type == "histogram")
         {
-            Json::Value points(Json::arrayValue);
+            JsonValue points(JsonValue::Type::Array);
             for (const auto &group : groups)
             {
                 std::vector<std::pair<double, uint64_t>> cumulative;
@@ -710,8 +703,8 @@ std::string OtlpExporter::buildMetricsPayload()
                           [](const auto &a, const auto &b) {
                               return a.first < b.first;
                           });
-                Json::Value bounds(Json::arrayValue);
-                Json::Value bucketCounts(Json::arrayValue);
+                JsonValue bounds(JsonValue::Type::Array);
+                JsonValue bucketCounts(JsonValue::Type::Array);
                 uint64_t prev = 0;
                 for (const auto &entry : cumulative)
                 {
@@ -731,7 +724,7 @@ std::string OtlpExporter::buildMetricsPayload()
                 auto labels = group.metric ? group.metric->labels()
                                            : std::vector<std::pair<
                                                  std::string, std::string>>{};
-                Json::Value point(Json::objectValue);
+                JsonValue point(JsonValue::Type::Object);
                 point["attributes"] = labelsToAttributes(labels);
                 point["timeUnixNano"] = nowNano;
                 point["count"] = std::to_string(total);
@@ -740,7 +733,7 @@ std::string OtlpExporter::buildMetricsPayload()
                 point["explicitBounds"] = std::move(bounds);
                 points.append(std::move(point));
             }
-            Json::Value histogram(Json::objectValue);
+            JsonValue histogram(JsonValue::Type::Object);
             histogram["dataPoints"] = std::move(points);
             histogram["aggregationTemporality"] = 2;
             metric["histogram"] = std::move(histogram);
@@ -755,18 +748,18 @@ std::string OtlpExporter::buildMetricsPayload()
     }
     if (metrics.empty())
         return std::string();
-    Json::Value scope(Json::objectValue);
-    Json::Value scopeObj(Json::objectValue);
+    JsonValue scope(JsonValue::Type::Object);
+    JsonValue scopeObj(JsonValue::Type::Object);
     scopeObj["name"] = "drogon.otlp-exporter";
     scope["scope"] = std::move(scopeObj);
     scope["metrics"] = std::move(metrics);
-    Json::Value resourceMetrics(Json::objectValue);
+    JsonValue resourceMetrics(JsonValue::Type::Object);
     resourceMetrics["resource"] = resourceJson();
-    Json::Value scopes(Json::arrayValue);
+    JsonValue scopes(JsonValue::Type::Array);
     scopes.append(std::move(scope));
     resourceMetrics["scopeMetrics"] = std::move(scopes);
-    Json::Value root(Json::objectValue);
-    Json::Value entries(Json::arrayValue);
+    JsonValue root(JsonValue::Type::Object);
+    JsonValue entries(JsonValue::Type::Array);
     entries.append(std::move(resourceMetrics));
     root["resourceMetrics"] = std::move(entries);
     return serializeJson(root);
@@ -778,7 +771,7 @@ std::string OtlpExporter::buildTracesPayload(
     const auto hexOf = [](const auto &bytes) {
         return utils::binaryStringToHex(bytes.data(), bytes.size(), true);
     };
-    Json::Value spans(Json::arrayValue);
+    JsonValue spans(JsonValue::Type::Array);
     for (const auto &record : batch)
     {
         utils::TraceContext ids;
@@ -786,7 +779,7 @@ std::string OtlpExporter::buildTracesPayload(
         ids.spanId = record.spanId;
         if (!ids.isValid())
             continue;
-        Json::Value span(Json::objectValue);
+        JsonValue span(JsonValue::Type::Object);
         span["traceId"] = hexOf(record.traceId);
         span["spanId"] = hexOf(record.spanId);
         if (record.hasParent)
@@ -795,7 +788,7 @@ std::string OtlpExporter::buildTracesPayload(
         span["kind"] = static_cast<int>(record.kind);
         span["startTimeUnixNano"] = std::to_string(record.startUnixNano);
         span["endTimeUnixNano"] = std::to_string(record.endUnixNano);
-        Json::Value attrs(Json::arrayValue);
+        JsonValue attrs(JsonValue::Type::Array);
         if (!record.httpMethod.empty())
             attrs.append(
                 stringAttribute("http.method", record.httpMethod));
@@ -803,9 +796,9 @@ std::string OtlpExporter::buildTracesPayload(
             attrs.append(stringAttribute("http.route", record.route));
         if (record.httpStatus != 0)
         {
-            Json::Value entry(Json::objectValue);
+            JsonValue entry(JsonValue::Type::Object);
             entry["key"] = "http.status_code";
-            Json::Value val(Json::objectValue);
+            JsonValue val(JsonValue::Type::Object);
             val["intValue"] = std::to_string(record.httpStatus);
             entry["value"] = std::move(val);
             attrs.append(std::move(entry));
@@ -815,18 +808,18 @@ std::string OtlpExporter::buildTracesPayload(
     }
     if (spans.empty())
         return std::string();
-    Json::Value scope(Json::objectValue);
-    Json::Value scopeObj(Json::objectValue);
+    JsonValue scope(JsonValue::Type::Object);
+    JsonValue scopeObj(JsonValue::Type::Object);
     scopeObj["name"] = "drogon.tracing";
     scope["scope"] = std::move(scopeObj);
     scope["spans"] = std::move(spans);
-    Json::Value resourceSpans(Json::objectValue);
+    JsonValue resourceSpans(JsonValue::Type::Object);
     resourceSpans["resource"] = resourceJson();
-    Json::Value scopes(Json::arrayValue);
+    JsonValue scopes(JsonValue::Type::Array);
     scopes.append(std::move(scope));
     resourceSpans["scopeSpans"] = std::move(scopes);
-    Json::Value root(Json::objectValue);
-    Json::Value entries(Json::arrayValue);
+    JsonValue root(JsonValue::Type::Object);
+    JsonValue entries(JsonValue::Type::Array);
     entries.append(std::move(resourceSpans));
     root["resourceSpans"] = std::move(entries);
     return serializeJson(root);
@@ -1001,7 +994,7 @@ void OtlpExporter::postOnLoop(std::string path,
     }
     const std::string retryPath = path;
     std::string retryBody = body;
-    auto req = HttpRequest::newHttpJsonRequest(Json::Value(Json::objectValue));
+    auto req = HttpRequest::newHttpJsonRequest(JsonValue(JsonValue::Type::Object));
     req->setMethod(Post);
     req->setPath(std::move(path));
     req->setBody(std::move(body));

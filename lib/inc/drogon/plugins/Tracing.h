@@ -108,7 +108,7 @@ class DROGON_EXPORT Tracing : public drogon::Plugin<Tracing>,
     {
     }
 
-    void initAndStart(const Json::Value &config) override;
+    void initAndStart(const JsonValue &config) override;
     void shutdown() override;
     static const char *traceContextAttributeKey()
     {

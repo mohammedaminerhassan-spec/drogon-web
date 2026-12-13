@@ -17,7 +17,7 @@ class DROGON_EXPORT SecureSSLRedirector
     SecureSSLRedirector()
     {
     }
-    void initAndStart(const Json::Value &config) override;
+    void initAndStart(const JsonValue &config) override;
     void shutdown() override;
 
   private:

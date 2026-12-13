@@ -21,7 +21,7 @@ ConfigAdapterManager &ConfigAdapterManager::instance()
     return instance;
 }
 
-Json::Value ConfigAdapterManager::getJson(const std::string &content,
+JsonValue ConfigAdapterManager::getJson(const std::string &content,
                                           std::string ext) const noexcept(false)
 {
     std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);

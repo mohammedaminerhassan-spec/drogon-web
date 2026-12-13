@@ -8,11 +8,6 @@
 #include <tuple>
 #include <type_traits>
 
-namespace Json
-{
-class Value;
-}
-
 namespace drogon
 {
 namespace orm
@@ -237,7 +232,7 @@ class DROGON_EXPORT Criteria
         : Criteria(colName, (const CompareOperator &)opera)
     {
     }
-    explicit Criteria(const Json::Value &json) noexcept(false);
+    explicit Criteria(const JsonValue &json) noexcept(false);
     Criteria() = default;
     void outputArgs(internal::SqlBinder &binder) const
     {

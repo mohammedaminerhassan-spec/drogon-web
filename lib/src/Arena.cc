@@ -8,6 +8,10 @@
 #include <stdexcept>
 #include <utility>
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
 namespace drogon
 {
 namespace utils
@@ -176,6 +180,17 @@ Arena::Block *Arena::createBlock(size_t payloadCapacity,
     }
     const size_t total = headerBytes + payloadCapacity;
     void *raw = ::operator new(total, std::align_val_t(blockAlignment));
+#if defined(__linux__)
+    // Transparent huge pages for large arena blocks: fewer TLB
+    // misses on the streaming/serialization hot paths that walk
+    // arena storage. Best-effort hint only (ignored when THP is
+    // unavailable or the allocation is not page-aligned); large
+    // allocations already arrive via mmap from the allocator.
+    if (total >= 256 * 1024)
+    {
+        (void)::madvise(raw, total, MADV_HUGEPAGE);
+    }
+#endif
     Block *block = new (raw) Block();
     block->payload = static_cast<char *>(raw) + headerBytes;
     block->capacity = payloadCapacity;

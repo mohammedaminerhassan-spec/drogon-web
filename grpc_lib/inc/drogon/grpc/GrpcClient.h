@@ -1,6 +1,7 @@
 #pragma once
 
 #include <drogon/exports.h>
+#include <drogon/utils/Deadline.h>
 #include <drogon/grpc/GrpcException.h>
 #include <drogon/grpc/GrpcResult.h>
 #include <google/protobuf/message_lite.h>
@@ -116,6 +117,12 @@ struct GrpcCallOptions
     std::chrono::milliseconds timeout{0};
     std::chrono::system_clock::time_point deadline{};
     bool hasDeadline{false};
+    // Application deadline from drogon::Deadline (steady-clock
+    // based). When set and not none, it takes precedence over
+    // deadline/timeout: an already-expired deadline fails the call
+    // before it starts, otherwise the remaining time is converted
+    // to a system-clock deadline for grpc::ClientContext.
+    std::optional<Deadline> drogonDeadline;
     std::map<std::string, std::string> metadata;
 
     GrpcCallOptions &withTimeout(std::chrono::milliseconds value)
@@ -130,6 +137,11 @@ struct GrpcCallOptions
         hasDeadline = true;
         return *this;
     }
+    GrpcCallOptions &withDeadline(const Deadline &value)
+    {
+        drogonDeadline = value;
+        return *this;
+    }
     GrpcCallOptions &withMetadata(std::string key, std::string value)
     {
         metadata[std::move(key)] = std::move(value);
@@ -138,6 +150,20 @@ struct GrpcCallOptions
     std::optional<std::chrono::system_clock::time_point> effectiveDeadline()
         const
     {
+        if (drogonDeadline && !drogonDeadline->isNone())
+        {
+            if (drogonDeadline->expired())
+            {
+                return std::chrono::system_clock::time_point::min();
+            }
+            auto remaining = std::chrono::duration_cast<
+                std::chrono::milliseconds>(drogonDeadline->remaining());
+            if (remaining.count() <= 0)
+            {
+                return std::chrono::system_clock::now();
+            }
+            return internal::grpcDeadlineFromNowSaturating(remaining);
+        }
         if (hasDeadline)
         {
             return deadline;
@@ -782,6 +808,15 @@ class DROGON_EXPORT GrpcClient
         return syncUnaryCall<Req, Resp>(method, request, options);
     }
     template <typename Req, typename Resp>
+    Resp callUnarySync(const std::string &method,
+                       const Req &request,
+                       Deadline deadline)
+    {
+        GrpcCallOptions options;
+        options.withDeadline(deadline);
+        return syncUnaryCall<Req, Resp>(method, request, options);
+    }
+    template <typename Req, typename Resp>
     std::vector<Resp> callServerStreamSync(
         const std::string &method,
         const Req &request,
@@ -898,6 +933,16 @@ class DROGON_EXPORT GrpcClient
                                      std::move(ecb),
                                      options);
             });
+    }
+    template <typename Req, typename Resp>
+    internal::GrpcUnaryAwaiter<Resp> callUnaryCoro(
+        const std::string &method,
+        const Req &request,
+        Deadline deadline)
+    {
+        GrpcCallOptions options;
+        options.withDeadline(deadline);
+        return callUnaryCoro<Req, Resp>(method, request, options);
     }
     template <typename Req, typename Resp>
     internal::GrpcUnaryAwaiter<std::vector<Resp>> callServerStreamCoro(

@@ -4,7 +4,7 @@
 #include <drogon/HttpTypes.h>
 #include <drogon/utils/Utilities.h>
 #include <drogon/version.h>
-#include <json/json.h>
+#include <drogon/JsonValue.h>
 #include <trantor/utils/AsyncFileLogger.h>
 #include <algorithm>
 #include <atomic>
@@ -351,12 +351,12 @@ std::shared_ptr<PluginBase> HttpAppFrameworkImpl::getSharedPlugin(
 void HttpAppFrameworkImpl::addPlugin(
     const std::string &name,
     const std::vector<std::string> &dependencies,
-    const Json::Value &config)
+    const JsonValue &config)
 {
     assert(!isRunning());
-    Json::Value pluginConfig;
+    JsonValue pluginConfig;
     pluginConfig["name"] = name;
-    Json::Value deps(Json::arrayValue);
+    JsonValue deps(JsonValue::Type::Array);
     for (const auto &dep : dependencies)
     {
         deps.append(dep);
@@ -367,7 +367,7 @@ void HttpAppFrameworkImpl::addPlugin(
     plugins.append(pluginConfig);
 }
 
-void HttpAppFrameworkImpl::addPlugins(const Json::Value &configs)
+void HttpAppFrameworkImpl::addPlugins(const JsonValue &configs)
 {
     assert(!isRunning());
     assert(configs.isArray());
@@ -416,7 +416,7 @@ HttpAppFramework &HttpAppFrameworkImpl::loadConfigFile(
     return *this;
 }
 
-HttpAppFramework &HttpAppFrameworkImpl::loadConfigJson(const Json::Value &data)
+HttpAppFramework &HttpAppFrameworkImpl::loadConfigJson(const JsonValue &data)
 {
     ConfigLoader loader(data);
     loader.load();
@@ -424,7 +424,7 @@ HttpAppFramework &HttpAppFrameworkImpl::loadConfigJson(const Json::Value &data)
     return *this;
 }
 
-HttpAppFramework &HttpAppFrameworkImpl::loadConfigJson(Json::Value &&data)
+HttpAppFramework &HttpAppFrameworkImpl::loadConfigJson(JsonValue &&data)
 {
     ConfigLoader loader(std::move(data));
     loader.load();
@@ -1186,12 +1186,12 @@ HttpAppFramework &HttpAppFrameworkImpl::setupFileLogger()
                     baseName.replace_extension(".log");
                 auto sizeLimit = logfileSize_;
                 if (sizeLimit == 0)
-                    sizeLimit = std::numeric_limits<std::size_t>::max();
+                    sizeLimit = (std::numeric_limits<std::size_t>::max)();
                 sinks.push_back(
                     std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
                         (fsLogPath / baseName).string(),
                         sizeLimit,
-                        std::min(logfileMaxNum_, std::size_t(20000)),
+                        (std::min)(logfileMaxNum_, std::size_t(20000)),
                         false));
             }
             else

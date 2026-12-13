@@ -1,6 +1,6 @@
 #pragma once
 
-#include <json/value.h>
+#include <drogon/JsonValue.h>
 #include <memory>
 #include <string>
 #include <drogon/HttpTypes.h>
@@ -38,7 +38,7 @@ class WebSocketConnection
         std::string_view msg,
         const WebSocketMessageType type = WebSocketMessageType::Text) = 0;
     virtual void sendJson(
-        const Json::Value &json,
+        const JsonValue &json,
         const WebSocketMessageType type = WebSocketMessageType::Text) = 0;
     virtual const trantor::InetAddress &localAddr() const = 0;
     virtual const trantor::InetAddress &peerAddr() const = 0;

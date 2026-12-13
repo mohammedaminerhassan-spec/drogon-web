@@ -10,9 +10,10 @@
 
 namespace
 {
+using drogon::JsonValue;
 constexpr double kMinGradient = 0.5;
 
-bool readBool(const Json::Value &config, const char *key, bool fallback)
+bool readBool(const JsonValue &config, const char *key, bool fallback)
 {
     if (!config.isMember(key))
         return fallback;
@@ -26,7 +27,7 @@ bool readBool(const Json::Value &config, const char *key, bool fallback)
     }
     return value.asBool();
 }
-double readDouble(const Json::Value &config,
+double readDouble(const JsonValue &config,
                   const char *key,
                   double fallback)
 {
@@ -412,10 +413,10 @@ void CongestionControl::scheduleSweep()
     });
 }
 
-void CongestionControl::initAndStart(const Json::Value &config)
+void CongestionControl::initAndStart(const JsonValue &config)
 {
-    const Json::Value emptyObject(Json::objectValue);
-    const Json::Value &cfg = config.isObject() ? config : emptyObject;
+    const JsonValue emptyObject(JsonValue::Type::Object);
+    const JsonValue &cfg = config.isObject() ? config : emptyObject;
     if (!config.isNull() && !config.isObject())
     {
         LOG_ERROR << "CongestionControl: plugin config must be an "

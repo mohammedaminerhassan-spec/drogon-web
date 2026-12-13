@@ -10,7 +10,7 @@ class PluginsManager : trantor::NonCopyable
 {
   public:
     void initializeAllPlugins(
-        const Json::Value &configs,
+        const JsonValue &configs,
         const std::function<void(PluginBase *)> &forEachCallback);
 
     PluginBase *getPlugin(const std::string &pluginName);

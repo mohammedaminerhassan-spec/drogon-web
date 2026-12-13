@@ -145,6 +145,20 @@ bool Result::isNull(Result::SizeType row, Result::RowSizeType column) const
     return resultPtr_->isNull(row, column);
 }
 
+std::string_view Result::valueView(SizeType row, RowSizeType column) const
+{
+    if (!resultPtr_ || isNull(row, column))
+    {
+        return std::string_view{};
+    }
+    const char *value = getValue(row, column);
+    if (value == nullptr)
+    {
+        return std::string_view{};
+    }
+    return std::string_view{value, getLength(row, column)};
+}
+
 Result::FieldSizeType Result::getLength(Result::SizeType row,
                                         Result::RowSizeType column) const
 {

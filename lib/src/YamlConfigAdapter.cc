@@ -6,7 +6,7 @@ using namespace drogon;
 #ifdef HAS_YAML_CPP
 namespace YAML
 {
-static bool yaml2json(const Node &node, Json::Value &jsonValue)
+static bool yaml2json(const Node &node, JsonValue &jsonValue)
 {
     if (node.IsNull())
     {
@@ -18,7 +18,7 @@ static bool yaml2json(const Node &node, Json::Value &jsonValue)
         {
             try
             {
-                jsonValue = node.as<Json::Value::Int64>();
+                jsonValue = node.as<int64_t>();
                 return true;
             }
             catch (const YAML::BadConversion &e)
@@ -42,7 +42,7 @@ static bool yaml2json(const Node &node, Json::Value &jsonValue)
             }
         }
 
-        Json::Value v(node.Scalar());
+        JsonValue v(node.Scalar());
         jsonValue.swapPayload(v);
         return true;
     }
@@ -50,7 +50,7 @@ static bool yaml2json(const Node &node, Json::Value &jsonValue)
     {
         for (std::size_t i = 0; i < node.size(); i++)
         {
-            Json::Value v;
+            JsonValue v;
             if (yaml2json(node[i], v))
             {
                 jsonValue.append(v);
@@ -67,7 +67,7 @@ static bool yaml2json(const Node &node, Json::Value &jsonValue)
     {
         for (YAML::const_iterator it = node.begin(); it != node.end(); ++it)
         {
-            Json::Value v;
+            JsonValue v;
             if (yaml2json(it->second, v))
             {
                 jsonValue[it->first.Scalar()] = v;
@@ -85,9 +85,9 @@ static bool yaml2json(const Node &node, Json::Value &jsonValue)
 }
 
 template <>
-struct convert<Json::Value>
+struct convert<JsonValue>
 {
-    static bool decode(const Node &node, Json::Value &rhs)
+    static bool decode(const Node &node, JsonValue &rhs)
     {
         return yaml2json(node, rhs);
     };
@@ -95,17 +95,17 @@ struct convert<Json::Value>
 }
 
 #endif
-Json::Value YamlConfigAdapter::getJson(const std::string &content) const
+JsonValue YamlConfigAdapter::getJson(const std::string &content) const
     noexcept(false)
 {
 #if HAS_YAML_CPP
     YAML::Node config = YAML::Load(content);
     if (!config.IsNull())
     {
-        return config.as<Json::Value>();
+        return config.as<JsonValue>();
     }
     else
-        return Json::Value();
+        return JsonValue();
 #else
     throw std::runtime_error("please install yaml-cpp library");
 #endif

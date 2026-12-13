@@ -1,7 +1,7 @@
 #pragma once
 
 #include <drogon/DrObject.h>
-#include <json/json.h>
+#include <drogon/JsonValue.h>
 #include <memory>
 #include <trantor/utils/Logger.h>
 #include <trantor/utils/NonCopyable.h>
@@ -41,7 +41,7 @@ class DROGON_EXPORT PluginBase : public virtual DrObjectBase,
             abort();
         }
     }
-    virtual void initAndStart(const Json::Value &config) = 0;
+    virtual void initAndStart(const JsonValue &config) = 0;
     virtual void shutdown() = 0;
 
     virtual ~PluginBase()
@@ -57,7 +57,7 @@ class DROGON_EXPORT PluginBase : public virtual DrObjectBase,
     PluginStatus status_{PluginStatus::None};
     friend class PluginsManager;
 
-    void setConfig(const Json::Value &config)
+    void setConfig(const JsonValue &config)
     {
         config_ = config;
     }
@@ -72,7 +72,7 @@ class DROGON_EXPORT PluginBase : public virtual DrObjectBase,
         initializedCallback_ = cb;
     }
 
-    Json::Value config_;
+    JsonValue config_;
     std::vector<PluginBase *> dependencies_;
     std::function<void(PluginBase *)> initializedCallback_;
 };

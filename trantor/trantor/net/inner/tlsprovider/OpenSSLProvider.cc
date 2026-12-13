@@ -22,7 +22,7 @@
 #include "callbacks.h"
 
 using namespace trantor;
-static bool sslInitFlag = []() {
+[[maybe_unused]] static bool sslInitFlag = []() {
 #if OPENSSL_VERSION_NUMBER < 0x10100000L
     SSL_library_init();
     OpenSSL_add_all_algorithms();

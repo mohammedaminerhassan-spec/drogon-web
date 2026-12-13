@@ -3,6 +3,7 @@
 #include "DbConnection.h"
 #include <drogon/orm/DbClient.h>
 #include <trantor/net/EventLoopThreadPool.h>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <queue>
@@ -93,7 +94,9 @@ class DbClientLockFree : public DbClient,
         std::vector<int> &&length,
         std::vector<int> &&format,
         ResultCallback &&rcb,
-        std::function<void(const std::exception_ptr &)> &&ecb);
+        std::function<void(const std::exception_ptr &)> &&ecb,
+        std::chrono::duration<double> timeoutDuration,
+        Deadline deadline);
     void handleNewTask(const DbConnectionPtr &conn);
 #if LIBPQ_SUPPORTS_BATCH_MODE
     size_t connectionPos_{0};

@@ -32,7 +32,7 @@ class DROGON_EXPORT OtlpExporter
         int severityNumber{9};
         std::string severityText{"INFO"};
         std::string body;
-        std::vector<std::pair<std::string, Json::Value>> attributes;
+        std::vector<std::pair<std::string, JsonValue>> attributes;
         int64_t timeUnixNano{0};
         std::string traceIdHex;
         std::string spanIdHex;
@@ -41,12 +41,12 @@ class DROGON_EXPORT OtlpExporter
     OtlpExporter() = default;
     ~OtlpExporter() override;
 
-    void initAndStart(const Json::Value &config) override;
+    void initAndStart(const JsonValue &config) override;
     void shutdown() override;
     void logRecord(int severityNumber,
                    std::string severityText,
                    std::string body,
-                   std::vector<std::pair<std::string, Json::Value>>
+                   std::vector<std::pair<std::string, JsonValue>>
                        attributes = {});
     void logMessage(trantor::Logger::LogLevel level, std::string body);
     void registerCollector(
@@ -88,8 +88,8 @@ class DROGON_EXPORT OtlpExporter
     std::string buildMetricsPayload();
     std::string buildTracesPayload(
         const std::vector<utils::SpanRecord> &batch);
-    Json::Value resourceJson() const;
-    void scheduleCollectorConfig(const Json::Value &config);
+    JsonValue resourceJson() const;
+    void scheduleCollectorConfig(const JsonValue &config);
     std::string endpoint_;
     std::string serviceName_{"drogon-app"};
     std::string serviceVersion_;

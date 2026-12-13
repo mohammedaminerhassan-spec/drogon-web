@@ -47,7 +47,7 @@ using namespace drogon::plugin;
 
 bool AccessLogger::useRealIp_ = false;
 
-void AccessLogger::initAndStart(const Json::Value &config)
+void AccessLogger::initAndStart(const JsonValue &config)
 {
     useLocalTime_ = config.get("use_local_time", true).asBool();
     showMicroseconds_ = config.get("show_microseconds", true).asBool();
@@ -90,13 +90,18 @@ void AccessLogger::initAndStart(const Json::Value &config)
                        {"$upstream_http_content-type", outputRespContentType},
                        {"$upstream_http_content_type", outputRespContentType}};
     auto format = config.get("log_format", "").asString();
-    if (format.empty())
+    jsonAuditMode_ = format == "json";
+    if (!jsonAuditMode_)
     {
-        format =
-            "$request_date $method $url [$body_bytes_received] ($remote_addr - "
-            "$local_addr) $status $body_bytes_sent $processing_time";
+        if (format.empty())
+        {
+            format =
+                "$request_date $method $url [$body_bytes_received] "
+                "($remote_addr - "
+                "$local_addr) $status $body_bytes_sent $processing_time";
+        }
+        createLogFunctions(format);
     }
-    createLogFunctions(format);
     auto logPath = config.get("log_path", "").asString();
 
     if (config.isMember("path_exempt"))
@@ -257,6 +262,75 @@ void AccessLogger::logging(trantor::LogStream &stream,
                            const drogon::HttpRequestPtr &req,
                            const drogon::HttpResponsePtr &resp)
 {
+    if (jsonAuditMode_)
+    {
+        // Structured audit record. Deliberately excludes headers,
+        // bodies, cookies and the query string (which may carry
+        // tokens): only routing/status/timing/trace fields that are
+        // safe to retain for banking-grade audit trails.
+        JsonValue audit(JsonValue::Type::Object);
+        const auto start = req->creationDate();
+        const auto end = trantor::Date::now();
+        audit["ts_us"] = JsonValue(start.microSecondsSinceEpoch());
+        audit["method"] = JsonValue(
+            req->methodString() != nullptr
+                ? std::string(req->methodString())
+                : std::string{});
+        audit["path"] = JsonValue(std::string(req->path()));
+        audit["status"] =
+            JsonValue(static_cast<int64_t>(resp->statusCode()));
+        audit["latency_ms"] = JsonValue(
+            static_cast<double>(end.microSecondsSinceEpoch() -
+                                start.microSecondsSinceEpoch()) /
+            1000.0);
+        audit["remote_addr"] = JsonValue(
+            useRealIp_ ? RealIpResolver::GetRealAddr(req).toIpPort()
+                       : req->peerAddr().toIpPort());
+        audit["response_bytes"] =
+            JsonValue(static_cast<int64_t>(resp->getBody().size()));
+        drogon::utils::TraceContext traceContext;
+        bool haveTraceContext = false;
+        if (const auto *current = drogon::utils::getCurrentTraceContext();
+            current != nullptr && current->isValid())
+        {
+            traceContext = *current;
+            haveTraceContext = true;
+        }
+        else if (drogon::utils::parseTraceparent(
+                     req->getHeader("traceparent"), traceContext))
+        {
+            haveTraceContext = true;
+        }
+        if (haveTraceContext)
+        {
+            const auto traceparent =
+                drogon::utils::formatTraceparent(traceContext);
+            if (traceparent.size() >= 35)
+                audit["trace_id"] =
+                    JsonValue(traceparent.substr(3, 32));
+        }
+        if (auto attrs = req->attributes())
+        {
+            if (attrs->find("drogon.jwt.claims"))
+            {
+                const auto claims =
+                    attrs->get<JsonValue>("drogon.jwt.claims");
+                if (claims.isObject() && claims.isMember("sub") &&
+                    claims["sub"].isString())
+                {
+                    audit["subject"] = JsonValue(claims["sub"].asString());
+                }
+            }
+        }
+        const auto &userAgent = req->getHeader("user-agent");
+        if (!userAgent.empty())
+        {
+            audit["user_agent"] = JsonValue(std::string(
+                std::string_view(userAgent).substr(0, 256)));
+        }
+        stream << audit.toJsonString();
+        return;
+    }
     for (auto &func : logFunctions_)
     {
         func(stream, req, resp);

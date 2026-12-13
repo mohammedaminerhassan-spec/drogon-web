@@ -8,10 +8,9 @@
 #include <drogon/orm/Row.h>
 #include <drogon/orm/RowIterator.h>
 #include <string_view>
-#include <json/writer.h>
+#include <drogon/JsonValue.h>
 #include <trantor/utils/Logger.h>
 #include <trantor/utils/NonCopyable.h>
-#include <json/json.h>
 #include <functional>
 #include <iostream>
 #include <map>
@@ -368,7 +367,11 @@ class DROGON_EXPORT SqlBinder : public trantor::NonCopyable
         std::shared_ptr<void> obj = std::make_shared<ParaType>(parameter);
         if (type_ == ClientType::PostgreSQL)
         {
-            switch (sizeof(T))
+            // NOTE: sizeof(ParaType), not sizeof(T): T is a forwarding
+            // reference, so for an lvalue argument sizeof(T) is the
+            // size of a reference (8 on LP64) while the allocation
+            // above holds exactly sizeof(ParaType) bytes.
+            switch (sizeof(ParaType))
             {
                 case 2:
                     *std::static_pointer_cast<uint16_t>(obj) =
@@ -388,7 +391,7 @@ class DROGON_EXPORT SqlBinder : public trantor::NonCopyable
             }
             objs_.push_back(obj);
             parameters_.push_back((char *)obj.get());
-            lengths_.push_back(sizeof(T));
+            lengths_.push_back(sizeof(ParaType));
             formats_.push_back(1);
         }
         else if (type_ == ClientType::Mysql)
@@ -403,7 +406,7 @@ class DROGON_EXPORT SqlBinder : public trantor::NonCopyable
             objs_.push_back(obj);
             parameters_.push_back((char *)obj.get());
             lengths_.push_back(0);
-            switch (sizeof(T))
+            switch (sizeof(ParaType))
             {
                 case 1:
                     formats_.push_back(Sqlite3TypeChar);
@@ -542,48 +545,42 @@ class DROGON_EXPORT SqlBinder : public trantor::NonCopyable
         return *this << nullptr;
     }
 
-    self &operator<<(const Json::Value &j) noexcept(true)
+    self &operator<<(const JsonValue &j) noexcept(true)
     {
         switch (j.type())
         {
-            case Json::nullValue:
+            case JsonValue::Type::Null:
                 return *this << nullptr;
-            case Json::intValue:
+            case JsonValue::Type::Int:
                 return *this << j.asInt64();
-            case Json::uintValue:
+            case JsonValue::Type::UInt:
                 return *this << j.asUInt64();
-            case Json::realValue:
+            case JsonValue::Type::Double:
                 return *this << j.asDouble();
-            case Json::stringValue:
+            case JsonValue::Type::String:
                 return *this << j.asString();
-            case Json::booleanValue:
+            case JsonValue::Type::Bool:
                 return *this << j.asBool();
-            case Json::arrayValue:
-            case Json::objectValue:
+            case JsonValue::Type::Array:
+            case JsonValue::Type::Object:
             default:
-                static Json::StreamWriterBuilder jsonBuilder;
-                std::once_flag once_json;
-                std::call_once(once_json,
-                               []() { jsonBuilder["indentation"] = ""; });
-                return *this << Json::writeString(jsonBuilder, j);
+                return *this << j.toJsonString();
         }
     }
 
-    self &operator<<(Json::Value &j) noexcept(true)
+    self &operator<<(JsonValue &j) noexcept(true)
     {
-        return *this << static_cast<const Json::Value &>(j);
+        return *this << static_cast<const JsonValue &>(j);
     }
 
-    self &operator<<(Json::Value &&j) noexcept(true)
+    self &operator<<(JsonValue &&j) noexcept(true)
     {
-        return *this << static_cast<const Json::Value &>(j);
+        return *this << static_cast<const JsonValue &>(j);
     }
 
     void exec() noexcept(false);
 
   private:
-    static int getMysqlTypeBySize(size_t size);
-
     template <typename T>
     static int getMysqlType()
     {

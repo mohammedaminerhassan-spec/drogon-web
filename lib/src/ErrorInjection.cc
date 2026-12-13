@@ -12,6 +12,7 @@
 
 namespace
 {
+using drogon::JsonValue;
 constexpr int kDefaultMaxDelayMs = 5000;
 constexpr int kHardMaxDelayMs = 5000;
 bool isSafeToken(const std::string &value)
@@ -35,7 +36,7 @@ std::string toLowerString(std::string value)
     return value;
 }
 
-bool readBool(const Json::Value &config,
+bool readBool(const JsonValue &config,
               const char *key,
               bool fallback)
 {
@@ -52,7 +53,7 @@ bool readBool(const Json::Value &config,
     return value.asBool();
 }
 
-int readMaxDelayMs(const Json::Value &config)
+int readMaxDelayMs(const JsonValue &config)
 {
     if (!config.isMember("max_delay_ms"))
         return kDefaultMaxDelayMs;
@@ -399,10 +400,10 @@ void ErrorInjection::onPreRouting(const HttpRequestPtr &req,
                    });
 }
 
-void ErrorInjection::initAndStart(const Json::Value &config)
+void ErrorInjection::initAndStart(const JsonValue &config)
 {
-    const Json::Value emptyObject(Json::objectValue);
-    const Json::Value &cfg = config.isObject() ? config : emptyObject;
+    const JsonValue emptyObject(JsonValue::Type::Object);
+    const JsonValue &cfg = config.isObject() ? config : emptyObject;
     if (!config.isNull() && !config.isObject())
     {
         LOG_ERROR << "ErrorInjection: plugin config must be an "

@@ -3,6 +3,7 @@
 #include <drogon/exports.h>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <future>
 #include <algorithm>
 #include <assert.h>
@@ -124,6 +125,12 @@ class DROGON_EXPORT Result
     SizeType affectedRows() const noexcept;
     unsigned long long insertId() const noexcept;
     SqlType getSqlType(SizeType column) const;
+    // Zero-copy view of one stored field value (row, column), with no
+    // allocation. Null fields and an empty (null-impl) Result yield an
+    // empty view. The view stays valid while this Result and the
+    // connection result behind it are alive. Column and row indices
+    // must be in range, exactly as for operator[] and Field access.
+    std::string_view valueView(SizeType row, RowSizeType column) const;
     const std::string &getNativeTypeName(SizeType column) const;
     int getColumnLength(SizeType column) const;
     int getPrecision(SizeType column) const;

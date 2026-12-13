@@ -1,12 +1,21 @@
 #include "WebSocketConnectionImpl.h"
 #include "HttpAppFrameworkImpl.h"
 #include <drogon/utils/Utilities.h>
-#include <json/value.h>
-#include <json/writer.h>
+#include <drogon/JsonValue.h>
 #include <zlib.h>
+#include <simdjson.h>
 #include <cstring>
 #include <thread>
 #include <limits>
+#if defined(__AVX2__) && \
+    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
+     defined(_M_IX86))
+#define DROGON_WS_AVX2_BODY 1
+#include <immintrin.h>
+#if defined(_MSC_VER) && !defined(__GNUC__) && !defined(__clang__)
+#include <intrin.h>
+#endif
+#endif
 
 using namespace drogon;
 
@@ -21,6 +30,82 @@ inline uint32_t load32(const char *p)
 inline void store32(char *p, uint32_t v)
 {
     std::memcpy(p, &v, sizeof(v));
+}
+#if defined(DROGON_WS_AVX2_BODY)
+inline bool detectAvx2Support()
+{
+#if defined(_MSC_VER) && !defined(__GNUC__) && !defined(__clang__)
+    int regs[4] = {0, 0, 0, 0};
+    __cpuidex(regs, 1);
+    const unsigned int ecx = static_cast<unsigned int>(regs[2]);
+    const bool hasAvx = (ecx & (1u << 28)) != 0;
+    const bool hasOsxSave = (ecx & (1u << 27)) != 0;
+    if (!hasAvx || !hasOsxSave)
+        return false;
+    if ((_xgetbv(0) & 0x6u) != 0x6u)
+        return false;
+    __cpuidex(regs, 7);
+    return (static_cast<unsigned int>(regs[1]) & (1u << 5)) != 0;
+#else
+    return __builtin_cpu_supports("avx2") != 0;
+#endif
+}
+inline bool cpuHasAvx2()
+{
+    static const bool hasAvx2 = detectAvx2Support();
+    return hasAvx2;
+}
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx2")))
+#endif
+inline size_t applyMaskAvx2Blocks(char *out,
+                                  const char *in,
+                                  size_t len,
+                                  uint32_t maskWord)
+{
+    const __m256i mask = _mm256_set1_epi32(static_cast<int>(maskWord));
+    size_t i = 0;
+    for (; i + 32 <= len; i += 32)
+    {
+        const __m256i data = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i *>(in + i));
+        const __m256i xored = _mm256_xor_si256(data, mask);
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(out + i), xored);
+    }
+    return i;
+}
+#endif
+// XORs len bytes with the repeating 4 byte masking key. The keystream
+// phase is zero at every call site (payload start, or a chunk whose
+// offset is a multiple of 4), for both directions of the connection.
+inline void applyWebSocketMask(char *out,
+                               const char *in,
+                               size_t len,
+                               uint32_t maskWord,
+                               const unsigned char *maskBytes)
+{
+    size_t i = 0;
+#if defined(DROGON_WS_AVX2_BODY)
+    if (len >= 32 && cpuHasAvx2())
+    {
+        i = applyMaskAvx2Blocks(out, in, len, maskWord);
+    }
+#endif
+    for (; i + 4 <= len; i += 4)
+        store32(out + i, load32(in + i) ^ maskWord);
+    for (; i < len; ++i)
+        out[i] = static_cast<char>(in[i] ^ maskBytes[i % 4]);
+}
+// Fast UTF-8 validation for reassembled text payloads and close
+// reasons. Small inputs go through the scalar validator in Utilities
+// and larger inputs through the SIMD validator vendored with simdjson.
+// Both validators implement RFC 3629 (no overlong forms, no
+// surrogates, nothing above U+10FFFF), so the verdict is identical.
+inline bool isValidUtf8Text(const char *data, size_t len)
+{
+    if (len >= 64)
+        return simdjson::validate_utf8(data, len);
+    return utils::isValidUTF8(std::string_view(data, len));
 }
 bool compressPermessage(const char *data, size_t len, std::string &out)
 {
@@ -257,11 +342,12 @@ void WebSocketConnectionImpl::sendWsData(const char *msg,
         char *out = stackBuf + prefixLen;
         if (masked)
         {
-            size_t i = 0;
-            for (; i + 4 <= payloadLen; i += 4)
-                store32(out + i, load32(payload + i) ^ maskWord);
-            for (; i < payloadLen; ++i)
-                out[i] = static_cast<char>(payload[i] ^ prefix[prefixLen - 4 + (i % 4)]);
+            applyWebSocketMask(out,
+                               payload,
+                               static_cast<size_t>(payloadLen),
+                               maskWord,
+                               reinterpret_cast<const unsigned char *>(
+                                   prefix + prefixLen - 4));
         }
         else if (payloadLen > 0)
         {
@@ -271,29 +357,22 @@ void WebSocketConnectionImpl::sendWsData(const char *msg,
         return;
     }
     std::string frame;
-    frame.reserve(total);
-    frame.append(prefix, prefixLen);
+    frame.resize(total);
+    std::memcpy(frame.data(), prefix, prefixLen);
     if (masked)
     {
-        char chunk[4096];
-        size_t off = 0;
-        const size_t plen = static_cast<size_t>(payloadLen);
-        while (off < plen)
-        {
-            const size_t n = (std::min)(sizeof(chunk), plen - off);
-            size_t i = 0;
-            for (; i + 4 <= n; i += 4)
-                store32(chunk + i, load32(payload + off + i) ^ maskWord);
-            for (; i < n; ++i)
-                chunk[i] = static_cast<char>(
-                    payload[off + i] ^ prefix[prefixLen - 4 + (i % 4)]);
-            frame.append(chunk, n);
-            off += n;
-        }
+        applyWebSocketMask(frame.data() + prefixLen,
+                           payload,
+                           static_cast<size_t>(payloadLen),
+                           maskWord,
+                           reinterpret_cast<const unsigned char *>(
+                               prefix + prefixLen - 4));
     }
-    else
+    else if (payloadLen > 0)
     {
-        frame.append(payload, static_cast<size_t>(payloadLen));
+        std::memcpy(frame.data() + prefixLen,
+                    payload,
+                    static_cast<size_t>(payloadLen));
     }
     tcpConnectionPtr_->send(std::move(frame));
 }
@@ -304,26 +383,21 @@ void WebSocketConnectionImpl::send(const std::string_view msg,
     send(msg.data(), msg.length(), type);
 }
 
-void WebSocketConnectionImpl::sendJson(const Json::Value &json,
+void WebSocketConnectionImpl::sendJson(const JsonValue &json,
                                        const WebSocketMessageType type)
 {
-    static std::once_flag once;
-    static Json::StreamWriterBuilder builder;
-    std::call_once(once, []() {
-        builder["commentStyle"] = "None";
-        builder["indentation"] = "";
-        if (!app().isUnicodeEscapingUsedInJson())
-        {
-            builder["emitUTF8"] = true;
-        }
-        auto &precision = app().getFloatPrecisionInJson();
-        if (precision.first != 0)
-        {
-            builder["precision"] = precision.first;
-            builder["precisionType"] = precision.second;
-        }
-    });
-    auto msg = writeString(builder, json);
+    JsonValueWriteOptions options;
+    options.emitUTF8 = !app().isUnicodeEscapingUsedInJson();
+    const auto &precision = app().getFloatPrecisionInJson();
+    if (precision.first != 0)
+    {
+        options.precision = precision.first;
+        options.precisionType =
+            precision.second == "decimal"
+                ? JsonValueWriteOptions::FloatPrecisionType::DecimalPlaces
+                : JsonValueWriteOptions::FloatPrecisionType::SignificantDigits;
+    }
+    auto msg = json.toJsonString(options);
     send(msg.data(), msg.length(), type);
 }
 
@@ -579,11 +653,11 @@ bool WebSocketMessageParser::parse(trantor::MsgBuffer *buffer, bool isServer)
             payload.resize(oldLen + length);
             const uint32_t maskWord = load32(masks);
             char *out = payload.data() + oldLen;
-            size_t i = 0;
-            for (; i + 4 <= length; i += 4)
-                store32(out + i, load32(rawData + i) ^ maskWord);
-            for (; i < length; ++i)
-                out[i] = static_cast<char>(rawData[i] ^ masks[i % 4]);
+            applyWebSocketMask(out,
+                               rawData,
+                               length,
+                               maskWord,
+                               reinterpret_cast<const unsigned char *>(masks));
         }
         else
         {
@@ -597,7 +671,7 @@ bool WebSocketMessageParser::parse(trantor::MsgBuffer *buffer, bool isServer)
         {
             if (frameType == WebSocketMessageType::Close &&
                 payload.size() > 2 &&
-                !utils::isValidUTF8(std::string_view(payload).substr(2)))
+                !isValidUtf8Text(payload.data() + 2, payload.size() - 2))
             {
                 LOG_ERROR << "Bad frame: invalid UTF-8 in Close reason";
                 return false;
@@ -628,7 +702,7 @@ bool WebSocketMessageParser::parse(trantor::MsgBuffer *buffer, bool isServer)
                 message_.swap(decompressed);
             }
             if (type_ == WebSocketMessageType::Text &&
-                !utils::isValidUTF8(message_))
+                !isValidUtf8Text(message_.data(), message_.size()))
             {
                 LOG_ERROR << "Bad frame: invalid UTF-8 in text message";
                 return false;

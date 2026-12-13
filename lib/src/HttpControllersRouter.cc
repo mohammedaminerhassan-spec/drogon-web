@@ -590,7 +590,7 @@ RouteResult HttpControllersRouter::route(const HttpRequestImplPtr &req)
             auto &ctrlInfo = it->second;
             req->setMatchedPathPattern(it->first);
             auto &binder = ctrlInfo.binders_[req->method()];
-            if (!binder)
+            if (!binder) [[unlikely]]
             {
                 return {RouteResult::MethodNotAllowed, nullptr};
             }
@@ -610,14 +610,14 @@ RouteResult HttpControllersRouter::route(const HttpRequestImplPtr &req)
         {
             const auto &ctrlRegex = item.regex_;
             if (item.binders_[req->method()] &&
-                std::regex_match(req->path(), result, ctrlRegex))
+                std::regex_match(path, result, ctrlRegex))
             {
                 routerItemPtr = &item;
                 break;
             }
         }
     }
-    if (!routerItemPtr)
+    if (!routerItemPtr) [[unlikely]]
     {
         return {RouteResult::NotFound, nullptr};
     }
@@ -625,7 +625,7 @@ RouteResult HttpControllersRouter::route(const HttpRequestImplPtr &req)
     assert(Invalid > req->method());
     req->setMatchedPathPattern(routerItem.pathPattern_);
     auto &binder = routerItem.binders_[req->method()];
-    if (!binder)
+    if (!binder) [[unlikely]]
     {
         return {RouteResult::MethodNotAllowed, nullptr};
     }
@@ -693,7 +693,7 @@ RouteResult HttpControllersRouter::routeWs(const HttpRequestImplPtr &req)
             auto &ctrlInfo = iter->second;
             req->setMatchedPathPattern(iter->first);
             auto &binder = ctrlInfo.binders_[req->method()];
-            if (!binder)
+            if (!binder) [[unlikely]]
             {
                 return {RouteResult::MethodNotAllowed, nullptr};
             }
@@ -705,11 +705,11 @@ RouteResult HttpControllersRouter::routeWs(const HttpRequestImplPtr &req)
             {
                 auto const &wsCtrlRegex = ctrlInfo.regex_;
                 std::smatch result;
-                if (std::regex_match(req->path(), result, wsCtrlRegex))
+                if (std::regex_match(path, result, wsCtrlRegex))
                 {
                     req->setMatchedPathPattern(ctrlInfo.pathPattern_);
                     auto &binder = ctrlInfo.binders_[req->method()];
-                    if (!binder)
+                    if (!binder) [[unlikely]]
                     {
                         return {RouteResult::MethodNotAllowed, nullptr};
                     }

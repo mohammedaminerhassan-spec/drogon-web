@@ -73,7 +73,7 @@ bool isTrustedRedirectHost(const std::string &host)
 }
 }
 
-void SecureSSLRedirector::initAndStart(const Json::Value &config)
+void SecureSSLRedirector::initAndStart(const JsonValue &config)
 {
     if (config.isMember("ssl_redirect_exempt"))
     {

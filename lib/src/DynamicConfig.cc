@@ -4,8 +4,7 @@
 
 #include <trantor/utils/Logger.h>
 
-#include <json/json.h>
-
+#include <drogon/JsonValue.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/inotify.h>
@@ -166,7 +165,7 @@ bool readConfigFile(const std::string &path, std::string &out,
     }
     return true;
 }
-bool parseConfigJson(const std::string &content, Json::Value &out,
+bool parseConfigJson(const std::string &content, JsonValue &out,
                      std::string &error)
 {
     error.clear();
@@ -179,36 +178,21 @@ bool parseConfigJson(const std::string &content, Json::Value &out,
         error = "root JSON value must be an object";
         return false;
     }
-    static std::once_flag once;
-    static Json::CharReaderBuilder builder;
-    std::call_once(once, []() { builder["collectComments"] = false; });
-    JSONCPP_STRING errs;
-    std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
-    if (!reader->parse(content.c_str(),
-                       content.c_str() + content.size(),
-                       &out,
-                       &errs))
+    if (error.empty())
     {
-        error = errs.empty() ? std::string("JSON parse failed") : errs;
-        return false;
+        error = "JSON parse failed";
     }
-    if (!out.isObject())
-    {
-        error = "root JSON value must be an object";
-        return false;
-    }
-    error.clear();
-    return true;
+    return false;
 }
 
-const Json::Value *findDottedPath(const Json::Value &root,
+const JsonValue *findDottedPath(const JsonValue &root,
                                   std::string_view path)
 {
     if (path.empty())
     {
         return nullptr;
     }
-    const Json::Value *current = &root;
+    const JsonValue *current = &root;
     size_t begin = 0;
     for (;;)
     {
@@ -345,7 +329,7 @@ std::shared_ptr<DynamicConfig> DynamicConfig::create(
 bool DynamicConfig::loadInitial(std::string &errorOut)
 {
     std::string content;
-    Json::Value root;
+    JsonValue root;
     if (!readConfigFile(filePath_, content, errorOut))
     {
         setLastError(errorOut);
@@ -356,7 +340,7 @@ bool DynamicConfig::loadInitial(std::string &errorOut)
         setLastError(errorOut);
         return false;
     }
-    snapshot_.store(std::make_shared<const Json::Value>(std::move(root)));
+    snapshot_.store(std::make_shared<const JsonValue>(std::move(root)));
     setLastError("");
     return true;
 }
@@ -369,7 +353,7 @@ bool DynamicConfig::reloadFromDisk()
         std::lock_guard<std::recursive_mutex> lock(reloadMutex_);
         std::string content;
         std::string error;
-        Json::Value root;
+        JsonValue root;
         if (!readConfigFile(filePath_, content, error) ||
             !parseConfigJson(content, root, error))
         {
@@ -384,7 +368,7 @@ bool DynamicConfig::reloadFromDisk()
             if (!current || *current != root)
             {
                 changed =
-                    std::make_shared<const Json::Value>(std::move(root));
+                    std::make_shared<const JsonValue>(std::move(root));
                 snapshot_.store(changed);
                 generation_.fetch_add(1, std::memory_order_relaxed);
             }
@@ -471,7 +455,7 @@ std::string DynamicConfig::getString(std::string_view dottedPath,
     {
         return defaultValue;
     }
-    const Json::Value *value = findDottedPath(*snap, dottedPath);
+    const JsonValue *value = findDottedPath(*snap, dottedPath);
     if (value != nullptr && value->isString())
     {
         return value->asString();
@@ -487,7 +471,7 @@ int64_t DynamicConfig::getInt(std::string_view dottedPath,
     {
         return defaultValue;
     }
-    const Json::Value *value = findDottedPath(*snap, dottedPath);
+    const JsonValue *value = findDottedPath(*snap, dottedPath);
     if (value == nullptr)
     {
         return defaultValue;
@@ -528,7 +512,7 @@ uint64_t DynamicConfig::getUInt(std::string_view dottedPath,
     {
         return defaultValue;
     }
-    const Json::Value *value = findDottedPath(*snap, dottedPath);
+    const JsonValue *value = findDottedPath(*snap, dottedPath);
     if (value == nullptr)
     {
         return defaultValue;
@@ -567,7 +551,7 @@ double DynamicConfig::getDouble(std::string_view dottedPath,
     {
         return defaultValue;
     }
-    const Json::Value *value = findDottedPath(*snap, dottedPath);
+    const JsonValue *value = findDottedPath(*snap, dottedPath);
     if (value == nullptr || !value->isNumeric())
     {
         return defaultValue;
@@ -583,7 +567,7 @@ bool DynamicConfig::getBool(std::string_view dottedPath,
     {
         return defaultValue;
     }
-    const Json::Value *value = findDottedPath(*snap, dottedPath);
+    const JsonValue *value = findDottedPath(*snap, dottedPath);
     if (value != nullptr && value->isBool())
     {
         return value->asBool();

@@ -148,42 +148,78 @@ void writeJsonValue(const JsonValue &value,
             return;
         case JsonValue::Type::String:
         {
-            const std::string text = value.asString();
-            drogon::detail::appendJsonQuotedString(
-                out, text.data(), text.size(), options.emitUTF8);
+            // Borrow the stored bytes instead of copying them through
+            // asString(): toJsonString() is called per string node on the
+            // serialize hot path. size() and asCString() both read the
+            // same stored string, and the explicit length preserves any
+            // embedded NUL bytes exactly as the copy did.
+            drogon::detail::appendJsonQuotedString(out,
+                                                  value.asCString(),
+                                                  value.size(),
+                                                  options.emitUTF8);
             return;
         }
         case JsonValue::Type::Array:
         {
+            const JsonValue::Array &elements = value.elements();
             out.push_back('[');
+            const bool pretty =
+                options.pretty && !elements.empty();
             bool first = true;
-            for (const JsonValue &element : value.elements())
+            for (const JsonValue &element : elements)
             {
                 if (!first)
                 {
                     out.push_back(',');
                 }
                 first = false;
+                if (pretty)
+                {
+                    out.push_back('\n');
+                    out.append(options.indentSpaces * (depth + 1), ' ');
+                }
                 writeJsonValue(element, out, options, depth + 1);
+            }
+            if (pretty)
+            {
+                out.push_back('\n');
+                out.append(options.indentSpaces * depth, ' ');
             }
             out.push_back(']');
             return;
         }
         case JsonValue::Type::Object:
         {
+            const JsonValue::Object &members = value.members();
             out.push_back('{');
+            const bool pretty =
+                options.pretty && !members.empty();
             bool first = true;
-            for (const auto &[key, member] : value.members())
+            for (const auto &[key, member] : members)
             {
                 if (!first)
                 {
                     out.push_back(',');
                 }
                 first = false;
+                if (pretty)
+                {
+                    out.push_back('\n');
+                    out.append(options.indentSpaces * (depth + 1), ' ');
+                }
                 drogon::detail::appendJsonQuotedString(
                     out, key.data(), key.size(), options.emitUTF8);
                 out.push_back(':');
+                if (pretty)
+                {
+                    out.push_back(' ');
+                }
                 writeJsonValue(member, out, options, depth + 1);
+            }
+            if (pretty)
+            {
+                out.push_back('\n');
+                out.append(options.indentSpaces * depth, ' ');
             }
             out.push_back('}');
             return;
@@ -230,10 +266,6 @@ JsonValue::JsonValue(Type type) : storage_()
             storage_.emplace<Object>();
             break;
     }
-}
-
-JsonValue::JsonValue(bool value) noexcept : storage_(value)
-{
 }
 
 JsonValue::JsonValue(const char *value)
@@ -301,6 +333,14 @@ void JsonValue::writeToString(std::string &out,
     {
         out.push_back('\n');
     }
+}
+
+std::string JsonValue::toStyledString() const
+{
+    JsonValueWriteOptions options;
+    options.pretty = true;
+    options.trailingNewline = true;
+    return toJsonString(options);
 }
 
 JsonValue::Type JsonValue::type() const noexcept
@@ -530,6 +570,11 @@ double JsonValue::asDouble() const
     }
 }
 
+float JsonValue::asFloat() const
+{
+    return static_cast<float>(asDouble());
+}
+
 std::string JsonValue::asString() const
 {
     switch (type())
@@ -540,6 +585,19 @@ std::string JsonValue::asString() const
             return std::get<std::string>(storage_);
         default:
             throwTypeError("asString", "string/null");
+    }
+}
+
+const char *JsonValue::asCString() const
+{
+    switch (type())
+    {
+        case Type::Null:
+            return "";
+        case Type::String:
+            return std::get<std::string>(storage_).c_str();
+        default:
+            throwTypeError("asCString", "string/null");
     }
 }
 
@@ -567,7 +625,13 @@ JsonValue &JsonValue::operator[](std::string_view key)
     {
         throwTypeError("operator[](key)", "object/null");
     }
-    return std::get<Object>(storage_)[std::string(key)];
+    Object &object = std::get<Object>(storage_);
+    const auto it = object.find(key);
+    if (it != object.end())
+    {
+        return it->second;
+    }
+    return object.emplace(std::string(key), JsonValue{}).first->second;
 }
 
 const JsonValue &JsonValue::operator[](int index) const
@@ -721,7 +785,14 @@ bool JsonValue::removeMember(std::string_view key)
     {
         return false;
     }
-    return std::get<Object>(storage_).erase(std::string(key)) != 0;
+    Object &object = std::get<Object>(storage_);
+    const auto it = object.find(key);
+    if (it == object.end())
+    {
+        return false;
+    }
+    object.erase(it);
+    return true;
 }
 
 void JsonValue::clear()
@@ -803,6 +874,28 @@ JsonValue::IteratorT<Const> JsonValue::IteratorT<Const>::operator++(int)
 {
     IteratorT copy = *this;
     ++(*this);
+    return copy;
+}
+
+template <bool Const>
+typename JsonValue::IteratorT<Const> &JsonValue::IteratorT<Const>::operator--()
+{
+    if (std::holds_alternative<ArrayIter>(iter_))
+    {
+        --std::get<ArrayIter>(iter_);
+    }
+    else
+    {
+        --std::get<ObjectIter>(iter_);
+    }
+    return *this;
+}
+
+template <bool Const>
+JsonValue::IteratorT<Const> JsonValue::IteratorT<Const>::operator--(int)
+{
+    IteratorT copy = *this;
+    --(*this);
     return copy;
 }
 
@@ -959,6 +1052,21 @@ bool operator!=(const JsonValue &lhs, const JsonValue &rhs)
 bool operator<(const JsonValue &lhs, const JsonValue &rhs)
 {
     return lhs.compare(rhs) < 0;
+}
+
+bool operator>(const JsonValue &lhs, const JsonValue &rhs)
+{
+    return lhs.compare(rhs) > 0;
+}
+
+bool operator<=(const JsonValue &lhs, const JsonValue &rhs)
+{
+    return lhs.compare(rhs) <= 0;
+}
+
+bool operator>=(const JsonValue &lhs, const JsonValue &rhs)
+{
+    return lhs.compare(rhs) >= 0;
 }
 
 }

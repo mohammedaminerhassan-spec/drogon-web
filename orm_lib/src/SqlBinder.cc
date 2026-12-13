@@ -358,29 +358,3 @@ SqlBinder &SqlBinder::operator<<(DefaultValue dv)
     return *this;
 }
 
-int SqlBinder::getMysqlTypeBySize(size_t size)
-{
-#if USE_MYSQL
-    switch (size)
-    {
-        case 1:
-            return MySqlTiny;
-            break;
-        case 2:
-            return MySqlShort;
-            break;
-        case 4:
-            return MySqlLong;
-            break;
-        case 8:
-            return MySqlLongLong;
-            break;
-        default:
-            return 0;
-    }
-#else
-    static_cast<void>(size);
-    LOG_FATAL << "Mysql is not supported!";
-    exit(1);
-#endif
-}

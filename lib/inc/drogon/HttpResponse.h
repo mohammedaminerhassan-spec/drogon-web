@@ -10,7 +10,9 @@
 #include <drogon/HttpTypes.h>
 #include <drogon/HttpViewData.h>
 #include <drogon/utils/Utilities.h>
-#include <json/json.h>
+#include <drogon/utils/JsonSerialize.h>
+#include <drogon/JsonValue.h>
+#include <cstdio>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -36,14 +38,14 @@ HttpResponsePtr toResponse(T &&)
 }
 
 template <>
-HttpResponsePtr toResponse<const Json::Value &>(const Json::Value &pJson);
+HttpResponsePtr toResponse<const JsonValue &>(const JsonValue &pJson);
 template <>
-HttpResponsePtr toResponse(Json::Value &&pJson);
+HttpResponsePtr toResponse(JsonValue &&pJson);
 
 template <>
-inline HttpResponsePtr toResponse<Json::Value &>(Json::Value &pJson)
+inline HttpResponsePtr toResponse<JsonValue &>(JsonValue &pJson)
 {
-    return toResponse((const Json::Value &)pJson);
+    return toResponse((const JsonValue &)pJson);
 }
 
 class DROGON_EXPORT ResponseStream
@@ -59,11 +61,28 @@ class DROGON_EXPORT ResponseStream
         close();
     }
 
+    // Raw mode passes bytes through to the underlying stream without
+    // HTTP/1.1 chunked-transfer framing. Used by transports whose
+    // framing is length-based (HTTP/2 DATA frames), where chunk
+    // headers would corrupt the payload.
+    void setRawMode(bool raw)
+    {
+        raw_ = raw;
+    }
+    bool rawMode() const
+    {
+        return raw_;
+    }
+
     bool send(const std::string &data)
     {
         if (!asyncStream_)
         {
             return false;
+        }
+        if (raw_)
+        {
+            return asyncStream_->send(data.data(), data.size());
         }
         std::ostringstream oss;
         oss << std::hex << data.length() << "\r\n";
@@ -71,12 +90,47 @@ class DROGON_EXPORT ResponseStream
         return asyncStream_->send(oss.str());
     }
 
+    // Zero-copy sibling of send(const std::string &): identical wire
+    // bytes, but the payload is never materialized into a temporary
+    // std::string. In chunked mode the frame is emitted as header /
+    // payload / CRLF sends on the same underlying stream.
+    bool send(std::string_view data)
+    {
+        if (!asyncStream_)
+        {
+            return false;
+        }
+        if (raw_)
+        {
+            return asyncStream_->send(data.data(), data.size());
+        }
+        char header[24];
+        const int headerLen = std::snprintf(header,
+                                            sizeof(header),
+                                            "%zx\r\n",
+                                            data.size());
+        if (headerLen <= 0 ||
+            !asyncStream_->send(header, static_cast<size_t>(headerLen)))
+        {
+            return false;
+        }
+        if (!data.empty() &&
+            !asyncStream_->send(data.data(), data.size()))
+        {
+            return false;
+        }
+        return asyncStream_->send("\r\n", 2);
+    }
+
     void close()
     {
         if (asyncStream_)
         {
-            static std::string closeStream{"0\r\n\r\n"};
-            asyncStream_->send(closeStream);
+            if (!raw_)
+            {
+                static std::string closeStream{"0\r\n\r\n"};
+                asyncStream_->send(closeStream);
+            }
             asyncStream_->close();
             asyncStream_.reset();
         }
@@ -84,6 +138,7 @@ class DROGON_EXPORT ResponseStream
 
   private:
     trantor::AsyncStreamPtr asyncStream_;
+    bool raw_{false};
 };
 
 using ResponseStreamPtr = std::unique_ptr<ResponseStream>;
@@ -206,9 +261,9 @@ class DROGON_EXPORT HttpResponse
     {
         return expiredTime();
     }
-    virtual const std::shared_ptr<Json::Value> &jsonObject() const = 0;
+    virtual const std::shared_ptr<JsonValue> &jsonObject() const = 0;
 
-    const std::shared_ptr<Json::Value> &getJsonObject() const
+    const std::shared_ptr<JsonValue> &getJsonObject() const
     {
         return jsonObject();
     }
@@ -225,8 +280,21 @@ class DROGON_EXPORT HttpResponse
                                            ContentType type);
     static HttpResponsePtr newNotFoundResponse(
         const HttpRequestPtr &req = HttpRequestPtr());
-    static HttpResponsePtr newHttpJsonResponse(const Json::Value &data);
-    static HttpResponsePtr newHttpJsonResponse(Json::Value &&data);
+    static HttpResponsePtr newHttpJsonResponse(const JsonValue &data);
+    static HttpResponsePtr newHttpJsonResponse(JsonValue &&data);
+    // Zero-DOM fast path: serializes any JsonSerialize-supported value
+    // (primitives, containers, optionals, trait-serializable structs)
+    // directly into the response body without building a JsonValue DOM.
+    // The JsonValue overloads above remain preferred for JsonValue data.
+    template <typename T>
+    static HttpResponsePtr newHttpJsonResponse(const T &data)
+    {
+        std::string body;
+        json::toJson(body, data);
+        auto response = newHttpResponse(k200OK, CT_APPLICATION_JSON);
+        response->setBody(std::move(body));
+        return response;
+    }
     static HttpResponsePtr newHttpViewResponse(
         const std::string &viewName,
         const HttpViewData &data = HttpViewData(),
@@ -335,19 +403,19 @@ class DROGON_EXPORT HttpResponse
 };
 
 template <>
-inline HttpResponsePtr toResponse<const Json::Value &>(const Json::Value &pJson)
+inline HttpResponsePtr toResponse<const JsonValue &>(const JsonValue &pJson)
 {
     return HttpResponse::newHttpJsonResponse(pJson);
 }
 
 template <>
-inline HttpResponsePtr toResponse(Json::Value &&pJson)
+inline HttpResponsePtr toResponse(JsonValue &&pJson)
 {
     return HttpResponse::newHttpJsonResponse(std::move(pJson));
 }
 
 template <>
-inline std::shared_ptr<Json::Value> fromResponse(const HttpResponse &resp)
+inline std::shared_ptr<JsonValue> fromResponse(const HttpResponse &resp)
 {
     return resp.getJsonObject();
 }

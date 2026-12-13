@@ -11,6 +11,7 @@
 #include <limits>
 #include <memory>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <sys/stat.h>
 #ifndef _WIN32
@@ -91,7 +92,7 @@ HttpResponsePtr HttpResponse::newHttpResponse(HttpStatusCode code,
     return res;
 }
 
-HttpResponsePtr HttpResponse::newHttpJsonResponse(const Json::Value &data)
+HttpResponsePtr HttpResponse::newHttpJsonResponse(const JsonValue &data)
 {
     auto res = std::make_shared<HttpResponseImpl>(k200OK, CT_APPLICATION_JSON);
     res->setJsonObject(data);
@@ -99,7 +100,7 @@ HttpResponsePtr HttpResponse::newHttpJsonResponse(const Json::Value &data)
     return res;
 }
 
-HttpResponsePtr HttpResponse::newHttpJsonResponse(Json::Value &&data)
+HttpResponsePtr HttpResponse::newHttpJsonResponse(JsonValue &&data)
 {
     auto res = std::make_shared<HttpResponseImpl>(k200OK, CT_APPLICATION_JSON);
     res->setJsonObject(std::move(data));
@@ -140,24 +141,19 @@ void HttpResponseImpl::generateBodyFromJson() const
             detail::writeJsonFast(*jsonPtr_));
         return;
     }
-    static std::once_flag once;
-    static Json::StreamWriterBuilder builder;
-    std::call_once(once, []() {
-        builder["commentStyle"] = "None";
-        builder["indentation"] = "";
-        if (!app().isUnicodeEscapingUsedInJson())
-        {
-            builder["emitUTF8"] = true;
-        }
-        auto &precision = app().getFloatPrecisionInJson();
-        if (precision.first != 0)
-        {
-            builder["precision"] = precision.first;
-            builder["precisionType"] = precision.second;
-        }
-    });
+    JsonValueWriteOptions options;
+    options.emitUTF8 = !app().isUnicodeEscapingUsedInJson();
+    const auto prec = app().getFloatPrecisionInJson();
+    if (prec.first != 0)
+    {
+        options.precision = prec.first;
+        options.precisionType =
+            prec.second == "decimal"
+                ? JsonValueWriteOptions::FloatPrecisionType::DecimalPlaces
+                : JsonValueWriteOptions::FloatPrecisionType::SignificantDigits;
+    }
     bodyPtr_ = std::make_shared<HttpMessageStringBody>(
-        writeString(builder, *jsonPtr_));
+        jsonPtr_->toJsonString(options));
 }
 
 HttpResponsePtr HttpResponse::newNotFoundResponse(const HttpRequestPtr &req)
@@ -790,43 +786,84 @@ void HttpResponse::addCorsHeaders(
         removeHeader("Access-Control-Allow-Credentials");
 }
 
+namespace
+{
+// Pre-formatted status-line prefixes for the standard codes, so the
+// per-request render path memcpy's a literal instead of paying
+// snprintf format parsing. Returns an empty view for codes outside
+// the table (caller falls back to snprintf).
+std::string_view statusLinePrefix(Version version, int code)
+{
+    const bool http11 = version == Version::kHttp11;
+    switch (code)
+    {
+        case 100: return http11 ? "HTTP/1.1 100 " : "HTTP/1.0 100 ";
+        case 101: return http11 ? "HTTP/1.1 101 " : "HTTP/1.0 101 ";
+        case 102: return http11 ? "HTTP/1.1 102 " : "HTTP/1.0 102 ";
+        case 200: return http11 ? "HTTP/1.1 200 " : "HTTP/1.0 200 ";
+        case 201: return http11 ? "HTTP/1.1 201 " : "HTTP/1.0 201 ";
+        case 202: return http11 ? "HTTP/1.1 202 " : "HTTP/1.0 202 ";
+        case 204: return http11 ? "HTTP/1.1 204 " : "HTTP/1.0 204 ";
+        case 206: return http11 ? "HTTP/1.1 206 " : "HTTP/1.0 206 ";
+        case 301: return http11 ? "HTTP/1.1 301 " : "HTTP/1.0 301 ";
+        case 302: return http11 ? "HTTP/1.1 302 " : "HTTP/1.0 302 ";
+        case 303: return http11 ? "HTTP/1.1 303 " : "HTTP/1.0 303 ";
+        case 304: return http11 ? "HTTP/1.1 304 " : "HTTP/1.0 304 ";
+        case 307: return http11 ? "HTTP/1.1 307 " : "HTTP/1.0 307 ";
+        case 308: return http11 ? "HTTP/1.1 308 " : "HTTP/1.0 308 ";
+        case 400: return http11 ? "HTTP/1.1 400 " : "HTTP/1.0 400 ";
+        case 401: return http11 ? "HTTP/1.1 401 " : "HTTP/1.0 401 ";
+        case 403: return http11 ? "HTTP/1.1 403 " : "HTTP/1.0 403 ";
+        case 404: return http11 ? "HTTP/1.1 404 " : "HTTP/1.0 404 ";
+        case 405: return http11 ? "HTTP/1.1 405 " : "HTTP/1.0 405 ";
+        case 408: return http11 ? "HTTP/1.1 408 " : "HTTP/1.0 408 ";
+        case 409: return http11 ? "HTTP/1.1 409 " : "HTTP/1.0 409 ";
+        case 410: return http11 ? "HTTP/1.1 410 " : "HTTP/1.0 410 ";
+        case 411: return http11 ? "HTTP/1.1 411 " : "HTTP/1.0 411 ";
+        case 413: return http11 ? "HTTP/1.1 413 " : "HTTP/1.0 413 ";
+        case 414: return http11 ? "HTTP/1.1 414 " : "HTTP/1.0 414 ";
+        case 416: return http11 ? "HTTP/1.1 416 " : "HTTP/1.0 416 ";
+        case 422: return http11 ? "HTTP/1.1 422 " : "HTTP/1.0 422 ";
+        case 429: return http11 ? "HTTP/1.1 429 " : "HTTP/1.0 429 ";
+        case 431: return http11 ? "HTTP/1.1 431 " : "HTTP/1.0 431 ";
+        case 500: return http11 ? "HTTP/1.1 500 " : "HTTP/1.0 500 ";
+        case 501: return http11 ? "HTTP/1.1 501 " : "HTTP/1.0 501 ";
+        case 502: return http11 ? "HTTP/1.1 502 " : "HTTP/1.0 502 ";
+        case 503: return http11 ? "HTTP/1.1 503 " : "HTTP/1.0 503 ";
+        case 504: return http11 ? "HTTP/1.1 504 " : "HTTP/1.0 504 ";
+        default: return {};
+    }
+}
+}  // namespace
+
 void HttpResponseImpl::makeHeaderString(trantor::MsgBuffer &buffer)
 {
     buffer.ensureWritableBytes(128);
     int len{0};
-    if (version_ == Version::kHttp11)
+    const int effectiveCode =
+        customStatusCode_ >= 0 ? customStatusCode_
+                                : static_cast<int>(statusCode_);
+    const std::string_view prefix = statusLinePrefix(version_, effectiveCode);
+    if (!prefix.empty())
     {
-        if (customStatusCode_ >= 0)
-        {
-            len = snprintf(buffer.beginWrite(),
-                           buffer.writableBytes(),
-                           "HTTP/1.1 %d ",
-                           customStatusCode_);
-        }
-        else
-        {
-            len = snprintf(buffer.beginWrite(),
-                           buffer.writableBytes(),
-                           "HTTP/1.1 %d ",
-                           statusCode_);
-        }
+        // Same contract as the snprintf branches: copy into the
+        // reserved writable region, hasWritten() below commits it.
+        std::memcpy(buffer.beginWrite(), prefix.data(), prefix.size());
+        len = static_cast<int>(prefix.size());
+    }
+    else if (version_ == Version::kHttp11)
+    {
+        len = snprintf(buffer.beginWrite(),
+                       buffer.writableBytes(),
+                       "HTTP/1.1 %d ",
+                       effectiveCode);
     }
     else
     {
-        if (customStatusCode_ >= 0)
-        {
-            len = snprintf(buffer.beginWrite(),
-                           buffer.writableBytes(),
-                           "HTTP/1.0 %d ",
-                           customStatusCode_);
-        }
-        else
-        {
-            len = snprintf(buffer.beginWrite(),
-                           buffer.writableBytes(),
-                           "HTTP/1.0 %d ",
-                           statusCode_);
-        }
+        len = snprintf(buffer.beginWrite(),
+                       buffer.writableBytes(),
+                       "HTTP/1.0 %d ",
+                       effectiveCode);
     }
 
     buffer.hasWritten(len);
@@ -862,18 +899,26 @@ void HttpResponseImpl::makeHeaderString(trantor::MsgBuffer &buffer)
         else if (sendfileName_.empty())
         {
             auto bodyLength = bodyPtr_ ? bodyPtr_->length() : 0;
-            len = snprintf(buffer.beginWrite(),
-                           buffer.writableBytes(),
-                           contentLengthFormatString<decltype(bodyLength)>(),
-                           bodyLength);
+            char numBuf[32];
+            const auto numResult =
+                std::to_chars(numBuf, numBuf + sizeof(numBuf), bodyLength);
+            buffer.append("content-length: ");
+            buffer.append(numBuf,
+                          static_cast<size_t>(numResult.ptr - numBuf));
+            buffer.append("\r\n");
+            len = 0;
         }
         else
         {
             auto bodyLength = sendfileRange_.second;
-            len = snprintf(buffer.beginWrite(),
-                           buffer.writableBytes(),
-                           contentLengthFormatString<decltype(bodyLength)>(),
-                           bodyLength);
+            char numBuf[32];
+            const auto numResult =
+                std::to_chars(numBuf, numBuf + sizeof(numBuf), bodyLength);
+            buffer.append("content-length: ");
+            buffer.append(numBuf,
+                          static_cast<size_t>(numResult.ptr - numBuf));
+            buffer.append("\r\n");
+            len = 0;
         }
         buffer.hasWritten(len);
         if (headers_.find("connection") == headers_.end())
@@ -1393,25 +1438,16 @@ void HttpResponseImpl::clear()
 
 void HttpResponseImpl::parseJson() const
 {
-    static std::once_flag once;
-    static Json::CharReaderBuilder builder;
-    std::call_once(once, []() {
-        builder["collectComments"] = false;
-        builder["stackLimit"] =
-            static_cast<Json::UInt>(drogon::app().getJsonParserStackLimit());
-    });
-    JSONCPP_STRING errs;
-    std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
     if (bodyPtr_)
     {
-        jsonPtr_ = std::make_shared<Json::Value>();
+        jsonPtr_ = std::make_shared<JsonValue>();
         drogon::detail::SimdJsonParseOptions options;
         const size_t stackLimit = drogon::app().getJsonParserStackLimit();
         if (stackLimit != 0)
         {
             options.maxDepth = stackLimit;
         }
-        Json::Value value;
+        JsonValue value;
         std::string error;
         if (drogon::detail::tryParseJsonFast(bodyPtr_->getString(),
                                              value,
@@ -1422,21 +1458,11 @@ void HttpResponseImpl::parseJson() const
             jsonParsingErrorPtr_.reset();
             return;
         }
-        if (!reader->parse(bodyPtr_->data(),
-                           bodyPtr_->data() + bodyPtr_->length(),
-                           jsonPtr_.get(),
-                           &errs))
-        {
-            LOG_ERROR << errs;
-            LOG_ERROR << "body: " << bodyPtr_->getString();
-            jsonPtr_.reset();
-            jsonParsingErrorPtr_ =
-                std::make_shared<std::string>(std::move(errs));
-        }
-        else
-        {
-            jsonParsingErrorPtr_.reset();
-        }
+        LOG_ERROR << error;
+        LOG_ERROR << "body: " << bodyPtr_->getString();
+        jsonPtr_.reset();
+        jsonParsingErrorPtr_ =
+            std::make_shared<std::string>(std::move(error));
     }
     else
     {

@@ -23,7 +23,7 @@ class DROGON_EXPORT Redirector : public drogon::Plugin<Redirector>,
     {
     }
 
-    void initAndStart(const Json::Value &config) override;
+    void initAndStart(const JsonValue &config) override;
     void shutdown() override;
 
     void registerRedirectHandler(RedirectorHandler &&handler)

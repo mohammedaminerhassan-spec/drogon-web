@@ -3,7 +3,7 @@
 using namespace drogon;
 
 orm::Criteria RestfulController::makeCriteria(
-    const Json::Value &pJson) noexcept(false)
+    const JsonValue &pJson) noexcept(false)
 {
     if (!pJson.isArray())
     {
@@ -32,7 +32,7 @@ orm::Criteria RestfulController::makeCriteria(
             {
                 throw std::runtime_error("Json format error");
             }
-            Json::Value newJson(andJson);
+            JsonValue newJson(andJson);
             newJson[0] = columnsVector_[*index];
             if (!orCriteria)
             {

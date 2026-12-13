@@ -7,7 +7,7 @@
 
 using namespace drogon::plugin;
 
-void GlobalFilters::initAndStart(const Json::Value &config)
+void GlobalFilters::initAndStart(const JsonValue &config)
 {
     if (config.isMember("filters") && config["filters"].isArray())
     {

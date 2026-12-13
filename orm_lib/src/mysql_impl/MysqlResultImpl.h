@@ -232,6 +232,7 @@ class MysqlResultImpl : public ResultImpl
         {
             rowsPtr_ = std::make_shared<
                 std::vector<std::pair<char **, std::vector<unsigned long>>>>();
+            rowsPtr_->reserve(rowsNumber_);
             MYSQL_ROW row;
             std::vector<unsigned long> vLens;
             vLens.resize(fieldsNumber_);

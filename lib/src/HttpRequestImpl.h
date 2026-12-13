@@ -85,6 +85,8 @@ class HttpRequestImpl : public HttpRequest
         flagForParsingContentType_ = false;
         contentTypeString_.clear();
         keepAlive_ = true;
+        passThrough_ = false;
+        isOnSecureConnection_ = false;
         jsonParsingErrorPtr_.reset();
         peerCertificate_.reset();
         routingParams_.clear();
@@ -511,7 +513,7 @@ class HttpRequestImpl : public HttpRequest
         return attributesPtr_;
     }
 
-    const std::shared_ptr<Json::Value> &jsonObject() const override
+    const std::shared_ptr<JsonValue> &jsonObject() const override
     {
         if (!flagForParsingJson_)
         {
@@ -725,7 +727,7 @@ class HttpRequestImpl : public HttpRequest
     size_t realContentLength_{0};
     mutable SafeStringMap<std::string> parameters_;
     mutable utils::Arena arena_;
-    mutable std::shared_ptr<Json::Value> jsonPtr_;
+    mutable std::shared_ptr<JsonValue> jsonPtr_;
     SessionPtr sessionPtr_;
     mutable AttributesPtr attributesPtr_;
     trantor::InetAddress peer_;

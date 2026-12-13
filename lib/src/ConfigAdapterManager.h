@@ -9,7 +9,7 @@ class ConfigAdapterManager
 {
   public:
     static ConfigAdapterManager &instance();
-    Json::Value getJson(const std::string &content, std::string ext) const
+    JsonValue getJson(const std::string &content, std::string ext) const
         noexcept(false);
 
   private:

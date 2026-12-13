@@ -151,21 +151,16 @@ MongoException makeException(const bson_error_t &error, const char *context)
     return MongoException(MongoErrorCode::kServerError, std::move(message));
 }
 
-std::string stringifyJson(const Json::Value &value)
+std::string stringifyJson(const JsonValue &value)
 {
-    static std::once_flag once;
-    static Json::StreamWriterBuilder builder;
-    std::call_once(once, []() {
-        builder["commentStyle"] = "None";
-        builder["indentation"] = "";
-        builder["emitUTF8"] = true;
-    });
-    return Json::writeString(builder, value);
+    JsonValueWriteOptions options;
+    options.emitUTF8 = true;
+    return value.toJsonString(options);
 }
-BsonPtr jsonToBson(const Json::Value &value, const char *what)
+BsonPtr jsonToBson(const JsonValue &value, const char *what)
 {
-    Json::Value object =
-        value.isNull() ? Json::Value(Json::objectValue) : value;
+    JsonValue object =
+        value.isNull() ? JsonValue(JsonValue::Type::Object) : value;
     if (!object.isObject())
     {
         throw MongoException(MongoErrorCode::kInvalidArgument,
@@ -173,7 +168,7 @@ BsonPtr jsonToBson(const Json::Value &value, const char *what)
                                  " must be a JSON object (or null)");
     }
     {
-        std::vector<std::pair<const Json::Value *, size_t>> stack;
+        std::vector<std::pair<const JsonValue *, size_t>> stack;
         stack.emplace_back(&object, 1);
         size_t nodes = 0;
         while (!stack.empty())
@@ -217,7 +212,7 @@ BsonPtr jsonToBson(const Json::Value &value, const char *what)
     return doc;
 }
 
-Json::Value bsonToJson(const bson_t *doc)
+JsonValue bsonToJson(const bson_t *doc)
 {
     BsonStringPtr text(bson_as_relaxed_extended_json(doc, nullptr));
     if (!text)
@@ -225,15 +220,11 @@ Json::Value bsonToJson(const bson_t *doc)
         throw MongoException(MongoErrorCode::kConversionError,
                              "bson_as_relaxed_extended_json failed");
     }
-    static std::once_flag once;
-    static Json::CharReaderBuilder builder;
-    std::call_once(once, []() { builder["collectComments"] = false; });
-    std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
-    Json::Value value;
-    JSONCPP_STRING errs;
+    JsonValue value;
+    std::string errs;
     const char *begin = text.get();
-    const char *end = begin + std::strlen(begin);
-    if (!reader->parse(begin, end, &value, &errs))
+    const std::size_t len = std::strlen(begin);
+    if (!JsonValue::tryParse(std::string_view(begin, len), value, &errs))
     {
         throw MongoException(MongoErrorCode::kConversionError,
                              "failed to parse BSON document JSON: " + errs);
@@ -287,13 +278,13 @@ std::string idToString(const bson_t *doc, const char *key)
         case BSON_TYPE_INT64:
             return std::to_string(bson_iter_int64(&iter));
         case BSON_TYPE_DOUBLE:
-            return stringifyJson(Json::Value(bson_iter_double(&iter)));
+            return stringifyJson(JsonValue(bson_iter_double(&iter)));
         case BSON_TYPE_BOOL:
             return bson_iter_bool(&iter) ? "true" : "false";
         default:
         {
-            Json::Value parsed = bsonToJson(doc);
-            const Json::Value &id = parsed[key];
+            JsonValue parsed = bsonToJson(doc);
+            const JsonValue &id = parsed[key];
             if (id.isObject() && id.isMember("$oid"))
             {
                 return id["$oid"].asString();
@@ -563,7 +554,7 @@ void MongoClientImpl::ping(MongoResultCallback &&resultCallback,
 
 void MongoClientImpl::insertOne(const std::string &db,
                                 const std::string &collection,
-                                const Json::Value &document,
+                                const JsonValue &document,
                                 MongoResultCallback &&resultCallback,
                                 MongoExceptionCallback &&exceptionCallback)
 {
@@ -575,7 +566,7 @@ void MongoClientImpl::insertOne(const std::string &db,
 
 void MongoClientImpl::insertMany(const std::string &db,
                                  const std::string &collection,
-                                 const std::vector<Json::Value> &documents,
+                                 const std::vector<JsonValue> &documents,
                                  MongoResultCallback &&resultCallback,
                                  MongoExceptionCallback &&exceptionCallback)
 {
@@ -587,7 +578,7 @@ void MongoClientImpl::insertMany(const std::string &db,
 
 void MongoClientImpl::find(const std::string &db,
                            const std::string &collection,
-                           const Json::Value &filter,
+                           const JsonValue &filter,
                            MongoResultCallback &&resultCallback,
                            MongoExceptionCallback &&exceptionCallback,
                            size_t maxDocs)
@@ -595,18 +586,18 @@ void MongoClientImpl::find(const std::string &db,
     launch(std::move(resultCallback), std::move(exceptionCallback),
            [this, db, collection, filter, maxDocs](mongoc_client_t *client) {
                return doFind(client, db, collection, filter, maxDocs, 0,
-                             Json::Value());
+                             JsonValue());
            });
 }
 
 void MongoClientImpl::find(const std::string &db,
                            const std::string &collection,
-                           const Json::Value &filter,
+                           const JsonValue &filter,
                            MongoResultCallback &&resultCallback,
                            MongoExceptionCallback &&exceptionCallback,
                            size_t maxDocs,
                            size_t skip,
-                           const Json::Value &sort)
+                           const JsonValue &sort)
 {
     launch(std::move(resultCallback), std::move(exceptionCallback),
            [this, db, collection, filter, maxDocs, skip, sort](
@@ -618,21 +609,21 @@ void MongoClientImpl::find(const std::string &db,
 
 void MongoClientImpl::findOne(const std::string &db,
                               const std::string &collection,
-                              const Json::Value &filter,
+                              const JsonValue &filter,
                               MongoResultCallback &&resultCallback,
                               MongoExceptionCallback &&exceptionCallback)
 {
     launch(std::move(resultCallback), std::move(exceptionCallback),
            [this, db, collection, filter](mongoc_client_t *client) {
                return doFind(client, db, collection, filter, 1, 0,
-                             Json::Value());
+                             JsonValue());
            });
 }
 
 void MongoClientImpl::updateOne(const std::string &db,
                                 const std::string &collection,
-                                const Json::Value &filter,
-                                const Json::Value &update,
+                                const JsonValue &filter,
+                                const JsonValue &update,
                                 MongoResultCallback &&resultCallback,
                                 MongoExceptionCallback &&exceptionCallback,
                                 bool upsert)
@@ -647,8 +638,8 @@ void MongoClientImpl::updateOne(const std::string &db,
 
 void MongoClientImpl::updateMany(const std::string &db,
                                  const std::string &collection,
-                                 const Json::Value &filter,
-                                 const Json::Value &update,
+                                 const JsonValue &filter,
+                                 const JsonValue &update,
                                  MongoResultCallback &&resultCallback,
                                  MongoExceptionCallback &&exceptionCallback,
                                  bool upsert)
@@ -663,7 +654,7 @@ void MongoClientImpl::updateMany(const std::string &db,
 
 void MongoClientImpl::deleteOne(const std::string &db,
                                 const std::string &collection,
-                                const Json::Value &filter,
+                                const JsonValue &filter,
                                 MongoResultCallback &&resultCallback,
                                 MongoExceptionCallback &&exceptionCallback)
 {
@@ -675,7 +666,7 @@ void MongoClientImpl::deleteOne(const std::string &db,
 
 void MongoClientImpl::deleteMany(const std::string &db,
                                  const std::string &collection,
-                                 const Json::Value &filter,
+                                 const JsonValue &filter,
                                  MongoResultCallback &&resultCallback,
                                  MongoExceptionCallback &&exceptionCallback)
 {
@@ -706,7 +697,7 @@ MongoResult MongoClientImpl::doPing(mongoc_client_t *client)
 MongoResult MongoClientImpl::doInsert(mongoc_client_t *client,
                                       const std::string &db,
                                       const std::string &collection,
-                                      const Json::Value &document)
+                                      const JsonValue &document)
 {
     requireDbColl(db, collection);
     auto doc = jsonToBson(document, "document");
@@ -734,7 +725,7 @@ MongoResult MongoClientImpl::doInsertMany(
     mongoc_client_t *client,
     const std::string &db,
     const std::string &collection,
-    const std::vector<Json::Value> &documents)
+    const std::vector<JsonValue> &documents)
 {
     requireDbColl(db, collection);
     if (documents.empty())
@@ -789,10 +780,10 @@ MongoResult MongoClientImpl::doInsertMany(
 MongoResult MongoClientImpl::doFind(mongoc_client_t *client,
                                     const std::string &db,
                                     const std::string &collection,
-                                    const Json::Value &filter,
+                                    const JsonValue &filter,
                                     size_t maxDocs,
                                     size_t skip,
-                                    const Json::Value &sort)
+                                    const JsonValue &sort)
 {
     requireDbColl(db, collection);
     if (maxDocs > kHardMaxDocs)
@@ -831,7 +822,7 @@ MongoResult MongoClientImpl::doFind(mongoc_client_t *client,
                              "mongoc_collection_find_with_opts returned "
                              "null cursor");
     }
-    std::vector<Json::Value> documents;
+    std::vector<JsonValue> documents;
     const bson_t *doc = nullptr;
     bool capped = false;
     while (mongoc_cursor_next(cursor.get(), &doc))
@@ -857,8 +848,8 @@ MongoResult MongoClientImpl::doFind(mongoc_client_t *client,
 MongoResult MongoClientImpl::doUpdate(mongoc_client_t *client,
                                       const std::string &db,
                                       const std::string &collection,
-                                      const Json::Value &filter,
-                                      const Json::Value &update,
+                                      const JsonValue &filter,
+                                      const JsonValue &update,
                                       bool upsert,
                                       bool many)
 {
@@ -894,7 +885,7 @@ MongoResult MongoClientImpl::doUpdate(mongoc_client_t *client,
 MongoResult MongoClientImpl::doDelete(mongoc_client_t *client,
                                       const std::string &db,
                                       const std::string &collection,
-                                      const Json::Value &filter,
+                                      const JsonValue &filter,
                                       bool many)
 {
     requireDbColl(db, collection);

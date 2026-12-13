@@ -25,6 +25,15 @@ std::string RedisResult::getStringForDisplayingWithIndent(
         case REDIS_REPLY_INTEGER:
             return std::to_string(result_->integer);
         case REDIS_REPLY_ARRAY:
+#if defined(REDIS_REPLY_MAP)
+        case REDIS_REPLY_MAP:
+#endif
+#if defined(REDIS_REPLY_SET)
+        case REDIS_REPLY_SET:
+#endif
+#if defined(REDIS_REPLY_PUSH)
+        case REDIS_REPLY_PUSH:
+#endif
         {
             std::string ret;
             for (size_t i = 0; i < result_->elements; ++i)
@@ -47,6 +56,18 @@ std::string RedisResult::getStringForDisplayingWithIndent(
         default:
             return "*";
     }
+}
+
+std::string_view RedisResult::asStringView() const noexcept(false)
+{
+    auto rtype = type();
+    if (rtype == RedisResultType::kString ||
+        rtype == RedisResultType::kStatus || rtype == RedisResultType::kError)
+    {
+        return std::string_view{result_->str,
+                                static_cast<size_t>(result_->len)};
+    }
+    throw RedisException(RedisErrorCode::kBadType, "bad type");
 }
 
 std::string RedisResult::asString() const noexcept(false)
@@ -81,6 +102,34 @@ RedisResultType RedisResult::type() const noexcept
             return RedisResultType::kNil;
         case REDIS_REPLY_STATUS:
             return RedisResultType::kStatus;
+#if defined(REDIS_REPLY_BOOL)
+        case REDIS_REPLY_BOOL:
+            return RedisResultType::kInteger;
+#endif
+#if defined(REDIS_REPLY_DOUBLE)
+        case REDIS_REPLY_DOUBLE:
+            return RedisResultType::kString;
+#endif
+#if defined(REDIS_REPLY_BIG_NUMBER)
+        case REDIS_REPLY_BIG_NUMBER:
+            return RedisResultType::kString;
+#endif
+#if defined(REDIS_REPLY_VERBATIM_STRING)
+        case REDIS_REPLY_VERBATIM_STRING:
+            return RedisResultType::kString;
+#endif
+#if defined(REDIS_REPLY_MAP)
+        case REDIS_REPLY_MAP:
+            return RedisResultType::kArray;
+#endif
+#if defined(REDIS_REPLY_SET)
+        case REDIS_REPLY_SET:
+            return RedisResultType::kArray;
+#endif
+#if defined(REDIS_REPLY_PUSH)
+        case REDIS_REPLY_PUSH:
+            return RedisResultType::kArray;
+#endif
         case REDIS_REPLY_ERROR:
         default:
             return RedisResultType::kError;
@@ -93,6 +142,7 @@ std::vector<RedisResult> RedisResult::asArray() const noexcept(false)
     if (rtype == RedisResultType::kArray)
     {
         std::vector<RedisResult> array;
+        array.reserve(result_->elements);
         for (size_t i = 0; i < result_->elements; ++i)
         {
             array.emplace_back(result_->element[i]);

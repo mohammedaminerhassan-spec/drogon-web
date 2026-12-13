@@ -3,6 +3,7 @@
 #include "DbConnection.h"
 #include <drogon/orm/DbClient.h>
 #include <trantor/net/EventLoopThreadPool.h>
+#include <chrono>
 #include <functional>
 #include <list>
 #include <memory>
@@ -103,7 +104,9 @@ class DbClientImpl : public DbClient,
         std::vector<int> &&length,
         std::vector<int> &&format,
         ResultCallback &&rcb,
-        std::function<void(const std::exception_ptr &)> &&exceptCallback);
+        std::function<void(const std::exception_ptr &)> &&exceptCallback,
+        std::chrono::duration<double> timeoutDuration,
+        Deadline deadline);
 };
 
 }

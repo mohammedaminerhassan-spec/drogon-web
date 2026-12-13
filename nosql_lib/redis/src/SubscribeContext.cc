@@ -76,10 +76,7 @@ static std::string formatSubscribeCommand(const std::string &channel,
 SubscribeContext::SubscribeContext(std::weak_ptr<RedisSubscriber> &&weakSub,
                                    const std::string &channel,
                                    bool isPattern)
-    : contextId_(++maxContextId_),
-      weakSub_(std::move(weakSub)),
-      channel_(channel),
-      isPattern_(isPattern)
+    : contextId_(++maxContextId_), weakSub_(std::move(weakSub))
 {
     if (isPattern)
     {

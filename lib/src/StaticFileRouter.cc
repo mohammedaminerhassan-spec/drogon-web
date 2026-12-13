@@ -195,11 +195,30 @@ void StaticFileRouter::route(
 {
     const std::string &path = req->path();
 
-    auto lPath = path;
-    std::transform(lPath.begin(),
-                   lPath.end(),
-                   lPath.begin(),
-                   [](unsigned char c) { return tolower(c); });
+    // Defense in depth: a decoded NUL (%00) in the path can never be
+    // legitimate and interacts unpredictably with C-string based
+    // filesystem layers downstream (truncation mismatches between
+    // lexical checks and syscalls). Reject before any path joining.
+    if (path.find('\0') != std::string::npos)
+    {
+        callback(app().getCustomErrorHandler()(k403Forbidden, req));
+        return;
+    }
+
+    std::string lPath;
+    bool lPathReady = false;
+    const auto ensureLPath = [&]() -> const std::string & {
+        if (!lPathReady)
+        {
+            lPath = path;
+            std::transform(lPath.begin(),
+                           lPath.end(),
+                           lPath.begin(),
+                           [](unsigned char c) { return tolower(c); });
+            lPathReady = true;
+        }
+        return lPath;
+    };
 
     for (auto &location : **ioLocationsPtr_)
     {
@@ -242,7 +261,7 @@ void StaticFileRouter::route(
                                [](unsigned char c) { return tolower(c); });
             }
         }
-        auto &tmpPath = location.isCaseSensitive_ ? path : lPath;
+        auto &tmpPath = location.isCaseSensitive_ ? path : ensureLPath();
         if (tmpPath.length() >= URI.length() &&
             std::equal(tmpPath.begin(),
                        tmpPath.begin() + URI.length(),
@@ -389,7 +408,7 @@ void StaticFileRouter::route(
                 callback(app().getCustomErrorHandler()(k403Forbidden, req));
                 return;
             }
-            std::string filetype = lPath.substr(pos + 1);
+            std::string filetype = ensureLPath().substr(pos + 1);
             if (fileTypeSet_.find(filetype) != fileTypeSet_.end())
             {
                 std::string filePath = directoryPath;

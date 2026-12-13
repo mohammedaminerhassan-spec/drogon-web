@@ -173,7 +173,7 @@ static inline bool handleReq(const drogon::HttpRequestPtr &req,
     return true;
 }
 
-void SlashRemover::initAndStart(const Json::Value &config)
+void SlashRemover::initAndStart(const JsonValue &config)
 {
     trailingSlashes_ = config.get("remove_trailing_slashes", true).asBool();
     duplicateSlashes_ = config.get("remove_duplicate_slashes", true).asBool();

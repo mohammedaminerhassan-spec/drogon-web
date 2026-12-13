@@ -71,7 +71,7 @@ class TRANTOR_EXPORT Date
     }
     struct tm tmStruct() const;
     std::string toFormattedString(bool showMicroseconds) const;
-    [[deprecated("Replaced by toCustomFormattedString")]] 
+    [[deprecated("Replaced by toCustomFormattedString")]]
     std::string toCustomedFormattedString(const std::string &fmtStr,
                                           bool showMicroseconds = false) const
     {

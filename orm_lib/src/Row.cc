@@ -16,6 +16,21 @@ Row::SizeType Row::size() const
     return end_;
 }
 
+std::string_view Row::valueView(SizeType index) const
+{
+    return (*this)[index].valueView();
+}
+
+std::string_view Row::valueView(const char columnName[]) const
+{
+    return (*this)[columnName].valueView();
+}
+
+std::string_view Row::valueView(const std::string &columnName) const
+{
+    return (*this)[columnName].valueView();
+}
+
 Row::Reference Row::operator[](SizeType index) const noexcept
 {
     assert(index < end_);

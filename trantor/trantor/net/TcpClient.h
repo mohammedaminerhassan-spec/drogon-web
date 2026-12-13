@@ -79,6 +79,16 @@ class TRANTOR_EXPORT TcpClient : NonCopyable,
     }
     void setSockOptCallback(const SockOptCallback &cb);
     void setSockOptCallback(SockOptCallback &&cb);
+    // Opt-in Linux MSG_ZEROCOPY for large sends on this client's
+    // connection (off by default; falls back per-connection).
+    void setZeroCopyEnabled(bool enabled)
+    {
+        zeroCopyEnabled_ = enabled;
+    }
+    bool isZeroCopyEnabled() const
+    {
+        return zeroCopyEnabled_;
+    }
     [[deprecated("Use enableSSL(TLSPolicyPtr policy) instead")]] void enableSSL(
         bool validateCert = true,
         std::string hostname = "",
@@ -112,6 +122,7 @@ class TRANTOR_EXPORT TcpClient : NonCopyable,
     TLSPolicyPtr tlsPolicyPtr_;
     SSLContextPtr sslContextPtr_;
     bool validateCert_{false};
+    bool zeroCopyEnabled_{false};
 
 #ifndef _WIN32
     class IgnoreSigPipe

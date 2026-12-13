@@ -93,6 +93,17 @@ class TRANTOR_EXPORT TcpServer : NonCopyable
     {
         readBufferInitCap_ = capBytes;
     }
+    // Opt-in Linux MSG_ZEROCOPY for large sends on accepted
+    // connections (off by default; per-connection fallback to
+    // plain sends when the kernel rejects it).
+    void setZeroCopyEnabled(bool enabled)
+    {
+        zeroCopyEnabled_ = enabled;
+    }
+    bool isZeroCopyEnabled() const
+    {
+        return zeroCopyEnabled_;
+    }
     void setBeforeListenSockOptCallback(SockOptCallback cb);
     void setAfterAcceptSockOptCallback(SockOptCallback cb);
     const std::string &name() const
@@ -145,6 +156,7 @@ class TRANTOR_EXPORT TcpServer : NonCopyable
     AcceptCallback acceptCallback_;
     size_t tlsHandshakeTimeout_{0};
     size_t readBufferInitCap_{512};
+    bool zeroCopyEnabled_{false};
 
     size_t idleTimeout_{0};
     std::map<EventLoop *, std::shared_ptr<TimingWheel>> timingWheelMap_;

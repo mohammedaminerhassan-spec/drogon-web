@@ -30,55 +30,55 @@ class MongoClientImpl final
               MongoExceptionCallback &&exceptionCallback) override;
     void insertOne(const std::string &db,
                    const std::string &collection,
-                   const Json::Value &document,
+                   const JsonValue &document,
                    MongoResultCallback &&resultCallback,
                    MongoExceptionCallback &&exceptionCallback) override;
     void find(const std::string &db,
               const std::string &collection,
-              const Json::Value &filter,
+              const JsonValue &filter,
               MongoResultCallback &&resultCallback,
               MongoExceptionCallback &&exceptionCallback,
               size_t maxDocs) override;
     void find(const std::string &db,
               const std::string &collection,
-              const Json::Value &filter,
+              const JsonValue &filter,
               MongoResultCallback &&resultCallback,
               MongoExceptionCallback &&exceptionCallback,
               size_t maxDocs,
               size_t skip,
-              const Json::Value &sort) override;
+              const JsonValue &sort) override;
     void findOne(const std::string &db,
                  const std::string &collection,
-                 const Json::Value &filter,
+                 const JsonValue &filter,
                  MongoResultCallback &&resultCallback,
                  MongoExceptionCallback &&exceptionCallback) override;
     void insertMany(const std::string &db,
                     const std::string &collection,
-                    const std::vector<Json::Value> &documents,
+                    const std::vector<JsonValue> &documents,
                     MongoResultCallback &&resultCallback,
                     MongoExceptionCallback &&exceptionCallback) override;
     void updateOne(const std::string &db,
                    const std::string &collection,
-                   const Json::Value &filter,
-                   const Json::Value &update,
+                   const JsonValue &filter,
+                   const JsonValue &update,
                    MongoResultCallback &&resultCallback,
                    MongoExceptionCallback &&exceptionCallback,
                    bool upsert) override;
     void updateMany(const std::string &db,
                     const std::string &collection,
-                    const Json::Value &filter,
-                    const Json::Value &update,
+                    const JsonValue &filter,
+                    const JsonValue &update,
                     MongoResultCallback &&resultCallback,
                     MongoExceptionCallback &&exceptionCallback,
                     bool upsert) override;
     void deleteOne(const std::string &db,
                    const std::string &collection,
-                   const Json::Value &filter,
+                   const JsonValue &filter,
                    MongoResultCallback &&resultCallback,
                    MongoExceptionCallback &&exceptionCallback) override;
     void deleteMany(const std::string &db,
                     const std::string &collection,
-                    const Json::Value &filter,
+                    const JsonValue &filter,
                     MongoResultCallback &&resultCallback,
                     MongoExceptionCallback &&exceptionCallback) override;
 
@@ -95,29 +95,29 @@ class MongoClientImpl final
     MongoResult doInsert(mongoc_client_t *client,
                          const std::string &db,
                          const std::string &collection,
-                         const Json::Value &document);
+                         const JsonValue &document);
     MongoResult doInsertMany(mongoc_client_t *client,
                              const std::string &db,
                              const std::string &collection,
-                             const std::vector<Json::Value> &documents);
+                             const std::vector<JsonValue> &documents);
     MongoResult doFind(mongoc_client_t *client,
                        const std::string &db,
                        const std::string &collection,
-                       const Json::Value &filter,
+                       const JsonValue &filter,
                        size_t maxDocs,
                        size_t skip,
-                       const Json::Value &sort);
+                       const JsonValue &sort);
     MongoResult doUpdate(mongoc_client_t *client,
                          const std::string &db,
                          const std::string &collection,
-                         const Json::Value &filter,
-                         const Json::Value &update,
+                         const JsonValue &filter,
+                         const JsonValue &update,
                          bool upsert,
                          bool many);
     MongoResult doDelete(mongoc_client_t *client,
                          const std::string &db,
                          const std::string &collection,
-                         const Json::Value &filter,
+                         const JsonValue &filter,
                          bool many);
 
     mongoc_client_pool_t *pool_{nullptr};

@@ -1,5 +1,6 @@
 #include "RedisTransactionImpl.h"
 #include "../../lib/src/TaskTimeoutFlag.h"
+#include <optional>
 using namespace drogon::nosql;
 
 namespace
@@ -122,7 +123,28 @@ void RedisTransactionImpl::execCommandAsync(
         }
         return;
     }
-    if (timeout_ <= 0.0)
+    auto deadline = drogon::internal::currentQueryDeadline();
+    if (drogon::internal::deadlineExpired(deadline))
+    {
+        if (exceptionCallback)
+        {
+            exceptionCallback(RedisException(
+                RedisErrorCode::kTimeout,
+                "Command deadline exceeded before dispatch"));
+        }
+        return;
+    }
+    std::optional<std::chrono::duration<double>> effectiveTimeout =
+        drogon::internal::deadlineRemaining(deadline);
+    if (timeout_ > 0.0)
+    {
+        auto clientTimeout = std::chrono::duration<double>(timeout_);
+        if (!effectiveTimeout || clientTimeout < *effectiveTimeout)
+        {
+            effectiveTimeout = clientTimeout;
+        }
+    }
+    if (!effectiveTimeout)
     {
         va_list args;
         va_start(args, command);
@@ -148,7 +170,7 @@ void RedisTransactionImpl::execCommandAsync(
             std::move(exceptionCallback));
         auto timeoutFlagPtr = std::make_shared<TaskTimeoutFlag>(
             connPtr_->getLoop(),
-            std::chrono::duration<double>(timeout_),
+            *effectiveTimeout,
             [expCbPtr]() {
                 if (*expCbPtr)
                 {

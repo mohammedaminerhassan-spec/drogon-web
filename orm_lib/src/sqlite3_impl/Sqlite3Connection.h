@@ -45,7 +45,7 @@ class Sqlite3Connection : public DbConnection,
 
     void batchSql(std::deque<std::shared_ptr<SqlCmd>> &&) override
     {
-        LOG_FATAL << "The mysql library does not support batch mode";
+        LOG_FATAL << "The sqlite3 library does not support batch mode";
         exit(1);
     }
 
@@ -55,6 +55,15 @@ class Sqlite3Connection : public DbConnection,
 
   private:
     static std::once_flag once_;
+    void execSqlWithDeadline(std::string_view &&sql,
+                             size_t paraNum,
+                             std::vector<const char *> &&parameters,
+                             std::vector<int> &&length,
+                             std::vector<int> &&format,
+                             ResultCallback &&rcb,
+                             std::function<void(const std::exception_ptr &)>
+                                 &&exceptCallback,
+                             Deadline deadline) override;
     void execSqlInQueue(
         const std::string_view &sql,
         size_t paraNum,
@@ -62,7 +71,8 @@ class Sqlite3Connection : public DbConnection,
         const std::vector<int> &length,
         const std::vector<int> &format,
         const ResultCallback &rcb,
-        const std::function<void(const std::exception_ptr &)> &exceptCallback);
+        const std::function<void(const std::exception_ptr &)> &exceptCallback,
+        Deadline deadline);
     void onError(
         const std::string_view &sql,
         const std::function<void(const std::exception_ptr &)> &exceptCallback,
@@ -73,6 +83,10 @@ class Sqlite3Connection : public DbConnection,
     trantor::EventLoopThread loopThread_;
     std::shared_ptr<sqlite3> connectionPtr_;
     std::shared_ptr<SharedMutex> sharedMutexPtr_;
+    // Cap on stmtsMap_/stmts_ entries per connection, mirroring the
+    // bounded prepared-statement caches in the PostgreSQL (256) and
+    // MySQL (64) connections.
+    static constexpr size_t kMaxCachedStmts = 256;
     std::unordered_map<std::string_view, std::shared_ptr<sqlite3_stmt>>
         stmtsMap_;
     std::set<std::string> stmts_;

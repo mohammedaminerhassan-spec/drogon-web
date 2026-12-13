@@ -18,7 +18,7 @@ class DROGON_EXPORT RealIpResolver : public drogon::Plugin<RealIpResolver>
     {
     }
 
-    void initAndStart(const Json::Value &config) override;
+    void initAndStart(const JsonValue &config) override;
     void shutdown() override;
 
     static const trantor::InetAddress &GetRealAddr(

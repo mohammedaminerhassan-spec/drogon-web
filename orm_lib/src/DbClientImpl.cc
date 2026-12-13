@@ -18,6 +18,7 @@
 #include <drogon/orm/Exception.h>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <stdio.h>
 #ifndef _WIN32
@@ -128,7 +129,25 @@ void DbClientImpl::execSql(
     assert(paraNum == length.size());
     assert(paraNum == format.size());
     assert(rcb);
+    auto deadline = drogon::internal::currentQueryDeadline();
+    if (drogon::internal::deadlineExpired(deadline))
+    {
+        exceptCallback(std::make_exception_ptr(TimeoutError(
+            "SQL execution deadline exceeded before dispatch")));
+        return;
+    }
+    std::optional<std::chrono::duration<double>> effectiveTimeout =
+        drogon::internal::deadlineRemaining(deadline);
     if (timeout_ > 0.0)
+    {
+        auto clientTimeout = std::chrono::duration<double>(timeout_);
+        if (!effectiveTimeout ||
+            clientTimeout < *effectiveTimeout)
+        {
+            effectiveTimeout = clientTimeout;
+        }
+    }
+    if (effectiveTimeout)
     {
         execSqlWithTimeout(sql,
                            sqlLength,
@@ -137,7 +156,9 @@ void DbClientImpl::execSql(
                            std::move(length),
                            std::move(format),
                            std::move(rcb),
-                           std::move(exceptCallback));
+                           std::move(exceptCallback),
+                           *effectiveTimeout,
+                           deadline);
         return;
     }
     DbConnectionPtr conn;
@@ -375,42 +396,61 @@ void DbClientImpl::handleNewTask(const DbConnectionPtr &connPtr)
     std::function<void(const std::shared_ptr<Transaction> &)> transCallback;
     TransactionType transType{TransactionType::Deferred};
     std::shared_ptr<SqlCmd> cmd;
+    // Loop so that buffered commands whose deadline expired while
+    // waiting are failed and skipped without losing the connection.
+    for (;;)
     {
-        std::lock_guard<std::mutex> guard(connectionsMutex_);
-        if (!transCallbacks_.empty())
+        transCallback = nullptr;
+        cmd = nullptr;
         {
-            auto &entry = transCallbacks_.front();
-            transCallback = std::move(*entry.first);
-            transType = entry.second;
-            transCallbacks_.pop_front();
+            std::lock_guard<std::mutex> guard(connectionsMutex_);
+            if (!transCallbacks_.empty())
+            {
+                auto &entry = transCallbacks_.front();
+                transCallback = std::move(*entry.first);
+                transType = entry.second;
+                transCallbacks_.pop_front();
+            }
+            else if (!sqlCmdBuffer_.empty())
+            {
+                cmd = std::move(sqlCmdBuffer_.front());
+                sqlCmdBuffer_.pop_front();
+            }
+            else
+            {
+                busyConnections_.erase(connPtr);
+                readyConnections_.insert(connPtr);
+            }
         }
-        else if (!sqlCmdBuffer_.empty())
+        if (transCallback)
         {
-            cmd = std::move(sqlCmdBuffer_.front());
-            sqlCmdBuffer_.pop_front();
+            makeTrans(connPtr, std::move(transCallback), transType);
+            return;
         }
-        else
+        if (!cmd)
         {
-            busyConnections_.erase(connPtr);
-            readyConnections_.insert(connPtr);
+            return;
         }
+        if (drogon::internal::deadlineExpired(cmd->deadline_))
+        {
+            if (cmd->exceptionCallback_)
+            {
+                cmd->exceptionCallback_(std::make_exception_ptr(TimeoutError(
+                    "SQL execution deadline exceeded while waiting for a "
+                    "connection")));
+            }
+            continue;
+        }
+        break;
     }
-    if (transCallback)
-    {
-        makeTrans(connPtr, std::move(transCallback), transType);
-        return;
-    }
-    if (cmd)
-    {
-        connPtr->execSql(std::move(cmd->sql_),
-                         cmd->parametersNumber_,
-                         std::move(cmd->parameters_),
-                         std::move(cmd->lengths_),
-                         std::move(cmd->formats_),
-                         std::move(cmd->callback_),
-                         std::move(cmd->exceptionCallback_));
-        return;
-    }
+    connPtr->execSqlWithDeadline(std::move(cmd->sql_),
+                                 cmd->parametersNumber_,
+                                 std::move(cmd->parameters_),
+                                 std::move(cmd->lengths_),
+                                 std::move(cmd->formats_),
+                                 std::move(cmd->callback_),
+                                 std::move(cmd->exceptionCallback_),
+                                 cmd->deadline_);
 }
 
 DbConnectionPtr DbClientImpl::newConnection(trantor::EventLoop *loop)
@@ -554,10 +594,12 @@ void DbClientImpl::execSqlWithTimeout(
     std::vector<int> &&length,
     std::vector<int> &&format,
     ResultCallback &&rcb,
-    std::function<void(const std::exception_ptr &)> &&ecb)
+    std::function<void(const std::exception_ptr &)> &&ecb,
+    std::chrono::duration<double> timeoutDuration,
+    Deadline deadline)
 {
     DbConnectionPtr conn;
-    assert(timeout_ > 0.0);
+    assert(timeoutDuration.count() > 0.0);
     auto cmd = std::make_shared<std::weak_ptr<SqlCmd>>();
     bool busy = false;
     bool unavailable = false;
@@ -567,7 +609,7 @@ void DbClientImpl::execSqlWithTimeout(
     std::weak_ptr<DbClientImpl> weakThis = shared_from_this();
     auto timeoutFlagPtr = std::make_shared<drogon::TaskTimeoutFlag>(
         loops_.getNextLoop(),
-        std::chrono::duration<double>(timeout_),
+        timeoutDuration,
         [cmd, ecpPtr, weakThis]() {
             auto cbPtr = (*cmd).lock();
             auto thisPtr = weakThis.lock();
@@ -625,6 +667,7 @@ void DbClientImpl::execSqlWithTimeout(
                                              std::move(format),
                                              std::move(resultCallback),
                                              std::move(exceptionCallback));
+                command->deadline_ = deadline;
                 sqlCmdBuffer_.emplace_back(command);
                 *cmd = command;
             }
@@ -639,13 +682,14 @@ void DbClientImpl::execSqlWithTimeout(
     }
     if (conn)
     {
-        conn->execSql(std::string_view{sql, sqlLength},
-                      paraNum,
-                      std::move(parameters),
-                      std::move(length),
-                      std::move(format),
-                      std::move(resultCallback),
-                      std::move(exceptionCallback));
+        conn->execSqlWithDeadline(std::string_view{sql, sqlLength},
+                                  paraNum,
+                                  std::move(parameters),
+                                  std::move(length),
+                                  std::move(format),
+                                  std::move(resultCallback),
+                                  std::move(exceptionCallback),
+                                  deadline);
         timeoutFlagPtr->runTimer();
         return;
     }

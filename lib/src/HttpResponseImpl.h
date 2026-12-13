@@ -289,7 +289,7 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
     void swap(HttpResponseImpl &that) noexcept;
     void parseJson() const;
 
-    const std::shared_ptr<Json::Value> &jsonObject() const override
+    const std::shared_ptr<JsonValue> &jsonObject() const override
     {
         if (!flagForParsingJson_)
         {
@@ -307,18 +307,18 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
         return none;
     }
 
-    void setJsonObject(const Json::Value &pJson)
+    void setJsonObject(const JsonValue &pJson)
     {
         flagForParsingJson_ = true;
         flagForSerializingJson_ = false;
-        jsonPtr_ = std::make_shared<Json::Value>(pJson);
+        jsonPtr_ = std::make_shared<JsonValue>(pJson);
     }
 
-    void setJsonObject(Json::Value &&pJson)
+    void setJsonObject(JsonValue &&pJson)
     {
         flagForParsingJson_ = true;
         flagForSerializingJson_ = false;
-        jsonPtr_ = std::make_shared<Json::Value>(std::move(pJson));
+        jsonPtr_ = std::make_shared<JsonValue>(std::move(pJson));
     }
 
     bool shouldBeCompressed() const;
@@ -559,7 +559,7 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
     std::function<void(ResponseStreamPtr)> asyncStreamCallback_;
     bool asyncStreamDisableKickoff_{false};
 
-    mutable std::shared_ptr<Json::Value> jsonPtr_;
+    mutable std::shared_ptr<JsonValue> jsonPtr_;
 
     std::shared_ptr<trantor::MsgBuffer> fullHeaderString_;
     trantor::CertificatePtr peerCertificate_;

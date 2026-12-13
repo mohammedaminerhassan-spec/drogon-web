@@ -5,6 +5,7 @@
 #include <drogon/nosql/RedisClient.h>
 #include <trantor/utils/NonCopyable.h>
 #include <trantor/net/EventLoopThreadPool.h>
+#include <chrono>
 #include <vector>
 #include <unordered_set>
 #include <list>
@@ -83,7 +84,9 @@ class RedisClientLockFree final
     void execCommandAsyncWithTimeout(const std::string &command,
                                      RedisResultCallback &&resultCallback,
                                      RedisExceptionCallback &&exceptionCallback,
-                                     va_list ap);
+                                     va_list ap,
+                                     std::chrono::duration<double> timeoutDuration,
+                                     Deadline deadline);
 };
 }
 }

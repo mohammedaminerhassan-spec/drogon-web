@@ -30,6 +30,29 @@ class DROGON_EXPORT Field
         return result_.getLength(row_, column_);
     }
 
+    // Zero-copy view of the stored text representation of this field,
+    // with no allocation. Equivalent to as<std::string_view>() except
+    // that a null field yields an empty view instead of a view over a
+    // null pointer. The view is valid only while the owning Result
+    // (and the connection result it wraps) is alive. For PostgreSQL
+    // bytea (oid 17) columns the view is the stored text form, the
+    // same form as<std::string_view>() returns; use as<std::string>()
+    // when the decoded binary value is needed.
+    std::string_view valueView() const noexcept
+    {
+        const char *value = result_.getValue(row_, column_);
+        if (value == nullptr || isNull())
+        {
+            return std::string_view{};
+        }
+        return std::string_view{value, result_.getLength(row_, column_)};
+    }
+    // Alias of valueView(), named alongside asString() usage patterns.
+    std::string_view asStringView() const noexcept
+    {
+        return valueView();
+    }
+
     SqlType sqlType() const noexcept
     {
         return result_.getSqlType(column_);
@@ -134,6 +157,10 @@ template <>
 inline std::string_view Field::as<std::string_view>() const
 {
     auto first = result_.getValue(row_, column_);
+    if (first == nullptr)
+    {
+        return std::string_view{};
+    }
     auto length = result_.getLength(row_, column_);
     return {first, length};
 }

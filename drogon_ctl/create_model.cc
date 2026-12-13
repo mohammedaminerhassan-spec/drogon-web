@@ -6,9 +6,11 @@
 #include <drogon/HttpViewData.h>
 #include <drogon/DrTemplateBase.h>
 #include <trantor/utils/Logger.h>
-#include <json/json.h>
+#include <drogon/JsonValue.h>
 #include <iostream>
 #include <fstream>
+#include <iterator>
+#include <stdexcept>
 #include <regex>
 #include <algorithm>
 #ifndef _WIN32
@@ -65,7 +67,7 @@ std::string drogon_ctl::escapeIdentifier(const std::string &identifier,
 }
 
 static std::map<std::string, std::vector<ConvertMethod>> getConvertMethods(
-    const Json::Value &convertColumns)
+    const JsonValue &convertColumns)
 {
     std::map<std::string, std::vector<ConvertMethod>> ret;
     auto enabled = convertColumns.get("enabled", false).asBool();
@@ -101,7 +103,7 @@ static std::map<std::string, std::vector<ConvertMethod>> getConvertMethods(
 }
 
 static std::map<std::string, std::vector<Relationship>> getRelationships(
-    const Json::Value &relationships)
+    const JsonValue &relationships)
 {
     std::map<std::string, std::vector<Relationship>> ret;
     auto enabled = relationships.get("enabled", false).asBool();
@@ -167,7 +169,7 @@ static void tryAddAutoRelationship(std::vector<Relationship> &allRelationships,
             return;
         }
     }
-    Json::Value relJson;
+    JsonValue relJson;
     relJson["type"] = "has one";
     relJson["original_table_name"] =
         normalizeNames ? toLower(originalTable) : originalTable;
@@ -230,7 +232,7 @@ void create_model::createModelClassFromPG(
     const DbClientPtr &client,
     const std::string &tableName,
     const std::string &schema,
-    const Json::Value &restfulApiConfig,
+    const JsonValue &restfulApiConfig,
     const std::vector<Relationship> &relationships,
     const std::vector<ConvertMethod> &convertMethods)
 {
@@ -509,7 +511,7 @@ void create_model::createModelFromPG(
     const std::string &path,
     const DbClientPtr &client,
     const std::string &schema,
-    const Json::Value &restfulApiConfig,
+    const JsonValue &restfulApiConfig,
     std::map<std::string, std::vector<Relationship>> &relationships,
     std::map<std::string, std::vector<ConvertMethod>> &convertMethods)
 {
@@ -552,7 +554,7 @@ void create_model::createModelClassFromMysql(
     const std::string &path,
     const DbClientPtr &client,
     const std::string &tableName,
-    const Json::Value &restfulApiConfig,
+    const JsonValue &restfulApiConfig,
     const std::vector<Relationship> &relationships,
     const std::vector<ConvertMethod> &convertMethods)
 {
@@ -735,7 +737,7 @@ void create_model::createModelClassFromMysql(
 void create_model::createModelFromMysql(
     const std::string &path,
     const DbClientPtr &client,
-    const Json::Value &restfulApiConfig,
+    const JsonValue &restfulApiConfig,
     std::map<std::string, std::vector<Relationship>> &relationships,
     std::map<std::string, std::vector<ConvertMethod>> &convertMethods)
 {
@@ -762,7 +764,7 @@ void create_model::createModelClassFromSqlite3(
     const std::string &path,
     const DbClientPtr &client,
     const std::string &tableName,
-    const Json::Value &restfulApiConfig,
+    const JsonValue &restfulApiConfig,
     const std::vector<Relationship> &relationships,
     const std::vector<ConvertMethod> &convertMethods)
 {
@@ -940,7 +942,7 @@ void create_model::createModelClassFromSqlite3(
 void create_model::createModelFromSqlite3(
     const std::string &path,
     const DbClientPtr &client,
-    const Json::Value &restfulApiConfig,
+    const JsonValue &restfulApiConfig,
     std::map<std::string, std::vector<Relationship>> &relationships,
     std::map<std::string, std::vector<ConvertMethod>> &convertMethods)
 {
@@ -967,7 +969,7 @@ void create_model::createModelFromSqlite3(
 #endif
 
 void create_model::createModel(const std::string &path,
-                               const Json::Value &config,
+                               const JsonValue &config,
                                const std::string &singleModelName)
 {
     auto dbType = config.get("rdbms", "no dbms").asString();
@@ -1370,10 +1372,19 @@ void create_model::createModel(const std::string &path,
     std::ifstream infile(configFile.c_str(), std::ifstream::in);
     if (infile)
     {
-        Json::Value configJsonRoot;
+        JsonValue configJsonRoot;
         try
         {
-            infile >> configJsonRoot;
+            const std::string configContent{
+                std::istreambuf_iterator<char>(infile),
+                std::istreambuf_iterator<char>()};
+            std::string parseError;
+            if (!JsonValue::tryParse(configContent,
+                                     configJsonRoot,
+                                     &parseError))
+            {
+                throw std::runtime_error(parseError);
+            }
             createModel(outputPath_.empty() ? path : outputPath_,
                         configJsonRoot,
                         singleModelName);
@@ -1465,7 +1476,7 @@ void create_model::handleCommand(std::vector<std::string> &parameters)
 
 void create_model::createRestfulAPIController(
     const DrTemplateData &tableInfo,
-    const Json::Value &restfulApiConfig)
+    const JsonValue &restfulApiConfig)
 {
     if (restfulApiConfig.isNull())
         return;

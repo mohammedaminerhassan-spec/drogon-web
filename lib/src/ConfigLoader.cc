@@ -126,11 +126,11 @@ ConfigLoader::ConfigLoader(const std::string &configFile)
     }
 }
 
-ConfigLoader::ConfigLoader(const Json::Value &data) : configJsonRoot_(data)
+ConfigLoader::ConfigLoader(const JsonValue &data) : configJsonRoot_(data)
 {
 }
 
-ConfigLoader::ConfigLoader(Json::Value &&data)
+ConfigLoader::ConfigLoader(JsonValue &&data)
     : configJsonRoot_(std::move(data))
 {
 }
@@ -139,7 +139,7 @@ ConfigLoader::~ConfigLoader()
 {
 }
 
-static void loadLogSetting(const Json::Value &log)
+static void loadLogSetting(const JsonValue &log)
 {
     if (!log)
         return;
@@ -171,7 +171,7 @@ static void loadLogSetting(const Json::Value &log)
     trantor::Logger::setDisplayLocalTime(localTime);
 }
 
-static void loadControllers(const Json::Value &controllers)
+static void loadControllers(const JsonValue &controllers)
 {
     if (!controllers)
         return;
@@ -228,7 +228,7 @@ static void loadControllers(const Json::Value &controllers)
     }
 }
 
-static void loadApp(const Json::Value &app)
+static void loadApp(const JsonValue &app)
 {
     if (!app)
         return;
@@ -504,7 +504,7 @@ static void loadApp(const Json::Value &app)
         app.get("enable_request_stream", false).asBool());
 }
 
-static void loadDbClients(const Json::Value &dbClients)
+static void loadDbClients(const JsonValue &dbClients)
 {
     if (!dbClients)
         return;
@@ -542,7 +542,7 @@ static void loadDbClients(const Json::Value &dbClients)
         {
             characterSet = client.get("client_encoding", "").asString();
         }
-        auto connectOptions = client.get("connect_options", Json::Value());
+        auto connectOptions = client.get("connect_options", JsonValue());
         auto timeout = client.get("timeout", -1.0).asDouble();
         auto reconnectInterval =
             client.get("reconnect_interval", 1.0).asDouble();
@@ -597,7 +597,7 @@ static void loadDbClients(const Json::Value &dbClients)
     }
 }
 
-static void loadRedisClients(const Json::Value &redisClients)
+static void loadRedisClients(const JsonValue &redisClients)
 {
     if (!redisClients)
         return;
@@ -625,7 +625,7 @@ static void loadRedisClients(const Json::Value &redisClients)
     }
 }
 
-static void loadListeners(const Json::Value &listeners)
+static void loadListeners(const JsonValue &listeners)
 {
     if (!listeners)
         return;
@@ -658,7 +658,7 @@ static void loadListeners(const Json::Value &listeners)
     }
 }
 
-static void loadSSL(const Json::Value &sslConf)
+static void loadSSL(const JsonValue &sslConf)
 {
     if (!sslConf)
         return;

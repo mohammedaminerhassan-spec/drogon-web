@@ -24,7 +24,7 @@ class DROGON_EXPORT Cors : public drogon::Plugin<Cors>,
 
     ~Cors() override = default;
 
-    void initAndStart(const Json::Value &config) override;
+    void initAndStart(const JsonValue &config) override;
     void shutdown() override;
     bool enabled() const
     {

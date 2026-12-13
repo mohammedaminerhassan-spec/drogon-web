@@ -145,6 +145,7 @@ class TRANTOR_EXPORT Channel : NonCopyable
   private:
     friend class EventLoop;
     friend class EpollPoller;
+    friend class IoUringPoller;
     void update();
     void handleEvent();
     void handleEventSafely();

@@ -5,8 +5,9 @@
 #include <memory>
 #include <iomanip>
 #include <cstdlib>
-#include <json/json.h>
+#include <drogon/JsonValue.h>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <unordered_map>
 #ifndef _WIN32
@@ -196,14 +197,23 @@ void press::handleCommand(std::vector<std::string> &parameters)
     }
     if (!httpRequestJsonFile_.empty())
     {
-        Json::Value httpRequestJson;
+        JsonValue httpRequestJson;
         std::ifstream httpRequestFile(httpRequestJsonFile_,
                                       std::ifstream::binary);
         if (!httpRequestFile.is_open())
         {
             outputErrorAndExit(std::string{"No "} + httpRequestJsonFile_);
         }
-        httpRequestFile >> httpRequestJson;
+        const std::string httpRequestContent{
+            std::istreambuf_iterator<char>(httpRequestFile),
+            std::istreambuf_iterator<char>()};
+        std::string parseError;
+        if (!JsonValue::tryParse(httpRequestContent,
+                                 httpRequestJson,
+                                 &parseError))
+        {
+            outputErrorAndExit("invalid http request json file");
+        }
 
         if (!httpRequestJson.isMember("method"))
         {
@@ -272,8 +282,8 @@ void press::handleCommand(std::vector<std::string> &parameters)
         std::string body;
         if (httpRequestJson.isMember("body"))
         {
-            Json::FastWriter fastWriter;
-            body = fastWriter.write(httpRequestJson["body"]);
+            body = httpRequestJson["body"].toJsonString(
+                JsonValueWriteOptions::fastWriterDefaults());
         }
 
         createHttpRequestFunc_ = [this,

@@ -18,6 +18,9 @@ This project (`web-drogon`) is built on permissive open-source foundations and i
    - **License:** Apache License 2.0 (dual-licensed Apache-2.0 / MIT)
    - **Copyright:** The simdjson authors
 
+4. **JSON handling**
+   - **Notes:** JSON values use the in-tree `drogon::JsonValue` backed by the bundled simdjson above. No other JSON library is used or linked; earlier releases required one, and no such code is shipped or linked now.
+
 ## Optional External System Dependencies (Linked via CMake)
 
 Depending on enabled CMake build options (`BUILD_POSTGRESQL`, `BUILD_MYSQL`, `BUILD_SQLITE`, `BUILD_REDIS`, `BUILD_MONGO`, `BUILD_KAFKA`, `BUILD_RABBITMQ`, `USE_HTTP2`, `USE_GRPC`, etc.), the build may link against system libraries:
@@ -36,4 +39,7 @@ Depending on enabled CMake build options (`BUILD_POSTGRESQL`, `BUILD_MYSQL`, `BU
 - **gRPC / Protobuf** — Apache License 2.0 / BSD 3-Clause
 - **Argon2** — CC0 / Apache License 2.0
 - **MariaDB Connector/C (`libmariadb`)** — LGPL 2.1 (recommended over `libmysqlclient` for proprietary/commercial distributions)
-- **MySQL Client (`libmysqlclient`)** — **GPLv2** (if linked, GPLv2 obligations apply to distributed binaries; disable `BUILD_MYSQL` or use `libmariadb` dynamically for commercial closed-source distribution)
+- **MySQL Client (`libmysqlclient`)** — **GPLv2** (if linked, GPLv2 obligations apply to distributed binaries; disable `BUILD_MYSQL` or use `libmariadb` dynamically for commercial closed-source distribution; CMake warns when the found client library path names `mysqlclient` without `mariadb`)
+- **liburing** — MIT OR LGPL-2.1 (dual-licensed; only when `DROGON_USE_IO_URING=ON` on Linux, and only for the optional io_uring poller)
+- **mimalloc** — MIT License (optional, only when `DROGON_USE_MIMALLOC=ON` and a system mimalloc library is found)
+- **jemalloc** — BSD 2-Clause License (optional, only when `DROGON_USE_JEMALLOC=ON` and a system jemalloc library is found)

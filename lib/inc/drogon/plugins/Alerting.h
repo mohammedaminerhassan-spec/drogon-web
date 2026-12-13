@@ -38,7 +38,7 @@ class DROGON_EXPORT Alerting : public drogon::Plugin<Alerting>,
     Alerting() = default;
     ~Alerting() override;
 
-    void initAndStart(const Json::Value &config) override;
+    void initAndStart(const JsonValue &config) override;
     void shutdown() override;
     void addRuleListener(AlertListener listener);
     void registerCollector(
@@ -87,7 +87,7 @@ class DROGON_EXPORT Alerting : public drogon::Plugin<Alerting>,
     void evaluate();
     void dispatchEvent(const AlertEvent &event, const Rule &rule);
     void postWebhook(const AlertEvent &event, const std::string &url);
-    void scheduleCollectorConfig(const Json::Value &config);
+    void scheduleCollectorConfig(const JsonValue &config);
 
     double intervalSeconds_{10.0};
     double webhookTimeoutSeconds_{5.0};

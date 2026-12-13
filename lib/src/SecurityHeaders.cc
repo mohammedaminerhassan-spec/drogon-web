@@ -35,7 +35,7 @@ std::string toUpperString(std::string_view value)
     return out;
 }
 
-bool readBool(const Json::Value &config,
+bool readBool(const drogon::JsonValue &config,
               const char *key,
               bool fallback,
               const char *pluginName)
@@ -52,7 +52,7 @@ bool readBool(const Json::Value &config,
     }
     return value.asBool();
 }
-std::string readEnumString(const Json::Value &config,
+std::string readEnumString(const drogon::JsonValue &config,
                            const char *key,
                            const std::vector<std::string> &allowedLower,
                            const std::string &fallback,
@@ -82,7 +82,7 @@ std::string readEnumString(const Json::Value &config,
               << fallback << "'";
     return fallback;
 }
-std::string readPolicyString(const Json::Value &config,
+std::string readPolicyString(const drogon::JsonValue &config,
                              const char *key,
                              const char *pluginName)
 {
@@ -169,10 +169,10 @@ void SecurityHeaders::onPreSending(const HttpRequestPtr &req,
     addIfAbsent(resp, "Permissions-Policy", permissionsPolicy_);
 }
 
-void SecurityHeaders::initAndStart(const Json::Value &config)
+void SecurityHeaders::initAndStart(const JsonValue &config)
 {
-    const Json::Value emptyObject(Json::objectValue);
-    const Json::Value &cfg = config.isObject() ? config : emptyObject;
+    const JsonValue emptyObject(JsonValue::Type::Object);
+    const JsonValue &cfg = config.isObject() ? config : emptyObject;
     if (!config.isNull() && !config.isObject())
     {
         LOG_ERROR << "SecurityHeaders: plugin config must be an "

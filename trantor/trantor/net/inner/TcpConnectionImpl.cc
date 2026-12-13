@@ -3,10 +3,16 @@
 #include "Channel.h"
 #include <trantor/utils/Utilities.h>
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #ifdef __linux__
 #include <sys/sendfile.h>
 #include <poll.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+#if defined(MSG_ZEROCOPY)
+#include <linux/errqueue.h>
+#endif
 #endif
 #include <sys/types.h>
 #ifndef _WIN32
@@ -199,6 +205,14 @@ void TcpConnectionImpl::readCallback()
         {
             recvMsgCallback_(shared_from_this(), &readBuffer_);
         }
+        // Idle footprint: a fully drained receive buffer releases
+        // its storage so idle connections cost ~0 buffer RAM (the
+        // C10M common case). The callback contract is synchronous
+        // consumption, so nothing readable remains here by design.
+        if (readBuffer_.readableBytes() == 0)
+        {
+            readBuffer_.releaseAll();
+        }
     }
 }
 void TcpConnectionImpl::extendLife()
@@ -245,8 +259,14 @@ void TcpConnectionImpl::writeCallback()
                 {
                     auto drained = std::move(writeBufferList_.front());
                     writeBufferList_.pop_front();
-                    if (isMemBufferNode(drained))
+                    if (isMemBufferNode(drained) &&
+                        zcInFlight_.count(drained.get()) == 0)
                         releaseMemBufferNode(std::move(drained));
+                    // Nodes with an in-flight MSG_ZEROCOPY send are
+                    // NOT returned to the reusable pool: pool reuse
+                    // would overwrite bytes the kernel may still be
+                    // reading. zcPending_ holds the owning reference
+                    // until the completion (or timeout) releases it.
                 }
                 else
                 {
@@ -325,6 +345,12 @@ void TcpConnectionImpl::handleClose()
     loop_->assertInLoopThread();
     disarmTlsHandshakeTimer();
     status_ = ConnStatus::Disconnected;
+    // Release zerocopy bookkeeping. Dropping the node references is
+    // safe even if the kernel still holds page pins for an
+    // in-flight zerocopy send (pins survive userspace free), and
+    // the socket is gone so no completion will be consumed.
+    zcPending_.clear();
+    zcInFlight_.clear();
     ioChannelPtr_->disableAll();
     auto guardThis = shared_from_this();
     if (connectionCallback_)
@@ -546,8 +572,15 @@ void TcpConnectionImpl::sendInLoop(const char *buffer, size_t length)
     }
     if (length > 0 && status_ == ConnStatus::Connected)
     {
+        // A node with an in-flight MSG_ZEROCOPY chunk must not be
+        // appended to: MsgBuffer growth/compaction would rewrite
+        // bytes the kernel may still be reading from pinned pages.
+        // Queue behind a fresh node instead. (zcInFlight_ is
+        // always empty when zerocopy is off, so this is inert
+        // then.)
         if (writeBufferList_.empty() || writeBufferList_.back()->isFile() ||
-            writeBufferList_.back()->isStream())
+            writeBufferList_.back()->isStream() ||
+            zcInFlight_.count(writeBufferList_.back().get()) != 0)
         {
             writeBufferList_.push_back(acquireMemBufferNode());
         }
@@ -810,6 +843,7 @@ static constexpr double kStreamPendingRetryDelay = 0.01;
 ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr)
 {
     loop_->assertInLoopThread();
+    drainZeroCopyCompletions();
 #ifdef __linux__
     if (nodePtr->isFile() && !tlsProviderPtr_)
     {
@@ -881,13 +915,52 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr)
             nodePtr->done();
             break;
         }
-        auto nWritten = writeInLoop(data, len);
+        ssize_t nWritten;
+        bool sentViaZeroCopy = false;
+        if (zeroCopyEnabled_ && !zeroCopyFailed_ && !tlsProviderPtr_ &&
+            len >= kZeroCopyMinBytes && !nodePtr->isStream() &&
+            !nodePtr->isAsync())
+        {
+            nWritten = sendZeroCopyInLoop(data, len);
+            if (nWritten >= 0)
+            {
+                // A 0 return is the EAGAIN path: nothing was
+                // handed to the kernel, so no completion will
+                // ever arrive for this chunk and registering it
+                // would stall the node until the timeout.
+                sentViaZeroCopy = nWritten > 0;
+            }
+            else if (nWritten == -2)
+            {
+                nWritten = writeInLoop(data, len);
+            }
+        }
+        else
+        {
+            nWritten = writeInLoop(data, len);
+        }
         if (nWritten >= 0)
         {
+            if (sentViaZeroCopy)
+            {
+                // Kernel holds page pins on this range until the
+                // zerocopy completion arrives; keep the node alive
+                // and out of the reuse pool until then (see
+                // drainZeroCopyCompletions). retrieve() below only
+                // advances the read offset and never mutates the
+                // pinned bytes; sendInLoop also refuses to append
+                // to an in-flight node (see the guard there).
+                zcPending_.push_back(ZeroCopyPending{
+                    nodePtr, std::chrono::steady_clock::now()});
+                ++zcInFlight_[nodePtr.get()];
+                ensureZeroCopyTimer();
+            }
             hasSent += nWritten;
             nodePtr->retrieve(nWritten);
             if (static_cast<std::size_t>(nWritten) < len)
             {
+                if (sentViaZeroCopy && !ioChannelPtr_->isWriting())
+                    ioChannelPtr_->enableWriting();
                 break;
             }
             continue;
@@ -941,6 +1014,161 @@ ssize_t TcpConnectionImpl::writeInLoop(const char *buffer, size_t length)
         return tlsProviderPtr_->sendData((const char *)buffer, length);
     else
         return writeRaw(buffer, length);
+}
+
+void TcpConnectionImpl::setZeroCopyEnabled(bool enabled)
+{
+    if (!enabled)
+    {
+        zeroCopyEnabled_ = false;
+        return;
+    }
+    if (socketPtr_->setZeroCopy(true))
+    {
+        zeroCopyEnabled_ = true;
+    }
+    else
+    {
+        LOG_WARN << "SO_ZEROCOPY unavailable on this socket; "
+                    "MSG_ZEROCOPY stays disabled for this connection";
+    }
+}
+
+ssize_t TcpConnectionImpl::sendZeroCopyInLoop(const char *data, size_t length)
+{
+#if defined(__linux__) && defined(MSG_ZEROCOPY)
+    struct iovec iov;
+    iov.iov_base = const_cast<char *>(data);
+    iov.iov_len = length;
+    struct msghdr msg;
+    std::memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    const ssize_t n =
+        ::sendmsg(socketPtr_->fd(), &msg, static_cast<int>(MSG_ZEROCOPY));
+    if (n >= 0)
+    {
+        bytesSent_ += static_cast<size_t>(n);
+        extendLife();
+        return n;
+    }
+    if (isEAGAIN())
+    {
+        return 0;
+    }
+    if (errno == EINVAL || errno == ENOBUFS || errno == ENOMEM ||
+        errno == EOPNOTSUPP)
+    {
+        // Kernel/sockopt does not support zerocopy here: disable
+        // permanently for this connection and let the caller fall
+        // back to a plain write of the same data (nothing was sent).
+        if (!zeroCopyFailed_)
+        {
+            zeroCopyFailed_ = true;
+            zeroCopyEnabled_ = false;
+            LOG_WARN << "MSG_ZEROCOPY send failed (" << std::strerror(errno)
+                     << "); falling back to plain sends";
+        }
+        return -2;
+    }
+    return -1;
+#else
+    (void)data;
+    (void)length;
+    return -2;
+#endif
+}
+
+void TcpConnectionImpl::ensureZeroCopyTimer()
+{
+    if (zeroCopyTimerArmed_ || zcPending_.empty())
+        return;
+    zeroCopyTimerArmed_ = true;
+    std::weak_ptr<TcpConnectionImpl> weakPtr = shared_from_this();
+    loop_->runAfter(0.001, [weakPtr]() {
+        auto thisPtr = weakPtr.lock();
+        if (!thisPtr)
+            return;
+        thisPtr->zeroCopyTimerArmed_ = false;
+        thisPtr->drainZeroCopyCompletions();
+        if (!thisPtr->zcPending_.empty())
+            thisPtr->ensureZeroCopyTimer();
+    });
+}
+
+void TcpConnectionImpl::drainZeroCopyCompletions()
+{
+    if (zcPending_.empty())
+        return;
+    const auto releaseOneInFlight = [this](BufferNode *node) {
+        auto it = zcInFlight_.find(node);
+        if (it != zcInFlight_.end() && --it->second == 0)
+            zcInFlight_.erase(it);
+    };
+#if defined(__linux__) && defined(MSG_ZEROCOPY)
+    // Harvest zerocopy completions from the socket error queue.
+    // Completions arrive in send order, one per sendmsg skb, so
+    // each SO_EE_ORIGIN_ZEROCOPY control message releases the
+    // oldest pending node.
+    alignas(cmsghdr) char control[CMSG_SPACE(sizeof(sock_extended_err))];
+    char payload[64];
+    for (;;)
+    {
+        struct iovec iov;
+        iov.iov_base = payload;
+        iov.iov_len = sizeof(payload);
+        struct msghdr msg;
+        std::memset(&msg, 0, sizeof(msg));
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control;
+        msg.msg_controllen = sizeof(control);
+        const ssize_t n = ::recvmsg(socketPtr_->fd(),
+                                    &msg,
+                                    static_cast<int>(MSG_ERRQUEUE | MSG_DONTWAIT));
+        if (n < 0)
+            break;  // EAGAIN: no (more) completions right now
+        bool completed = false;
+        for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr;
+             cmsg = CMSG_NXTHDR(&msg, cmsg))
+        {
+            if (cmsg->cmsg_level == SOL_IP &&
+                cmsg->cmsg_type == IP_RECVERR &&
+                cmsg->cmsg_len >= CMSG_LEN(sizeof(sock_extended_err)))
+            {
+                const auto *err = reinterpret_cast<const sock_extended_err *>(
+                    CMSG_DATA(cmsg));
+                if (err->ee_origin == SO_EE_ORIGIN_ZEROCOPY)
+                    completed = true;
+            }
+        }
+        if (!completed)
+            break;
+        if (!zcPending_.empty())
+        {
+            releaseOneInFlight(zcPending_.front().node.get());
+            zcPending_.pop_front();
+        }
+    }
+#endif
+    // Timeout force-complete: the kernel may drop zerocopy
+    // notifications under memory pressure; never stall the write
+    // queue forever waiting for one. (Freeing is safe regardless:
+    // the kernel pins the pages until transmission finishes, so
+    // releasing our reference cannot corrupt the in-flight data —
+    // what matters is only that reuse no longer mutates in place,
+    // which the pool gate in the write loop enforces separately.)
+    const auto now = std::chrono::steady_clock::now();
+    while (!zcPending_.empty() &&
+           now - zcPending_.front().sentAt >
+               std::chrono::milliseconds(250))
+    {
+        LOG_TRACE << "zerocopy completion timeout; force-completing";
+        releaseOneInFlight(zcPending_.front().node.get());
+        zcPending_.pop_front();
+    }
+    if (!zcPending_.empty())
+        ensureZeroCopyTimer();
 }
 
 #if !(defined(USE_OPENSSL) || defined(USE_BOTAN))

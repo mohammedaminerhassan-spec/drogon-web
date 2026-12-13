@@ -25,11 +25,6 @@ class SubscribeContext
         return contextId_;
     }
 
-    const std::string &channel() const
-    {
-        return channel_;
-    }
-
     const std::string &subscribeCommand() const
     {
         return subscribeCommand_;
@@ -53,11 +48,6 @@ class SubscribeContext
         messageCallbacks_.clear();
     }
 
-    void clear()
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        messageCallbacks_.clear();
-    }
     void onMessage(const std::string &channel, const std::string &message);
     void onSubscribe(const std::string &channel, long long numChannels);
     void onUnsubscribe(const std::string &channel, long long numChannels);
@@ -75,8 +65,6 @@ class SubscribeContext
 
     unsigned long long contextId_;
     std::weak_ptr<RedisSubscriber> weakSub_;
-    std::string channel_;
-    bool isPattern_{false};
     std::string subscribeCommand_;
     std::string unsubscribeCommand_;
     std::mutex mutex_;

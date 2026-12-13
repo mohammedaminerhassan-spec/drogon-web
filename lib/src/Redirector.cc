@@ -71,7 +71,7 @@ bool isTrustedRedirectHost(const std::string &host)
 }
 }
 
-void Redirector::initAndStart(const Json::Value &config)
+void Redirector::initAndStart(const JsonValue &config)
 {
     auto weakPtr = std::weak_ptr<Redirector>(shared_from_this());
     drogon::app().registerSyncAdvice(

@@ -3,6 +3,7 @@
 #include <drogon/exports.h>
 #include <drogon/orm/Result.h>
 #include <string>
+#include <string_view>
 
 namespace drogon
 {
@@ -32,6 +33,13 @@ class DROGON_EXPORT Row
     Reference at(const std::string &columnName) const;
 
     SizeType size() const;
+
+    // Zero-copy views of one column, equivalent to
+    // operator[](...).valueView(). Valid while the owning Result is
+    // alive; a null field yields an empty view.
+    std::string_view valueView(SizeType index) const;
+    std::string_view valueView(const char columnName[]) const;
+    std::string_view valueView(const std::string &columnName) const;
 
     SizeType capacity() const noexcept
     {

@@ -1,6 +1,7 @@
 #include <drogon/plugins/HeaderPropagator.h>
 
 #include <drogon/HttpAppFramework.h>
+#include <drogon/plugins/Tracing.h>
 #include <drogon/utils/Utilities.h>
 #include <trantor/utils/Logger.h>
 #include <algorithm>
@@ -12,6 +13,7 @@
 
 namespace
 {
+using drogon::JsonValue;
 constexpr std::size_t kMaxPropagatedHeaders = 64;
 constexpr std::size_t kMaxPropagatedValueSize = 4096;
 
@@ -122,7 +124,7 @@ void clearMatchedCurrentHeaders(const drogon::HttpRequestPtr &req)
         snapshot.generation);
 }
 
-bool readBool(const Json::Value &config,
+bool readBool(const JsonValue &config,
               const char *key,
               bool fallback,
               const char *pluginName)
@@ -139,7 +141,7 @@ bool readBool(const Json::Value &config,
     }
     return value.asBool();
 }
-std::vector<std::string> readStringList(const Json::Value &config,
+std::vector<std::string> readStringList(const JsonValue &config,
                                         const char *key,
                                         const char *pluginName)
 {
@@ -266,10 +268,36 @@ void injectPropagatedHeaders(const HttpRequestPtr &req)
     }
 }
 
+std::optional<Deadline> currentDeadline()
+{
+    const auto *current = getCurrentPropagatedHeaders();
+    if (!current)
+        return std::nullopt;
+    const auto key = std::string(Deadline::kHeaderName);
+    const auto it = current->find(key);
+    if (it == current->end())
+        return std::nullopt;
+    return Deadline::fromHeaderValue(it->second);
+}
+
+std::optional<Deadline> deadlineFromRequest(const HttpRequestPtr &req)
+{
+    if (!req)
+        return std::nullopt;
+    return Deadline::fromHeaderValue(
+        req->getHeader(std::string(Deadline::kHeaderName)));
+}
+
 }
 
 namespace plugin
 {
+
+std::optional<Deadline> HeaderPropagator::deadlineFromRequest(
+    const HttpRequestPtr &req)
+{
+    return utils::deadlineFromRequest(req);
+}
 
 utils::PropagatedHeaders HeaderPropagator::propagatedHeadersFromRequest(
     const HttpRequestPtr &req)
@@ -314,6 +342,58 @@ void HeaderPropagator::onRequest(const HttpRequestPtr &req)
         }
         captured[name] = std::string(value);
     }
+    if (propagateTraceContext_)
+    {
+        // W3C trace context: validate + canonicalize like the
+        // deadline below; malformed values are dropped, never
+        // forwarded verbatim. tracestate follows the same
+        // size/CTL discipline as other propagated headers.
+        const auto &rawTraceparent = req->getHeader("traceparent");
+        if (!rawTraceparent.empty())
+        {
+            drogon::utils::TraceContext traceContext;
+            if (drogon::utils::parseTraceparent(rawTraceparent,
+                                                traceContext))
+            {
+                captured["traceparent"] =
+                    drogon::utils::formatTraceparent(traceContext);
+                const auto &rawTracestate = req->getHeader("tracestate");
+                if (!rawTracestate.empty() &&
+                    rawTracestate.size() <= kMaxPropagatedValueSize &&
+                    !containsForbiddenCtl(rawTracestate))
+                {
+                    captured["tracestate"] =
+                        std::string(drogon::utils::trim(
+                            std::string_view(rawTracestate)));
+                }
+            }
+            else
+            {
+                LOG_WARN << "HeaderPropagator: dropping malformed "
+                            "traceparent header";
+            }
+        }
+    }
+    if (propagateDeadline_)
+    {
+        const auto deadlineKey = std::string(Deadline::kHeaderName);
+        const auto &raw = req->getHeader(deadlineKey);
+        if (!raw.empty())
+        {
+            if (const auto parsed = Deadline::fromHeaderValue(raw))
+            {
+                // Store the canonical serialized form so downstream
+                // consumers see a normalized, validated value.
+                captured[deadlineKey] = parsed->toHeaderValue();
+            }
+            else
+            {
+                LOG_WARN << "HeaderPropagator: dropping malformed "
+                            "deadline header '"
+                         << deadlineKey << "'";
+            }
+        }
+    }
     if (captured.empty())
         return;
     const uint64_t generation =
@@ -336,16 +416,20 @@ void HeaderPropagator::onPreSending(const HttpRequestPtr &req)
     clearMatchedCurrentHeaders(req);
 }
 
-void HeaderPropagator::initAndStart(const Json::Value &config)
+void HeaderPropagator::initAndStart(const JsonValue &config)
 {
-    const Json::Value emptyObject(Json::objectValue);
-    const Json::Value &cfg = config.isObject() ? config : emptyObject;
+    const JsonValue emptyObject(JsonValue::Type::Object);
+    const JsonValue &cfg = config.isObject() ? config : emptyObject;
     if (!config.isNull() && !config.isObject())
     {
         LOG_ERROR << "HeaderPropagator: plugin config must be an "
                      "object, using defaults";
     }
     enabled_ = readBool(cfg, "enabled", true, "HeaderPropagator");
+    propagateDeadline_ =
+        readBool(cfg, "propagate_deadline", true, "HeaderPropagator");
+    propagateTraceContext_ =
+        readBool(cfg, "propagate_trace_context", true, "HeaderPropagator");
 
     headerNames_.clear();
     const auto entries = readStringList(cfg, "headers", "HeaderPropagator");
@@ -394,10 +478,12 @@ void HeaderPropagator::initAndStart(const Json::Value &config)
                     "'enabled': false; no advice will be registered";
         return;
     }
-    if (headerNames_.empty())
+    if (headerNames_.empty() && !propagateDeadline_ &&
+        !propagateTraceContext_)
     {
         LOG_WARN << "HeaderPropagator: no valid header names "
-                    "configured; plugin is inert";
+                    "configured and deadline/trace-context "
+                    "propagation are disabled; plugin is inert";
         return;
     }
 
@@ -425,7 +511,10 @@ void HeaderPropagator::initAndStart(const Json::Value &config)
             }
         });
     LOG_TRACE << "HeaderPropagator: propagating " << headerNames_.size()
-              << " header name(s)";
+              << " header name(s), deadline propagation "
+              << (propagateDeadline_ ? "enabled" : "disabled")
+              << ", trace-context propagation "
+              << (propagateTraceContext_ ? "enabled" : "disabled");
 }
 
 void HeaderPropagator::shutdown()

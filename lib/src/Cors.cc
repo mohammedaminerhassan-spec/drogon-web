@@ -251,7 +251,7 @@ bool parseSerializedOrigin(std::string_view origin, ParsedOrigin &out)
     return parseAuthority(origin.substr(schemeEnd + 3), out);
 }
 
-bool readBool(const Json::Value &config,
+bool readBool(const drogon::JsonValue &config,
               const char *key,
               bool fallback,
               const char *pluginName)
@@ -268,7 +268,7 @@ bool readBool(const Json::Value &config,
     }
     return value.asBool();
 }
-std::vector<std::string> readStringList(const Json::Value &config,
+std::vector<std::string> readStringList(const drogon::JsonValue &config,
                                         const char *key,
                                         const char *pluginName)
 {
@@ -308,7 +308,7 @@ std::vector<std::string> readStringList(const Json::Value &config,
     return out;
 }
 
-int readMaxAge(const Json::Value &config, const char *pluginName)
+int readMaxAge(const drogon::JsonValue &config, const char *pluginName)
 {
     constexpr int kDefaultMaxAge = 3600;
     constexpr int64_t kMaxMaxAge = 86400;
@@ -700,10 +700,10 @@ void Cors::onPreSending(const HttpRequestPtr &req,
     addVaryTokens(resp, {"Origin"});
 }
 
-void Cors::initAndStart(const Json::Value &config)
+void Cors::initAndStart(const JsonValue &config)
 {
-    const Json::Value emptyObject(Json::objectValue);
-    const Json::Value &cfg = config.isObject() ? config : emptyObject;
+    const JsonValue emptyObject(JsonValue::Type::Object);
+    const JsonValue &cfg = config.isObject() ? config : emptyObject;
     if (!config.isNull() && !config.isObject())
     {
         LOG_ERROR << "Cors: plugin config must be an object, using "

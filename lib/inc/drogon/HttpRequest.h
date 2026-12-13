@@ -7,7 +7,7 @@
 #include <drogon/Session.h>
 #include <drogon/Attribute.h>
 #include <drogon/UploadFile.h>
-#include <json/json.h>
+#include <drogon/JsonValue.h>
 #include <trantor/net/InetAddress.h>
 #include <trantor/net/Certificate.h>
 #include <trantor/utils/Date.h>
@@ -38,18 +38,18 @@ HttpRequestPtr toRequest(T &&)
 }
 
 template <>
-HttpRequestPtr toRequest<const Json::Value &>(const Json::Value &pJson);
+HttpRequestPtr toRequest<const JsonValue &>(const JsonValue &pJson);
 template <>
-HttpRequestPtr toRequest(Json::Value &&pJson);
+HttpRequestPtr toRequest(JsonValue &&pJson);
 
 template <>
-inline HttpRequestPtr toRequest<Json::Value &>(Json::Value &pJson)
+inline HttpRequestPtr toRequest<JsonValue &>(JsonValue &pJson)
 {
-    return toRequest((const Json::Value &)pJson);
+    return toRequest((const JsonValue &)pJson);
 }
 
 template <>
-std::shared_ptr<Json::Value> fromRequest(const HttpRequest &req);
+std::shared_ptr<JsonValue> fromRequest(const HttpRequest &req);
 class DROGON_EXPORT HttpRequest
 {
   public:
@@ -210,8 +210,8 @@ class DROGON_EXPORT HttpRequest
     {
         return peerCertificate();
     }
-    virtual const std::shared_ptr<Json::Value> &jsonObject() const = 0;
-    const std::shared_ptr<Json::Value> &getJsonObject() const
+    virtual const std::shared_ptr<JsonValue> &jsonObject() const = 0;
+    const std::shared_ptr<JsonValue> &getJsonObject() const
     {
         return jsonObject();
     }
@@ -241,7 +241,7 @@ class DROGON_EXPORT HttpRequest
     virtual void addCookie(std::string key, std::string value) = 0;
     virtual void setPassThrough(bool flag) = 0;
     static HttpRequestPtr newHttpRequest();
-    static HttpRequestPtr newHttpJsonRequest(const Json::Value &data);
+    static HttpRequestPtr newHttpJsonRequest(const JsonValue &data);
     static HttpRequestPtr newHttpFormPostRequest();
     static HttpRequestPtr newFileUploadRequest(
         const std::vector<UploadFile> &files);
@@ -278,19 +278,19 @@ class DROGON_EXPORT HttpRequest
 };
 
 template <>
-inline HttpRequestPtr toRequest<const Json::Value &>(const Json::Value &pJson)
+inline HttpRequestPtr toRequest<const JsonValue &>(const JsonValue &pJson)
 {
     return HttpRequest::newHttpJsonRequest(pJson);
 }
 
 template <>
-inline HttpRequestPtr toRequest(Json::Value &&pJson)
+inline HttpRequestPtr toRequest(JsonValue &&pJson)
 {
     return HttpRequest::newHttpJsonRequest(std::move(pJson));
 }
 
 template <>
-inline std::shared_ptr<Json::Value> fromRequest(const HttpRequest &req)
+inline std::shared_ptr<JsonValue> fromRequest(const HttpRequest &req)
 {
     return req.getJsonObject();
 }

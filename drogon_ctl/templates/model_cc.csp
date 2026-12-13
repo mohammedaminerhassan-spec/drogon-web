@@ -307,7 +307,7 @@ const std::string &[[className]]::getColumnName(size_t index) noexcept(false)
 
 }
 
-[[className]]::[[className]](const Json::Value &pJson, const std::vector<std::string> &pMasqueradingVector) noexcept(false)
+[[className]]::[[className]](const JsonValue &pJson, const std::vector<std::string> &pMasqueradingVector) noexcept(false)
 {
     if(pMasqueradingVector.size() != {%cols.size()%})
     {
@@ -478,7 +478,7 @@ const std::string &[[className]]::getColumnName(size_t index) noexcept(false)
 %>
 }
 
-[[className]]::[[className]](const Json::Value &pJson) noexcept(false)
+[[className]]::[[className]](const JsonValue &pJson) noexcept(false)
 {
 <%c++
     for(size_t i=0;i<cols.size();i++)
@@ -643,7 +643,7 @@ const std::string &[[className]]::getColumnName(size_t index) noexcept(false)
     %>
 }
 
-void [[className]]::updateByMasqueradedJson(const Json::Value &pJson,
+void [[className]]::updateByMasqueradedJson(const JsonValue &pJson,
                                             const std::vector<std::string> &pMasqueradingVector) noexcept(false)
 {
     if(pMasqueradingVector.size() != {%cols.size()%})
@@ -817,7 +817,7 @@ void [[className]]::updateByMasqueradedJson(const Json::Value &pJson,
     %>
 }
 
-void [[className]]::updateByJson(const Json::Value &pJson) noexcept(false)
+void [[className]]::updateByJson(const JsonValue &pJson) noexcept(false)
 {
 <%c++
     for(size_t i=0;i<cols.size();i++)
@@ -1199,9 +1199,9 @@ void [[className]]::updateArgs(drogon::orm::internal::SqlBinder &binder) const
     }
 %>
 }
-Json::Value [[className]]::toJson() const
+JsonValue [[className]]::toJson() const
 {
-    Json::Value ret;
+    JsonValue ret;
 <%c++for(auto col:cols){%>
     if(get{%col.colTypeName_%}())
     {
@@ -1212,16 +1212,16 @@ Json::Value [[className]]::toJson() const
 <%c++}else if(col.colDatabaseType_=="bytea"||col.colDatabaseType_.find("blob")!=std::string::npos){%>
         ret["{%col.colName_%}"]=drogon::utils::base64Encode((const unsigned char *)get{%col.colTypeName_%}()->data(),get{%col.colTypeName_%}()->size());
 <%c++}else if(col.colType_=="int64_t"){%>
-        ret["{%col.colName_%}"]=(Json::Int64)getValueOf{%col.colTypeName_%}();
+        ret["{%col.colName_%}"]=(int64_t)getValueOf{%col.colTypeName_%}();
 <%c++}else if(col.colType_=="uint64_t"){%>
-        ret["{%col.colName_%}"]=(Json::UInt64)getValueOf{%col.colTypeName_%}();
+        ret["{%col.colName_%}"]=(uint64_t)getValueOf{%col.colTypeName_%}();
 <%c++}else{%>
         ret["{%col.colName_%}"]=getValueOf{%col.colTypeName_%}();
 <%c++}%>
     }
     else
     {
-        ret["{%col.colName_%}"]=Json::Value();
+        ret["{%col.colName_%}"]=JsonValue();
     }
 <%c++
 }%>
@@ -1233,10 +1233,10 @@ std::string [[className]]::toString() const
     return toJson().toStyledString();
 }
 
-Json::Value [[className]]::toMasqueradedJson(
+JsonValue [[className]]::toMasqueradedJson(
     const std::vector<std::string> &pMasqueradingVector) const
 {
-    Json::Value ret;
+    JsonValue ret;
     if(pMasqueradingVector.size() == {%cols.size()%})
     {
 <%c++for(size_t i = 0; i < cols.size(); ++i){
@@ -1253,16 +1253,16 @@ Json::Value [[className]]::toMasqueradedJson(
 <%c++}else if(col.colDatabaseType_=="bytea"||col.colDatabaseType_.find("blob")!=std::string::npos){%>
                 ret[pMasqueradingVector[{%i%}]]=drogon::utils::base64Encode((const unsigned char *)get{%col.colTypeName_%}()->data(),get{%col.colTypeName_%}()->size());
 <%c++}else if(col.colType_=="int64_t"){%>
-                ret[pMasqueradingVector[{%i%}]]=(Json::Int64)getValueOf{%col.colTypeName_%}();
+                ret[pMasqueradingVector[{%i%}]]=(int64_t)getValueOf{%col.colTypeName_%}();
 <%c++}else if(col.colType_=="uint64_t"){%>
-                ret[pMasqueradingVector[{%i%}]]=(Json::UInt64)getValueOf{%col.colTypeName_%}();
+                ret[pMasqueradingVector[{%i%}]]=(uint64_t)getValueOf{%col.colTypeName_%}();
 <%c++}else{%>
                 ret[pMasqueradingVector[{%i%}]]=getValueOf{%col.colTypeName_%}();
 <%c++}%>
             }
             else
             {
-                ret[pMasqueradingVector[{%i%}]]=Json::Value();
+                ret[pMasqueradingVector[{%i%}]]=JsonValue();
             }
         }
 <%c++
@@ -1280,23 +1280,23 @@ Json::Value [[className]]::toMasqueradedJson(
 <%c++}else if(col.colDatabaseType_=="bytea"||col.colDatabaseType_.find("blob")!=std::string::npos){%>
         ret["{%col.colName_%}"]=drogon::utils::base64Encode((const unsigned char *)get{%col.colTypeName_%}()->data(),get{%col.colTypeName_%}()->size());
 <%c++}else if(col.colType_=="int64_t"){%>
-        ret["{%col.colName_%}"]=(Json::Int64)getValueOf{%col.colTypeName_%}();
+        ret["{%col.colName_%}"]=(int64_t)getValueOf{%col.colTypeName_%}();
 <%c++}else if(col.colType_=="uint64_t"){%>
-        ret["{%col.colName_%}"]=(Json::UInt64)getValueOf{%col.colTypeName_%}();
+        ret["{%col.colName_%}"]=(uint64_t)getValueOf{%col.colTypeName_%}();
 <%c++}else{%>
         ret["{%col.colName_%}"]=getValueOf{%col.colTypeName_%}();
 <%c++}%>
     }
     else
     {
-        ret["{%col.colName_%}"]=Json::Value();
+        ret["{%col.colName_%}"]=JsonValue();
     }
 <%c++
 }%>
     return ret;
 }
 
-bool [[className]]::validateJsonForCreation(const Json::Value &pJson, std::string &err)
+bool [[className]]::validateJsonForCreation(const JsonValue &pJson, std::string &err)
 {
 <%c++
     for(size_t i=0;i<cols.size();i++)
@@ -1320,7 +1320,7 @@ bool [[className]]::validateJsonForCreation(const Json::Value &pJson, std::strin
 }%>
     return true;
 }
-bool [[className]]::validateMasqueradedJsonForCreation(const Json::Value &pJson,
+bool [[className]]::validateMasqueradedJsonForCreation(const JsonValue &pJson,
      {%indentStr%}                                     const std::vector<std::string> &pMasqueradingVector,
      {%indentStr%}                                     std::string &err)
 {
@@ -1354,14 +1354,14 @@ bool [[className]]::validateMasqueradedJsonForCreation(const Json::Value &pJson,
       }
 <%c++}%>
     }
-    catch(const Json::LogicError &e)
+    catch(const std::exception &e)
     {
       err = e.what();
       return false;
     }
     return true;
 }
-bool [[className]]::validateJsonForUpdate(const Json::Value &pJson, std::string &err)
+bool [[className]]::validateJsonForUpdate(const JsonValue &pJson, std::string &err)
 {
 <%c++
     for(size_t i=0;i<cols.size();i++)
@@ -1389,7 +1389,7 @@ bool [[className]]::validateJsonForUpdate(const Json::Value &pJson, std::string 
 }%>
     return true;
 }
-bool [[className]]::validateMasqueradedJsonForUpdate(const Json::Value &pJson,
+bool [[className]]::validateMasqueradedJsonForUpdate(const JsonValue &pJson,
      {%indentStr%}                                   const std::vector<std::string> &pMasqueradingVector,
      {%indentStr%}                                   std::string &err)
 {
@@ -1424,7 +1424,7 @@ bool [[className]]::validateMasqueradedJsonForUpdate(const Json::Value &pJson,
     }
 }%>
     }
-    catch(const Json::LogicError &e)
+    catch(const std::exception &e)
     {
       err = e.what();
       return false;
@@ -1433,7 +1433,7 @@ bool [[className]]::validateMasqueradedJsonForUpdate(const Json::Value &pJson,
 }
 bool [[className]]::validJsonOfField(size_t index,
      {%indentStr%}                   const std::string &fieldName,
-     {%indentStr%}                   const Json::Value &pJson,
+     {%indentStr%}                   const JsonValue &pJson,
      {%indentStr%}                   std::string &err,
      {%indentStr%}                   bool isForCreation)
 {

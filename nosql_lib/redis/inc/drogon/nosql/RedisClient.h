@@ -1,6 +1,7 @@
 #pragma once
 
 #include <drogon/exports.h>
+#include <drogon/orm/QueryDeadline.h>
 #include <drogon/nosql/RedisResult.h>
 #include <drogon/nosql/RedisException.h>
 #include <drogon/nosql/RedisSubscriber.h>
@@ -81,6 +82,54 @@ class DROGON_EXPORT RedisClient
                                   RedisExceptionCallback &&exceptionCallback,
                                   std::string command,
                                   ...) noexcept = 0;
+    // Deadline-aware variant of execCommandAsync. The deadline is
+    // checked before dispatch and again before a buffered command is
+    // sent; the client layer also arms a timer for the remaining
+    // time. hiredis has no per-command cancel, so a command already
+    // sent may still run on the server after the deadline fires; the
+    // connection is intentionally not closed, because other commands
+    // may be pipelined on it. Deadline::none() is exactly
+    // execCommandAsync.
+    template <typename... Args>
+    void execCommandAsyncWithDeadline(Deadline deadline,
+                                      RedisResultCallback &&resultCallback,
+                                      RedisExceptionCallback &&exceptionCallback,
+                                      std::string command,
+                                      Args &&...args) noexcept
+    {
+        if (drogon::internal::deadlineExpired(deadline))
+        {
+            if (exceptionCallback)
+            {
+                exceptionCallback(RedisException(
+                    RedisErrorCode::kTimeout,
+                    "Command deadline exceeded before dispatch"));
+            }
+            return;
+        }
+        drogon::internal::ScopedQueryDeadline guard(deadline);
+        execCommandAsync(std::move(resultCallback),
+                         std::move(exceptionCallback),
+                         std::move(command),
+                         std::forward<Args>(args)...);
+    }
+    template <typename F, typename... Args>
+    std::invoke_result_t<F, const RedisResult &> execCommandSync(
+        F &&processFunc,
+        Deadline deadline,
+        const std::string &command,
+        Args &&...args)
+    {
+        if (drogon::internal::deadlineExpired(deadline))
+        {
+            throw RedisException(RedisErrorCode::kTimeout,
+                                 "Command deadline exceeded before dispatch");
+        }
+        drogon::internal::ScopedQueryDeadline guard(deadline);
+        return execCommandSync(std::forward<F>(processFunc),
+                               command,
+                               std::forward<Args>(args)...);
+    }
     template <typename T, typename... Args>
     T execCommandSync(std::function<T(const RedisResult &)> &&processFunc,
                       const std::string &command,
@@ -143,6 +192,34 @@ class DROGON_EXPORT RedisClient
                                  args...);
             });
     }
+    template <typename... Arguments>
+    internal::RedisAwaiter execCommandCoro(Deadline deadline,
+                                           std::string command,
+                                           Arguments... args)
+    {
+        return internal::RedisAwaiter(
+            [command = std::move(command),
+             deadline,
+             this,
+             args...](RedisResultCallback &&commandCallback,
+                      RedisExceptionCallback &&exceptionCallback) mutable {
+                if (drogon::internal::deadlineExpired(deadline))
+                {
+                    if (exceptionCallback)
+                    {
+                        exceptionCallback(RedisException(
+                            RedisErrorCode::kTimeout,
+                            "Command deadline exceeded before dispatch"));
+                    }
+                    return;
+                }
+                drogon::internal::ScopedQueryDeadline guard(deadline);
+                execCommandAsync(std::move(commandCallback),
+                                 std::move(exceptionCallback),
+                                 std::move(command),
+                                 args...);
+            });
+    }
     internal::RedisTransactionAwaiter newTransactionCoro()
     {
         return internal::RedisTransactionAwaiter(this);
@@ -155,6 +232,26 @@ class DROGON_EXPORT RedisTransaction : public RedisClient
   public:
     virtual void execute(RedisResultCallback &&resultCallback,
                          RedisExceptionCallback &&exceptionCallback) = 0;
+    // The deadline applies to the whole pipeline: it is published for
+    // the EXEC dispatch in execute(), and the transaction client
+    // layer checks it for every queued command as commands are sent.
+    void executeWithDeadline(Deadline deadline,
+                             RedisResultCallback &&resultCallback,
+                             RedisExceptionCallback &&exceptionCallback)
+    {
+        if (drogon::internal::deadlineExpired(deadline))
+        {
+            if (exceptionCallback)
+            {
+                exceptionCallback(RedisException(
+                    RedisErrorCode::kTimeout,
+                    "Transaction deadline exceeded before EXEC"));
+            }
+            return;
+        }
+        drogon::internal::ScopedQueryDeadline guard(deadline);
+        execute(std::move(resultCallback), std::move(exceptionCallback));
+    }
 #ifdef __cpp_impl_coroutine
     internal::RedisAwaiter executeCoro()
     {
@@ -163,6 +260,16 @@ class DROGON_EXPORT RedisTransaction : public RedisClient
                    RedisExceptionCallback &&exceptionCallback) {
                 execute(std::move(resultCallback),
                         std::move(exceptionCallback));
+            });
+    }
+    internal::RedisAwaiter executeCoro(Deadline deadline)
+    {
+        return internal::RedisAwaiter(
+            [this, deadline](RedisResultCallback &&resultCallback,
+                             RedisExceptionCallback &&exceptionCallback) {
+                executeWithDeadline(deadline,
+                                    std::move(resultCallback),
+                                    std::move(exceptionCallback));
             });
     }
 #endif

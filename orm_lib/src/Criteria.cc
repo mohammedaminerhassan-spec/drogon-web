@@ -1,6 +1,6 @@
 #include <drogon/orm/Criteria.h>
 #include <drogon/orm/BaseBuilder.h>
-#include <json/json.h>
+#include <drogon/JsonValue.h>
 #include <algorithm>
 #include <cctype>
 #include <vector>
@@ -9,6 +9,32 @@ namespace drogon
 {
 namespace orm
 {
+namespace
+{
+// JsonValue::asString rejects non-string scalars, while a JSON criteria
+// operand may legitimately be a number or a bool bound as a SQL string.
+std::string scalarToString(const JsonValue &value)
+{
+    if (value.isString())
+    {
+        return value.asString();
+    }
+    if (value.isNull())
+    {
+        return std::string{};
+    }
+    if (value.isBool())
+    {
+        return value.asBool() ? std::string{"true"} : std::string{"false"};
+    }
+    if (value.isNumeric())
+    {
+        return value.toJsonString();
+    }
+    throw std::runtime_error("Json format error");
+}
+}  // namespace
+
 void Criteria::validateColumnName(const std::string &colName)
 {
     if (!isValidSqlIdentifier(colName))
@@ -86,7 +112,7 @@ const Criteria operator||(Criteria cond1, Criteria cond2)
     return cond;
 }
 
-Criteria::Criteria(const Json::Value &json) noexcept(false)
+Criteria::Criteria(const JsonValue &json) noexcept(false)
 {
     if (!json.isArray() || json.size() != 3)
     {
@@ -135,7 +161,7 @@ Criteria::Criteria(const Json::Value &json) noexcept(false)
         values.reserve(json[2].size());
         for (const auto &value : json[2])
         {
-            values.push_back(value.asString());
+            values.push_back(scalarToString(value));
         }
         *this = Criteria(column, CompareOperator::In, std::move(values));
     }
@@ -160,7 +186,7 @@ Criteria::Criteria(const Json::Value &json) noexcept(false)
             compare = CompareOperator::NotLike;
         else
             throw std::runtime_error("Json format error");
-        *this = Criteria(column, compare, json[2].asString());
+        *this = Criteria(column, compare, scalarToString(json[2]));
     }
 }
 

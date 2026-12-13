@@ -23,7 +23,7 @@ class ClickHouseClientImpl final
     void ping(ClickHouseResultCallback &&resultCallback,
               ClickHouseExceptionCallback &&exceptionCallback) override;
     void insertRows(const std::string &table,
-                    const std::vector<Json::Value> &rows,
+                    const std::vector<JsonValue> &rows,
                     ClickHouseResultCallback &&resultCallback,
                     ClickHouseExceptionCallback &&exceptionCallback) override;
     void select(const std::string &query,
@@ -49,7 +49,7 @@ class ClickHouseClientImpl final
                 Operation operation);
     ClickHouseResult doPing();
     ClickHouseResult doInsertRows(const std::string &table,
-                                  const std::vector<Json::Value> &rows);
+                                  const std::vector<JsonValue> &rows);
     ClickHouseResult doSelect(const std::string &query, size_t maxRows);
     ClickHouseResult doSelectStream(const std::string &query,
                                     ClickHouseRowCallback &&rowCallback,

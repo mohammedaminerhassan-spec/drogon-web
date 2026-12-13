@@ -29,7 +29,8 @@ std::string Field::as<std::string>() const
     {
         auto data_ = result_.getValue(row_, column_);
         auto dataLength_ = result_.getLength(row_, column_);
-        return std::string(data_, dataLength_);
+        return data_ != nullptr ? std::string(data_, dataLength_)
+                                 : std::string{};
     }
     else
     {
@@ -60,6 +61,10 @@ std::vector<char> Field::as<std::vector<char>>() const
     if (result_.oid(column_) != 17)
     {
         char *first = (char *)result_.getValue(row_, column_);
+        if (first == nullptr)
+        {
+            return std::vector<char>();
+        }
         char *last = first + result_.getLength(row_, column_);
         return std::vector<char>(first, last);
     }

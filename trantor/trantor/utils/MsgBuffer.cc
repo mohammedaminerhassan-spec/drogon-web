@@ -1,5 +1,6 @@
 #include <trantor/utils/MsgBuffer.h>
 #include <trantor/utils/Funcs.h>
+#include <cstring>
 #include <limits>
 #include <string.h>
 #include <sys/uio.h>
@@ -15,8 +16,12 @@ static constexpr size_t kShrinkMinBufferSize{64 * 1024};
 }
 
 MsgBuffer::MsgBuffer(size_t len)
-    : head_(kBufferOffset), initCap_(len), buffer_(len + head_), tail_(head_)
+    : head_(kBufferOffset), initCap_(len), tail_(head_)
 {
+    // Lazy allocation: no storage until first append/readFd.
+    // initCap_ only sizes the first growth step. At C10M idle
+    // connection counts this keeps per-connection buffer RAM at
+    // zero for connections that never (or no longer) carry data.
 }
 
 void MsgBuffer::ensureWritableBytes(size_t len)
@@ -31,14 +36,18 @@ void MsgBuffer::ensureWritableBytes(size_t len)
         head_ = kBufferOffset;
         return;
     }
-    size_t newLen;
-    if ((buffer_.size() * 2) > (kBufferOffset + readableBytes() + len))
-        newLen = buffer_.size() * 2;
-    else
-        newLen = readableBytes() + len;
-    MsgBuffer newbuffer(newLen);
-    newbuffer.append(*this);
-    swap(newbuffer);
+    const size_t readable = readableBytes();
+    size_t newSize = buffer_.size() * 2;
+    if (newSize < readable + len + kBufferOffset)
+        newSize = readable + len + kBufferOffset;
+    std::vector<char> fresh(newSize);
+    if (readable > 0)
+    {
+        std::memcpy(fresh.data() + kBufferOffset, begin() + head_, readable);
+    }
+    buffer_.swap(fresh);
+    head_ = kBufferOffset;
+    tail_ = kBufferOffset + readable;
 }
 void MsgBuffer::swap(MsgBuffer &buf) noexcept
 {
@@ -48,16 +57,42 @@ void MsgBuffer::swap(MsgBuffer &buf) noexcept
 }
 void MsgBuffer::append(const MsgBuffer &buf)
 {
+    if (buf.readableBytes() == 0)
+        return;
     ensureWritableBytes(buf.readableBytes());
     memcpy(&buffer_[tail_], buf.peek(), buf.readableBytes());
     tail_ += buf.readableBytes();
 }
 void MsgBuffer::append(const char *buf, size_t len)
 {
+    if (len == 0)
+        return;
     ensureWritableBytes(len);
     memcpy(&buffer_[tail_], buf, len);
     tail_ += len;
 }
+#ifndef _WIN32
+void MsgBuffer::append(const struct iovec *iov, size_t iovcnt)
+{
+    size_t total = 0;
+    for (size_t i = 0; i < iovcnt; ++i)
+    {
+        assert(iov[i].iov_len == 0 || iov[i].iov_base != nullptr);
+        total += iov[i].iov_len;
+        assert(total >= iov[i].iov_len);
+    }
+    if (total == 0)
+        return;
+    ensureWritableBytes(total);
+    for (size_t i = 0; i < iovcnt; ++i)
+    {
+        if (iov[i].iov_len == 0)
+            continue;
+        memcpy(&buffer_[tail_], iov[i].iov_base, iov[i].iov_len);
+        tail_ += iov[i].iov_len;
+    }
+}
+#endif
 void MsgBuffer::appendInt16(const uint16_t s)
 {
     uint16_t ss = htons(s);
@@ -93,19 +128,22 @@ void MsgBuffer::addInFrontInt64(const uint64_t l)
 uint16_t MsgBuffer::peekInt16() const
 {
     assert(readableBytes() >= 2);
-    uint16_t rs = *(static_cast<const uint16_t *>((void *)peek()));
+    uint16_t rs;
+    std::memcpy(&rs, peek(), sizeof(rs));
     return ntohs(rs);
 }
 uint32_t MsgBuffer::peekInt32() const
 {
     assert(readableBytes() >= 4);
-    uint32_t rl = *(static_cast<const uint32_t *>((void *)peek()));
+    uint32_t rl;
+    std::memcpy(&rl, peek(), sizeof(rl));
     return ntohl(rl);
 }
 uint64_t MsgBuffer::peekInt64() const
 {
     assert(readableBytes() >= 8);
-    uint64_t rll = *(static_cast<const uint64_t *>((void *)peek()));
+    uint64_t rll;
+    std::memcpy(&rll, peek(), sizeof(rll));
     return ntoh64(rll);
 }
 
@@ -152,7 +190,11 @@ ssize_t MsgBuffer::readFd(int fd, int *retErrno)
     }
     else
     {
-        tail_ = buffer_.size();
+        // tail_ + writable == buffer_.size() for an allocated
+        // buffer; for the lazy empty state writable is 0 and
+        // tail_ must stay at head_ (8) so append() below sees a
+        // valid readableBytes() instead of an underflow.
+        tail_ += writable;
         append(extBuffer, n - writable);
     }
     return n;
@@ -193,7 +235,10 @@ uint64_t MsgBuffer::readInt64()
 
 void MsgBuffer::addInFront(const char *buf, size_t len)
 {
-    if (head_ >= len)
+    // The in-place branches require allocated storage; a lazy
+    // empty buffer has head_ == 8 with no allocation behind it
+    // and must take the growing path below.
+    if (!buffer_.empty() && head_ >= len)
     {
         memcpy(begin() + head_ - len, buf, len);
         head_ -= len;

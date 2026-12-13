@@ -14,7 +14,7 @@ PluginsManager::~PluginsManager()
 }
 
 void PluginsManager::initializeAllPlugins(
-    const Json::Value &configs,
+    const JsonValue &configs,
     const std::function<void(PluginBase *)> &forEachCallback)
 {
     assert(configs.isArray());

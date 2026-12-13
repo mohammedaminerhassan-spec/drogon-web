@@ -96,15 +96,6 @@ void Socket::closeWrite()
         LOG_SYSERR << "sockets::shutdownWrite";
     }
 }
-int Socket::read(char *buffer, uint64_t len)
-{
-#ifndef _WIN32
-    return ::read(sockFd_, buffer, len);
-#else
-    return recv(sockFd_, buffer, static_cast<int>(len), 0);
-#endif
-}
-
 struct sockaddr_in6 Socket::getLocalAddr(int sockfd)
 {
     struct sockaddr_in6 localaddr;
@@ -183,6 +174,21 @@ void Socket::setReusePort(bool on)
     {
         LOG_ERROR << "SO_REUSEPORT is not supported.";
     }
+#endif
+}
+
+bool Socket::setZeroCopy(bool on)
+{
+#if defined(__linux__) && defined(SO_ZEROCOPY)
+    int optval = on ? 1 : 0;
+    return ::setsockopt(sockFd_,
+                        SOL_SOCKET,
+                        SO_ZEROCOPY,
+                        &optval,
+                        static_cast<socklen_t>(sizeof optval)) == 0;
+#else
+    (void)on;
+    return false;
 #endif
 }
 

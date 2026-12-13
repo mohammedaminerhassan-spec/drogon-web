@@ -147,6 +147,11 @@ void TcpClient::newConnection(int sockfd)
                                                    localAddr,
                                                    peerAddr);
     }
+    if (zeroCopyEnabled_)
+    {
+        static_cast<TcpConnectionImpl *>(conn.get())
+            ->setZeroCopyEnabled(true);
+    }
     conn->setConnectionCallback(connectionCallback_);
     conn->setRecvMsgCallback(messageCallback_);
     conn->setWriteCompleteCallback(writeCompleteCallback_);

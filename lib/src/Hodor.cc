@@ -3,7 +3,7 @@
 
 using namespace drogon::plugin;
 
-Hodor::LimitStrategy Hodor::makeLimitStrategy(const Json::Value &config)
+Hodor::LimitStrategy Hodor::makeLimitStrategy(const JsonValue &config)
 {
     LimitStrategy strategy;
     strategy.capacity = config.get("capacity", 0).asUInt();
@@ -64,7 +64,7 @@ Hodor::LimitStrategy Hodor::makeLimitStrategy(const Json::Value &config)
     return strategy;
 }
 
-void Hodor::initAndStart(const Json::Value &config)
+void Hodor::initAndStart(const JsonValue &config)
 {
     algorithm_ = stringToRateLimiterType(
         config.get("algorithm", "token_bucket").asString());
@@ -106,7 +106,7 @@ void Hodor::initAndStart(const Json::Value &config)
         }
     }
 
-    const Json::Value &trustIps = config["trust_ips"];
+    const JsonValue &trustIps = config["trust_ips"];
     if (!trustIps.isNull() && !trustIps.isArray())
     {
         throw std::runtime_error("Invalid trusted_ips. Should be array.");

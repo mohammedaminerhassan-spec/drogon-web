@@ -5,6 +5,7 @@
 #include "SimdJsonBridge.h"
 
 #include <drogon/utils/Utilities.h>
+#include <charconv>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -63,23 +64,14 @@ void HttpRequestImpl::parseJson() const
         getHeaderBy("content-type").find("application/json") !=
             std::string::npos)
     {
-        static std::once_flag once;
-        static Json::CharReaderBuilder builder;
-        std::call_once(once, []() {
-            builder["collectComments"] = false;
-            builder["stackLimit"] = static_cast<Json::UInt>(
-                drogon::app().getJsonParserStackLimit());
-        });
-        jsonPtr_ = std::make_shared<Json::Value>();
-        JSONCPP_STRING errs;
-        std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+        jsonPtr_ = std::make_shared<JsonValue>();
         drogon::detail::SimdJsonParseOptions options;
         const size_t stackLimit = drogon::app().getJsonParserStackLimit();
         if (stackLimit != 0)
         {
             options.maxDepth = stackLimit;
         }
-        Json::Value value;
+        JsonValue value;
         std::string error;
         if (drogon::detail::tryParseJsonFast(input, value, &error, options))
         {
@@ -87,20 +79,10 @@ void HttpRequestImpl::parseJson() const
             jsonParsingErrorPtr_.reset();
             return;
         }
-        if (!reader->parse(input.data(),
-                           input.data() + input.size(),
-                           jsonPtr_.get(),
-                           &errs))
-        {
-            LOG_DEBUG << errs;
-            jsonPtr_.reset();
-            jsonParsingErrorPtr_ =
-                std::make_unique<std::string>(std::move(errs));
-        }
-        else
-        {
-            jsonParsingErrorPtr_.reset();
-        }
+        LOG_DEBUG << error;
+        jsonPtr_.reset();
+        jsonParsingErrorPtr_ =
+            std::make_unique<std::string>(std::move(error));
     }
     else
     {
@@ -473,13 +455,15 @@ void HttpRequestImpl::appendToBuffer(
     {
         if (!content.empty() || !content_.empty() || !cachedBody.empty())
         {
-            char buf[64];
-            auto len = snprintf(
-                buf,
-                sizeof(buf),
-                contentLengthFormatString<decltype(content.length())>(),
+            char numBuf[32];
+            const auto numResult = std::to_chars(
+                numBuf,
+                numBuf + sizeof(numBuf),
                 content.length() + content_.length() + cachedBody.length());
-            output->append(buf, len);
+            output->append("content-length: ");
+            output->append(numBuf,
+                           static_cast<size_t>(numResult.ptr - numBuf));
+            output->append("\r\n");
             if (contentTypeString_.empty())
             {
                 auto &type = contentTypeToMime(contentType_);
@@ -655,29 +639,24 @@ HttpRequestPtr HttpRequest::newHttpFormPostRequest()
     return req;
 }
 
-HttpRequestPtr HttpRequest::newHttpJsonRequest(const Json::Value &data)
+HttpRequestPtr HttpRequest::newHttpJsonRequest(const JsonValue &data)
 {
-    static std::once_flag once;
-    static Json::StreamWriterBuilder builder;
-    std::call_once(once, []() {
-        builder["commentStyle"] = "None";
-        builder["indentation"] = "";
-        if (!app().isUnicodeEscapingUsedInJson())
-        {
-            builder["emitUTF8"] = true;
-        }
-        auto &precision = app().getFloatPrecisionInJson();
-        if (precision.first != 0)
-        {
-            builder["precision"] = precision.first;
-            builder["precisionType"] = precision.second;
-        }
-    });
+    JsonValueWriteOptions options;
+    options.emitUTF8 = !app().isUnicodeEscapingUsedInJson();
+    const auto &precision = app().getFloatPrecisionInJson();
+    if (precision.first != 0)
+    {
+        options.precision = precision.first;
+        options.precisionType =
+            precision.second == "decimal"
+                ? JsonValueWriteOptions::FloatPrecisionType::DecimalPlaces
+                : JsonValueWriteOptions::FloatPrecisionType::SignificantDigits;
+    }
     auto req = std::make_shared<HttpRequestImpl>(nullptr);
     req->setMethod(drogon::Get);
     req->setVersion(drogon::Version::kHttp11);
     req->contentType_ = CT_APPLICATION_JSON;
-    req->setContent(writeString(builder, data));
+    req->setContent(data.toJsonString(options));
     req->flagForParsingContentType_ = true;
     return req;
 }

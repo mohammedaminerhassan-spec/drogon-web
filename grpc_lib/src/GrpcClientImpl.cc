@@ -1,5 +1,6 @@
 #include "GrpcClientImpl.h"
 
+#include <drogon/plugins/Tracing.h>
 #include <grpcpp/create_channel.h>
 #include <grpcpp/support/channel_arguments.h>
 #include <algorithm>
@@ -399,6 +400,28 @@ std::unique_ptr<::grpc::ClientContext> makeGrpcClientContext(
     for (const auto &entry : options.metadata)
     {
         context->AddMetadata(entry.first, entry.second);
+    }
+    // W3C trace-context propagation: inject the current context
+    // unless the caller already supplied traceparent explicitly.
+    // (metadata keys are case-insensitive in gRPC; drogon callers
+    // conventionally use lowercase, matching the HTTP header name.)
+    bool hasTraceparent = false;
+    for (const auto &entry : options.metadata)
+    {
+        if (entry.first == "traceparent")
+            hasTraceparent = true;
+    }
+    if (!hasTraceparent)
+    {
+        if (const auto *current = drogon::utils::getCurrentTraceContext();
+            current != nullptr && current->isValid())
+        {
+            context->AddMetadata(
+                "traceparent",
+                drogon::utils::formatTraceparent(*current));
+            if (!current->tracestate.empty())
+                context->AddMetadata("tracestate", current->tracestate);
+        }
     }
     return context;
 }
@@ -1753,6 +1776,14 @@ bool GrpcClientImpl::validateStart(const std::string &method,
             GrpcErrorCode::kInvalidArgument,
             method,
             "timeout must not be negative"));
+    }
+    if (options.drogonDeadline && !options.drogonDeadline->isNone() &&
+        options.drogonDeadline->expired())
+    {
+        return reject(internal::makeGrpcLocalException(
+            GrpcErrorCode::kDeadlineExceeded,
+            method,
+            "deadline exceeded before call start"));
     }
     if (auto metadataError =
             internal::grpcMetadataValidationError(options.metadata))

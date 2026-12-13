@@ -4,7 +4,7 @@ ENV TZ=UTC
 RUN ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone
 RUN set -eu; export DEBIAN_FRONTEND=noninteractive; \
     APT_OPTS="-o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3"; \
-    PKGS="curl wget cmake locales libjsoncpp-dev uuid-dev zlib1g-dev libc-ares-dev \
+    PKGS="curl wget cmake locales uuid-dev zlib1g-dev libc-ares-dev \
     libpq-dev libmariadb-dev libsqlite3-dev libhiredis-dev \
     libargon2-dev libmongoc-dev libnghttp2-dev libgrpc++-dev libprotobuf-dev librdkafka-dev librabbitmq-dev"; \
     ok=0; \

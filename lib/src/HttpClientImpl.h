@@ -125,6 +125,8 @@ class HttpClientImpl final : public HttpClient,
     void setMaxRetries(size_t maxRetries) override;
     void setRetryNonIdempotent(bool allow) override;
     void setDnsCacheTimeout(size_t seconds) override;
+    void setSsrfPolicy(const security::SsrfPolicy &policy) override;
+    void disableSsrfGuard() override;
     void setMaxInFlightRequests(size_t limit) override;
     void setMaxPooledBytes(size_t maxBytes) override;
     void setMaxResponseBodySize(size_t maxBytes) override;
@@ -286,7 +288,7 @@ class HttpClientImpl final : public HttpClient,
     void releaseConnection(const ConnectionPtr &conn);
     void dropConnection(const ConnectionPtr &conn);
     void failConnection(const ConnectionPtr &conn, ReqResult result);
-    void failPendingRequests(ReqResult result);
+    void failPendingRequests(ReqResult result, bool allowRetry = true);
     void onConnectionClosed(const ConnectionPtr &conn,
                             const trantor::TcpConnectionPtr &connPtr);
     bool scheduleRetryOrFail(InflightRequest entry, ReqResult result);
@@ -326,6 +328,11 @@ class HttpClientImpl final : public HttpClient,
     std::atomic<size_t> maxRetries_{0};
     std::atomic<bool> retryNonIdempotent_{false};
     std::atomic<size_t> dnsCacheTimeout_{600};
+    // SSRF policy snapshot (nullptr = guard disabled, the default).
+    // Guarded by ssrfPolicyMutex_ (load is a short locked copy);
+    // setSsrfPolicy() may be called from any thread.
+    mutable std::mutex ssrfPolicyMutex_;
+    std::shared_ptr<const security::SsrfPolicy> ssrfPolicy_;
     std::atomic<size_t> maxInFlightRequests_{0};
     std::atomic<size_t> maxPooledBytes_{4 * 1024 * 1024};
     std::atomic<size_t> maxResponseBodySize_{64 * 1024 * 1024};

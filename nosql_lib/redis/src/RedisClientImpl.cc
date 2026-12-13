@@ -3,6 +3,7 @@
 #include "RedisSubscriberImpl.h"
 #include "RedisTransactionImpl.h"
 #include "../../lib/src/TaskTimeoutFlag.h"
+#include <optional>
 
 using namespace drogon::nosql;
 
@@ -167,14 +168,37 @@ void RedisClientImpl::execCommandAsync(
     std::string command,
     ...) noexcept
 {
+    auto deadline = drogon::internal::currentQueryDeadline();
+    if (drogon::internal::deadlineExpired(deadline))
+    {
+        if (exceptionCallback)
+        {
+            exceptionCallback(RedisException(
+                RedisErrorCode::kTimeout,
+                "Command deadline exceeded before dispatch"));
+        }
+        return;
+    }
+    std::optional<std::chrono::duration<double>> effectiveTimeout =
+        drogon::internal::deadlineRemaining(deadline);
     if (timeout_ > 0.0)
+    {
+        auto clientTimeout = std::chrono::duration<double>(timeout_);
+        if (!effectiveTimeout || clientTimeout < *effectiveTimeout)
+        {
+            effectiveTimeout = clientTimeout;
+        }
+    }
+    if (effectiveTimeout)
     {
         va_list args;
         va_start(args, command);
         execCommandAsyncWithTimeout(command,
                                     std::move(resultCallback),
                                     std::move(exceptionCallback),
-                                    args);
+                                    args,
+                                    *effectiveTimeout,
+                                    deadline);
         va_end(args);
         return;
     }
@@ -434,7 +458,9 @@ void RedisClientImpl::execCommandAsyncWithTimeout(
     const std::string &command,
     RedisResultCallback &&resultCallback,
     RedisExceptionCallback &&exceptionCallback,
-    va_list ap)
+    va_list ap,
+    std::chrono::duration<double> timeoutDuration,
+    Deadline deadline)
 {
     auto expCbPtr =
         std::make_shared<RedisExceptionCallback>(std::move(exceptionCallback));
@@ -443,7 +469,7 @@ void RedisClientImpl::execCommandAsyncWithTimeout(
     std::weak_ptr<RedisClientImpl> thisWeakPtr = shared_from_this();
     auto timeoutFlagPtr = std::make_shared<TaskTimeoutFlag>(
         loops_.getNextLoop(),
-        std::chrono::duration<double>(timeout_),
+        timeoutDuration,
         [expCbPtr, bufferCbPtr, thisWeakPtr]() {
             auto bfCbPtr = (*bufferCbPtr).lock();
             if (bfCbPtr)
@@ -522,8 +548,21 @@ void RedisClientImpl::execCommandAsyncWithTimeout(
             std::make_shared<std::function<void(const RedisConnectionPtr &)>>(
                 [resultCallback = std::move(newResultCallback),
                  exceptionCallback = std::move(newExceptionCallback),
+                 expCbPtr,
+                 deadline,
                  formattedCmd = std::move(formattedCmd)](
                     const RedisConnectionPtr &connPtr) mutable {
+                    if (drogon::internal::deadlineExpired(deadline))
+                    {
+                        if (*expCbPtr)
+                        {
+                            (*expCbPtr)(RedisException(
+                                RedisErrorCode::kTimeout,
+                                "Command deadline exceeded while waiting "
+                                "for a connection"));
+                        }
+                        return;
+                    }
                     connPtr->sendFormattedCommand(std::move(formattedCmd),
                                                   std::move(resultCallback),
                                                   std::move(exceptionCallback));

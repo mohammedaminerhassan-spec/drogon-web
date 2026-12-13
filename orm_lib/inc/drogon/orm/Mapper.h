@@ -1796,9 +1796,9 @@ inline std::future<size_t> Mapper<T>::deleteFutureByPrimaryKey(
     return prom->get_future();
 }
 template <typename Value>
-inline Json::Value toJson(const std::vector<Value> &container)
+inline JsonValue toJson(const std::vector<Value> &container)
 {
-    Json::Value values(Json::arrayValue);
+    JsonValue values(JsonValue::Type::Array);
     for (const Value &c : container)
     {
         values.append(c.toJson());

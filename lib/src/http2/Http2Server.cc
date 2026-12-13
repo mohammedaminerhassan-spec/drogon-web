@@ -6,6 +6,8 @@
 #include "../HttpServer.h"
 #include <drogon/HttpResponse.h>
 #include <drogon/utils/Utilities.h>
+#include <trantor/net/AsyncStream.h>
+#include <trantor/net/EventLoop.h>
 #include <trantor/utils/Logger.h>
 #include <limits>
 #include <mutex>
@@ -33,7 +35,8 @@ struct Http2ResponseHolder
         kEmpty,
         kBuffer,
         kFile,
-        kStreamCallback
+        kStreamCallback,
+        kAsyncStream
     };
     Kind kind{Kind::kEmpty};
     std::string body;
@@ -42,8 +45,67 @@ struct Http2ResponseHolder
     uint64_t remaining{0};
     std::function<std::size_t(char *, std::size_t)> streamCallback;
     bool streamFinished{false};
+    // kAsyncStream (push-model async streams such as SSE bridged onto
+    // HTTP/2): producer appends under asyncMutex; the nghttp2 read
+    // callback drains. asyncOffset is the consumed prefix of
+    // asyncPending; the buffer is cleared when fully drained.
+    std::mutex asyncMutex;
+    std::string asyncPending;
+    size_t asyncOffset{0};
+    bool asyncClosed{false};
     std::vector<std::string> storage;
     std::vector<nghttp2_nv> nvs;
+};
+
+// Push-model async stream feeding an HTTP/2 stream's DATA frames.
+// Producers (for example SseEmitter through a raw-mode ResponseStream)
+// append bytes from any thread; each append schedules a resume of the
+// suspended nghttp2 data source on the connection loop.
+class Http2AsyncStream final : public trantor::AsyncStream
+{
+  public:
+    Http2AsyncStream(std::shared_ptr<Http2ResponseHolder> holder,
+                     trantor::EventLoop *loop,
+                     std::function<void()> wake)
+        : holder_(std::move(holder)), loop_(loop), wake_(std::move(wake))
+    {
+    }
+
+    bool send(const char *data, size_t len) override
+    {
+        {
+            std::lock_guard<std::mutex> lock(holder_->asyncMutex);
+            if (holder_->asyncClosed)
+                return false;
+            holder_->asyncPending.append(data, len);
+        }
+        wakeLoop();
+        return true;
+    }
+
+    void close() override
+    {
+        {
+            std::lock_guard<std::mutex> lock(holder_->asyncMutex);
+            holder_->asyncClosed = true;
+        }
+        wakeLoop();
+    }
+
+  private:
+    void wakeLoop()
+    {
+        if (!wake_)
+            return;
+        if (loop_)
+            loop_->runInLoop(wake_);
+        else
+            wake_();
+    }
+
+    std::shared_ptr<Http2ResponseHolder> holder_;
+    trantor::EventLoop *loop_;
+    std::function<void()> wake_;
 };
 
 struct Http2StreamState
@@ -52,7 +114,6 @@ struct Http2StreamState
     HttpRequestImplPtr req;
     bool headersDone{false};
     bool trailers{false};
-    bool endStream{false};
     bool dispatched{false};
     bool responded{false};
     bool isHead{false};
@@ -188,7 +249,6 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
         p->streamClosed = false;
         p->headersDone = false;
         p->trailers = false;
-        p->endStream = false;
         p->dispatched = false;
         p->responded = false;
         p->isHead = false;
@@ -250,7 +310,7 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
 
     static size_t holderRetainedBytes(const Http2ResponseHolder *p)
     {
-        size_t bytes = p->body.capacity();
+        size_t bytes = p->body.capacity() + p->asyncPending.capacity();
         for (const auto &s : p->storage)
         {
             bytes += s.capacity();
@@ -275,6 +335,12 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
         p->remaining = 0;
         p->streamCallback = {};
         p->streamFinished = false;
+        {
+            std::lock_guard<std::mutex> lock(p->asyncMutex);
+            p->asyncPending.clear();
+            p->asyncOffset = 0;
+            p->asyncClosed = false;
+        }
         p->storage.clear();
         p->nvs.clear();
         const size_t bytes = holderRetainedBytes(p);
@@ -297,6 +363,22 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
         {
             flushWrites();
         }
+    }
+
+    // Loop-thread only: resumes a stream whose data source returned
+    // NGHTTP2_ERR_DEFERRED after an async-stream producer appended
+    // more bytes (or closed the stream). resume_data moves the
+    // deferred DATA frame back to the outgoing queue; the flush
+    // that follows drives the read callback again. Calling
+    // resume_data on a stream with no deferred DATA frame is a
+    // harmless NGHTTP2_ERR_INVALID_ARGUMENT, so producers may wake
+    // unconditionally after every append/close.
+    void resumeAsyncStream(int32_t streamId)
+    {
+        if (closed || !session)
+            return;
+        nghttp2_session_resume_data(session, streamId);
+        requestFlush();
     }
 
     void disarmStreamDeadline(Http2StreamState *state)
@@ -679,17 +761,67 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
             requestFlush();
             return;
         }
-        if (respImpl->asyncStreamCallback() ||
-            status == static_cast<int>(k101SwitchingProtocols))
+        if (status == static_cast<int>(k101SwitchingProtocols))
         {
-            LOG_ERROR << "HTTP/2 round 1: async-stream / 101 response not "
-                         "supported on stream "
+            LOG_ERROR << "HTTP/2: 101 response not supported on stream "
                       << state->streamId << ", resetting stream";
             state->responded = true;
             nghttp2_submit_rst_stream(session,
                                       NGHTTP2_FLAG_NONE,
                                       state->streamId,
                                       NGHTTP2_INTERNAL_ERROR);
+            requestFlush();
+            return;
+        }
+        if (respImpl->asyncStreamCallback() && !state->isHead &&
+            respImpl->contentLengthIsAllowed())
+        {
+            // Push-model async stream (e.g. SSE): bridge onto HTTP/2
+            // DATA frames. The producer writes into the holder queue
+            // through Http2AsyncStream (raw mode: no chunked framing);
+            // the read callback drains it and defers the DATA frame
+            // (NGHTTP2_ERR_DEFERRED) when empty but not closed; the
+            // producer wakes the stream via resumeAsyncStream().
+            auto holder = acquireResponseHolder();
+            holder->kind = Http2ResponseHolder::Kind::kAsyncStream;
+            state->responded = true;
+            buildResponseHeaders(state,
+                                 respImpl,
+                                 status,
+                                 std::nullopt,
+                                 *holder);
+            state->dataHolder = holder;
+            nghttp2_data_provider provider{};
+            provider.source.ptr = holder.get();
+            provider.read_callback = &readCallback;
+            const int rc = nghttp2_submit_response(session,
+                                                   state->streamId,
+                                                   holder->nvs.data(),
+                                                   holder->nvs.size(),
+                                                   &provider);
+            if (rc != 0)
+            {
+                LOG_TRACE << "nghttp2_submit_response (async) failed on "
+                             "stream "
+                          << state->streamId << ": " << rc << ", resetting";
+                nghttp2_submit_rst_stream(session,
+                                          NGHTTP2_FLAG_NONE,
+                                          state->streamId,
+                                          NGHTTP2_INTERNAL_ERROR);
+                requestFlush();
+                return;
+            }
+            const int32_t streamId = state->streamId;
+            auto wake = [weakSelf = weak_from_this(), streamId]() {
+                if (auto impl = weakSelf.lock())
+                    impl->resumeAsyncStream(streamId);
+            };
+            auto responseStream = std::make_unique<ResponseStream>(
+                std::make_unique<Http2AsyncStream>(holder,
+                                                   conn->getLoop(),
+                                                   std::move(wake)));
+            responseStream->setRawMode(true);
+            respImpl->asyncStreamCallback()(std::move(responseStream));
             requestFlush();
             return;
         }
@@ -836,8 +968,9 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
                               Http2ResponseHolder &holder)
     {
         (void)state;
-        std::vector<std::pair<std::string, std::string>> pairs;
-        pairs.emplace_back(":status", std::to_string(status));
+        auto &storage = holder.storage;
+        storage.emplace_back(":status");
+        storage.emplace_back(std::to_string(status));
 
         const auto &headers = respPtr->headers();
         const bool hasContentType = headers.find("content-type") != headers.end();
@@ -848,12 +981,14 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
             auto ct = respPtr->contentTypeString();
             if (!ct.empty())
             {
-                pairs.emplace_back("content-type", std::move(ct));
+                storage.emplace_back("content-type");
+                storage.emplace_back(std::move(ct));
             }
         }
         if (knownLength && !hasContentLength)
         {
-            pairs.emplace_back("content-length", std::to_string(*knownLength));
+            storage.emplace_back("content-length");
+            storage.emplace_back(std::to_string(*knownLength));
         }
 
         static constexpr std::string_view kSkip[] = {
@@ -879,17 +1014,19 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
             }
             if (!skip)
             {
-                pairs.emplace_back(name, kv.second);
+                storage.emplace_back(name);
+                storage.emplace_back(kv.second);
             }
         }
         if (hasContentLength)
         {
-            pairs.emplace_back("content-length",
-                               headers.at("content-length"));
+            storage.emplace_back("content-length");
+            storage.emplace_back(headers.at("content-length"));
         }
         if (hasContentType)
         {
-            pairs.emplace_back("content-type", headers.at("content-type"));
+            storage.emplace_back("content-type");
+            storage.emplace_back(headers.at("content-type"));
         }
 
         for (const auto &kv : respPtr->cookies())
@@ -909,7 +1046,8 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
             }
             if (!line.empty())
             {
-                pairs.emplace_back("set-cookie", std::move(line));
+                storage.emplace_back("set-cookie");
+                storage.emplace_back(std::move(line));
             }
         }
 
@@ -929,22 +1067,18 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
             }
             if (!value.empty())
             {
-                pairs.emplace_back("server", std::move(value));
+                storage.emplace_back("server");
+                storage.emplace_back(std::move(value));
             }
         }
         if (framework.sendDateHeader())
         {
-            pairs.emplace_back("date",
-                               utils::getHttpFullDateStr(trantor::Date::date()));
+            storage.emplace_back("date");
+            storage.emplace_back(
+                utils::getHttpFullDateStr(trantor::Date::date()));
         }
 
-        holder.storage.reserve(pairs.size() * 2);
-        for (auto &p : pairs)
-        {
-            holder.storage.push_back(std::move(p.first));
-            holder.storage.push_back(std::move(p.second));
-        }
-        holder.nvs.reserve(pairs.size());
+        holder.nvs.reserve(storage.size() / 2);
         for (size_t i = 0; i + 1 < holder.storage.size(); i += 2)
         {
             nghttp2_nv nv{};
@@ -1049,6 +1183,46 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
                     n = length;
                 }
                 return static_cast<ssize_t>(n);
+            }
+            case Http2ResponseHolder::Kind::kAsyncStream:
+            {
+                std::lock_guard<std::mutex> lock(holder->asyncMutex);
+                if (holder->asyncOffset < holder->asyncPending.size())
+                {
+                    const size_t n =
+                        (std::min)(length,
+                                   holder->asyncPending.size() -
+                                       holder->asyncOffset);
+                    std::memcpy(buf,
+                                holder->asyncPending.data() +
+                                    holder->asyncOffset,
+                                n);
+                    holder->asyncOffset += n;
+                    if (holder->asyncOffset >=
+                        holder->asyncPending.size())
+                    {
+                        holder->asyncPending.clear();
+                        holder->asyncOffset = 0;
+                        if (holder->asyncClosed)
+                            *dataFlags |= NGHTTP2_DATA_FLAG_EOF;
+                    }
+                    return static_cast<ssize_t>(n);
+                }
+                if (holder->asyncClosed)
+                {
+                    *dataFlags |= NGHTTP2_DATA_FLAG_EOF;
+                    return 0;
+                }
+                // Producer has not written yet: defer the DATA frame.
+                // NGHTTP2_ERR_DEFERRED (not NGHTTP2_ERR_WOULDBLOCK)
+                // is the documented suspension mechanism for data
+                // source read callbacks: nghttp2 removes the DATA
+                // frame from the outgoing queue until
+                // nghttp2_session_resume_data() moves it back.
+                // Returning WOULDBLOCK here never defers anything,
+                // resume_data then fails with INVALID_ARGUMENT and
+                // the stream stalls after the first chunk.
+                return NGHTTP2_ERR_DEFERRED;
             }
         }
         *dataFlags |= NGHTTP2_DATA_FLAG_EOF;
@@ -1422,7 +1596,6 @@ int http2OnFrameRecv(nghttp2_session *session,
             impl->respondError(state);
             return 0;
         }
-        state->endStream = endStream;
         if (endStream)
         {
             impl->finishStream(state);
@@ -1434,7 +1607,6 @@ int http2OnFrameRecv(nghttp2_session *session,
     {
         if (auto state = impl->findStream(frame->hd.stream_id))
         {
-            state->endStream = true;
             impl->finishStream(state);
         }
         return 0;
@@ -1497,6 +1669,17 @@ int http2OnStreamClose(nghttp2_session *session,
             impl->retainedBytes = 0;
         }
         state->streamClosed = true;
+        if (state->dataHolder &&
+            state->dataHolder->kind ==
+                Http2ResponseHolder::Kind::kAsyncStream)
+        {
+            // Producer writes after this point fail cleanly instead
+            // of queueing bytes for a dead stream.
+            std::lock_guard<std::mutex> lock(state->dataHolder->asyncMutex);
+            state->dataHolder->asyncClosed = true;
+            state->dataHolder->asyncPending.clear();
+            state->dataHolder->asyncOffset = 0;
+        }
         impl->streams.erase(streamId);
     }
     return 0;

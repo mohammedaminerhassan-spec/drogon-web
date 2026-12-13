@@ -4,7 +4,7 @@
 
 using namespace drogon;
 
-static constexpr size_t MAX_SIZE = std::numeric_limits<size_t>::max();
+static constexpr size_t MAX_SIZE = (std::numeric_limits<size_t>::max)();
 static constexpr size_t MAX_TEN = MAX_SIZE / 10;
 static constexpr size_t MAX_DIGIT = MAX_SIZE % 10;
 #define DR_SKIP_WHITESPACE(p) while (*p == ' ') { ++(p); }
@@ -68,6 +68,10 @@ FileRangeParseResult drogon::parseRangeHeader(const std::string &rangeStr,
                     }
                     totalSize += end - start;
                     ranges.push_back({start, end});
+                    if (ranges.size() > 100)
+                    {
+                        return InvalidRange;
+                    }
                 }
                 if (*iter++ != ',')
                 {

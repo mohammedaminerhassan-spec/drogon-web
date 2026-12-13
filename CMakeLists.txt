@@ -28,6 +28,21 @@ CMAKE_DEPENDENT_OPTION(BUILD_MYSQL "Build with mysql support" ON "BUILD_ORM" OFF
 CMAKE_DEPENDENT_OPTION(BUILD_SQLITE "Build with sqlite3 support" ON "BUILD_ORM" OFF)
 CMAKE_DEPENDENT_OPTION(BUILD_REDIS "Build with redis support" ON "BUILD_ORM" OFF)
 option(USE_SPDLOG "Allow using the spdlog logging library" OFF)
+option(DROGON_USE_IO_URING "Use the io_uring poller (Linux only, requires liburing)" OFF)
+option(DROGON_USE_HTTP3 "Build the HTTP/3 (QUIC) listener scaffold (Linux only, requires ngtcp2 and nghttp3)" OFF)
+option(DROGON_USE_FFMPEG "Enable optional FFmpeg transcoding hooks for the live-media engine (requires libavformat/libavcodec/libavutil)" OFF)
+option(DROGON_USE_SRT "Enable optional SRT ingest hooks for the live-media engine (requires libsrt)" OFF)
+option(DROGON_HARDENED_BUILD "Apply hardened compiler and linker flags (Linux, GNU/Clang only)" OFF)
+option(DROGON_ENABLE_BLOCKING_DETECTOR "Enable the event-loop blocking detector (development aid)" OFF)
+option(DROGON_PERF_NATIVE "Build with -march=native -O3 (non-portable; the default build stays portable)" OFF)
+option(DROGON_LTO "Enable link-time optimization when supported (never on by default)" OFF)
+option(DROGON_USE_MIMALLOC "Use the mimalloc allocator when available" OFF)
+option(DROGON_USE_JEMALLOC "Use the jemalloc allocator when available" OFF)
+option(DROGON_SANITIZE_ASAN "Build with AddressSanitizer" OFF)
+option(DROGON_SANITIZE_UBSAN "Build with UndefinedBehaviorSanitizer" OFF)
+option(DROGON_SANITIZE_TSAN "Build with ThreadSanitizer" OFF)
+set(DROGON_PGO_GENERATE "" CACHE STRING "Directory for PGO instrumentation data generation")
+set(DROGON_PGO_USE "" CACHE STRING "Directory with PGO profile data to use")
 
 set(DROGON_MAJOR_VERSION 1)
 set(DROGON_MINOR_VERSION 9)
@@ -264,6 +279,136 @@ set(trantor_private_headers
 )
 set(TRANTOR_SOURCES ${TRANTOR_SOURCES} ${TRANTOR_DIR}/trantor/net/inner/FileBufferNodeUnix.cc)
 
+# Optional io_uring poller (Agent 1): trantor/net/inner/poller/IoUringPoller
+# guarded by the TRANTOR_USE_IO_URING macro. Requested-off, non-Linux, or
+# liburing-less configurations warn and continue with the epoll poller.
+if(DROGON_USE_IO_URING)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        message(WARNING "DROGON_USE_IO_URING requires Linux (got ${CMAKE_SYSTEM_NAME}); disabling the io_uring poller")
+        set(DROGON_USE_IO_URING OFF)
+    else()
+        set(_drogon_uring_target "")
+        find_package(PkgConfig QUIET)
+        if(PkgConfig_FOUND)
+            pkg_check_modules(URING IMPORTED_TARGET liburing)
+            if(URING_FOUND)
+                # Verify the header is really in the reported dirs:
+                # relocated pkg-config files can point at a prefix
+                # that lacks the headers, in which case the
+                # find_library/find_path fallback below is correct.
+                set(_drogon_uring_usable OFF)
+                foreach(_drogon_uring_dir IN LISTS URING_INCLUDE_DIRS)
+                    if(EXISTS "${_drogon_uring_dir}/liburing.h")
+                        set(_drogon_uring_usable ON)
+                    endif()
+                endforeach()
+                if(_drogon_uring_usable)
+                    set(_drogon_uring_target PkgConfig::URING)
+                endif()
+            endif()
+        endif()
+        if(NOT _drogon_uring_target)
+            find_library(DROGON_URING_LIBRARY NAMES uring)
+            find_path(DROGON_URING_INCLUDE_DIR NAMES liburing.h)
+            if(DROGON_URING_LIBRARY AND DROGON_URING_INCLUDE_DIR)
+                add_library(drogon_uring_lib UNKNOWN IMPORTED)
+                set_target_properties(drogon_uring_lib PROPERTIES
+                    IMPORTED_LOCATION "${DROGON_URING_LIBRARY}"
+                    INTERFACE_INCLUDE_DIRECTORIES "${DROGON_URING_INCLUDE_DIR}")
+                set(_drogon_uring_target drogon_uring_lib)
+            endif()
+        endif()
+        if(_drogon_uring_target AND EXISTS ${TRANTOR_DIR}/trantor/net/inner/poller/IoUringPoller.cc)
+            target_compile_definitions(trantor PRIVATE TRANTOR_USE_IO_URING)
+            target_link_libraries(trantor PRIVATE ${_drogon_uring_target})
+            set(TRANTOR_SOURCES ${TRANTOR_SOURCES} ${TRANTOR_DIR}/trantor/net/inner/poller/IoUringPoller.cc)
+            if(EXISTS ${TRANTOR_DIR}/trantor/net/inner/poller/IoUringPoller.h)
+                set(trantor_private_headers ${trantor_private_headers} ${TRANTOR_DIR}/trantor/net/inner/poller/IoUringPoller.h)
+            endif()
+            message(STATUS "io_uring poller enabled (liburing via ${_drogon_uring_target})")
+        else()
+            message(WARNING "DROGON_USE_IO_URING requested but liburing and/or IoUringPoller sources were not found; disabling the io_uring poller")
+            set(DROGON_USE_IO_URING OFF)
+        endif()
+        unset(_drogon_uring_target)
+    endif()
+endif()
+
+# Optional HTTP/3 (QUIC) listener scaffold: lib/src/http3/Http3Server.
+# The QUIC pump is a documented stub (UDP socket + Alt-Svc only); this
+# option wires the transport hook and compiles the scaffold when
+# ngtcp2/nghttp3 are present, and warns + continues without it when
+# they are absent. Nothing advertises h3 until the pump lands.
+if(DROGON_USE_HTTP3)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        message(WARNING "DROGON_USE_HTTP3 requires Linux (got ${CMAKE_SYSTEM_NAME}); disabling HTTP/3")
+        set(DROGON_USE_HTTP3 OFF)
+    else()
+        find_library(DROGON_NGTCP2_LIBRARY NAMES ngtcp2)
+        find_path(DROGON_NGTCP2_INCLUDE_DIR NAMES ngtcp2/ngtcp2.h)
+        find_library(DROGON_NGHTTP3_LIBRARY NAMES nghttp3)
+        find_path(DROGON_NGHTTP3_INCLUDE_DIR NAMES nghttp3/nghttp3.h)
+        if(DROGON_NGTCP2_LIBRARY AND DROGON_NGTCP2_INCLUDE_DIR AND
+           DROGON_NGHTTP3_LIBRARY AND DROGON_NGHTTP3_INCLUDE_DIR AND
+           EXISTS ${PROJECT_SOURCE_DIR}/lib/src/http3/Http3Server.cc)
+            target_compile_definitions(${PROJECT_NAME} PUBLIC USE_HTTP3)
+            target_include_directories(${PROJECT_NAME} PRIVATE
+                ${DROGON_NGTCP2_INCLUDE_DIR}
+                ${DROGON_NGHTTP3_INCLUDE_DIR})
+            target_link_libraries(${PROJECT_NAME} PRIVATE
+                ${DROGON_NGTCP2_LIBRARY}
+                ${DROGON_NGHTTP3_LIBRARY})
+            target_sources(${PROJECT_NAME} PRIVATE
+                ${PROJECT_SOURCE_DIR}/lib/src/http3/Http3Server.cc)
+            install(FILES ${PROJECT_SOURCE_DIR}/lib/src/http3/Http3Server.h
+                    DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/http3 OPTIONAL)
+            message(STATUS "HTTP/3 scaffold enabled (ngtcp2 + nghttp3 found)")
+        else()
+            message(WARNING "DROGON_USE_HTTP3 requested but ngtcp2/nghttp3 were not found; disabling HTTP/3")
+            set(DROGON_USE_HTTP3 OFF)
+        endif()
+    endif()
+endif()
+
+# Optional media ecosystem dependencies. Both default OFF and are
+# strictly opt-in: when requested but the libraries are absent the
+# build warns and continues without them (zero mandatory deps).
+# When found, the DROGON_ENABLE_* macros are defined PUBLIC so the
+# live-media engine can grow transcoding/ingest paths behind them.
+if(DROGON_USE_FFMPEG)
+    find_path(DROGON_AVFORMAT_INCLUDE_DIR NAMES libavformat/avformat.h)
+    find_library(DROGON_AVFORMAT_LIBRARY NAMES avformat)
+    find_library(DROGON_AVCODEC_LIBRARY NAMES avcodec)
+    find_library(DROGON_AVUTIL_LIBRARY NAMES avutil)
+    if(DROGON_AVFORMAT_INCLUDE_DIR AND DROGON_AVFORMAT_LIBRARY AND
+       DROGON_AVCODEC_LIBRARY AND DROGON_AVUTIL_LIBRARY)
+        target_compile_definitions(${PROJECT_NAME} PUBLIC DROGON_ENABLE_FFMPEG=1)
+        target_include_directories(${PROJECT_NAME} PUBLIC ${DROGON_AVFORMAT_INCLUDE_DIR})
+        target_link_libraries(${PROJECT_NAME} PRIVATE
+            ${DROGON_AVFORMAT_LIBRARY}
+            ${DROGON_AVCODEC_LIBRARY}
+            ${DROGON_AVUTIL_LIBRARY})
+        message(STATUS "FFmpeg hooks enabled (libavformat/libavcodec/libavutil found)")
+    else()
+        message(WARNING "DROGON_USE_FFMPEG requested but FFmpeg libraries were not found; disabling FFmpeg hooks")
+        set(DROGON_USE_FFMPEG OFF)
+    endif()
+endif()
+
+if(DROGON_USE_SRT)
+    find_path(DROGON_SRT_INCLUDE_DIR NAMES srt/srt.h)
+    find_library(DROGON_SRT_LIBRARY NAMES srt)
+    if(DROGON_SRT_INCLUDE_DIR AND DROGON_SRT_LIBRARY)
+        target_compile_definitions(${PROJECT_NAME} PUBLIC DROGON_ENABLE_SRT=1)
+        target_include_directories(${PROJECT_NAME} PUBLIC ${DROGON_SRT_INCLUDE_DIR})
+        target_link_libraries(${PROJECT_NAME} PRIVATE ${DROGON_SRT_LIBRARY})
+        message(STATUS "SRT hooks enabled (libsrt found)")
+    else()
+        message(WARNING "DROGON_USE_SRT requested but libsrt was not found; disabling SRT hooks")
+        set(DROGON_USE_SRT OFF)
+    endif()
+endif()
+
 set(VALID_TLS_PROVIDERS "openssl" "botan" "none")
 list(
   FIND
@@ -313,6 +458,16 @@ if(TRANTOR_TLS_PROVIDER STREQUAL "None" AND (TRANTOR_USE_TLS STREQUAL "botan" OR
     message(FATAL_ERROR "Requested Botan TLS provider but Botan was not found")
   endif()
 endif()
+
+# BLAKE3 is self-contained (no TLS-provider dependency) and always built.
+set(TRANTOR_SOURCES
+    ${TRANTOR_SOURCES}
+    ${TRANTOR_DIR}/trantor/utils/crypto/blake3.cc
+)
+set(trantor_private_headers
+    ${trantor_private_headers}
+    ${TRANTOR_DIR}/trantor/utils/crypto/blake3.h
+)
 
 if(TRANTOR_TLS_PROVIDER STREQUAL "None")
   set(TRANTOR_SOURCES
@@ -394,9 +549,16 @@ if(NOT ATOMIC_WITHOUT_LINKING)
 endif()
 file(REMOVE ${CMAKE_CURRENT_BINARY_DIR}/test_atomic.cpp)
 
-set_target_properties(trantor PROPERTIES CXX_STANDARD 14)
+# trantor tracks the drogon C++ standard (20 on any toolchain with
+# coroutine support, 17 otherwise) instead of the historical C++14.
+# GNU extensions stay enabled (gnu++20/gnu++17): trantor is a
+# Linux/POSIX networking library (accept4, epoll, eventfd,
+# sched_setaffinity, ...) whose headers need _GNU_SOURCE-visible
+# declarations that strict -std=c++20 would hide behind
+# __STRICT_ANSI__.
+set_target_properties(trantor PROPERTIES CXX_STANDARD ${DROGON_CXX_STANDARD})
 set_target_properties(trantor PROPERTIES CXX_STANDARD_REQUIRED ON)
-set_target_properties(trantor PROPERTIES CXX_EXTENSIONS OFF)
+set_target_properties(trantor PROPERTIES CXX_EXTENSIONS ON)
 set_target_properties(trantor PROPERTIES EXPORT_NAME Trantor)
 
 set(trantor_public_net_headers
@@ -487,6 +649,151 @@ install(
 
 target_link_libraries(${PROJECT_NAME} PUBLIC trantor)
 
+# --- Opt-in hardening, performance, sanitizer, allocator flags ----------
+# Everything in this block is OFF by default; the default build stays
+# portable and uninstrumented. Flags apply PRIVATE to the drogon and
+# trantor targets (never PUBLIC, so consumers are not forced into them).
+set(_drogon_flag_targets ${PROJECT_NAME} trantor)
+
+if(DROGON_ENABLE_BLOCKING_DETECTOR)
+    target_compile_definitions(${PROJECT_NAME} PUBLIC DROGON_ENABLE_BLOCKING_DETECTOR=1)
+endif()
+
+set(_drogon_sanitizer_flags "")
+if(DROGON_SANITIZE_ASAN)
+    list(APPEND _drogon_sanitizer_flags "address")
+endif()
+if(DROGON_SANITIZE_UBSAN)
+    list(APPEND _drogon_sanitizer_flags "undefined")
+endif()
+# TSan is incompatible with ASan/UBSan at runtime; keep it exclusive.
+if(DROGON_SANITIZE_TSAN AND _drogon_sanitizer_flags)
+    message(FATAL_ERROR "DROGON_SANITIZE_TSAN cannot be combined with ASan or UBSan")
+endif()
+if(DROGON_SANITIZE_TSAN)
+    set(_drogon_sanitizer_flags "thread")
+endif()
+if(_drogon_sanitizer_flags)
+    if(MSVC)
+        message(WARNING "Drogon sanitizer options use GCC/Clang -fsanitize flags and are ignored under MSVC")
+    else()
+        # PUBLIC: sanitizer runtimes must also be linked into every
+        # executable that consumes these static libraries (tests,
+        # drogon_ctl, user apps), otherwise the final link fails with
+        # undefined __asan_*/__ubsan_* references. This only affects
+        # explicit opt-in sanitizer builds.
+        foreach(_san IN LISTS _drogon_sanitizer_flags)
+            foreach(_drogon_flag_target IN LISTS _drogon_flag_targets)
+                target_compile_options(${_drogon_flag_target} PUBLIC -fsanitize=${_san})
+                target_link_options(${_drogon_flag_target} PUBLIC -fsanitize=${_san})
+            endforeach()
+        endforeach()
+        string(REPLACE ";" "," _drogon_sanitizer_display "${_drogon_sanitizer_flags}")
+        message(STATUS "Drogon sanitizer enabled: ${_drogon_sanitizer_display}")
+    endif()
+endif()
+unset(_drogon_sanitizer_flags)
+
+if(DROGON_HARDENED_BUILD)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        if(NOT CMAKE_BUILD_TYPE MATCHES "Release|RelWithDebInfo")
+            message(WARNING "DROGON_HARDENED_BUILD enables _FORTIFY_SOURCE=3, which requires an optimized build (Release or RelWithDebInfo); current build type is '${CMAKE_BUILD_TYPE}'")
+        endif()
+        foreach(_drogon_flag_target IN LISTS _drogon_flag_targets)
+            target_compile_options(${_drogon_flag_target} PRIVATE -fstack-protector-strong -D_FORTIFY_SOURCE=3 -fPIE -Wformat -Wformat-security)
+            target_link_options(${_drogon_flag_target} PRIVATE -pie -Wl,-z,relro,-z,now)
+        endforeach()
+        message(STATUS "Drogon hardened build flags enabled")
+    else()
+        message(WARNING "DROGON_HARDENED_BUILD requires Linux with GNU/Clang; ignoring (system=${CMAKE_SYSTEM_NAME}, compiler=${CMAKE_CXX_COMPILER_ID})")
+    endif()
+endif()
+
+if(DROGON_PERF_NATIVE)
+    if(MSVC)
+        message(WARNING "DROGON_PERF_NATIVE adds -march=native -O3 and is ignored under MSVC")
+    else()
+        foreach(_drogon_flag_target IN LISTS _drogon_flag_targets)
+            target_compile_options(${_drogon_flag_target} PRIVATE -march=native -O3)
+        endforeach()
+        message(STATUS "DROGON_PERF_NATIVE enabled (-march=native -O3 privately); the default build remains portable")
+    endif()
+endif()
+
+if(DROGON_PGO_GENERATE AND DROGON_PGO_USE)
+    message(FATAL_ERROR "DROGON_PGO_GENERATE and DROGON_PGO_USE are mutually exclusive")
+endif()
+if(DROGON_PGO_GENERATE)
+    if(MSVC)
+        message(WARNING "DROGON_PGO_GENERATE is ignored under MSVC")
+    else()
+        foreach(_drogon_flag_target IN LISTS _drogon_flag_targets)
+            target_compile_options(${_drogon_flag_target} PRIVATE -fprofile-generate=${DROGON_PGO_GENERATE})
+            target_link_options(${_drogon_flag_target} PRIVATE -fprofile-generate=${DROGON_PGO_GENERATE})
+        endforeach()
+    endif()
+endif()
+if(DROGON_PGO_USE)
+    if(MSVC)
+        message(WARNING "DROGON_PGO_USE is ignored under MSVC")
+    else()
+        foreach(_drogon_flag_target IN LISTS _drogon_flag_targets)
+            target_compile_options(${_drogon_flag_target} PRIVATE -fprofile-use=${DROGON_PGO_USE} -fprofile-correction)
+            target_link_options(${_drogon_flag_target} PRIVATE -fprofile-use=${DROGON_PGO_USE})
+        endforeach()
+    endif()
+endif()
+
+if(DROGON_LTO OR DROGON_PERF_NATIVE)
+    include(CheckIPOSupported)
+    check_ipo_supported(RESULT _drogon_ipo_supported OUTPUT _drogon_ipo_error LANGUAGES CXX)
+    if(_drogon_ipo_supported)
+        if(CMAKE_CXX_COMPILER_ID MATCHES Clang)
+            foreach(_drogon_flag_target IN LISTS _drogon_flag_targets)
+                target_compile_options(${_drogon_flag_target} PRIVATE -flto=thin)
+                target_link_options(${_drogon_flag_target} PRIVATE -flto=thin)
+            endforeach()
+            message(STATUS "Thin LTO enabled (Clang -flto=thin)")
+        else()
+            foreach(_drogon_flag_target IN LISTS _drogon_flag_targets)
+                set_property(TARGET ${_drogon_flag_target} PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+            endforeach()
+            message(STATUS "LTO enabled (INTERPROCEDURAL_OPTIMIZATION)")
+        endif()
+    else()
+        message(WARNING "LTO requested (DROGON_LTO/DROGON_PERF_NATIVE) but IPO is not supported: ${_drogon_ipo_error}; continuing without LTO")
+    endif()
+    unset(_drogon_ipo_supported)
+    unset(_drogon_ipo_error)
+endif()
+
+if(DROGON_USE_MIMALLOC AND DROGON_USE_JEMALLOC)
+    message(WARNING "Both DROGON_USE_MIMALLOC and DROGON_USE_JEMALLOC are enabled; linking mimalloc only")
+    set(DROGON_USE_JEMALLOC OFF)
+endif()
+if(DROGON_USE_MIMALLOC)
+    find_library(DROGON_MIMALLOC_LIBRARY NAMES mimalloc)
+    if(DROGON_MIMALLOC_LIBRARY)
+        target_link_libraries(${PROJECT_NAME} PRIVATE ${DROGON_MIMALLOC_LIBRARY})
+        message(STATUS "mimalloc allocator linked: ${DROGON_MIMALLOC_LIBRARY}")
+    else()
+        message(WARNING "DROGON_USE_MIMALLOC requested but no mimalloc library was found; continuing with the system allocator")
+    endif()
+    unset(DROGON_MIMALLOC_LIBRARY)
+endif()
+if(DROGON_USE_JEMALLOC)
+    find_library(DROGON_JEMALLOC_LIBRARY NAMES jemalloc)
+    if(DROGON_JEMALLOC_LIBRARY)
+        target_link_libraries(${PROJECT_NAME} PRIVATE ${DROGON_JEMALLOC_LIBRARY})
+        message(STATUS "jemalloc allocator linked: ${DROGON_JEMALLOC_LIBRARY}")
+    else()
+        message(WARNING "DROGON_USE_JEMALLOC requested but no jemalloc library was found; continuing with the system allocator")
+    endif()
+    unset(DROGON_JEMALLOC_LIBRARY)
+endif()
+unset(_drogon_flag_targets)
+unset(_drogon_flag_target)
+
 if(${CMAKE_SYSTEM_NAME} STREQUAL "Haiku")
     target_link_libraries(${PROJECT_NAME} PRIVATE network)
 elseif (NOT WIN32 AND NOT ${CMAKE_SYSTEM_NAME} STREQUAL "OpenBSD")
@@ -527,19 +834,9 @@ if(TARGET std::filesystem)
     target_link_libraries(${PROJECT_NAME} PUBLIC std::filesystem)
   endif()
 endif()
-find_package(jsoncpp QUIET CONFIG)
-if (jsoncpp_FOUND)
-  message(STATUS "jsoncpp found by config")
-  if (USE_STATIC_LIBS_ONLY)
-    target_link_libraries(${PROJECT_NAME} PUBLIC jsoncpp_static)
-  else()
-    target_link_libraries(${PROJECT_NAME} PUBLIC jsoncpp_lib)
-  endif()
-else()
-  find_package(Jsoncpp REQUIRED MODULE)
-  target_link_libraries(${PROJECT_NAME} PUBLIC Jsoncpp_lib)
-endif()
-list(APPEND INCLUDE_DIRS_FOR_DYNAMIC_VIEW ${JSONCPP_INCLUDE_DIRS})
+# JSON values use drogon::JsonValue (lib/inc/drogon/JsonValue.h) backed by
+# the bundled simdjson (drogon_simdjson, defined below). The former JSON
+# library dependency was removed; do not re-add it here.
 if(BUILD_YAML_CONFIG)
     find_package(yaml-cpp QUIET)
     if(yaml-cpp_FOUND)
@@ -731,6 +1028,44 @@ set(private_headers
     ${private_headers}
     lib/src/SharedLibManager.h)
 
+# --- Sources from parallel feature work (conditionally wired) ------------
+# Sse / S3 / security sources have no new dependencies (OpenSSL is already
+# linked). They are appended only when present so the tree stays buildable
+# before those files land; the CONFIGURE_DEPENDS globs pick them up
+# automatically on reconfigure once they exist.
+if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/Sse.cc)
+    set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/Sse.cc)
+endif()
+if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/s3/S3Client.cc)
+    set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/s3/S3Client.cc)
+endif()
+file(GLOB _drogon_security_sources CONFIGURE_DEPENDS
+     ${PROJECT_SOURCE_DIR}/lib/src/security/*.cc)
+if(_drogon_security_sources)
+    set(DROGON_SOURCES ${DROGON_SOURCES} ${_drogon_security_sources})
+endif()
+file(GLOB _drogon_security_plugin_sources CONFIGURE_DEPENDS
+     ${PROJECT_SOURCE_DIR}/lib/src/*Jwt*.cc
+     ${PROJECT_SOURCE_DIR}/lib/src/*Csrf*.cc
+     ${PROJECT_SOURCE_DIR}/lib/src/*Rbac*.cc)
+if(_drogon_security_plugin_sources)
+    set(DROGON_SOURCES ${DROGON_SOURCES} ${_drogon_security_plugin_sources})
+endif()
+# Phase 3 sources (idempotency middleware, async file I/O, periodic
+# tasks, live-stream engine), wired the same conditional way.
+if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/IdempotencyFilter.cc)
+    set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/IdempotencyFilter.cc)
+endif()
+if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/AsyncFile.cc)
+    set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/AsyncFile.cc)
+endif()
+if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/PeriodicTask.cc)
+    set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/PeriodicTask.cc)
+endif()
+if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/media/LiveStreamEngine.cc)
+    set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/media/LiveStreamEngine.cc)
+endif()
+
 if (BUILD_POSTGRESQL)
     find_package(pg)
     if (pg_FOUND)
@@ -784,6 +1119,18 @@ if (BUILD_MYSQL)
 
     if (DROGON_FOUND_MYSQL)
         message(STATUS "Ok! We find mariadb!")
+        # Licensing guard: FindMySQL.cmake sets MYSQL_LIBRARIES to the
+        # client library path it found. A path naming libmysqlclient
+        # without mariadb means the GPLv2 Oracle client library, not the
+        # LGPL-2.1 MariaDB Connector/C; warn rather than silently install
+        # GPL obligations into a distributed binary.
+        if(MYSQL_LIBRARIES)
+            string(TOLOWER "${MYSQL_LIBRARIES}" _drogon_mysql_libraries_lower)
+            if(_drogon_mysql_libraries_lower MATCHES "mysqlclient" AND NOT _drogon_mysql_libraries_lower MATCHES "mariadb")
+                message(WARNING "MySQL client library '${MYSQL_LIBRARIES}' appears to be libmysqlclient (GPLv2), not MariaDB Connector/C (LGPL-2.1). GPLv2 obligations may apply to distributed binaries; prefer libmariadbclient for proprietary/commercial distribution")
+            endif()
+            unset(_drogon_mysql_libraries_lower)
+        endif()
         include(CheckLibraryExists)
         check_library_exists(${MYSQL_LIB_NAME} mysql_optionsv "" HAS_MYSQL_OPTIONSV)
         if (HAS_MYSQL_OPTIONSV)
@@ -1225,6 +1572,29 @@ install(TARGETS ${PROJECT_NAME}
     ARCHIVE DESTINATION "${INSTALL_LIB_DIR}" COMPONENT lib
     LIBRARY DESTINATION "${INSTALL_LIB_DIR}" COMPONENT lib)
 
+# Headers from parallel feature work (Agent 2 Sse/Transport/s3, Agent 5
+# security), appended only when present for the same reason as the
+# conditionally wired sources above. Subdirectory headers install into
+# their own subdirectories instead of being flattened into drogon/.
+foreach(_drogon_extra_header lib/inc/drogon/Sse.h lib/inc/drogon/Transport.h)
+    if(EXISTS ${PROJECT_SOURCE_DIR}/${_drogon_extra_header})
+        set(DROGON_HEADERS ${DROGON_HEADERS} ${_drogon_extra_header})
+    endif()
+endforeach()
+unset(_drogon_extra_header)
+file(GLOB _drogon_s3_headers CONFIGURE_DEPENDS
+     ${PROJECT_SOURCE_DIR}/lib/inc/drogon/s3/*.h)
+if(_drogon_s3_headers)
+    install(FILES ${_drogon_s3_headers}
+            DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/s3)
+endif()
+file(GLOB _drogon_security_headers CONFIGURE_DEPENDS
+     ${PROJECT_SOURCE_DIR}/lib/inc/drogon/security/*.h)
+if(_drogon_security_headers)
+    install(FILES ${_drogon_security_headers}
+            DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/security)
+endif()
+
 install(FILES ${DROGON_HEADERS} DESTINATION ${INSTALL_INCLUDE_DIR}/drogon)
 
 set(ORM_HEADERS
@@ -1235,7 +1605,9 @@ set(ORM_HEADERS
     orm_lib/inc/drogon/orm/DbConfig.h
     orm_lib/inc/drogon/orm/DbListener.h
     orm_lib/inc/drogon/orm/DbTypes.h
+    orm_lib/inc/drogon/orm/DeadlineQuery.h
     orm_lib/inc/drogon/orm/Exception.h
+    orm_lib/inc/drogon/orm/QueryDeadline.h
     orm_lib/inc/drogon/orm/Field.h
     orm_lib/inc/drogon/orm/FunctionTraits.h
     orm_lib/inc/drogon/orm/Mapper.h
@@ -1279,6 +1651,17 @@ set(DROGON_UTIL_HEADERS
     lib/inc/drogon/utils/DistLock.h
     lib/inc/drogon/utils/LruCache.h
     lib/inc/drogon/utils/Utilities.h
+    lib/inc/drogon/utils/Deadline.h
+    lib/inc/drogon/utils/RcuVariable.h
+    lib/inc/drogon/utils/CircuitBreaker.h
+    lib/inc/drogon/utils/Resilience.h
+    lib/inc/drogon/utils/BlockingDetector.h
+    lib/inc/drogon/utils/Clock.h
+    lib/inc/drogon/utils/JsonSerialize.h
+    lib/inc/drogon/utils/SchemaValidator.h
+    lib/inc/drogon/utils/AsyncFile.h
+    lib/inc/drogon/utils/PeriodicTask.h
+    lib/inc/drogon/utils/OpenApiGenerator.h
     lib/inc/drogon/utils/monitoring.h)
 install(FILES ${DROGON_UTIL_HEADERS}
     DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/utils)
@@ -1316,8 +1699,30 @@ set(DROGON_PLUGIN_HEADERS
     lib/inc/drogon/plugins/ErrorInjection.h
     lib/inc/drogon/plugins/CongestionControl.h)
 
+# Security plugin headers from parallel feature work (JwtAuth / Csrf /
+# Rbac), appended only when present; see the conditionally wired sources
+# block near DROGON_SOURCES for the rationale.
+file(GLOB _drogon_security_plugin_headers CONFIGURE_DEPENDS
+     ${PROJECT_SOURCE_DIR}/lib/inc/drogon/plugins/*Jwt*.h
+     ${PROJECT_SOURCE_DIR}/lib/inc/drogon/plugins/*Csrf*.h
+     ${PROJECT_SOURCE_DIR}/lib/inc/drogon/plugins/*Rbac*.h
+     ${PROJECT_SOURCE_DIR}/lib/inc/drogon/plugins/*Idempotency*.h)
+if(_drogon_security_plugin_headers)
+    set(DROGON_PLUGIN_HEADERS
+        ${DROGON_PLUGIN_HEADERS}
+        ${_drogon_security_plugin_headers})
+endif()
+
 install(FILES ${DROGON_PLUGIN_HEADERS}
     DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/plugins)
+
+# Media streaming headers (Phase 3), installed under drogon/media.
+if(EXISTS ${PROJECT_SOURCE_DIR}/lib/inc/drogon/media/MediaRingBuffer.h)
+    install(FILES
+        ${PROJECT_SOURCE_DIR}/lib/inc/drogon/media/MediaRingBuffer.h
+        ${PROJECT_SOURCE_DIR}/lib/inc/drogon/media/LiveStreamEngine.h
+        DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/media)
+endif()
 
 target_sources(${PROJECT_NAME} PRIVATE
                ${DROGON_SOURCES}
@@ -1327,6 +1732,8 @@ target_sources(${PROJECT_NAME} PRIVATE
                ${DROGON_UTIL_HEADERS}
                ${DROGON_PLUGIN_HEADERS}
                ${NOSQL_HEADERS}
+               ${_drogon_s3_headers}
+               ${_drogon_security_headers}
                ${DROGON_MONITORING_HEADERS})
 
 source_group("Public API"
@@ -1354,7 +1761,6 @@ install(FILES
     "${CMAKE_CURRENT_BINARY_DIR}${CMAKE_FILES_DIRECTORY}/DrogonConfig.cmake"
     "${CMAKE_CURRENT_BINARY_DIR}/DrogonConfigVersion.cmake"
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake_modules/FindUUID.cmake"
-    "${CMAKE_CURRENT_SOURCE_DIR}/cmake_modules/FindJsoncpp.cmake"
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake_modules/FindSQLite3.cmake"
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake_modules/FindMySQL.cmake"
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake_modules/Findpg.cmake"

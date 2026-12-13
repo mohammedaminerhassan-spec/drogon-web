@@ -63,62 +63,62 @@ class DROGON_EXPORT MongoClient
 
     virtual void insertOne(const std::string &db,
                            const std::string &collection,
-                           const Json::Value &document,
+                           const JsonValue &document,
                            MongoResultCallback &&resultCallback,
                            MongoExceptionCallback &&exceptionCallback) = 0;
 
     virtual void find(const std::string &db,
                       const std::string &collection,
-                      const Json::Value &filter,
+                      const JsonValue &filter,
                       MongoResultCallback &&resultCallback,
                       MongoExceptionCallback &&exceptionCallback,
                       size_t maxDocs = kDefaultMaxDocs) = 0;
 
     virtual void findOne(const std::string &db,
                          const std::string &collection,
-                         const Json::Value &filter,
+                         const JsonValue &filter,
                          MongoResultCallback &&resultCallback,
                          MongoExceptionCallback &&exceptionCallback) = 0;
     virtual void find(const std::string &db,
                       const std::string &collection,
-                      const Json::Value &filter,
+                      const JsonValue &filter,
                       MongoResultCallback &&resultCallback,
                       MongoExceptionCallback &&exceptionCallback,
                       size_t maxDocs,
                       size_t skip,
-                      const Json::Value &sort) = 0;
+                      const JsonValue &sort) = 0;
 
     virtual void insertMany(const std::string &db,
                             const std::string &collection,
-                            const std::vector<Json::Value> &documents,
+                            const std::vector<JsonValue> &documents,
                             MongoResultCallback &&resultCallback,
                             MongoExceptionCallback &&exceptionCallback) = 0;
 
     virtual void updateOne(const std::string &db,
                            const std::string &collection,
-                           const Json::Value &filter,
-                           const Json::Value &update,
+                           const JsonValue &filter,
+                           const JsonValue &update,
                            MongoResultCallback &&resultCallback,
                            MongoExceptionCallback &&exceptionCallback,
                            bool upsert = false) = 0;
 
     virtual void updateMany(const std::string &db,
                             const std::string &collection,
-                            const Json::Value &filter,
-                            const Json::Value &update,
+                            const JsonValue &filter,
+                            const JsonValue &update,
                             MongoResultCallback &&resultCallback,
                             MongoExceptionCallback &&exceptionCallback,
                             bool upsert = false) = 0;
 
     virtual void deleteOne(const std::string &db,
                            const std::string &collection,
-                           const Json::Value &filter,
+                           const JsonValue &filter,
                            MongoResultCallback &&resultCallback,
                            MongoExceptionCallback &&exceptionCallback) = 0;
 
     virtual void deleteMany(const std::string &db,
                             const std::string &collection,
-                            const Json::Value &filter,
+                            const JsonValue &filter,
                             MongoResultCallback &&resultCallback,
                             MongoExceptionCallback &&exceptionCallback) = 0;
 
@@ -132,7 +132,7 @@ class DROGON_EXPORT MongoClient
     }
     MongoResult insertOneSync(const std::string &db,
                               const std::string &collection,
-                              const Json::Value &document)
+                              const JsonValue &document)
     {
         return syncCall([this, &db, &collection, &document](
                             MongoResultCallback &&cb,
@@ -143,7 +143,7 @@ class DROGON_EXPORT MongoClient
     }
     MongoResult findSync(const std::string &db,
                          const std::string &collection,
-                         const Json::Value &filter,
+                         const JsonValue &filter,
                          size_t maxDocs = kDefaultMaxDocs)
     {
         return syncCall([this, &db, &collection, &filter, maxDocs](
@@ -155,7 +155,7 @@ class DROGON_EXPORT MongoClient
     }
     MongoResult findOneSync(const std::string &db,
                             const std::string &collection,
-                            const Json::Value &filter)
+                            const JsonValue &filter)
     {
         return syncCall([this, &db, &collection, &filter](
                             MongoResultCallback &&cb,
@@ -165,10 +165,10 @@ class DROGON_EXPORT MongoClient
     }
     MongoResult findSync(const std::string &db,
                          const std::string &collection,
-                         const Json::Value &filter,
+                         const JsonValue &filter,
                          size_t maxDocs,
                          size_t skip,
-                         const Json::Value &sort)
+                         const JsonValue &sort)
     {
         return syncCall([this, &db, &collection, &filter, maxDocs, skip,
                          &sort](MongoResultCallback &&cb,
@@ -179,7 +179,7 @@ class DROGON_EXPORT MongoClient
     }
     MongoResult insertManySync(const std::string &db,
                                const std::string &collection,
-                               const std::vector<Json::Value> &documents)
+                               const std::vector<JsonValue> &documents)
     {
         return syncCall([this, &db, &collection, &documents](
                             MongoResultCallback &&cb,
@@ -190,8 +190,8 @@ class DROGON_EXPORT MongoClient
     }
     MongoResult updateOneSync(const std::string &db,
                               const std::string &collection,
-                              const Json::Value &filter,
-                              const Json::Value &update,
+                              const JsonValue &filter,
+                              const JsonValue &update,
                               bool upsert = false)
     {
         return syncCall([this, &db, &collection, &filter, &update, upsert](
@@ -203,8 +203,8 @@ class DROGON_EXPORT MongoClient
     }
     MongoResult updateManySync(const std::string &db,
                                const std::string &collection,
-                               const Json::Value &filter,
-                               const Json::Value &update,
+                               const JsonValue &filter,
+                               const JsonValue &update,
                                bool upsert = false)
     {
         return syncCall([this, &db, &collection, &filter, &update, upsert](
@@ -216,7 +216,7 @@ class DROGON_EXPORT MongoClient
     }
     MongoResult deleteOneSync(const std::string &db,
                               const std::string &collection,
-                              const Json::Value &filter)
+                              const JsonValue &filter)
     {
         return syncCall([this, &db, &collection, &filter](
                             MongoResultCallback &&cb,
@@ -227,7 +227,7 @@ class DROGON_EXPORT MongoClient
     }
     MongoResult deleteManySync(const std::string &db,
                                const std::string &collection,
-                               const Json::Value &filter)
+                               const JsonValue &filter)
     {
         return syncCall([this, &db, &collection, &filter](
                             MongoResultCallback &&cb,
@@ -247,7 +247,7 @@ class DROGON_EXPORT MongoClient
     }
     internal::MongoAwaiter insertOneCoro(const std::string &db,
                                          const std::string &collection,
-                                         const Json::Value &document)
+                                         const JsonValue &document)
     {
         return internal::MongoAwaiter(
             [this, db, collection, document](
@@ -259,7 +259,7 @@ class DROGON_EXPORT MongoClient
     internal::MongoAwaiter insertManyCoro(
         const std::string &db,
         const std::string &collection,
-        const std::vector<Json::Value> &documents)
+        const std::vector<JsonValue> &documents)
     {
         return internal::MongoAwaiter(
             [this, db, collection, documents](
@@ -270,7 +270,7 @@ class DROGON_EXPORT MongoClient
     }
     internal::MongoAwaiter findCoro(const std::string &db,
                                     const std::string &collection,
-                                    const Json::Value &filter,
+                                    const JsonValue &filter,
                                     size_t maxDocs = kDefaultMaxDocs)
     {
         return internal::MongoAwaiter(
@@ -282,10 +282,10 @@ class DROGON_EXPORT MongoClient
     }
     internal::MongoAwaiter findCoro(const std::string &db,
                                     const std::string &collection,
-                                    const Json::Value &filter,
+                                    const JsonValue &filter,
                                     size_t maxDocs,
                                     size_t skip,
-                                    const Json::Value &sort)
+                                    const JsonValue &sort)
     {
         return internal::MongoAwaiter(
             [this, db, collection, filter, maxDocs, skip, sort](
@@ -296,7 +296,7 @@ class DROGON_EXPORT MongoClient
     }
     internal::MongoAwaiter findOneCoro(const std::string &db,
                                        const std::string &collection,
-                                       const Json::Value &filter)
+                                       const JsonValue &filter)
     {
         return internal::MongoAwaiter(
             [this, db, collection, filter](
@@ -307,8 +307,8 @@ class DROGON_EXPORT MongoClient
     }
     internal::MongoAwaiter updateOneCoro(const std::string &db,
                                          const std::string &collection,
-                                         const Json::Value &filter,
-                                         const Json::Value &update,
+                                         const JsonValue &filter,
+                                         const JsonValue &update,
                                          bool upsert = false)
     {
         return internal::MongoAwaiter(
@@ -320,8 +320,8 @@ class DROGON_EXPORT MongoClient
     }
     internal::MongoAwaiter updateManyCoro(const std::string &db,
                                           const std::string &collection,
-                                          const Json::Value &filter,
-                                          const Json::Value &update,
+                                          const JsonValue &filter,
+                                          const JsonValue &update,
                                           bool upsert = false)
     {
         return internal::MongoAwaiter(
@@ -333,7 +333,7 @@ class DROGON_EXPORT MongoClient
     }
     internal::MongoAwaiter deleteOneCoro(const std::string &db,
                                          const std::string &collection,
-                                         const Json::Value &filter)
+                                         const JsonValue &filter)
     {
         return internal::MongoAwaiter(
             [this, db, collection, filter](
@@ -344,7 +344,7 @@ class DROGON_EXPORT MongoClient
     }
     internal::MongoAwaiter deleteManyCoro(const std::string &db,
                                           const std::string &collection,
-                                          const Json::Value &filter)
+                                          const JsonValue &filter)
     {
         return internal::MongoAwaiter(
             [this, db, collection, filter](

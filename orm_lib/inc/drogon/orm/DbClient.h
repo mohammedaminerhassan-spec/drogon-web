@@ -3,6 +3,7 @@
 #include <drogon/exports.h>
 #include <drogon/orm/Exception.h>
 #include <drogon/orm/Field.h>
+#include <drogon/orm/QueryDeadline.h>
 #include <drogon/orm/Result.h>
 #include <drogon/orm/ResultIterator.h>
 #include <drogon/orm/Row.h>
@@ -41,8 +42,9 @@ namespace internal
 #ifdef __cpp_impl_coroutine
 struct [[nodiscard]] SqlAwaiter : public CallbackAwaiter<Result>
 {
-    explicit SqlAwaiter(internal::SqlBinder &&binder)
-        : binder_(std::move(binder))
+    explicit SqlAwaiter(internal::SqlBinder &&binder,
+                        Deadline deadline = Deadline::none())
+        : binder_(std::move(binder)), deadline_(deadline)
     {
     }
 
@@ -56,11 +58,13 @@ struct [[nodiscard]] SqlAwaiter : public CallbackAwaiter<Result>
             setException(e);
             handle.resume();
         };
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline_);
         binder_.exec();
     }
 
   private:
     internal::SqlBinder binder_;
+    Deadline deadline_;
 };
 
 struct [[nodiscard]] TransactionAwaiter
@@ -143,6 +147,63 @@ class DROGON_EXPORT DbClient : public trantor::NonCopyable
         return r;
     }
 
+    // Deadline-aware variants. The deadline is checked before dispatch
+    // and is carried with the queued command: the client layer arms a
+    // timeout for the remaining time and the connection layer applies
+    // its cancellation mechanism where one exists (PostgreSQL cancel
+    // request, SQLite progress handler; MySQL checks the deadline
+    // before the statement starts, see MysqlConnection). A deadline of
+    // Deadline::none() behaves exactly like the overloads above.
+    template <typename... Arguments>
+    void execSqlAsync(Deadline deadline,
+                      const std::string &sql,
+                      ResultCallback &&rCallback,
+                      std::function<void(const std::exception_ptr &)>
+                          &&exceptCallback,
+                      Arguments &&...args) noexcept
+    {
+        if (drogon::internal::deadlineExpired(deadline))
+        {
+            exceptCallback(std::make_exception_ptr(TimeoutError(
+                "SQL execution deadline exceeded before dispatch")));
+            return;
+        }
+        drogon::internal::ScopedQueryDeadline guard(deadline);
+        execSqlAsync(sql,
+                     std::forward<ResultCallback>(rCallback),
+                     std::forward<decltype(exceptCallback)>(exceptCallback),
+                     std::forward<Arguments>(args)...);
+    }
+    template <typename... Arguments>
+    std::future<Result> execSqlAsyncFuture(Deadline deadline,
+                                           const std::string &sql,
+                                           Arguments &&...args) noexcept
+    {
+        std::shared_ptr<std::promise<Result> > prom =
+            std::make_shared<std::promise<Result> >();
+        if (drogon::internal::deadlineExpired(deadline))
+        {
+            prom->set_exception(std::make_exception_ptr(TimeoutError(
+                "SQL execution deadline exceeded before dispatch")));
+            return prom->get_future();
+        }
+        drogon::internal::ScopedQueryDeadline guard(deadline);
+        return execSqlAsyncFuture(sql, std::forward<Arguments>(args)...);
+    }
+    template <typename... Arguments>
+    Result execSqlSync(Deadline deadline,
+                       const std::string &sql,
+                       Arguments &&...args) noexcept(false)
+    {
+        if (drogon::internal::deadlineExpired(deadline))
+        {
+            throw TimeoutError(
+                "SQL execution deadline exceeded before dispatch");
+        }
+        drogon::internal::ScopedQueryDeadline guard(deadline);
+        return execSqlSync(sql, std::forward<Arguments>(args)...);
+    }
+
 #ifdef __cpp_impl_coroutine
     template <typename... Arguments>
     internal::SqlAwaiter execSqlCoro(const std::string &sql,
@@ -163,6 +224,28 @@ class DROGON_EXPORT DbClient : public trantor::NonCopyable
             binder << arg;
         }
         return internal::SqlAwaiter(std::move(binder));
+    }
+    template <typename... Arguments>
+    internal::SqlAwaiter execSqlCoro(Deadline deadline,
+                                     const std::string &sql,
+                                     Arguments &&...args) noexcept
+    {
+        auto binder = *this << sql;
+        (void)std::initializer_list<int>{
+            (binder << std::forward<Arguments>(args), 0)...};
+        return internal::SqlAwaiter(std::move(binder), deadline);
+    }
+    template <typename T>
+    internal::SqlAwaiter execSqlCoro(Deadline deadline,
+                                     const std::string &sql,
+                                     const std::vector<T> &args) noexcept
+    {
+        auto binder = *this << sql;
+        for (const auto &arg : args)
+        {
+            binder << arg;
+        }
+        return internal::SqlAwaiter(std::move(binder), deadline);
     }
 #endif
     internal::SqlBinder operator<<(const std::string &sql);

@@ -2,7 +2,7 @@
 
 #include <drogon/HttpAppFramework.h>
 #include <drogon/config.h>
-#include <json/json.h>
+#include <drogon/JsonValue.h>
 #include <functional>
 #include <memory>
 #include <string>
@@ -38,7 +38,7 @@ class HttpAppFrameworkImpl final : public HttpAppFramework
   public:
     HttpAppFrameworkImpl();
 
-    const Json::Value &getCustomConfig() const override
+    const JsonValue &getCustomConfig() const override
     {
         return jsonConfig_["custom_config"];
     }
@@ -46,10 +46,10 @@ class HttpAppFrameworkImpl final : public HttpAppFramework
     PluginBase *getPlugin(const std::string &name) override;
     std::shared_ptr<PluginBase> getSharedPlugin(
         const std::string &name) override;
-    void addPlugins(const Json::Value &configs) override;
+    void addPlugins(const JsonValue &configs) override;
     void addPlugin(const std::string &name,
                    const std::vector<std::string> &dependencies,
-                   const Json::Value &config) override;
+                   const JsonValue &config) override;
     HttpAppFramework &addListener(
         const std::string &ip,
         uint16_t port,
@@ -265,9 +265,9 @@ class HttpAppFrameworkImpl final : public HttpAppFramework
         size_t maxConnectionsPerIP) override;
     HttpAppFramework &loadConfigFile(const std::string &fileName) noexcept(
         false) override;
-    HttpAppFramework &loadConfigJson(const Json::Value &data) noexcept(
+    HttpAppFramework &loadConfigJson(const JsonValue &data) noexcept(
         false) override;
-    HttpAppFramework &loadConfigJson(Json::Value &&data) noexcept(
+    HttpAppFramework &loadConfigJson(JsonValue &&data) noexcept(
         false) override;
 
     HttpAppFramework &enableRunAsDaemon() override
@@ -803,8 +803,8 @@ class HttpAppFrameworkImpl final : public HttpAppFramework
     std::vector<AdviceDestroySessionCallback> sessionDestroyAdvices_;
     SessionManager::IdGeneratorCallback sessionIdGeneratorCallback_;
     std::shared_ptr<trantor::AsyncFileLogger> asyncFileLoggerPtr_;
-    Json::Value jsonConfig_;
-    Json::Value jsonRuntimeConfig_;
+    JsonValue jsonConfig_;
+    JsonValue jsonRuntimeConfig_;
     HttpResponsePtr custom404_;
     std::function<HttpResponsePtr(HttpStatusCode, const HttpRequestPtr &req)>
         customErrorHandler_ = &defaultErrorHandler;

@@ -10,6 +10,7 @@
 #include <trantor/net/Channel.h>
 #include <exception>
 #include <memory>
+#include <optional>
 #include <thread>
 #include <vector>
 #include <unordered_set>
@@ -87,7 +88,24 @@ void DbClientLockFree::execSql(
     assert(paraNum == format.size());
     assert(rcb);
     loop_->assertInLoopThread();
+    auto deadline = drogon::internal::currentQueryDeadline();
+    if (drogon::internal::deadlineExpired(deadline))
+    {
+        exceptCallback(std::make_exception_ptr(TimeoutError(
+            "SQL execution deadline exceeded before dispatch")));
+        return;
+    }
+    std::optional<std::chrono::duration<double>> effectiveTimeout =
+        drogon::internal::deadlineRemaining(deadline);
     if (timeout_ > 0.0)
+    {
+        auto clientTimeout = std::chrono::duration<double>(timeout_);
+        if (!effectiveTimeout || clientTimeout < *effectiveTimeout)
+        {
+            effectiveTimeout = clientTimeout;
+        }
+    }
+    if (effectiveTimeout)
     {
         execSqlWithTimeout(sql,
                            sqlLength,
@@ -96,7 +114,9 @@ void DbClientLockFree::execSql(
                            std::move(length),
                            std::move(format),
                            std::move(rcb),
-                           std::move(exceptCallback));
+                           std::move(exceptCallback),
+                           *effectiveTimeout,
+                           deadline);
         return;
     }
     if (!connections_.empty() && sqlCmdBuffer_.empty() &&
@@ -364,15 +384,37 @@ void DbClientLockFree::handleNewTask(const DbConnectionPtr &conn)
 #if LIBPQ_SUPPORTS_BATCH_MODE
         if (type_ != ClientType::PostgreSQL)
         {
+            // Fail buffered commands whose deadline expired while
+            // waiting; PgBatchConnection applies the same check per
+            // command on the batch path below.
+            while (!sqlCmdBuffer_.empty() &&
+                   drogon::internal::deadlineExpired(
+                       sqlCmdBuffer_.front()->deadline_))
+            {
+                auto expiredCmd = std::move(sqlCmdBuffer_.front());
+                sqlCmdBuffer_.pop_front();
+                if (expiredCmd->exceptionCallback_)
+                {
+                    expiredCmd->exceptionCallback_(
+                        std::make_exception_ptr(TimeoutError(
+                            "SQL execution deadline exceeded while waiting "
+                            "for a connection")));
+                }
+            }
+            if (sqlCmdBuffer_.empty())
+            {
+                return;
+            }
             std::shared_ptr<SqlCmd> cmd = std::move(sqlCmdBuffer_.front());
             sqlCmdBuffer_.pop_front();
-            conn->execSql(std::move(cmd->sql_),
-                          cmd->parametersNumber_,
-                          std::move(cmd->parameters_),
-                          std::move(cmd->lengths_),
-                          std::move(cmd->formats_),
-                          std::move(cmd->callback_),
-                          std::move(cmd->exceptionCallback_));
+            conn->execSqlWithDeadline(std::move(cmd->sql_),
+                                      cmd->parametersNumber_,
+                                      std::move(cmd->parameters_),
+                                      std::move(cmd->lengths_),
+                                      std::move(cmd->formats_),
+                                      std::move(cmd->callback_),
+                                      std::move(cmd->exceptionCallback_),
+                                      cmd->deadline_);
         }
         else
         {
@@ -382,15 +424,33 @@ void DbClientLockFree::handleNewTask(const DbConnectionPtr &conn)
             conn->batchSql(std::move(cmds));
         }
 #else
+        while (!sqlCmdBuffer_.empty() &&
+               drogon::internal::deadlineExpired(
+                   sqlCmdBuffer_.front()->deadline_))
+        {
+            auto expiredCmd = std::move(sqlCmdBuffer_.front());
+            sqlCmdBuffer_.pop_front();
+            if (expiredCmd->exceptionCallback_)
+            {
+                expiredCmd->exceptionCallback_(std::make_exception_ptr(
+                    TimeoutError("SQL execution deadline exceeded while "
+                                 "waiting for a connection")));
+            }
+        }
+        if (sqlCmdBuffer_.empty())
+        {
+            return;
+        }
         std::shared_ptr<SqlCmd> cmd = std::move(sqlCmdBuffer_.front());
         sqlCmdBuffer_.pop_front();
-        conn->execSql(std::move(cmd->sql_),
-                      cmd->parametersNumber_,
-                      std::move(cmd->parameters_),
-                      std::move(cmd->lengths_),
-                      std::move(cmd->formats_),
-                      std::move(cmd->callback_),
-                      std::move(cmd->exceptionCallback_));
+        conn->execSqlWithDeadline(std::move(cmd->sql_),
+                                  cmd->parametersNumber_,
+                                  std::move(cmd->parameters_),
+                                  std::move(cmd->lengths_),
+                                  std::move(cmd->formats_),
+                                  std::move(cmd->callback_),
+                                  std::move(cmd->exceptionCallback_),
+                                  cmd->deadline_);
 #endif
         return;
     }
@@ -489,7 +549,9 @@ void DbClientLockFree::execSqlWithTimeout(
     std::vector<int> &&length,
     std::vector<int> &&format,
     ResultCallback &&rcb,
-    std::function<void(const std::exception_ptr &)> &&ecb)
+    std::function<void(const std::exception_ptr &)> &&ecb,
+    std::chrono::duration<double> timeoutDuration,
+    Deadline deadline)
 {
     auto commandPtr = std::make_shared<std::weak_ptr<SqlCmd>>();
     auto ecpPtr =
@@ -498,7 +560,7 @@ void DbClientLockFree::execSqlWithTimeout(
     std::weak_ptr<DbClientLockFree> weakThis = shared_from_this();
     auto timeoutFlagPtr = std::make_shared<drogon::TaskTimeoutFlag>(
         loop_,
-        std::chrono::duration<double>(timeout_),
+        timeoutDuration,
         [commandPtr, ecpPtr, weakThis]() {
             auto cbPtr = (*commandPtr).lock();
             auto thisPtr = weakThis.lock();
@@ -540,7 +602,7 @@ void DbClientLockFree::execSqlWithTimeout(
             if (!conn->isWorking() &&
                 (transSet_.empty() || transSet_.find(conn) == transSet_.end()))
             {
-                conn->execSql(
+                conn->execSqlWithDeadline(
                     std::string_view{sql, sqlLength},
                     paraNum,
                     std::move(parameters),
@@ -559,7 +621,8 @@ void DbClientLockFree::execSqlWithTimeout(
                                  r]() { resultCallback(r); });
                         }
                     },
-                    std::move(exceptionCallback));
+                    std::move(exceptionCallback),
+                    deadline);
                 timeoutFlagPtr->runTimer();
                 return;
             }
@@ -573,7 +636,7 @@ void DbClientLockFree::execSqlWithTimeout(
                     (transSet_.empty() ||
                      transSet_.find(conn) == transSet_.end()))
                 {
-                    conn->execSql(
+                    conn->execSqlWithDeadline(
                         std::string_view{sql, sqlLength},
                         paraNum,
                         std::move(parameters),
@@ -592,7 +655,8 @@ void DbClientLockFree::execSqlWithTimeout(
                                      r]() { resultCallback(r); });
                             }
                         },
-                        std::move(exceptionCallback));
+                        std::move(exceptionCallback),
+                        deadline);
                     timeoutFlagPtr->runTimer();
                     return;
                 }
@@ -608,13 +672,14 @@ void DbClientLockFree::execSqlWithTimeout(
                 if (transSet_.empty() ||
                     transSet_.find(conn) == transSet_.end())
                 {
-                    conn->execSql(std::string_view{sql, sqlLength},
-                                  paraNum,
-                                  std::move(parameters),
-                                  std::move(length),
-                                  std::move(format),
-                                  std::move(resultCallback),
-                                  std::move(exceptionCallback));
+                    conn->execSqlWithDeadline(std::string_view{sql, sqlLength},
+                                              paraNum,
+                                              std::move(parameters),
+                                              std::move(length),
+                                              std::move(format),
+                                              std::move(resultCallback),
+                                              std::move(exceptionCallback),
+                                              deadline);
                     timeoutFlagPtr->runTimer();
                     return;
                 }
@@ -648,6 +713,7 @@ void DbClientLockFree::execSqlWithTimeout(
             }
         },
         std::move(exceptionCallback));
+    cmdPtr->deadline_ = deadline;
     sqlCmdBuffer_.emplace_back(cmdPtr);
     *commandPtr = cmdPtr;
     timeoutFlagPtr->runTimer();

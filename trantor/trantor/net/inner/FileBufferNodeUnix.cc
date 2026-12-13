@@ -168,11 +168,4 @@ BufferNodePtr BufferNode::newFileBufferNode(const char *fileName,
 {
     return std::make_shared<FileBufferNode>(fileName, offset, length);
 }
-
-BufferNodePtr BufferNode::newFileBufferNodeFd(int fd,
-                                              long long offset,
-                                              long long length)
-{
-    return std::make_shared<FileBufferNode>(fd, offset, length);
-}
 }

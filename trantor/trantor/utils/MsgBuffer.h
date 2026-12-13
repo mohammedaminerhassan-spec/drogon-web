@@ -3,11 +3,15 @@
 #include <trantor/exports.h>
 #include <vector>
 #include <string>
+#include <string_view>
 #include <algorithm>
 #include <stdio.h>
 #include <assert.h>
 #include <string.h>
 #include <cstdint>
+#ifndef _WIN32
+#include <sys/uio.h>
+#endif
 #if defined(_WIN32) && !defined(_SSIZE_T_DEFINED)
 using ssize_t = std::intptr_t;
 #endif
@@ -22,15 +26,15 @@ class TRANTOR_EXPORT MsgBuffer
     explicit MsgBuffer(size_t len = TRANTOR_BUFFER_DEFAULT_LENGTH);
     const char *peek() const
     {
-        return begin() + head_;
+        return buffer_.empty() ? nullptr : begin() + head_;
     }
     const char *beginWrite() const
     {
-        return begin() + tail_;
+        return buffer_.empty() ? nullptr : begin() + tail_;
     }
     char *beginWrite()
     {
-        return begin() + tail_;
+        return buffer_.empty() ? nullptr : begin() + tail_;
     }
     uint8_t peekInt8() const
     {
@@ -52,7 +56,18 @@ class TRANTOR_EXPORT MsgBuffer
     }
     size_t writableBytes() const
     {
-        return buffer_.size() - tail_;
+        // Lazy allocation: buffer_ may be empty (tail_ == head_ ==
+        // initial offset) until the first append/read.
+        return buffer_.size() > tail_ ? buffer_.size() - tail_ : 0;
+    }
+    // Releases all storage (back to the lazy empty state). Callers
+    // must have consumed all readable bytes first; used to drop the
+    // per-connection buffer footprint of idle connections to zero.
+    void releaseAll()
+    {
+        std::vector<char> empty;
+        buffer_.swap(empty);
+        head_ = tail_ = 8;
     }
     void append(const MsgBuffer &buf);
     template <int N>
@@ -62,9 +77,28 @@ class TRANTOR_EXPORT MsgBuffer
         append(buf, N - 1);
     }
     void append(const char *buf, size_t len);
+#ifndef _WIN32
+    // Scatter-gather append: copies every segment in order.
+    // iov must point to iovcnt valid segments; each iov_base
+    // must be non-null when its iov_len is greater than zero.
+    void append(const struct iovec *iov, size_t iovcnt);
+    // The readable region as a single iovec, ready to hand to
+    // writev() without copying.  Valid until the next mutation.
+    struct iovec readableIov() const
+    {
+        struct iovec iov;
+        iov.iov_base = const_cast<char *>(peek());
+        iov.iov_len = readableBytes();
+        return iov;
+    }
+#endif
     void append(const std::string &buf)
     {
         append(buf.c_str(), buf.length());
+    }
+    void append(std::string_view buf)
+    {
+        append(buf.data(), buf.size());
     }
     void appendInt8(const uint8_t b)
     {
@@ -134,11 +168,11 @@ class TRANTOR_EXPORT MsgBuffer
     size_t tail_;
     const char *begin() const
     {
-        return &buffer_[0];
+        return buffer_.data();
     }
     char *begin()
     {
-        return &buffer_[0];
+        return buffer_.data();
     }
 };
 

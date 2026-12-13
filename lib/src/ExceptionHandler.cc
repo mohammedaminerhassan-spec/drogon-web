@@ -17,6 +17,7 @@
 
 namespace
 {
+using drogon::JsonValue;
 std::string toLowerTrimmed(std::string_view value)
 {
     const auto trimmed = drogon::utils::trim(value);
@@ -28,7 +29,7 @@ std::string toLowerTrimmed(std::string_view value)
     return out;
 }
 
-bool readBool(const Json::Value &config,
+bool readBool(const JsonValue &config,
               const char *key,
               bool fallback,
               const char *pluginName)
@@ -65,7 +66,7 @@ bool isValidErrorCode(std::string_view code)
     return true;
 }
 
-int readStatusCode(const Json::Value &config,
+int readStatusCode(const JsonValue &config,
                    const char *key,
                    int fallback,
                    const char *pluginName)
@@ -90,7 +91,7 @@ int readStatusCode(const Json::Value &config,
     return static_cast<int>(status);
 }
 
-std::string readErrorCode(const Json::Value &config,
+std::string readErrorCode(const JsonValue &config,
                           const char *key,
                           const std::string &fallback,
                           const char *pluginName)
@@ -119,7 +120,7 @@ std::string readErrorCode(const Json::Value &config,
 }
 drogon::HttpResponsePtr makeFallbackErrorResponse()
 {
-    Json::Value body(Json::objectValue);
+    JsonValue body(JsonValue::Type::Object);
     body["error"] = "internal_error";
     body["status"] = 500;
     auto resp = drogon::HttpResponse::newHttpJsonResponse(body);
@@ -185,7 +186,7 @@ HttpResponsePtr ExceptionHandler::makeErrorResponse(
     const std::string &error,
     const std::string *detail) const
 {
-    Json::Value body(Json::objectValue);
+    JsonValue body(JsonValue::Type::Object);
     body["error"] = error;
     if (includeStatusField_)
         body["status"] = status;
@@ -273,10 +274,10 @@ void ExceptionHandler::handle(
     callback(makeErrorResponse(status, error, detailPtr));
 }
 
-void ExceptionHandler::initAndStart(const Json::Value &config)
+void ExceptionHandler::initAndStart(const JsonValue &config)
 {
-    const Json::Value emptyObject(Json::objectValue);
-    const Json::Value &cfg = config.isObject() ? config : emptyObject;
+    const JsonValue emptyObject(JsonValue::Type::Object);
+    const JsonValue &cfg = config.isObject() ? config : emptyObject;
     if (!config.isNull() && !config.isObject())
     {
         LOG_ERROR << "ExceptionHandler: plugin config must be an "

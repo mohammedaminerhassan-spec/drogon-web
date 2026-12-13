@@ -25,19 +25,39 @@ bool checkSql(const std::string_view &sql_)
 {
     if (sql_.length() > 1024)
         return true;
-    std::string sql{sql_.data(), sql_.length()};
-    std::transform(sql.begin(), sql.end(), sql.begin(), [](unsigned char c) {
-        return tolower(c);
-    });
-    return (sql.find("update") != std::string::npos ||
-            sql.find("into") != std::string::npos ||
-            sql.find("delete") != std::string::npos ||
-            sql.find("drop") != std::string::npos ||
-            sql.find("truncate") != std::string::npos ||
-            sql.find("lock") != std::string::npos ||
-            sql.find("create") != std::string::npos ||
-            sql.find("call") != std::string::npos ||
-            sql.find("alter") != std::string::npos);
+    // Case-insensitive substring search without copying the SQL text.
+    static const char *const keywords[] = {"update",
+                                           "into",
+                                           "delete",
+                                           "drop",
+                                           "truncate",
+                                           "lock",
+                                           "create",
+                                           "call",
+                                           "alter"};
+    for (const char *keyword : keywords)
+    {
+        const size_t len = std::char_traits<char>::length(keyword);
+        if (len > sql_.size())
+        {
+            continue;
+        }
+        for (size_t i = 0; i + len <= sql_.size(); ++i)
+        {
+            size_t j = 0;
+            while (j < len &&
+                   tolower(static_cast<unsigned char>(sql_[i + j])) ==
+                       keyword[j])
+            {
+                ++j;
+            }
+            if (j == len)
+            {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 }
@@ -224,7 +244,8 @@ void PgConnection::execSqlInLoop(
     std::vector<int> &&length,
     std::vector<int> &&format,
     ResultCallback &&rcb,
-    std::function<void(const std::exception_ptr &)> &&exceptCallback)
+    std::function<void(const std::exception_ptr &)> &&exceptCallback,
+    Deadline deadline)
 {
     LOG_TRACE << sql;
     loop_->assertInLoopThread();
@@ -241,14 +262,15 @@ void PgConnection::execSqlInLoop(
         return;
     }
     isWorking_ = true;
-    batchSqlCommands_.emplace_back(
-        std::make_shared<SqlCmd>(std::move(sql),
-                                 paraNum,
-                                 std::move(parameters),
-                                 std::move(length),
-                                 std::move(format),
-                                 std::move(rcb),
-                                 std::move(exceptCallback)));
+    auto cmd = std::make_shared<SqlCmd>(std::move(sql),
+                                        paraNum,
+                                        std::move(parameters),
+                                        std::move(length),
+                                        std::move(format),
+                                        std::move(rcb),
+                                        std::move(exceptCallback));
+    cmd->deadline_ = deadline;
+    batchSqlCommands_.emplace_back(std::move(cmd));
     if (batchSqlCommands_.size() == 1 && !channel_.isWriting())
     {
         loop_->queueInLoop(
@@ -290,6 +312,18 @@ void PgConnection::sendBatchedSql()
     while (!batchSqlCommands_.empty())
     {
         auto &cmd = batchSqlCommands_.front();
+        if (drogon::internal::deadlineExpired(cmd->deadline_))
+        {
+            auto expiredCmd = cmd;
+            batchSqlCommands_.pop_front();
+            if (expiredCmd->exceptionCallback_)
+            {
+                expiredCmd->exceptionCallback_(std::make_exception_ptr(
+                    TimeoutError("SQL execution deadline exceeded before "
+                                 "dispatch")));
+            }
+            continue;
+        }
         if (cmd->isMaintenance_)
         {
             if (PQsendQueryParams(connectionPtr_.get(),

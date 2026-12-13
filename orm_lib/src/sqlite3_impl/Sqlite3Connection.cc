@@ -148,6 +148,26 @@ void Sqlite3Connection::execSql(
     ResultCallback &&rcb,
     std::function<void(const std::exception_ptr &)> &&exceptCallback)
 {
+    execSqlWithDeadline(std::move(sql),
+                        paraNum,
+                        std::move(parameters),
+                        std::move(length),
+                        std::move(format),
+                        std::move(rcb),
+                        std::move(exceptCallback),
+                        Deadline::none());
+}
+
+void Sqlite3Connection::execSqlWithDeadline(
+    std::string_view &&sql,
+    size_t paraNum,
+    std::vector<const char *> &&parameters,
+    std::vector<int> &&length,
+    std::vector<int> &&format,
+    ResultCallback &&rcb,
+    std::function<void(const std::exception_ptr &)> &&exceptCallback,
+    Deadline deadline)
+{
     auto thisPtr = shared_from_this();
     loopThread_.getLoop()->queueInLoop(
         [thisPtr,
@@ -157,9 +177,16 @@ void Sqlite3Connection::execSql(
          length = std::move(length),
          format = std::move(format),
          rcb = std::move(rcb),
-         exceptCallback = std::move(exceptCallback)]() mutable {
-            thisPtr->execSqlInQueue(
-                sql, paraNum, parameters, length, format, rcb, exceptCallback);
+         exceptCallback = std::move(exceptCallback),
+         deadline]() mutable {
+            thisPtr->execSqlInQueue(sql,
+                                    paraNum,
+                                    parameters,
+                                    length,
+                                    format,
+                                    rcb,
+                                    exceptCallback,
+                                    deadline);
         });
 }
 
@@ -170,7 +197,8 @@ void Sqlite3Connection::execSqlInQueue(
     const std::vector<int> &length,
     const std::vector<int> &format,
     const ResultCallback &rcb,
-    const std::function<void(const std::exception_ptr &)> &exceptCallback)
+    const std::function<void(const std::exception_ptr &)> &exceptCallback,
+    Deadline deadline)
 {
     LOG_TRACE << "sql:" << sql;
     if (status_ != ConnectStatus::Ok)
@@ -179,6 +207,16 @@ void Sqlite3Connection::execSqlInQueue(
         auto exceptPtr =
             std::make_exception_ptr(drogon::orm::BrokenConnection());
         exceptCallback(exceptPtr);
+        return;
+    }
+    if (drogon::internal::deadlineExpired(deadline))
+    {
+        exceptCallback(std::make_exception_ptr(TimeoutError(
+            "SQL execution deadline exceeded before dispatch")));
+        if (idleCb_)
+        {
+            idleCb_();
+        }
         return;
     }
     std::shared_ptr<sqlite3_stmt> stmtPtr;
@@ -297,6 +335,26 @@ void Sqlite3Connection::execSqlInQueue(
         resultPtr->columnNamesMap_.insert({name, i});
     }
 
+    // Abort a long-running step once the deadline expires. The
+    // handler is consulted every N VM instructions; returning 1
+    // makes sqlite3_step() stop with SQLITE_INTERRUPT. It is always
+    // cleared again before any callback runs, so later statements on
+    // this connection are unaffected.
+    const bool hasDeadline = !deadline.isNone();
+    if (hasDeadline)
+    {
+        sqlite3_progress_handler(
+            connectionPtr_.get(),
+            1000,
+            [](void *userData) {
+                auto *activeDeadline = static_cast<Deadline *>(userData);
+                return (activeDeadline != nullptr &&
+                        activeDeadline->expired())
+                           ? 1
+                           : 0;
+            },
+            &deadline);
+    }
     if (sqlite3_stmt_readonly(stmt))
     {
         std::shared_lock<SharedMutex> lock(*sharedMutexPtr_);
@@ -323,9 +381,24 @@ void Sqlite3Connection::execSqlInQueue(
         }
         sqlite3_reset(stmt);
     }
+    if (hasDeadline)
+    {
+        sqlite3_progress_handler(connectionPtr_.get(), 0, nullptr, nullptr);
+    }
 
     if (r != SQLITE_DONE)
     {
+        if (r == SQLITE_INTERRUPT && hasDeadline && deadline.expired())
+        {
+            exceptCallback(std::make_exception_ptr(TimeoutError(
+                "SQL execution deadline exceeded")));
+            sqlite3_reset(stmt);
+            if (idleCb_)
+            {
+                idleCb_();
+            }
+            return;
+        }
         onError(sql, exceptCallback, er);
         sqlite3_reset(stmt);
         idleCb_();
@@ -333,6 +406,23 @@ void Sqlite3Connection::execSqlInQueue(
     }
     if (paraNum > 0 && newStmt)
     {
+        // Bound the per-connection statement cache. Without a cap,
+        // every distinct parameterized SQL text ever executed on this
+        // long-lived connection retains its SQL copy and prepared
+        // statement forever. Evicting an arbitrary entry (the
+        // lexicographically smallest SQL text) is safe here: this
+        // connection is serialised on its own loop thread, the
+        // evicted statement is not the one just executed (that SQL
+        // text is not in the cache yet), and a later execution of the
+        // evicted SQL simply re-prepares it.
+        if (kMaxCachedStmts != 0 &&
+            stmts_.size() >= kMaxCachedStmts)
+        {
+            auto victimIt = stmts_.begin();
+            stmtsMap_.erase(
+                std::string_view{victimIt->data(), victimIt->size()});
+            stmts_.erase(victimIt);
+        }
         auto r = stmts_.insert(std::string{sql});
         stmtsMap_[std::string_view{r.first->data(), r.first->length()}] =
             stmtPtr;
@@ -350,6 +440,7 @@ int Sqlite3Connection::stmtStep(
     while ((r = sqlite3_step(stmt)) == SQLITE_ROW)
     {
         std::vector<std::shared_ptr<std::string>> row;
+        row.reserve(static_cast<size_t>(columnNum));
         for (int i = 0; i < columnNum; ++i)
         {
             switch (sqlite3_column_type(stmt, i))

@@ -20,7 +20,7 @@ using namespace drogon_ctl;
 #endif
 #include <trantor/utils/Date.h>
 #include <trantor/utils/Logger.h>
-#include <json/json.h>
+#include <drogon/JsonValue.h>
 #include <string>
 #include <string_view>
 #include <memory>
@@ -142,31 +142,31 @@ auto cols=@@.get<std::vector<ColumnInfo>>("columns");
      * @brief constructor
      * @param pJson The json object to construct a new instance.
      */
-    explicit [[className]](const Json::Value &pJson) noexcept(false);
+    explicit [[className]](const drogon::JsonValue &pJson) noexcept(false);
 
     /**
      * @brief constructor
      * @param pJson The json object to construct a new instance.
      * @param pMasqueradingVector The aliases of table columns.
      */
-    [[className]](const Json::Value &pJson, const std::vector<std::string> &pMasqueradingVector) noexcept(false);
+    [[className]](const drogon::JsonValue &pJson, const std::vector<std::string> &pMasqueradingVector) noexcept(false);
 
     [[className]]() = default;
 
-    void updateByJson(const Json::Value &pJson) noexcept(false);
-    void updateByMasqueradedJson(const Json::Value &pJson,
+    void updateByJson(const drogon::JsonValue &pJson) noexcept(false);
+    void updateByMasqueradedJson(const drogon::JsonValue &pJson,
                                  const std::vector<std::string> &pMasqueradingVector) noexcept(false);
-    static bool validateJsonForCreation(const Json::Value &pJson, std::string &err);
-    static bool validateMasqueradedJsonForCreation(const Json::Value &,
+    static bool validateJsonForCreation(const drogon::JsonValue &pJson, std::string &err);
+    static bool validateMasqueradedJsonForCreation(const drogon::JsonValue &,
                                                 const std::vector<std::string> &pMasqueradingVector,
                                                     std::string &err);
-    static bool validateJsonForUpdate(const Json::Value &pJson, std::string &err);
-    static bool validateMasqueradedJsonForUpdate(const Json::Value &,
+    static bool validateJsonForUpdate(const drogon::JsonValue &pJson, std::string &err);
+    static bool validateMasqueradedJsonForUpdate(const drogon::JsonValue &,
                                           const std::vector<std::string> &pMasqueradingVector,
                                           std::string &err);
     static bool validJsonOfField(size_t index,
                           const std::string &fieldName,
-                          const Json::Value &pJson,
+                          const drogon::JsonValue &pJson,
                           std::string &err,
                           bool isForCreation);
 
@@ -209,9 +209,9 @@ auto cols=@@.get<std::vector<ColumnInfo>>("columns");
     static size_t getColumnNumber() noexcept {  return {% cols.size() %};  }
     static const std::string &getColumnName(size_t index) noexcept(false);
 
-    Json::Value toJson() const;
+    drogon::JsonValue toJson() const;
     std::string toString() const;
-    Json::Value toMasqueradedJson(const std::vector<std::string> &pMasqueradingVector) const;
+    drogon::JsonValue toMasqueradedJson(const std::vector<std::string> &pMasqueradingVector) const;
     /// Relationship interfaces
 <%c++
     for(auto &relationship : relationships)

@@ -38,7 +38,7 @@ class DROGON_EXPORT ErrorInjection : public drogon::Plugin<ErrorInjection>,
 
     ~ErrorInjection() override = default;
 
-    void initAndStart(const Json::Value &config) override;
+    void initAndStart(const JsonValue &config) override;
     void shutdown() override;
     bool addRule(Rule rule);
     bool removeRule(const std::string &name);

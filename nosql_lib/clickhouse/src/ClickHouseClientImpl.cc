@@ -125,7 +125,7 @@ void checkHttpOk(const HttpResponsePtr &resp)
     }
 }
 
-int64_t summaryCount(const Json::Value &summary, const char *key)
+int64_t summaryCount(const JsonValue &summary, const char *key)
 {
     if (!summary.isMember(key))
     {
@@ -169,15 +169,11 @@ std::pair<bool, bool> applySummary(const HttpResponsePtr &resp,
     {
         return {false, false};
     }
-    Json::Value summary;
-    Json::CharReaderBuilder builder;
-    builder["collectComments"] = false;
-    std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+    JsonValue summary;
     std::string errs;
-    if (!reader->parse(header.data(),
-                       header.data() + header.size(),
-                       &summary,
-                       &errs) ||
+    if (!JsonValue::tryParse(std::string_view(header.data(), header.size()),
+                             summary,
+                             &errs) ||
         !summary.isObject())
     {
         return {false, false};
@@ -220,12 +216,9 @@ bool deliverStreamLine(StreamState &state, std::string_view line)
     {
         return true;
     }
-    Json::Value row;
-    Json::CharReaderBuilder builder;
-    builder["collectComments"] = false;
-    std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+    JsonValue row;
     std::string errs;
-    if (!reader->parse(line.data(), line.data() + line.size(), &row, &errs))
+    if (!JsonValue::tryParse(line, row, &errs))
     {
         state.error = ClickHouseException(
             ClickHouseErrorCode::kConversionError,
@@ -493,7 +486,7 @@ ClickHouseResult ClickHouseClientImpl::doPing()
 }
 
 ClickHouseResult ClickHouseClientImpl::doInsertRows(
-    const std::string &table, const std::vector<Json::Value> &rows)
+    const std::string &table, const std::vector<JsonValue> &rows)
 {
     if (!isValidTableName(table))
     {
@@ -512,11 +505,10 @@ ClickHouseResult ClickHouseClientImpl::doInsertRows(
             ClickHouseErrorCode::kInvalidArgument,
             "insertRows row count exceeds maxRows cap");
     }
-    Json::FastWriter writer;
     std::string body;
     for (const auto &row : rows)
     {
-        body += writer.write(row);
+        row.writeToString(body, JsonValueWriteOptions::fastWriterDefaults());
     }
     if (options_.maxBytes > 0 && body.size() > options_.maxBytes)
     {
@@ -578,7 +570,7 @@ ClickHouseResult ClickHouseClientImpl::doSelect(const std::string &query,
                 ")");
     }
     ClickHouseResult result;
-    std::vector<Json::Value> rows;
+    std::vector<JsonValue> rows;
     rows.reserve(data.size());
     for (const auto &row : data)
     {
@@ -729,7 +721,7 @@ void ClickHouseClientImpl::ping(ClickHouseResultCallback &&resultCallback,
 
 void ClickHouseClientImpl::insertRows(
     const std::string &table,
-    const std::vector<Json::Value> &rows,
+    const std::vector<JsonValue> &rows,
     ClickHouseResultCallback &&resultCallback,
     ClickHouseExceptionCallback &&exceptionCallback)
 {

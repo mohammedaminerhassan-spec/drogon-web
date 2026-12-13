@@ -12,7 +12,7 @@ if(!namespaceStr.empty())
 $$<<"using namespace "<<namespaceStr<<";\n";
 %>
 
-void [[className]]::initAndStart(const Json::Value &config)
+void [[className]]::initAndStart(const JsonValue &config)
 {
     /// Initialize and start the plugin
 }

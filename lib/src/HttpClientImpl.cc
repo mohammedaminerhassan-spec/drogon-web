@@ -485,6 +485,58 @@ namespace
 {
 constexpr const char *kClientSpanAttributeKey = "drogon.clientSpan";
 
+std::shared_ptr<const security::SsrfPolicy> ssrfPolicySnapshot(
+    std::mutex &mutex,
+    const std::shared_ptr<const security::SsrfPolicy> &slot)
+{
+    std::lock_guard<std::mutex> lock(mutex);
+    return slot;
+}
+
+// True when a destination must be refused by the SSRF guard.
+// `configuredHost` feeds allowHosts exemptions (exact match).
+bool ssrfBlocksDestination(std::mutex &mutex,
+                           const std::shared_ptr<const security::SsrfPolicy> &slot,
+                           const trantor::InetAddress &address,
+                           const std::string &configuredHost)
+{
+    const auto snapshot = ssrfPolicySnapshot(mutex, slot);
+    if (!snapshot)
+        return false;
+    if (security::SsrfGuard::isBlocked(address, *snapshot, configuredHost))
+    {
+        LOG_WARN << "HttpClient: SSRF guard blocked destination "
+                 << address.toIpPort() << " ("
+                 << security::SsrfGuard::blockReason(address.toIp(),
+                                                     *snapshot)
+                 << ") for host '" << configuredHost << "'";
+        return true;
+    }
+    return false;
+}
+
+// String-literal variant used for proxy destinations, where only
+// IP-literal targets can be checked locally (hostnames are resolved
+// by the proxy; see connectToEndpoint).
+bool ssrfBlocksDestinationLiteral(
+    std::mutex &mutex,
+    const std::shared_ptr<const security::SsrfPolicy> &slot,
+    const std::string &host)
+{
+    const auto snapshot = ssrfPolicySnapshot(mutex, slot);
+    if (!snapshot)
+        return false;
+    if (security::SsrfGuard::isBlockedIpString(host, *snapshot, host))
+    {
+        LOG_WARN << "HttpClient: SSRF guard blocked destination literal "
+                 << host << " ("
+                 << security::SsrfGuard::blockReason(host, *snapshot)
+                 << ")";
+        return true;
+    }
+    return false;
+}
+
 void injectTraceHeaders(const HttpRequestPtr &req)
 {
     if (!req || !req->getHeader("traceparent").empty())
@@ -714,7 +766,10 @@ void HttpClientImpl::sendRequestInLoop(const drogon::HttpRequestPtr &req,
         }
         else if (onDefaultPort())
         {
-            req->addHeader("host", host());
+            if (domain_.empty())
+                req->addHeader("host", serverAddr_.toIp());
+            else
+                req->addHeader("host", domain_);
         }
         else
         {
@@ -755,11 +810,33 @@ void HttpClientImpl::connectToEndpoint()
 
     const auto &connectHost = proxy_ ? proxy_->host : domain_;
     const auto &address = connectAddress();
+    // SSRF with a proxy configured: the destination hostname is
+    // resolved by the proxy and cannot be checked locally, but an
+    // IP-literal destination can (and must) be refused before the
+    // request ever reaches the proxy. The proxy's own address is
+    // checked by the branches below.
+    if (proxy_ &&
+        ssrfBlocksDestinationLiteral(ssrfPolicyMutex_, ssrfPolicy_, domain_))
+    {
+        failPendingRequests(ReqResult::BadServerAddress, false);
+        return;
+    }
     if (proxy_ ? !address.isUnspecified()
                : (connectHost.empty() || !isDomainName_))
     {
         if (isValidIpAddr(address))
+        {
+            if (ssrfBlocksDestination(ssrfPolicyMutex_,
+                                       ssrfPolicy_,
+                                       address,
+                                       connectHost))
+            {
+                // Policy failures are terminal: never retry them.
+                failPendingRequests(ReqResult::BadServerAddress, false);
+                return;
+            }
             createConnection(address);
+        }
         else
             failPendingRequests(ReqResult::BadServerAddress);
         return;
@@ -772,8 +849,9 @@ void HttpClientImpl::connectToEndpoint()
     }
     auto thisPtr = shared_from_this();
     resolverPtr_->resolve(
-        connectHost, [thisPtr](const trantor::InetAddress &addr) {
-            thisPtr->loop_->runInLoop([thisPtr, addr]() {
+        connectHost, [thisPtr, connectHost](const trantor::InetAddress &addr) {
+            thisPtr->loop_->runInLoop(
+                [thisPtr, addr, connectHost = connectHost]() {
                 auto address = addr;
                 address.setPortNetEndian(
                     thisPtr->connectAddress().portNetEndian());
@@ -787,6 +865,17 @@ void HttpClientImpl::connectToEndpoint()
 
                 if (isValidIpAddr(address))
                 {
+                    // Post-resolution, pre-connect check on the exact
+                    // address about to be dialed (anti-rebinding).
+                    if (ssrfBlocksDestination(thisPtr->ssrfPolicyMutex_,
+                                               thisPtr->ssrfPolicy_,
+                                               address,
+                                               connectHost))
+                    {
+                        thisPtr->failPendingRequests(
+                            ReqResult::BadServerAddress, false);
+                        return;
+                    }
                     thisPtr->createConnection(address);
                     return;
                 }
@@ -889,6 +978,8 @@ void HttpClientImpl::dispatchRequests()
 HttpClientImpl::ConnectionPtr HttpClientImpl::checkoutIdleConnection()
 {
     loop_->assertInLoopThread();
+    if (idleConns_.empty())
+        return nullptr;
     const auto key = connectionKey();
     for (auto it = idleConns_.begin(); it != idleConns_.end();)
     {
@@ -1142,7 +1233,7 @@ void HttpClientImpl::scheduleRetry(PendingRequest &&entry)
                     });
 }
 
-void HttpClientImpl::failPendingRequests(ReqResult result)
+void HttpClientImpl::failPendingRequests(ReqResult result, bool allowRetry)
 {
     loop_->assertInLoopThread();
     auto buffered = std::move(requestsBuffer_);
@@ -1154,7 +1245,9 @@ void HttpClientImpl::failPendingRequests(ReqResult result)
         auto pending = std::move(entry);
         const auto callback = pending.callback;
         const auto reqForSpan = pending.req;
-        if (!scheduleRetryOrFail(std::move(pending), result))
+        const bool retried =
+            allowRetry && scheduleRetryOrFail(std::move(pending), result);
+        if (!retried)
         {
             finishClientSpanForRequest(reqForSpan, 0);
             outstandingRequests_.fetch_sub(1, std::memory_order_relaxed);
@@ -1839,7 +1932,7 @@ bool HttpClientImpl::prepareClientResponse(const HttpResponseImplPtr &resp,
             return false;
     }
     else if (streamedBytes > 0 &&
-             !resp->getHeader("content-length").empty())
+             !resp->getHeaderBy("content-length").empty())
     {
         resp->addHeader("content-length", std::to_string(streamedBytes));
     }
@@ -2097,6 +2190,18 @@ void HttpClientImpl::setMaxRetries(size_t maxRetries)
 void HttpClientImpl::setRetryNonIdempotent(bool allow)
 {
     retryNonIdempotent_.store(allow, std::memory_order_relaxed);
+}
+
+void HttpClientImpl::setSsrfPolicy(const security::SsrfPolicy &policy)
+{
+    std::lock_guard<std::mutex> lock(ssrfPolicyMutex_);
+    ssrfPolicy_ = std::make_shared<const security::SsrfPolicy>(policy);
+}
+
+void HttpClientImpl::disableSsrfGuard()
+{
+    std::lock_guard<std::mutex> lock(ssrfPolicyMutex_);
+    ssrfPolicy_.reset();
 }
 
 void HttpClientImpl::setDnsCacheTimeout(size_t seconds)

@@ -199,7 +199,8 @@ void PgConnection::execSqlInLoop(
     std::vector<int> &&length,
     std::vector<int> &&format,
     ResultCallback &&rcb,
-    std::function<void(const std::exception_ptr &)> &&exceptCallback)
+    std::function<void(const std::exception_ptr &)> &&exceptCallback,
+    Deadline deadline)
 {
     LOG_TRACE << sql;
     loop_->assertInLoopThread();
@@ -217,6 +218,17 @@ void PgConnection::execSqlInLoop(
         exceptCallback(exceptPtr);
         return;
     }
+    if (drogon::internal::deadlineExpired(deadline))
+    {
+        exceptCallback(std::make_exception_ptr(TimeoutError(
+            "SQL execution deadline exceeded before dispatch")));
+        if (idleCb_)
+        {
+            idleCb_();
+        }
+        return;
+    }
+    armDeadlineCancelTimer(deadline);
     sql_ = std::move(sql);
     callback_ = std::move(rcb);
     isWorking_ = true;
@@ -362,6 +374,7 @@ void PgConnection::handleRead()
                 {
                     auto r = makeResult(std::move(res));
                     callback_(r);
+                    clearDeadlineState();
                     callback_ = nullptr;
                     exceptionCallback_ = nullptr;
                 }
@@ -468,11 +481,23 @@ void PgConnection::handleFatalError(PGresult *result)
 {
     if (exceptionCallback_)
     {
-        auto exceptPtr = result ? detail::makePgError(result, sql_)
-                                : std::make_exception_ptr(Failure(
-                                      PQerrorMessage(connectionPtr_.get())));
+        std::exception_ptr exceptPtr;
+        if (deadlineCancelled_)
+        {
+            // The server reports a cancelled statement (SQLSTATE
+            // 57014); surface the deadline as the cause.
+            exceptPtr = std::make_exception_ptr(TimeoutError(
+                "SQL execution deadline exceeded"));
+        }
+        else
+        {
+            exceptPtr = result ? detail::makePgError(result, sql_)
+                               : std::make_exception_ptr(Failure(
+                                     PQerrorMessage(connectionPtr_.get())));
+        }
         exceptionCallback_(exceptPtr);
     }
+    clearDeadlineState();
 
     exceptionCallback_ = nullptr;
 }

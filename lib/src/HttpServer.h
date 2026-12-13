@@ -1,5 +1,6 @@
 #pragma once
 
+#include <drogon/Transport.h>
 #include <trantor/net/EventLoop.h>
 #include <trantor/net/TcpServer.h>
 #include <trantor/utils/NonCopyable.h>
@@ -26,6 +27,10 @@ struct HttpConnectionContext
     bool probeTimerArmed{false};
 };
 
+// TCP/TLS (Transport::kTcp and Transport::kTls) HTTP server. The
+// QUIC transport (Transport::kQuic) is not handled here: it lives in
+// Http3Server behind USE_HTTP3 and has its own UDP listener. See
+// drogon/Transport.h for the listener selection vocabulary.
 class HttpServer : trantor::NonCopyable
 {
   public:

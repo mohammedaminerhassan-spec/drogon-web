@@ -29,7 +29,7 @@ class DROGON_EXPORT HealthCheck
     {
     }
 
-    void initAndStart(const Json::Value &config) override;
+    void initAndStart(const JsonValue &config) override;
     void shutdown() override;
     void addChecker(const std::string &name, AsyncChecker checker);
     void addSyncChecker(const std::string &name, SyncChecker checker);

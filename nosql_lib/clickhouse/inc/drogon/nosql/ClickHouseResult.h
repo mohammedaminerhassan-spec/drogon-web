@@ -1,7 +1,7 @@
 #pragma once
 
 #include <drogon/exports.h>
-#include <json/json.h>
+#include <drogon/JsonValue.h>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -16,7 +16,7 @@ class DROGON_EXPORT ClickHouseResult
 {
   public:
     ClickHouseResult() = default;
-    explicit ClickHouseResult(std::vector<Json::Value> rows)
+    explicit ClickHouseResult(std::vector<JsonValue> rows)
         : rows_(std::move(rows)), ok_(true)
     {
     }
@@ -29,7 +29,7 @@ class DROGON_EXPORT ClickHouseResult
     {
         return ok_;
     }
-    const std::vector<Json::Value> &rows() const noexcept
+    const std::vector<JsonValue> &rows() const noexcept
     {
         return rows_;
     }
@@ -41,7 +41,7 @@ class DROGON_EXPORT ClickHouseResult
     {
         return rows_.empty();
     }
-    const Json::Value &operator[](size_t index) const
+    const JsonValue &operator[](size_t index) const
     {
         return rows_.at(index);
     }
@@ -69,7 +69,7 @@ class DROGON_EXPORT ClickHouseResult
     {
         ok_ = ok;
     }
-    void setRows(std::vector<Json::Value> rows)
+    void setRows(std::vector<JsonValue> rows)
     {
         rows_ = std::move(rows);
     }
@@ -87,7 +87,7 @@ class DROGON_EXPORT ClickHouseResult
     }
 
   private:
-    std::vector<Json::Value> rows_;
+    std::vector<JsonValue> rows_;
     int64_t rowsRead_{0};
     int64_t rowsWritten_{0};
     int httpStatus_{0};

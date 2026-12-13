@@ -1,7 +1,7 @@
 #pragma once
 
 #include <drogon/exports.h>
-#include <json/json.h>
+#include <drogon/JsonValue.h>
 #include <trantor/utils/NonCopyable.h>
 
 #include <atomic>
@@ -25,7 +25,7 @@ namespace drogon
 class DROGON_EXPORT DynamicConfig : public trantor::NonCopyable
 {
   public:
-    using Snapshot = std::shared_ptr<const Json::Value>;
+    using Snapshot = std::shared_ptr<const JsonValue>;
     using ChangeCallback = std::function<void(const Snapshot &)>;
     using SubscriberId = uint64_t;
 
@@ -83,7 +83,7 @@ class DROGON_EXPORT DynamicConfig : public trantor::NonCopyable
     std::string dirPath_;
     std::string baseName_;
 
-    std::atomic<std::shared_ptr<const Json::Value>> snapshot_;
+    std::atomic<std::shared_ptr<const JsonValue>> snapshot_;
     std::atomic<uint64_t> generation_{0};
 
     mutable std::mutex errorMutex_;

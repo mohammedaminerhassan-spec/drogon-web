@@ -1,7 +1,7 @@
 #pragma once
 
 #include <drogon/exports.h>
-#include <json/json.h>
+#include <drogon/JsonValue.h>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -16,7 +16,7 @@ class DROGON_EXPORT MongoResult
 {
   public:
     MongoResult() = default;
-    explicit MongoResult(std::vector<Json::Value> documents)
+    explicit MongoResult(std::vector<JsonValue> documents)
         : documents_(std::move(documents)), ok_(true)
     {
     }
@@ -29,7 +29,7 @@ class DROGON_EXPORT MongoResult
     {
         return ok_;
     }
-    const std::vector<Json::Value> &documents() const noexcept
+    const std::vector<JsonValue> &documents() const noexcept
     {
         return documents_;
     }
@@ -41,7 +41,7 @@ class DROGON_EXPORT MongoResult
     {
         return documents_.empty();
     }
-    const Json::Value &operator[](size_t index) const
+    const JsonValue &operator[](size_t index) const
     {
         return documents_.at(index);
     }
@@ -126,7 +126,7 @@ class DROGON_EXPORT MongoResult
         affectedCount_ = count;
     }
 
-    std::vector<Json::Value> documents_;
+    std::vector<JsonValue> documents_;
     std::string insertedId_;
     std::vector<std::string> insertedIds_;
     std::string upsertedId_;

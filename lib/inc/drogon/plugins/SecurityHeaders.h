@@ -22,7 +22,7 @@ class DROGON_EXPORT SecurityHeaders
 
     ~SecurityHeaders() override = default;
 
-    void initAndStart(const Json::Value &config) override;
+    void initAndStart(const JsonValue &config) override;
     void shutdown() override;
     bool enabled() const
     {

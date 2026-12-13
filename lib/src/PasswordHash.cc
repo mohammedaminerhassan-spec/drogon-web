@@ -523,5 +523,23 @@ bool needsRehash(std::string_view phcString,
            parsed.hash.size() < policy.hashLength;
 }
 
+bool verifyPasswordAndRehash(std::string_view password,
+                             std::string_view phcString,
+                             std::string &rehashOut,
+                             const PasswordHashOptions &policy)
+{
+    rehashOut.clear();
+    if (!verifyPassword(password, phcString))
+    {
+        return false;
+    }
+    if (!needsRehash(phcString, policy))
+    {
+        return true;
+    }
+    rehashOut = hashPassword(password, policy);
+    return true;
+}
+
 }
 }

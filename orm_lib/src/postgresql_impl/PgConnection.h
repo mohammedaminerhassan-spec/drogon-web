@@ -8,6 +8,7 @@
 #include <drogon/orm/Exception.h>
 #include <libpq-fe.h>
 #include <unordered_map>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -137,6 +138,26 @@ class PgConnection : public DbConnection,
                  std::function<void(const std::exception_ptr &)>
                      &&exceptCallback) override
     {
+        execSqlWithDeadline(std::move(sql),
+                            paraNum,
+                            std::move(parameters),
+                            std::move(length),
+                            std::move(format),
+                            std::move(rcb),
+                            std::move(exceptCallback),
+                            Deadline::none());
+    }
+
+    void execSqlWithDeadline(std::string_view &&sql,
+                             size_t paraNum,
+                             std::vector<const char *> &&parameters,
+                             std::vector<int> &&length,
+                             std::vector<int> &&format,
+                             ResultCallback &&rcb,
+                             std::function<void(const std::exception_ptr &)>
+                                 &&exceptCallback,
+                             Deadline deadline) override
+    {
         if (loop_->isInLoopThread())
         {
             execSqlInLoop(std::move(sql),
@@ -145,7 +166,8 @@ class PgConnection : public DbConnection,
                           std::move(length),
                           std::move(format),
                           std::move(rcb),
-                          std::move(exceptCallback));
+                          std::move(exceptCallback),
+                          deadline);
         }
         else
         {
@@ -158,14 +180,16 @@ class PgConnection : public DbConnection,
                  length = std::move(length),
                  format = std::move(format),
                  rcb = std::move(rcb),
-                 exceptCallback = std::move(exceptCallback)]() mutable {
+                 exceptCallback = std::move(exceptCallback),
+                 deadline]() mutable {
                     thisPtr->execSqlInLoop(std::move(sql),
                                            paraNum,
                                            std::move(parameters),
                                            std::move(length),
                                            std::move(format),
                                            std::move(rcb),
-                                           std::move(exceptCallback));
+                                           std::move(exceptCallback),
+                                           deadline);
                 });
         }
     }
@@ -246,7 +270,8 @@ class PgConnection : public DbConnection,
         std::vector<int> &&length,
         std::vector<int> &&format,
         ResultCallback &&rcb,
-        std::function<void(const std::exception_ptr &)> &&exceptCallback);
+        std::function<void(const std::exception_ptr &)> &&exceptCallback,
+        Deadline deadline);
     void doAfterPreparing();
     std::string statementName_;
     int parametersNumber_{0};
@@ -261,6 +286,58 @@ class PgConnection : public DbConnection,
     std::list<std::string_view> preparedStatementsLru_;
     size_t maxPreparedStatements_{maxPreparedStatementsCount};
     std::string_view sql_;
+    // Deadline state for the in-flight query (non-batch mode). The
+    // generation counter makes a stale cancel timer harmless: it only
+    // cancels when the generation still matches the running query.
+    // In batch (pipeline) mode the per-command deadline lives in
+    // SqlCmd and is checked before a command is sent; PQcancel is
+    // not issued there because its effect on a pipeline is not the
+    // same as cancelling a single outstanding query.
+    uint64_t deadlineGeneration_{0};
+    bool deadlineCancelled_{false};
+    void armDeadlineCancelTimer(Deadline deadline)
+    {
+        deadlineCancelled_ = false;
+        if (deadline.isNone())
+        {
+            ++deadlineGeneration_;
+            return;
+        }
+        auto remaining = drogon::internal::deadlineRemaining(deadline);
+        if (!remaining)
+        {
+            ++deadlineGeneration_;
+            return;
+        }
+        auto generation = ++deadlineGeneration_;
+        std::weak_ptr<PgConnection> weakThis = weak_from_this();
+        loop_->runAfter(
+            remaining->count(),
+            [weakThis, generation]() {
+                auto thisPtr = weakThis.lock();
+                if (!thisPtr || thisPtr->deadlineGeneration_ != generation ||
+                    !thisPtr->isWorking_ || thisPtr->deadlineCancelled_ ||
+                    !thisPtr->connectionPtr_)
+                {
+                    return;
+                }
+                PGcancel *cancel =
+                    PQgetCancel(thisPtr->connectionPtr_.get());
+                if (cancel == nullptr)
+                {
+                    return;
+                }
+                char errorBuffer[256] = {};
+                PQcancel(cancel, errorBuffer, sizeof(errorBuffer));
+                PQfreeCancel(cancel);
+                thisPtr->deadlineCancelled_ = true;
+            });
+    }
+    void clearDeadlineState()
+    {
+        deadlineCancelled_ = false;
+        ++deadlineGeneration_;
+    }
 #if LIBPQ_SUPPORTS_BATCH_MODE
     void handleFatalError(bool clearAll,
                           bool isAbortPipeline = false,

@@ -2,7 +2,7 @@
 
 #include <drogon/config.h>
 #include <drogon/DrTemplateBase.h>
-#include <json/json.h>
+#include <drogon/JsonValue.h>
 #include <drogon/orm/DbClient.h>
 using namespace drogon::orm;
 #include <drogon/DrObject.h>
@@ -72,7 +72,7 @@ class PivotTable
   public:
     PivotTable() = default;
 
-    PivotTable(const Json::Value &json)
+    PivotTable(const JsonValue &json)
         : tableName_(json.get("table_name", "").asString())
     {
         if (tableName_.empty())
@@ -124,7 +124,7 @@ class PivotTable
 class ConvertMethod
 {
   public:
-    ConvertMethod(const Json::Value &convert)
+    ConvertMethod(const JsonValue &convert)
     {
         tableName_ = convert.get("table", "*").asString();
         colName_ = convert.get("column", "*").asString();
@@ -204,7 +204,7 @@ class Relationship
         ManyToMany
     };
 
-    Relationship(const Json::Value &relationship)
+    Relationship(const JsonValue &relationship)
     {
         auto type = relationship.get("type", "has one").asString();
         if (type == "has one")
@@ -366,7 +366,7 @@ class create_model : public DrObject<create_model>, public CommandHandler
     void createModel(const std::string &path,
                      const std::string &singleModelName);
     void createModel(const std::string &path,
-                     const Json::Value &config,
+                     const JsonValue &config,
                      const std::string &singleModelName);
 #if USE_POSTGRESQL
     void createModelClassFromPG(
@@ -374,7 +374,7 @@ class create_model : public DrObject<create_model>, public CommandHandler
         const DbClientPtr &client,
         const std::string &tableName,
         const std::string &schema,
-        const Json::Value &restfulApiConfig,
+        const JsonValue &restfulApiConfig,
         const std::vector<Relationship> &relationships,
         const std::vector<ConvertMethod> &convertMethods);
 
@@ -382,7 +382,7 @@ class create_model : public DrObject<create_model>, public CommandHandler
         const std::string &path,
         const DbClientPtr &client,
         const std::string &schema,
-        const Json::Value &restfulApiConfig,
+        const JsonValue &restfulApiConfig,
         std::map<std::string, std::vector<Relationship>> &relationships,
         std::map<std::string, std::vector<ConvertMethod>> &convertMethods);
 #endif
@@ -391,13 +391,13 @@ class create_model : public DrObject<create_model>, public CommandHandler
         const std::string &path,
         const DbClientPtr &client,
         const std::string &tableName,
-        const Json::Value &restfulApiConfig,
+        const JsonValue &restfulApiConfig,
         const std::vector<Relationship> &relationships,
         const std::vector<ConvertMethod> &convertMethods);
     void createModelFromMysql(
         const std::string &path,
         const DbClientPtr &client,
-        const Json::Value &restfulApiConfig,
+        const JsonValue &restfulApiConfig,
         std::map<std::string, std::vector<Relationship>> &relationships,
         std::map<std::string, std::vector<ConvertMethod>> &convertMethods);
 #endif
@@ -406,18 +406,18 @@ class create_model : public DrObject<create_model>, public CommandHandler
         const std::string &path,
         const DbClientPtr &client,
         const std::string &tableName,
-        const Json::Value &restfulApiConfig,
+        const JsonValue &restfulApiConfig,
         const std::vector<Relationship> &relationships,
         const std::vector<ConvertMethod> &convertMethod);
     void createModelFromSqlite3(
         const std::string &path,
         const DbClientPtr &client,
-        const Json::Value &restfulApiConfig,
+        const JsonValue &restfulApiConfig,
         std::map<std::string, std::vector<Relationship>> &relationships,
         std::map<std::string, std::vector<ConvertMethod>> &convertMethod);
 #endif
     void createRestfulAPIController(const DrTemplateData &tableInfo,
-                                    const Json::Value &restfulApiConfig);
+                                    const JsonValue &restfulApiConfig);
     std::string dbname_;
     std::string namespaceName_;
     bool namespaceOverridden_{false};

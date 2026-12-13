@@ -660,7 +660,7 @@ void setSpanBufferCapacity(size_t capacity)
 namespace plugin
 {
 
-void Tracing::initAndStart(const Json::Value &config)
+void Tracing::initAndStart(const JsonValue &config)
 {
     generateRootContext_ = config.get("generate_root_context", true).asBool();
     rootSampled_ = config.get("root_sampled", true).asBool();

@@ -40,7 +40,7 @@ auto namespaceVector=@@.get<std::vector<std::string>>("namespaceVector");
 for(auto &name:namespaceVector)
 {
 %>
-namespace {%name%} 
+namespace {%name%}
 {
 <%c++}%>
 /**
@@ -55,7 +55,7 @@ class [[className]]: public drogon::HttpController<[[className]]>, public [[clas
 <%c++
 auto resource=@@.get<std::string>("resource");
 if(resource.empty())
-{    
+{
     if(hasPrimaryKey)
     {
 %>
@@ -81,7 +81,7 @@ if(resource.empty())
     //ADD_METHOD_TO([[className]]::update,"{%resource%}",Put,Options[[filters]]);
 <%c++}%>
     METHOD_LIST_END
-     
+
 <%c++if(hasPrimaryKey)
 {
 %>

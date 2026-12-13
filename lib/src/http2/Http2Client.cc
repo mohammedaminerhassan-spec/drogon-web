@@ -86,6 +86,7 @@ struct Http2ClientSession::Impl
     std::unordered_map<int32_t, std::shared_ptr<Http2ClientStreamState>>
         streams;
     std::unordered_set<std::shared_ptr<Http2RequestHolder>> liveReqHolders;
+    std::string headerScratch;
 
     ~Impl()
     {
@@ -707,7 +708,8 @@ int http2ClientOnHeader(nghttp2_session *session,
     {
         return 0;
     }
-    std::string line;
+    auto &line = impl->headerScratch;
+    line.clear();
     line.reserve(namelen + 2 + valuelen);
     line.append(nameSv.data(), nameSv.size());
     line.append(": ");

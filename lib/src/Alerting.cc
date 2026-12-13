@@ -15,7 +15,7 @@ using namespace drogon::plugin;
 
 namespace
 {
-double readDouble(const Json::Value &config,
+double readDouble(const JsonValue &config,
                   const char *key,
                   double fallback,
                   double minValue,
@@ -59,11 +59,11 @@ bool isValidOp(const std::string &op)
 {
     return op == ">" || op == ">=" || op == "<" || op == "<=" || op == "==";
 }
-double readDurationField(const Json::Value &rule,
+double readDurationField(const JsonValue &rule,
                          const char *snakeKey,
                          const char *camelKey)
 {
-    const Json::Value *v = nullptr;
+    const JsonValue *v = nullptr;
     if (rule.isMember(snakeKey))
         v = &rule[snakeKey];
     else if (rule.isMember(camelKey))
@@ -163,7 +163,7 @@ void Alerting::shutdown()
     LOG_TRACE << "Alerting plugin is shutdown!";
 }
 
-void Alerting::initAndStart(const Json::Value &config)
+void Alerting::initAndStart(const JsonValue &config)
 {
     intervalSeconds_ = readDouble(config, "interval_seconds", 10.0, 0.1, 3600.0);
     webhookTimeoutSeconds_ =
@@ -278,7 +278,7 @@ void Alerting::startTimerOnLoop()
         });
 }
 
-void Alerting::scheduleCollectorConfig(const Json::Value &config)
+void Alerting::scheduleCollectorConfig(const JsonValue &config)
 {
     if (!config.isMember("collectors"))
         return;
@@ -599,7 +599,7 @@ void Alerting::postWebhook(const AlertEvent &event, const std::string &url)
         auto client = HttpClient::newHttpClient(url, app().getLoop(), true);
         iter = webhookClients_.emplace(url, std::move(client)).first;
     }
-    Json::Value payload(Json::objectValue);
+    JsonValue payload(JsonValue::Type::Object);
     payload["alertname"] = event.ruleName;
     payload["rule"] = event.ruleName;
     payload["severity"] = event.severity;
@@ -608,7 +608,7 @@ void Alerting::postWebhook(const AlertEvent &event, const std::string &url)
     payload["value"] = event.value;
     payload["threshold"] = event.threshold;
     payload["condition"] = event.condition;
-    Json::Value labels(Json::objectValue);
+    JsonValue labels(JsonValue::Type::Object);
     for (const auto &kv : event.labels)
         labels[kv.first] = kv.second;
     payload["labels"] = std::move(labels);

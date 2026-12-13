@@ -72,7 +72,7 @@ struct ClickHouseOptions
     bool validateCert{true};
     trantor::EventLoop *loop{nullptr};
 };
-using ClickHouseRowCallback = std::function<void(const Json::Value &row)>;
+using ClickHouseRowCallback = std::function<void(const JsonValue &row)>;
 class DROGON_EXPORT ClickHouseClient
 {
   public:
@@ -85,7 +85,7 @@ class DROGON_EXPORT ClickHouseClient
     virtual void ping(ClickHouseResultCallback &&resultCallback,
                       ClickHouseExceptionCallback &&exceptionCallback) = 0;
     virtual void insertRows(const std::string &table,
-                            const std::vector<Json::Value> &rows,
+                            const std::vector<JsonValue> &rows,
                             ClickHouseResultCallback &&resultCallback,
                             ClickHouseExceptionCallback &&exceptionCallback) = 0;
     virtual void select(const std::string &query,
@@ -110,7 +110,7 @@ class DROGON_EXPORT ClickHouseClient
         });
     }
     ClickHouseResult insertRowsSync(const std::string &table,
-                                    const std::vector<Json::Value> &rows)
+                                    const std::vector<JsonValue> &rows)
     {
         return syncCall([this, &table, &rows](
                             ClickHouseResultCallback &&cb,
@@ -163,7 +163,7 @@ class DROGON_EXPORT ClickHouseClient
             });
     }
     internal::ClickHouseAwaiter insertRowsCoro(
-        const std::string &table, const std::vector<Json::Value> &rows)
+        const std::string &table, const std::vector<JsonValue> &rows)
     {
         return internal::ClickHouseAwaiter(
             [this, table, rows](ClickHouseResultCallback &&cb,

@@ -80,6 +80,8 @@ void TcpServer::newConnection(int sockfd, const InetAddress &peer)
             readBufferInitCap_);
     }
     TcpConnectionPtr newPtr = newImplPtr;
+    if (zeroCopyEnabled_)
+        newImplPtr->setZeroCopyEnabled(true);
 
     if (idleTimeout_ > 0)
     {

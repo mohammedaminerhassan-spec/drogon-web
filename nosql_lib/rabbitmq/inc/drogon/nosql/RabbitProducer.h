@@ -1,6 +1,7 @@
 #pragma once
 
 #include <drogon/exports.h>
+#include <drogon/utils/Deadline.h>
 #include <drogon/nosql/RabbitException.h>
 #include <drogon/nosql/RabbitResult.h>
 #include <cstdint>
@@ -60,6 +61,37 @@ class DROGON_EXPORT RabbitProducer
     {
         publish(exchange, routingKey, body, RabbitPublishProperties{},
                 std::move(resultCallback), std::move(exceptionCallback));
+    }
+    // Deadline-aware publish. An already-expired deadline fails
+    // through the exception callback without enqueueing. Confirm
+    // timing for a publish already in flight stays governed by the
+    // producer confirm timeout (confirmTimeoutMs), which this
+    // wrapper does not rewrite per message.
+    void publishWithDeadline(
+        Deadline deadline,
+        const std::string &exchange,
+        const std::string &routingKey,
+        std::string_view body,
+        const RabbitPublishProperties &properties,
+        RabbitPublishResultCallback &&resultCallback,
+        RabbitExceptionCallback &&exceptionCallback)
+    {
+        if (!deadline.isNone() && deadline.expired())
+        {
+            if (exceptionCallback)
+            {
+                exceptionCallback(RabbitException(
+                    RabbitErrorCode::kTimeout,
+                    "deadline exceeded before publish"));
+            }
+            return;
+        }
+        publish(exchange,
+                routingKey,
+                body,
+                properties,
+                std::move(resultCallback),
+                std::move(exceptionCallback));
     }
     virtual RabbitQueueDeclareResponse declareQueue(
         const std::string &name,

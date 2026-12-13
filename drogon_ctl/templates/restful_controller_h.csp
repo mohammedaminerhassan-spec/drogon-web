@@ -17,7 +17,7 @@ auto namespaceVector=@@.get<std::vector<std::string>>("namespaceVector");
 for(auto &name:namespaceVector)
 {
 %>
-namespace {%name%} 
+namespace {%name%}
 {
 <%c++
 }

@@ -2,7 +2,7 @@
 
 #include "impl_forwards.h"
 #include <drogon/WebSocketConnection.h>
-#include <json/value.h>
+#include <drogon/JsonValue.h>
 #include <chrono>
 #include <cstddef>
 #include <optional>
@@ -63,7 +63,7 @@ class WebSocketConnectionImpl final
         std::string_view msg,
         const WebSocketMessageType type = WebSocketMessageType::Text) override;
     void sendJson(
-        const Json::Value &json,
+        const JsonValue &json,
         const WebSocketMessageType type = WebSocketMessageType::Text) override;
 
     const trantor::InetAddress &localAddr() const override;

@@ -2,6 +2,7 @@
 
 #include "DbConnection.h"
 #include <drogon/orm/DbClient.h>
+#include <chrono>
 #include <functional>
 #include <list>
 
@@ -54,6 +55,7 @@ class TransactionImpl : public Transaction,
                  std::function<void(const std::exception_ptr &)>
                      &&exceptCallback) override
     {
+        auto deadline = drogon::internal::currentQueryDeadline();
         if (loop_->isInLoopThread())
         {
             execSqlInLoop(std::string_view{sql, sqlLength},
@@ -62,7 +64,8 @@ class TransactionImpl : public Transaction,
                           std::move(length),
                           std::move(format),
                           std::move(rcb),
-                          std::move(exceptCallback));
+                          std::move(exceptCallback),
+                          deadline);
         }
         else
         {
@@ -74,14 +77,16 @@ class TransactionImpl : public Transaction,
                  length = std::move(length),
                  format = std::move(format),
                  rcb = std::move(rcb),
-                 exceptCallback = std::move(exceptCallback)]() mutable {
+                 exceptCallback = std::move(exceptCallback),
+                 deadline]() mutable {
                     thisPtr->execSqlInLoop(std::move(sql),
                                            paraNum,
                                            std::move(parameters),
                                            std::move(length),
                                            std::move(format),
                                            std::move(rcb),
-                                           std::move(exceptCallback));
+                                           std::move(exceptCallback),
+                                           deadline);
                 });
         }
     }
@@ -93,7 +98,8 @@ class TransactionImpl : public Transaction,
         std::vector<int> &&length,
         std::vector<int> &&format,
         ResultCallback &&rcb,
-        std::function<void(const std::exception_ptr &)> &&exceptCallback);
+        std::function<void(const std::exception_ptr &)> &&exceptCallback,
+        Deadline deadline);
     void execSqlInLoopWithTimeout(
         std::string_view &&sql,
         size_t paraNum,
@@ -101,7 +107,9 @@ class TransactionImpl : public Transaction,
         std::vector<int> &&length,
         std::vector<int> &&format,
         ResultCallback &&rcb,
-        std::function<void(const std::exception_ptr &)> &&exceptCallback);
+        std::function<void(const std::exception_ptr &)> &&exceptCallback,
+        std::chrono::duration<double> timeoutDuration,
+        Deadline deadline);
 
     std::shared_ptr<Transaction> newTransaction(
         const std::function<void(bool)> &,
@@ -134,6 +142,7 @@ class TransactionImpl : public Transaction,
         std::vector<int> formats_;
         QueryCallback callback_;
         ExceptPtrCallback exceptionCallback_;
+        Deadline deadline_;
         bool isRollbackCmd_{false};
         std::shared_ptr<TransactionImpl> thisPtr_;
     };

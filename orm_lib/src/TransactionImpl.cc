@@ -3,6 +3,7 @@
 #if USE_SQLITE3
 #include "sqlite3_impl/Sqlite3Connection.h"
 #endif
+#include <optional>
 #include <string_view>
 #include <trantor/utils/Logger.h>
 
@@ -136,12 +137,32 @@ void TransactionImpl::execSqlInLoop(
     std::vector<int> &&length,
     std::vector<int> &&format,
     ResultCallback &&rcb,
-    std::function<void(const std::exception_ptr &)> &&exceptCallback)
+    std::function<void(const std::exception_ptr &)> &&exceptCallback,
+    Deadline deadline)
 {
     loop_->assertInLoopThread();
     if (!isCommitedOrRolledback_)
     {
+        if (drogon::internal::deadlineExpired(deadline))
+        {
+            // Not sent to the database; the transaction itself is
+            // left untouched so the caller may still commit or roll
+            // back explicitly.
+            exceptCallback(std::make_exception_ptr(TimeoutError(
+                "SQL execution deadline exceeded before dispatch")));
+            return;
+        }
+        std::optional<std::chrono::duration<double>> effectiveTimeout =
+            drogon::internal::deadlineRemaining(deadline);
         if (timeout_ > 0.0)
+        {
+            auto clientTimeout = std::chrono::duration<double>(timeout_);
+            if (!effectiveTimeout || clientTimeout < *effectiveTimeout)
+            {
+                effectiveTimeout = clientTimeout;
+            }
+        }
+        if (effectiveTimeout)
         {
             execSqlInLoopWithTimeout(std::move(sql),
                                      paraNum,
@@ -149,7 +170,9 @@ void TransactionImpl::execSqlInLoop(
                                      std::move(length),
                                      std::move(format),
                                      std::move(rcb),
-                                     std::move(exceptCallback));
+                                     std::move(exceptCallback),
+                                     *effectiveTimeout,
+                                     deadline);
             return;
         }
         auto thisPtr = shared_from_this();
@@ -157,18 +180,20 @@ void TransactionImpl::execSqlInLoop(
         {
             isWorking_ = true;
             thisPtr_ = thisPtr;
-            connectionPtr_->execSql(std::move(sql),
-                                    paraNum,
-                                    std::move(parameters),
-                                    std::move(length),
-                                    std::move(format),
-                                    std::move(rcb),
-                                    [exceptCallback,
-                                     thisPtr](const std::exception_ptr &ePtr) {
-                                        thisPtr->rollback();
-                                        if (exceptCallback)
-                                            exceptCallback(ePtr);
-                                    });
+            connectionPtr_->execSqlWithDeadline(
+                std::move(sql),
+                paraNum,
+                std::move(parameters),
+                std::move(length),
+                std::move(format),
+                std::move(rcb),
+                [exceptCallback,
+                 thisPtr](const std::exception_ptr &ePtr) {
+                    thisPtr->rollback();
+                    if (exceptCallback)
+                        exceptCallback(ePtr);
+                },
+                deadline);
         }
         else
         {
@@ -180,6 +205,7 @@ void TransactionImpl::execSqlInLoop(
             cmdPtr->formats_ = std::move(format);
             cmdPtr->callback_ = std::move(rcb);
             cmdPtr->exceptionCallback_ = std::move(exceptCallback);
+            cmdPtr->deadline_ = deadline;
             cmdPtr->thisPtr_ = thisPtr;
             thisPtr->sqlCmdBuffer_.push_back(std::move(cmdPtr));
         }
@@ -249,8 +275,20 @@ void TransactionImpl::execNewTask()
         {
             auto cmd = std::move(sqlCmdBuffer_.front());
             sqlCmdBuffer_.pop_front();
+            if (!cmd->isRollbackCmd_ &&
+                drogon::internal::deadlineExpired(cmd->deadline_))
+            {
+                thisPtr->rollback();
+                if (cmd->exceptionCallback_)
+                {
+                    cmd->exceptionCallback_(std::make_exception_ptr(
+                        TimeoutError("SQL execution deadline exceeded while "
+                                     "waiting in transaction queue")));
+                }
+                return;
+            }
             auto conn = connectionPtr_;
-            conn->execSql(
+            conn->execSqlWithDeadline(
                 std::move(cmd->sql_),
                 cmd->parametersNumber_,
                 std::move(cmd->parameters_),
@@ -274,7 +312,8 @@ void TransactionImpl::execNewTask()
                     }
                     if (cmd->exceptionCallback_)
                         cmd->exceptionCallback_(ePtr);
-                });
+                },
+                cmd->deadline_);
             return;
         }
         isWorking_ = false;
@@ -376,7 +415,9 @@ void TransactionImpl::execSqlInLoopWithTimeout(
     std::vector<int> &&length,
     std::vector<int> &&format,
     ResultCallback &&rcb,
-    std::function<void(const std::exception_ptr &)> &&ecb)
+    std::function<void(const std::exception_ptr &)> &&ecb,
+    std::chrono::duration<double> timeoutDuration,
+    Deadline deadline)
 {
     auto thisPtr = shared_from_this();
     std::weak_ptr<TransactionImpl> weakPtr = thisPtr;
@@ -386,7 +427,7 @@ void TransactionImpl::execSqlInLoopWithTimeout(
             std::move(ecb));
     auto timeoutFlagPtr = std::make_shared<drogon::TaskTimeoutFlag>(
         loop_,
-        std::chrono::duration<double>(timeout_),
+        timeoutDuration,
         [commandPtr, weakPtr, ecpPtr]() {
             auto thisPtr = weakPtr.lock();
             if (!thisPtr)
@@ -422,22 +463,23 @@ void TransactionImpl::execSqlInLoopWithTimeout(
     {
         isWorking_ = true;
         thisPtr_ = thisPtr;
-        connectionPtr_->execSql(std::move(sql),
-                                paraNum,
-                                std::move(parameters),
-                                std::move(length),
-                                std::move(format),
-                                std::move(resultCallback),
-                                [ecpPtr, timeoutFlagPtr, thisPtr](
-                                    const std::exception_ptr &ePtr) {
-                                    thisPtr->rollback();
-                                    if (timeoutFlagPtr->done())
-                                        return;
-                                    if (*ecpPtr)
-                                    {
-                                        (*ecpPtr)(ePtr);
-                                    }
-                                });
+        connectionPtr_->execSqlWithDeadline(
+            std::move(sql),
+            paraNum,
+            std::move(parameters),
+            std::move(length),
+            std::move(format),
+            std::move(resultCallback),
+            [ecpPtr, timeoutFlagPtr, thisPtr](const std::exception_ptr &ePtr) {
+                thisPtr->rollback();
+                if (timeoutFlagPtr->done())
+                    return;
+                if (*ecpPtr)
+                {
+                    (*ecpPtr)(ePtr);
+                }
+            },
+            deadline);
     }
     else
     {
@@ -458,6 +500,7 @@ void TransactionImpl::execSqlInLoopWithTimeout(
                 }
             };
 
+        cmdPtr->deadline_ = deadline;
         cmdPtr->thisPtr_ = thisPtr;
         thisPtr->sqlCmdBuffer_.push_back(cmdPtr);
         *commandPtr = cmdPtr;

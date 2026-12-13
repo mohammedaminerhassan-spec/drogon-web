@@ -20,6 +20,20 @@ using namespace drogon;
 static constexpr size_t CRLF_LEN = 2;
 static constexpr size_t METHOD_MAX_LEN = 7;
 static constexpr size_t TRUNK_LEN_MAX_LEN = 16;
+// True when the buffer contains a bare LF (not preceded by CR).
+// Request lines and header lines must end CRLF; a bare LF is a
+// classic request-smuggling primitive (front/back ends disagreeing
+// on line boundaries), so reject it as soon as it appears instead
+// of waiting for the size caps to trip.
+static bool hasBareLf(const char *begin, const char *end)
+{
+    for (const char *p = begin; p != end; ++p)
+    {
+        if (*p == '\n' && (p == begin || *(p - 1) != '\r'))
+            return true;
+    }
+    return false;
+}
 static bool parseChunkSizeLine(std::string_view line, size_t &out)
 {
     size_t value = 0;
@@ -227,7 +241,7 @@ int HttpRequestParser::parseRequestInternal(MsgBuffer *buf)
                                         ' ');
                 if (space == buf->beginWrite())
                 {
-                    if (buf->readableBytes() > METHOD_MAX_LEN)
+                    if (buf->readableBytes() > METHOD_MAX_LEN) [[unlikely]]
                     {
                         return -k400BadRequest;
                     }
@@ -246,12 +260,16 @@ int HttpRequestParser::parseRequestInternal(MsgBuffer *buf)
                 const char *crlf = buf->findCRLF();
                 if (!crlf)
                 {
-                    if (buf->readableBytes() >= 64 * 1024)
+                    if (hasBareLf(buf->peek(), buf->beginWrite()))
+                        return -k400BadRequest;
+                    if (buf->readableBytes() >= 64 * 1024) [[unlikely]]
                     {
                         return -k414RequestURITooLarge;
                     }
                     return 0;
                 }
+                if (hasBareLf(buf->peek(), crlf))
+                    return -k400BadRequest;
                 if (static_cast<size_t>(crlf - buf->peek()) >= 64 * 1024)
                 {
                     return -k414RequestURITooLarge;
@@ -278,6 +296,8 @@ int HttpRequestParser::parseRequestInternal(MsgBuffer *buf)
                 const char *crlf = buf->findCRLF();
                 if (!crlf)
                 {
+                    if (hasBareLf(buf->peek(), buf->beginWrite()))
+                        return -k400BadRequest;
                     if (buf->readableBytes() >= 64 * 1024 ||
                         headerSectionSize_ > maxHeaderSectionSize ||
                         buf->readableBytes() >
@@ -287,6 +307,8 @@ int HttpRequestParser::parseRequestInternal(MsgBuffer *buf)
                     }
                     return 0;
                 }
+                if (hasBareLf(buf->peek(), crlf))
+                    return -k400BadRequest;
 
                 const size_t lineWithCrlf =
                     static_cast<size_t>(crlf - buf->peek()) + CRLF_LEN;
