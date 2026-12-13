@@ -827,12 +827,13 @@ class SafeStringMap
 
     void destroyBlocks()
     {
+        // Every slot in every block is always a live Entry (fresh slots
+        // are default-constructed, reused slots are destroyed and
+        // placement-new'ed in appendEntry, freelist slots stay alive),
+        // so deleting the block destroys each entry exactly once.
+        // Destroying them explicitly here as well would double-free.
         for (Block *block : blocks_)
-        {
-            for (size_t i = 0; i < kBlockSize; ++i)
-                block->entries[i].~Entry();
             delete block;
-        }
         blocks_.clear();
         fillBlock_ = 0;
         blockUsed_ = 0;

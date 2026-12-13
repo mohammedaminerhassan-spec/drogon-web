@@ -79,6 +79,10 @@ bool containsHttpToken(std::string_view value, std::string_view token)
 }
 
 static std::unordered_map<std::string, std::string> customMime;
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
 static const std::unordered_map<
     ContentType,
     std::pair<std::vector<std::string_view>, std::string_view>>
@@ -172,6 +176,9 @@ static const std::unordered_map<
         {CT_VIDEO_MATROSKA, {{"video/matroska", "video/x-matroska"}, ""}},
         {CT_VIDEO_X_MSVIDEO, {{"video/x-msvideo"}, ""}},
     };
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 static const std::unordered_map<std::string_view,
                                 std::pair<FileType, ContentType>>
@@ -772,8 +779,15 @@ const std::vector<std::string_view> &getFileExtensions(ContentType contentType)
         for (const auto &e : fileTypeDatabase_)
             if (!e.first.empty())
                 extensionMap_[e.second.second].push_back(e.first);
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
         extensionMap_[CT_APPLICATION_X_JAVASCRIPT] =
             extensionMap_[CT_TEXT_JAVASCRIPT];
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
         extensionMap_[CT_TEXT_XML] = extensionMap_[CT_APPLICATION_XML];
     });
     auto it = extensionMap_.find(contentType);

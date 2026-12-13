@@ -74,7 +74,14 @@ struct BsonDestroy
         }
     }
 };
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wignored-attributes"
+#endif
 using BsonPtr = std::unique_ptr<bson_t, BsonDestroy>;
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 struct CollectionDestroy
 {
@@ -737,7 +744,14 @@ MongoResult MongoClientImpl::doInsertMany(
     }
     std::vector<BsonPtr> docs;
     docs.reserve(documents.size());
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wignored-attributes"
+#endif
     std::vector<const bson_t *> ptrs;
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
     ptrs.reserve(documents.size());
     for (const auto &document : documents)
     {
