@@ -66,11 +66,20 @@ Whether you are building **infinite-scroll social feeds (Reels / Shorts)**, **li
 
 ## Architecture & Core Engine
 
+```mermaid
+flowchart LR
+  Client([Clients / AI Agents / Media]) --> Edge["Linux Edge Transport<br/>io_uring · kTLS · HTTP/1.1 · HTTP/2 · HTTP/3"]
+  Edge --> Core["Core Engine<br/>AVX2/SWAR Parser · Radix Router · Arena · simdjson"]
+  Core --> Security["Security & IAM<br/>JWT · OIDC · SAML · WebAuthn · ABAC · Multi-Tenancy"]
+  Core --> Data["Data, Search & Vector<br/>ORM (PG/MySQL/SQLite/ODBC) · Redis · Kafka · ES · Qdrant"]
+  Core --> Ecosystem["AI, Media & Cloud<br/>LLM Gateway · MCP · LL-HLS/DASH · S3/GCS/Azure · Wasmtime"]
+```
+
 | Subsystem | Key Capabilities |
 | :--- | :--- |
-| **Trantor Networking (`trantor/`)** | Native C++20 event-loop engine with `IoUringPoller` (`IORING_SETUP_COOP_TASKRUN`, 16×4 KiB registered buffers) and `EpollPoller`, `ThreadAffinity` CPU pinning, `SO_REUSEPORT`, `alignas(64)` lock-free queues, lazy `MsgBuffer` (zero idle RAM), `sendfile`, and opt-in `MSG_ZEROCOPY` with `SO_EE_ORIGIN_ZEROCOPY` completion tracking. |
-| **HTTP & `HttpClient` Core** | Zero-copy `std::string_view` request parsing, precomputed static HTTP status lines, `iovec` scatter-gather writes, `206 Partial Content` byte-range streaming, per-loop `HttpClient` connection pooling, HTTP/1.1 pipelining, HTTP/2 multiplexing (`libnghttp2`), and `c-ares` async DNS caching. |
-| **JSON Engine (`simdjson`)** | `jsoncpp` completely removed. Unified `drogon::JsonValue` backed by `simdjson` (with configurable depth/element anti-DoS caps) paired with `JsonSerialize.h` for zero-DOM, direct-to-`MsgBuffer`/`Arena` compile-time struct serialization using SWAR escaping and `std::to_chars`. |
+| **Trantor Networking (`trantor/`)** | Native C++20 event-loop engine with `IoUringPoller` (`IORING_SETUP_COOP_TASKRUN`, `IORING_OP_RECV_MULTISHOT`, `IORING_OP_SEND_ZC`, registered buffers) and `EpollPoller`, `ThreadAffinity` CPU pinning, `SO_REUSEPORT`, `alignas(64)` lock-free queues, lazy `MsgBuffer` (zero idle RAM), `sendfile`, `sendv`, kTLS (`SSL_OP_ENABLE_KTLS`), and opt-in `MSG_ZEROCOPY`. |
+| **HTTP & `HttpClient` Core** | AVX2/SWAR zero-copy `std::string_view` request parsing, Compressed Radix Tree router, precomputed static HTTP status lines, `iovec` scatter-gather writes, `206 Partial Content` byte-range streaming, shared per-loop `HttpClient` connection pooling, HTTP/1.1 pipelining, HTTP/2 multiplexing (`libnghttp2`), HTTP/3 (`ngtcp2`/`nghttp3`), and `c-ares` async DNS caching. |
+| **JSON Engine (`simdjson`)** | `jsoncpp` completely removed. Unified `drogon::JsonValue` backed by `simdjson` (DOM + additive On-Demand, configurable anti-DoS caps) paired with `JsonSerialize.h` for zero-DOM, direct-to-`MsgBuffer`/`Arena` compile-time struct serialization using SWAR escaping and `std::to_chars`. |
 | **Memory & Concurrency** | Thread-local `Arena` allocator (with Linux `MADV_HUGEPAGE` hints), `ObjectPool<T>`, `IOThreadStorage`, `RcuVariable<T>` lock-free read-mostly state, `SpinLock`, and optional `mimalloc` / `jemalloc` allocator support. |
 
 ---
@@ -107,122 +116,182 @@ Whether you are building **infinite-scroll social feeds (Reels / Shorts)**, **li
 
 ## Usage Examples by Domain
 
-The framework is split into independent subsystems under `drogon/`. Include only the headers a service needs; optional subsystems are disabled by default. Services are listed by area, with the header that exposes each one.
+> The framework is split into **79 independent subsystems** across **12 domains** under `drogon/`. Include only the headers a service needs; optional subsystems are disabled by default. Click any domain below to expand its full table.
 
-### Core transport and HTTP
+<details open>
+<summary><strong>1. Core Transport &amp; HTTP</strong> — 8 modules (#1–#8)</summary>
 
-1. **HTTP server and routing** — application object, handler registration, filters and AOP advices, listeners. `#include <drogon/HttpAppFramework.h>`
-2. **Static files and range serving** — document-root routes with sendfile and byte-range support, enabled from application configuration. `#include <drogon/drogon.h>`
-3. **HTTP client** — pooled keep-alive connections, HTTP/2 multiplexing, Happy Eyeballs, DNS cache, circuit breaker and per-stream deadlines. `#include <drogon/HttpClient.h>`
-4. **HTTP/3 server** — QUIC listener built on ngtcp2/nghttp3 (Linux, optional). `#include <drogon/http3/Http3Server.h>`
-5. **HTTP/3 client** — one-shot QUIC requests through the pooled client (optional). `#include <drogon/http3/Http3Client.h>`
-6. **WebSocket server** — controllers and connections with runtime-dispatched AVX2 masking. `#include <drogon/WebSocketController.h>`, `#include <drogon/WebSocketConnection.h>`
-7. **WebSocket client** — connections with exponential-backoff reconnect. `#include <drogon/WebSocketClient.h>`
-8. **Server-Sent Events** — emitter with high-water-mark backpressure and incremental parser. `#include <drogon/Sse.h>`
+| # | Module | Capabilities | Header |
+| :---: | :--- | :--- | :--- |
+| 1 | **HTTP server and routing** | Application object, handler registration, filters and AOP advices, listeners | `#include <drogon/HttpAppFramework.h>` |
+| 2 | **Static files and range serving** | Document-root routes with sendfile and byte-range support, enabled from application configuration | `#include <drogon/drogon.h>` |
+| 3 | **HTTP client** | Pooled keep-alive connections, HTTP/2 multiplexing, Happy Eyeballs, DNS cache, circuit breaker and per-stream deadlines | `#include <drogon/HttpClient.h>` |
+| 4 | **HTTP/3 server** | QUIC listener built on `ngtcp2`/`nghttp3` (Linux, optional) | `#include <drogon/http3/Http3Server.h>` |
+| 5 | **HTTP/3 client** | One-shot QUIC requests through the pooled client (optional) | `#include <drogon/http3/Http3Client.h>` |
+| 6 | **WebSocket server** | Controllers and connections with runtime-dispatched AVX2 masking | `#include <drogon/WebSocketController.h>`, `#include <drogon/WebSocketConnection.h>` |
+| 7 | **WebSocket client** | Connections with exponential-backoff reconnect | `#include <drogon/WebSocketClient.h>` |
+| 8 | **Server-Sent Events** | Emitter with high-water-mark backpressure and incremental parser | `#include <drogon/Sse.h>` |
 
-### RPC, APIs and interoperability
+</details>
 
-9. **gRPC client** — deadlines and W3C `traceparent` propagation. `#include <drogon/grpc/GrpcClient.h>`
-10. **gRPC server** — service hosting with a trace-context interceptor. `#include <drogon/grpc/GrpcServer.h>`
-11. **GraphQL** — schema-defined server execution (queries, mutations, fragments, variables) and client. `#include <drogon/graphql/GraphQL.h>`
-12. **MCP client** — Model Context Protocol client over streamable HTTP. `#include <drogon/mcp/McpClient.h>`
-13. **MCP server** — stateless JSON-RPC tool, resource and prompt handlers over HTTP. `#include <drogon/mcp/McpServer.h>`
-14. **OpenAPI generation** — OpenAPI 3 documents from registered routes. `#include <drogon/utils/OpenApiGenerator.h>`
+<details>
+<summary><strong>2. RPC, APIs &amp; Interoperability</strong> — 6 modules (#9–#14)</summary>
 
-### JSON
+| # | Module | Capabilities | Header |
+| :---: | :--- | :--- | :--- |
+| 9 | **gRPC client** | Deadlines and W3C `traceparent` propagation | `#include <drogon/grpc/GrpcClient.h>` |
+| 10 | **gRPC server** | Service hosting with a trace-context interceptor | `#include <drogon/grpc/GrpcServer.h>` |
+| 11 | **GraphQL** | Schema-defined server execution (queries, mutations, fragments, variables) and client | `#include <drogon/graphql/GraphQL.h>` |
+| 12 | **MCP client** | Model Context Protocol client over streamable HTTP | `#include <drogon/mcp/McpClient.h>` |
+| 13 | **MCP server** | Stateless JSON-RPC tool, resource and prompt handlers over HTTP | `#include <drogon/mcp/McpServer.h>` |
+| 14 | **OpenAPI generation** | OpenAPI 3 documents from registered routes | `#include <drogon/utils/OpenApiGenerator.h>` |
 
-15. **JsonValue** — simdjson-backed values, DOM parse and additive On-Demand parse. `#include <drogon/JsonValue.h>`
-16. **Zero-DOM serialization** — serialize user types without building a DOM tree. `#include <drogon/utils/JsonSerialize.h>`
+</details>
 
-### Relational databases (ORM)
+<details>
+<summary><strong>3. JSON</strong> — 2 modules (#15–#16)</summary>
 
-17. **PostgreSQL** — async libpq client, prepared statements, batch mode. `#include <drogon/orm/DbClient.h>`
-18. **MySQL / MariaDB** — async pooled client with prepared statements. `#include <drogon/orm/DbClient.h>`
-19. **SQLite3** — embedded client with a bounded statement cache. `#include <drogon/orm/DbClient.h>`
-20. **Oracle (optional, ODBC)** — enabled with `BUILD_ORACLE`; requires a user-installed ODBC driver. `#include <drogon/orm/DbClient.h>`
-21. **Microsoft SQL Server (optional, ODBC)** — enabled with `BUILD_MSSQL`; requires a user-installed ODBC driver. `#include <drogon/orm/DbClient.h>`
-22. **Model layer** — Mapper/CoroMapper CRUD and Criteria query building. `#include <drogon/orm/Mapper.h>`, `#include <drogon/orm/Criteria.h>`
-23. **Database migrations** — versioned up/down migrations recorded in `drogon_schema_migrations`, plus `drogon_ctl create-migration` / `migrate`. `#include <drogon/orm/Migrations.h>`
-24. **Query cache** — opt-in L1 (in-process LRU) / L2 (Redis) result caching with tag invalidation. `#include <drogon/orm/QueryCache.h>`
-25. **Read replicas and sharding** — read routing to replicas and shard-key client selection. `#include <drogon/orm/DbRouting.h>`
-26. **pgvector helpers** — vector literal binding and distance-expression builders for PostgreSQL. `#include <drogon/orm/PgVector.h>`
-27. **SQL timing hook** — optional observer registry for statement timings (used by the DevTools slow-query view). `#include <drogon/plugins/SqlTimingHook.h>`
+| # | Module | Capabilities | Header |
+| :---: | :--- | :--- | :--- |
+| 15 | **JsonValue** | `simdjson`-backed values, DOM parse and additive On-Demand parse | `#include <drogon/JsonValue.h>` |
+| 16 | **Zero-DOM serialization** | Serialize user types without building a DOM tree | `#include <drogon/utils/JsonSerialize.h>` |
 
-### Key-value, document and streaming data
+</details>
 
-28. **Redis** — async client, transactions, Pub/Sub, RESP3. `#include <drogon/nosql/RedisClient.h>`
-29. **Redis Cluster** — slot-routed client with MOVED/ASK handling. `#include <drogon/nosql/RedisClusterClient.h>`
-30. **Redis Sentinel** — master discovery and failover refresh. `#include <drogon/nosql/RedisSentinelClient.h>`
-31. **MongoDB** — async document client with direct BSON conversion. `#include <drogon/nosql/MongoClient.h>`
-32. **Apache Kafka** — async producer and consumer (librdkafka). `#include <drogon/nosql/KafkaProducer.h>`, `#include <drogon/nosql/KafkaConsumer.h>`
-33. **RabbitMQ** — async producer/consumer with publisher confirms. `#include <drogon/nosql/RabbitProducer.h>`, `#include <drogon/nosql/RabbitConsumer.h>`
-34. **ClickHouse** — async analytical query client. `#include <drogon/nosql/ClickHouseClient.h>`
+<details>
+<summary><strong>4. Relational Databases (ORM)</strong> — 11 modules (#17–#27)</summary>
 
-### Search and vector databases
+| # | Module | Capabilities | Header |
+| :---: | :--- | :--- | :--- |
+| 17 | **PostgreSQL** | Async `libpq` client, prepared statements, batch mode | `#include <drogon/orm/DbClient.h>` |
+| 18 | **MySQL / MariaDB** | Async pooled client with prepared statements | `#include <drogon/orm/DbClient.h>` |
+| 19 | **SQLite3** | Embedded client with a bounded statement cache | `#include <drogon/orm/DbClient.h>` |
+| 20 | **Oracle (optional, ODBC)** | Enabled with `BUILD_ORACLE`; requires a user-installed ODBC driver | `#include <drogon/orm/DbClient.h>` |
+| 21 | **Microsoft SQL Server (optional, ODBC)** | Enabled with `BUILD_MSSQL`; requires a user-installed ODBC driver | `#include <drogon/orm/DbClient.h>` |
+| 22 | **Model layer** | `Mapper`/`CoroMapper` CRUD and `Criteria` query building | `#include <drogon/orm/Mapper.h>`, `#include <drogon/orm/Criteria.h>` |
+| 23 | **Database migrations** | Versioned up/down migrations recorded in `drogon_schema_migrations`, plus `drogon_ctl create-migration` / `migrate` | `#include <drogon/orm/Migrations.h>` |
+| 24 | **Query cache** | Opt-in L1 (in-process LRU) / L2 (Redis) result caching with tag invalidation | `#include <drogon/orm/QueryCache.h>` |
+| 25 | **Read replicas and sharding** | Read routing to replicas and shard-key client selection | `#include <drogon/orm/DbRouting.h>` |
+| 26 | **pgvector helpers** | Vector literal binding and distance-expression builders for PostgreSQL | `#include <drogon/orm/PgVector.h>` |
+| 27 | **SQL timing hook** | Optional observer registry for statement timings (used by the DevTools slow-query view) | `#include <drogon/plugins/SqlTimingHook.h>` |
 
-35. **Elasticsearch / OpenSearch** — index management, document CRUD, bulk ingest, search. `#include <drogon/nosql/ElasticsearchClient.h>`
-36. **Meilisearch** — index and document management, search. `#include <drogon/nosql/MeilisearchClient.h>`
-37. **Qdrant** — collections, upsert and vector search with payload filters. `#include <drogon/nosql/QdrantClient.h>`
-38. **Milvus** — collections and entity insert/query/search. `#include <drogon/nosql/MilvusClient.h>`
+</details>
 
-### Object storage
+<details>
+<summary><strong>5. Key-Value, Document &amp; Streaming Data</strong> — 7 modules (#28–#34)</summary>
 
-39. **AWS S3** — async client with SigV4 signing and multipart uploads. `#include <drogon/s3/S3Client.h>`
-40. **Google Cloud Storage** — S3-interoperability client. `#include <drogon/s3/GcsClient.h>`
-41. **Azure Blob Storage** — Shared Key / SAS signed client. `#include <drogon/s3/AzureBlobClient.h>`
+| # | Module | Capabilities | Header |
+| :---: | :--- | :--- | :--- |
+| 28 | **Redis** | Async client, transactions, Pub/Sub, RESP3 | `#include <drogon/nosql/RedisClient.h>` |
+| 29 | **Redis Cluster** | Slot-routed client with `MOVED`/`ASK` handling | `#include <drogon/nosql/RedisClusterClient.h>` |
+| 30 | **Redis Sentinel** | Master discovery and failover refresh | `#include <drogon/nosql/RedisSentinelClient.h>` |
+| 31 | **MongoDB** | Async document client with direct BSON conversion | `#include <drogon/nosql/MongoClient.h>` |
+| 32 | **Apache Kafka** | Async producer and consumer (`librdkafka`) | `#include <drogon/nosql/KafkaProducer.h>`, `#include <drogon/nosql/KafkaConsumer.h>` |
+| 33 | **RabbitMQ** | Async producer/consumer with publisher confirms | `#include <drogon/nosql/RabbitProducer.h>`, `#include <drogon/nosql/RabbitConsumer.h>` |
+| 34 | **ClickHouse** | Async analytical query client | `#include <drogon/nosql/ClickHouseClient.h>` |
 
-### Media streaming
+</details>
 
-42. **Live stream engine** — channel registry, segmentation, HLS/DASH manifest rendering, subscriber fan-out with per-subscriber caps. `#include <drogon/media/LiveStreamEngine.h>`, `#include <drogon/media/HlsSegmenter.h>`, `#include <drogon/media/DashManifest.h>`
-43. **Media ring buffer** — lock-free SPMC segment ring. `#include <drogon/media/MediaRingBuffer.h>`
-44. **Media HTTP handler** — VOD range delivery and live chunk streaming with congestion control and load shedding. `#include <drogon/media/MediaHttpHandler.h>`
-45. **Media ingest** — in-process and TS-over-UDP sources, packetizer contract, FFmpeg transcode command hooks. `#include <drogon/media/MediaIngest.h>`
+<details>
+<summary><strong>6. Search &amp; Vector Databases</strong> — 4 modules (#35–#38)</summary>
 
-### Security and identity
+| # | Module | Capabilities | Header |
+| :---: | :--- | :--- | :--- |
+| 35 | **Elasticsearch / OpenSearch** | Index management, document CRUD, bulk ingest, search | `#include <drogon/nosql/ElasticsearchClient.h>` |
+| 36 | **Meilisearch** | Index and document management, search | `#include <drogon/nosql/MeilisearchClient.h>` |
+| 37 | **Qdrant** | Collections, upsert and vector search with payload filters | `#include <drogon/nosql/QdrantClient.h>` |
+| 38 | **Milvus** | Collections and entity insert/query/search | `#include <drogon/nosql/MilvusClient.h>` |
 
-46. **JWT** — encode/verify (HS256, ES256, RS256, EdDSA) with algorithm allowlists. `#include <drogon/security/Jwt.h>`
-47. **JWT auth filter** — bearer-token authentication middleware. `#include <drogon/plugins/JwtAuth.h>`
-48. **OIDC client** — discovery, PKCE, token exchange/refresh, JWKS rotation, introspection. `#include <drogon/security/Oidc.h>`
-49. **RBAC** — role-based authorization filter. `#include <drogon/plugins/RbacFilter.h>`
-50. **CSRF protection** — synchronizer-token filter. `#include <drogon/plugins/CsrfFilter.h>`
-51. **SSRF guard** — post-DNS, pre-connect destination validation (disabled by default). `#include <drogon/security/SsrfGuard.h>`
-52. **mTLS** — certificate-based peer authentication helpers. `#include <drogon/security/Mtls.h>`
-53. **SAML 2.0** — service-provider core; signature verification is pluggable and fail-closed by default. `#include <drogon/security/Saml.h>`
-54. **WebAuthn / passkeys** — registration and assertion verification. `#include <drogon/security/WebAuthn.h>`
-55. **ABAC** — attribute-based policy engine with validated, reloadable policies. `#include <drogon/security/Abac.h>`
-56. **API key management** — hashed-at-rest keys with scopes, expiry and rotation. `#include <drogon/security/ApiKey.h>`
-57. **Multi-tenancy** — tenant context propagation (HTTP to ORM cache to Redis keys) and enforcement filter. `#include <drogon/security/MultiTenancy.h>`, `#include <drogon/security/TenantFilter.h>`
-58. **Cryptography and password hashing** — OpenSSL-backed digests/HMAC and Argon2id hashing. `#include <drogon/security/Crypto.h>`, `#include <drogon/utils/PasswordHash.h>`
+</details>
 
-### Messaging, jobs and notifications
+<details>
+<summary><strong>7. Object Storage</strong> — 3 modules (#39–#41)</summary>
 
-59. **SMTP client** — async mail sender (AUTH PLAIN/LOGIN, implicit TLS). `#include <drogon/smtp/SmtpClient.h>`
-60. **Durable job queue** — workers over in-memory or Redis stores: visibility timeouts, exponential backoff with jitter, dead-letter handling. `#include <drogon/jobs/JobQueue.h>`
-61. **Idempotency** — request deduplication filter (memory/Redis backends). `#include <drogon/plugins/IdempotencyFilter.h>`
-62. **Notification bus and webhooks** — signed webhook delivery with retries. `#include <drogon/notify/NotificationBus.h>`, `#include <drogon/notify/WebhookNotifier.h>`
-63. **Push and SMS providers** — FCM, APNs and SMS-webhook senders. `#include <drogon/notify/FcmNotifier.h>`, `#include <drogon/notify/ApnsNotifier.h>`, `#include <drogon/notify/SmsWebhookNotifier.h>`
-64. **Stripe webhook verification** — signature and tolerance-window validation. `#include <drogon/notify/StripeWebhook.h>`
+| # | Module | Capabilities | Header |
+| :---: | :--- | :--- | :--- |
+| 39 | **AWS S3** | Async client with SigV4 signing and multipart uploads | `#include <drogon/s3/S3Client.h>` |
+| 40 | **Google Cloud Storage** | S3-interoperability client | `#include <drogon/s3/GcsClient.h>` |
+| 41 | **Azure Blob Storage** | Shared Key / SAS signed client | `#include <drogon/s3/AzureBlobClient.h>` |
 
-### Discovery, extensibility and developer tools
+</details>
 
-65. **Service discovery** — Consul and etcd clients with TTL cache and watch support. `#include <drogon/discovery/Discovery.h>`
-66. **WASM plugin runtime** — Wasmtime-backed sandbox (optional, `DROGON_USE_WASMTIME`) with capability-gated host functions. `#include <drogon/wasm/WasmRuntime.h>`
-67. **DevTools plugin** — admin endpoints for routes, job-queue status, slow SQL and metrics (disabled by default). `#include <drogon/plugins/DevTools.h>`
-68. **Plugin hot reload** — development-mode shared-library watching and staged reload, enabled from application configuration (`dev_hot_reload`). `#include <drogon/drogon.h>`
+<details>
+<summary><strong>8. Media Streaming</strong> — 4 modules (#42–#45)</summary>
 
-### Async runtime utilities and observability
+| # | Module | Capabilities | Header |
+| :---: | :--- | :--- | :--- |
+| 42 | **Live stream engine** | Channel registry, segmentation, HLS/DASH manifest rendering, subscriber fan-out with per-subscriber caps | `#include <drogon/media/LiveStreamEngine.h>`, `#include <drogon/media/HlsSegmenter.h>`, `#include <drogon/media/DashManifest.h>` |
+| 43 | **Media ring buffer** | Lock-free SPMC segment ring | `#include <drogon/media/MediaRingBuffer.h>` |
+| 44 | **Media HTTP handler** | VOD range delivery and live chunk streaming with congestion control and load shedding | `#include <drogon/media/MediaHttpHandler.h>` |
+| 45 | **Media ingest** | In-process and TS-over-UDP sources, packetizer contract, FFmpeg transcode command hooks | `#include <drogon/media/MediaIngest.h>` |
 
-69. **Async file I/O** — non-blocking file operations on the event loop. `#include <drogon/utils/AsyncFile.h>`
-70. **Periodic tasks** — recurring coroutine tasks. `#include <drogon/utils/PeriodicTask.h>`
-71. **Deadlines** — cooperative deadline type propagated through HTTP, ORM and Redis calls. `#include <drogon/utils/Deadline.h>`
-72. **Circuit breaker and retry** — per-client breaker configuration with jittered retries. `#include <drogon/utils/CircuitBreaker.h>`
-73. **Rate limiting** — token-bucket limiter. `#include <drogon/RateLimiter.h>`
-74. **Arena allocator** — bump allocation with Linux huge-page hints for per-request data. `#include <drogon/utils/Arena.h>`
-75. **Compression utilities** — gzip (including streaming variants), brotli and zstd helpers. `#include <drogon/utils/Utilities.h>`
-76. **Coroutine support** — `Task<T>`, awaiters and `async_run`. `#include <drogon/utils/coroutine.h>`
-77. **Prometheus exporter** — metrics endpoint plugin. `#include <drogon/plugins/PromExporter.h>`
-78. **OTLP exporter and tracing** — W3C trace-context propagation and OTLP/HTTP export. `#include <drogon/plugins/OtlpExporter.h>`, `#include <drogon/plugins/Tracing.h>`
-79. **Health checks** — readiness/liveness endpoint plugin. `#include <drogon/plugins/HealthCheck.h>`
+</details>
+
+<details>
+<summary><strong>9. Security &amp; Identity</strong> — 13 modules (#46–#58)</summary>
+
+| # | Module | Capabilities | Header |
+| :---: | :--- | :--- | :--- |
+| 46 | **JWT** | Encode/verify (`HS256`, `ES256`, `RS256`, `EdDSA`) with algorithm allowlists | `#include <drogon/security/Jwt.h>` |
+| 47 | **JWT auth filter** | Bearer-token authentication middleware | `#include <drogon/plugins/JwtAuth.h>` |
+| 48 | **OIDC client** | Discovery, PKCE, token exchange/refresh, JWKS rotation, introspection | `#include <drogon/security/Oidc.h>` |
+| 49 | **RBAC** | Role-based authorization filter | `#include <drogon/plugins/RbacFilter.h>` |
+| 50 | **CSRF protection** | Synchronizer-token filter | `#include <drogon/plugins/CsrfFilter.h>` |
+| 51 | **SSRF guard** | Post-DNS, pre-connect destination validation (disabled by default) | `#include <drogon/security/SsrfGuard.h>` |
+| 52 | **mTLS** | Certificate-based peer authentication helpers | `#include <drogon/security/Mtls.h>` |
+| 53 | **SAML 2.0** | Service-provider core; signature verification is pluggable and fail-closed by default | `#include <drogon/security/Saml.h>` |
+| 54 | **WebAuthn / passkeys** | Registration and assertion verification | `#include <drogon/security/WebAuthn.h>` |
+| 55 | **ABAC** | Attribute-based policy engine with validated, reloadable policies | `#include <drogon/security/Abac.h>` |
+| 56 | **API key management** | Hashed-at-rest keys with scopes, expiry and rotation | `#include <drogon/security/ApiKey.h>` |
+| 57 | **Multi-tenancy** | Tenant context propagation (HTTP to ORM cache to Redis keys) and enforcement filter | `#include <drogon/security/MultiTenancy.h>`, `#include <drogon/security/TenantFilter.h>` |
+| 58 | **Cryptography and password hashing** | OpenSSL-backed digests/HMAC and Argon2id hashing | `#include <drogon/security/Crypto.h>`, `#include <drogon/utils/PasswordHash.h>` |
+
+</details>
+
+<details>
+<summary><strong>10. Messaging, Jobs &amp; Notifications</strong> — 6 modules (#59–#64)</summary>
+
+| # | Module | Capabilities | Header |
+| :---: | :--- | :--- | :--- |
+| 59 | **SMTP client** | Async mail sender (`AUTH PLAIN`/`LOGIN`, implicit TLS) | `#include <drogon/smtp/SmtpClient.h>` |
+| 60 | **Durable job queue** | Workers over in-memory or Redis stores: visibility timeouts, exponential backoff with jitter, dead-letter handling | `#include <drogon/jobs/JobQueue.h>` |
+| 61 | **Idempotency** | Request deduplication filter (memory/Redis backends) | `#include <drogon/plugins/IdempotencyFilter.h>` |
+| 62 | **Notification bus and webhooks** | Signed webhook delivery with retries | `#include <drogon/notify/NotificationBus.h>`, `#include <drogon/notify/WebhookNotifier.h>` |
+| 63 | **Push and SMS providers** | FCM, APNs and SMS-webhook senders | `#include <drogon/notify/FcmNotifier.h>`, `#include <drogon/notify/ApnsNotifier.h>`, `#include <drogon/notify/SmsWebhookNotifier.h>` |
+| 64 | **Stripe webhook verification** | Signature and tolerance-window validation | `#include <drogon/notify/StripeWebhook.h>` |
+
+</details>
+
+<details>
+<summary><strong>11. Discovery, Extensibility &amp; Developer Tools</strong> — 4 modules (#65–#68)</summary>
+
+| # | Module | Capabilities | Header |
+| :---: | :--- | :--- | :--- |
+| 65 | **Service discovery** | Consul and etcd clients with TTL cache and watch support | `#include <drogon/discovery/Discovery.h>` |
+| 66 | **WASM plugin runtime** | Wasmtime-backed sandbox (optional, `DROGON_USE_WASMTIME`) with capability-gated host functions | `#include <drogon/wasm/WasmRuntime.h>` |
+| 67 | **DevTools plugin** | Admin endpoints for routes, job-queue status, slow SQL and metrics (disabled by default) | `#include <drogon/plugins/DevTools.h>` |
+| 68 | **Plugin hot reload** | Development-mode shared-library watching and staged reload, enabled from application configuration (`dev_hot_reload`) | `#include <drogon/drogon.h>` |
+
+</details>
+
+<details>
+<summary><strong>12. Async Runtime Utilities &amp; Observability</strong> — 11 modules (#69–#79)</summary>
+
+| # | Module | Capabilities | Header |
+| :---: | :--- | :--- | :--- |
+| 69 | **Async file I/O** | Non-blocking file operations on the event loop | `#include <drogon/utils/AsyncFile.h>` |
+| 70 | **Periodic tasks** | Recurring coroutine tasks | `#include <drogon/utils/PeriodicTask.h>` |
+| 71 | **Deadlines** | Cooperative deadline type propagated through HTTP, ORM and Redis calls | `#include <drogon/utils/Deadline.h>` |
+| 72 | **Circuit breaker and retry** | Per-client breaker configuration with jittered retries | `#include <drogon/utils/CircuitBreaker.h>` |
+| 73 | **Rate limiting** | Token-bucket limiter | `#include <drogon/RateLimiter.h>` |
+| 74 | **Arena allocator** | Bump allocation with Linux huge-page hints for per-request data | `#include <drogon/utils/Arena.h>` |
+| 75 | **Compression utilities** | Gzip (including streaming variants), brotli and zstd helpers | `#include <drogon/utils/Utilities.h>` |
+| 76 | **Coroutine support** | `Task<T>`, awaiters and `async_run` | `#include <drogon/utils/coroutine.h>` |
+| 77 | **Prometheus exporter** | Metrics endpoint plugin | `#include <drogon/plugins/PromExporter.h>` |
+| 78 | **OTLP exporter and tracing** | W3C trace-context propagation and OTLP/HTTP export | `#include <drogon/plugins/OtlpExporter.h>`, `#include <drogon/plugins/Tracing.h>` |
+| 79 | **Health checks** | Readiness/liveness endpoint plugin | `#include <drogon/plugins/HealthCheck.h>` |
+
+</details>
 
 ---
 
