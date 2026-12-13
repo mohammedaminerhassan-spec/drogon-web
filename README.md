@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mohammedaminerhassan-spec/drogon-web/main/.github/assets/drogon-web-banner.png" alt="drogon-web — Native C++20/23 High-Performance Backend Framework" width="100%" />
+  <img src=".github/assets/drogon-web-banner.png" alt="drogon-web — Native C++20/23 High-Performance Backend Framework" width="100%" />
 </p>
 
 <p align="center">
@@ -12,7 +12,6 @@
   <img src="https://img.shields.io/badge/HTTP-1.1%20%7C%202%20%7C%203-2563EB?style=flat-square" alt="HTTP/1.1 HTTP/2 HTTP/3" />
   <img src="https://img.shields.io/badge/WebSocket-AVX2%20SIMD-7C3AED?style=flat-square" alt="WebSocket AVX2" />
   <img src="https://img.shields.io/badge/gRPC-Native-244C5A?style=flat-square" alt="gRPC" />
-  <br />
   <img src="https://img.shields.io/badge/PostgreSQL-336791?style=flat-square&logo=postgresql&logoColor=white" alt="PostgreSQL" />
   <img src="https://img.shields.io/badge/Redis-RESP3-DC382D?style=flat-square&logo=redis&logoColor=white" alt="Redis" />
   <img src="https://img.shields.io/badge/MongoDB-47A248?style=flat-square&logo=mongodb&logoColor=white" alt="MongoDB" />
