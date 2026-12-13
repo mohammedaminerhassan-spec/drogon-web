@@ -1335,9 +1335,9 @@ if(NOT ARGON2_LIBRARY)
     message(FATAL_ERROR "libargon2 not found (install libargon2-dev)")
 endif()
 target_link_libraries(${PROJECT_NAME} PRIVATE OpenSSL::Crypto ${ARGON2_LIBRARY})
-add_library(drogon_simdjson STATIC ${PROJECT_SOURCE_DIR}/simdjson/simdjson.cpp)
+add_library(drogon_simdjson STATIC ${PROJECT_SOURCE_DIR}/lib/third_party/simdjson/simdjson.cpp)
 target_include_directories(drogon_simdjson
-                           PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/simdjson>)
+                           PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib/third_party/simdjson>)
 set_target_properties(drogon_simdjson PROPERTIES
                       CXX_STANDARD 17
                       CXX_STANDARD_REQUIRED ON
