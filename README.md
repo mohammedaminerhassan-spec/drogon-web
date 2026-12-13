@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mohammedaminerhassan-spec/drogon-web/main/.github/assets/drogon-web-banner.jpg" alt="drogon-web — Native C++20/23 High-Performance Backend Framework" width="100%" />
+  <img src="https://raw.githubusercontent.com/mohammedaminerhassan-spec/drogon-web/main/.github/assets/drogon-web-banner.png" alt="drogon-web — Native C++20/23 High-Performance Backend Framework" width="100%" />
 </p>
 
 <p align="center">
