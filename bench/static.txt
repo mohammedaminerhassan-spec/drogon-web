@@ -1,3 +1,0 @@
-drogon bench static file
-served by GET /static via drogon::HttpResponse::newFileResponse()
-small deterministic payload for W11 before/after comparisons
