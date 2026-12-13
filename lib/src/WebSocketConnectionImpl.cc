@@ -75,9 +75,6 @@ inline size_t applyMaskAvx2Blocks(char *out,
     return i;
 }
 #endif
-// XORs len bytes with the repeating 4 byte masking key. The keystream
-// phase is zero at every call site (payload start, or a chunk whose
-// offset is a multiple of 4), for both directions of the connection.
 inline void applyWebSocketMask(char *out,
                                const char *in,
                                size_t len,
@@ -96,11 +93,6 @@ inline void applyWebSocketMask(char *out,
     for (; i < len; ++i)
         out[i] = static_cast<char>(in[i] ^ maskBytes[i % 4]);
 }
-// Fast UTF-8 validation for reassembled text payloads and close
-// reasons. Small inputs go through the scalar validator in Utilities
-// and larger inputs through the SIMD validator vendored with simdjson.
-// Both validators implement RFC 3629 (no overlong forms, no
-// surrogates, nothing above U+10FFFF), so the verdict is identical.
 inline bool isValidUtf8Text(const char *data, size_t len)
 {
     if (len >= 64)

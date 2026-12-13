@@ -13,12 +13,6 @@ EventLoopThreadPool::EventLoopThreadPool(size_t threadNum,
 void EventLoopThreadPool::start()
 {
 #if defined(__linux__)
-    // Default to pinning each loop thread to a distinct core on
-    // Linux.  The threads were already spawned by the constructor
-    // and re-check the affinity configuration right before
-    // EventLoop::loop(), so enabling it here still takes effect.
-    // TRANTOR_NO_AFFINITY opts out, and an explicit earlier call
-    // to setCpuAffinity() (true or false) is always respected.
     if (!cpuAffinityConfigured_.load(std::memory_order_relaxed) &&
         !affinityDisabledByEnvironment())
     {

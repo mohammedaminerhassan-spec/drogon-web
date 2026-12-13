@@ -11,10 +11,6 @@ namespace security
 
 bool constantTimeEqual(std::string_view a, std::string_view b) noexcept
 {
-    // drogon::utils::constantTimeEqual uses CRYPTO_memcmp over the
-    // common prefix and folds the length difference into the result
-    // (see lib/src/Utilities.cc). This wrapper keeps OpenSSL headers
-    // out of the public security headers.
     return drogon::utils::constantTimeEqual(a, b);
 }
 

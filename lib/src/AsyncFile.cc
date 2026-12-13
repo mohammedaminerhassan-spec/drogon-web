@@ -55,8 +55,6 @@ struct AsyncFile::Impl
             job();
         }
     }
-
-    // Delivers `deliver` on the loop thread when a loop exists.
     void deliver(std::function<void()> deliver)
     {
         if (loop != nullptr)
@@ -223,7 +221,7 @@ struct ReadAwaiter : drogon::CallbackAwaiter<std::string>
             file->readAll(path, std::move(complete));
     }
 };
-}  // namespace
+}
 
 Task<std::string> asyncReadAll(AsyncFile &file, std::string path)
 {
@@ -281,7 +279,7 @@ Task<std::optional<AsyncFileStat>> asyncStat(AsyncFile &file,
     awaiter.path = std::move(path);
     co_return co_await awaiter;
 }
-#endif  // __cpp_impl_coroutine
+#endif
 
-}  // namespace utils
-}  // namespace drogon
+}
+}

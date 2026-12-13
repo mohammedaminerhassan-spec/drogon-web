@@ -93,9 +93,6 @@ class TRANTOR_EXPORT TcpServer : NonCopyable
     {
         readBufferInitCap_ = capBytes;
     }
-    // Opt-in Linux MSG_ZEROCOPY for large sends on accepted
-    // connections (off by default; per-connection fallback to
-    // plain sends when the kernel rejects it).
     void setZeroCopyEnabled(bool enabled)
     {
         zeroCopyEnabled_ = enabled;

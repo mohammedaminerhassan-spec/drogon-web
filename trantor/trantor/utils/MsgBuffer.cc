@@ -18,10 +18,6 @@ static constexpr size_t kShrinkMinBufferSize{64 * 1024};
 MsgBuffer::MsgBuffer(size_t len)
     : head_(kBufferOffset), initCap_(len), tail_(head_)
 {
-    // Lazy allocation: no storage until first append/readFd.
-    // initCap_ only sizes the first growth step. At C10M idle
-    // connection counts this keeps per-connection buffer RAM at
-    // zero for connections that never (or no longer) carry data.
 }
 
 void MsgBuffer::ensureWritableBytes(size_t len)
@@ -190,10 +186,6 @@ ssize_t MsgBuffer::readFd(int fd, int *retErrno)
     }
     else
     {
-        // tail_ + writable == buffer_.size() for an allocated
-        // buffer; for the lazy empty state writable is 0 and
-        // tail_ must stay at head_ (8) so append() below sees a
-        // valid readableBytes() instead of an underflow.
         tail_ += writable;
         append(extBuffer, n - writable);
     }
@@ -235,9 +227,6 @@ uint64_t MsgBuffer::readInt64()
 
 void MsgBuffer::addInFront(const char *buf, size_t len)
 {
-    // The in-place branches require allocated storage; a lazy
-    // empty buffer has head_ == 8 with no allocation behind it
-    // and must take the growing path below.
     if (!buffer_.empty() && head_ >= len)
     {
         memcpy(begin() + head_ - len, buf, len);

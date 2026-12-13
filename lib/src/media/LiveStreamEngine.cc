@@ -38,9 +38,6 @@ void LiveStreamEngine::publishFrame(uint64_t ptsUs,
             std::chrono::duration_cast<std::chrono::microseconds>(
                 segmentDuration_)
                 .count());
-        // Cut on keyframe after at least half the target duration
-        // (low-latency cadence), or unconditionally at/after the
-        // target duration of media time.
         if (elapsedUs >= targetUs ||
             (keyFrame && targetUs > 0 && elapsedUs >= targetUs / 2 &&
              elapsedUs > 0))
@@ -54,10 +51,6 @@ void LiveStreamEngine::publishFrame(uint64_t ptsUs,
 
 uint64_t LiveStreamEngine::flushSegment()
 {
-    // The push happens under mutex_: sequence assignment (latest+1)
-    // and the ring publish must be atomic with respect to other
-    // cutter threads, otherwise two segments could swap order or
-    // share a sequence number inside their stored copies.
     std::lock_guard<std::mutex> lock(mutex_);
     if (!pendingHasFrames_ || pending_.empty())
         return 0;
@@ -119,7 +112,6 @@ std::string LiveStreamEngine::renderPlaylist() const
                   "#EXT-X-MEDIA-SEQUENCE:%llu\n",
                   static_cast<unsigned long long>(oldest));
     out.append(buf);
-    // Walk the resident window with a scratch cursor.
     MediaRingBuffer<LiveSegment>::Cursor cursor;
     cursor.nextSequence = oldest;
     for (uint64_t seq = oldest; seq <= latest; ++seq)
@@ -152,5 +144,5 @@ uint64_t LiveStreamEngine::latestSequence() const
     return ring_.latestSequence();
 }
 
-}  // namespace media
-}  // namespace drogon
+}
+}

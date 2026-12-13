@@ -79,8 +79,6 @@ class TRANTOR_EXPORT TcpClient : NonCopyable,
     }
     void setSockOptCallback(const SockOptCallback &cb);
     void setSockOptCallback(SockOptCallback &&cb);
-    // Opt-in Linux MSG_ZEROCOPY for large sends on this client's
-    // connection (off by default; falls back per-connection).
     void setZeroCopyEnabled(bool enabled)
     {
         zeroCopyEnabled_ = enabled;

@@ -1,9 +1,5 @@
 #include "Http3Server.h"
 #ifdef USE_HTTP3
-// Scaffold for the QUIC listener described in Http3Server.h. Only
-// the Linux UDP socket setup and altSvcHeaderValue() are functional;
-// the ngtcp2/nghttp3 pump and stream dispatch below are stubs.
-
 #include <trantor/utils/Logger.h>
 #include <cerrno>
 #include <cstring>

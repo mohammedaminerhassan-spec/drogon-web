@@ -1,50 +1,4 @@
 #pragma once
-
-// Zero-DOM JSON serialization directly into a caller-owned sink.
-//
-// Unlike JsonValue (which materializes a DOM), the writers here walk the
-// value once and append bytes straight to the sink: std::string,
-// trantor::MsgBuffer, or any type with append(std::string_view),
-// append(const char *, std::size_t) and append(char). For Arena-backed
-// output use ArenaJsonSink, whose finish() copies the document built
-// in its temporary string into the arena with a single arena
-// allocation for the finished document (plus block growth inside the
-// arena itself).
-//
-// Supported values:
-//   - std::nullptr_t / std::nullopt_t          -> null
-//   - bool                                     -> true/false
-//   - integral types                           -> decimal (std::to_chars)
-//   - floating point                           -> shortest round-trip
-//     digits (std::to_chars); non-finite values become null because JSON
-//     has no representation for them
-//   - enum                                     -> underlying integer value
-//   - std::string, std::string_view, const char *, char arrays, char
-//                                              -> escaped JSON string
-//     (SWAR-accelerated scan for control characters, '"' and '\\')
-//   - std::optional<T>                         -> null or contained value
-//   - ranges (vector, array, set, ...)         -> JSON array
-//   - maps with string-convertible keys        -> JSON object
-//   - std::pair<A, B> / std::tuple<...>        -> JSON array of elements
-//   - struct types                             -> JsonSerializeTraits
-//     specialization (member names cannot be enumerated before C++26):
-//
-//   template <>
-//   struct drogon::detail::JsonSerializeTraits<MyStruct>
-//   {
-//       template <drogon::detail::JsonSink Sink>
-//       static void write(const MyStruct &v, Sink &out)
-//       {
-//           drogon::detail::writeObject(out, [&](auto &obj) {
-//               obj.member("id", v.id);
-//               obj.member("name", v.name);
-//           });
-//       }
-//   };
-//
-// That type is then serializable anywhere the primitives above are,
-// including inside containers and nested structs.
-
 #include <drogon/exports.h>
 #include <drogon/utils/Arena.h>
 
@@ -65,28 +19,17 @@ namespace drogon
 {
 namespace detail
 {
-
-// ---------------------------------------------------------------------------
-// Sink concept and Arena adapter
-// ---------------------------------------------------------------------------
-
 template <typename S>
 concept JsonSink = requires(S &sink, const char *data, std::size_t len,
                             std::string_view text) {
     sink.append(data, len);
     sink.append(text);
 };
-
-// Single-character append that only relies on the two-argument form, so
-// std::string and trantor::MsgBuffer both satisfy it.
 template <JsonSink Sink>
 inline void appendJsonChar(Sink &sink, char ch)
 {
     sink.append(&ch, 1);
 }
-
-// Growable byte sink backed by a temporary string; finish() copies the
-// document into the arena with a single allocation.
 class ArenaJsonSink
 {
   public:
@@ -112,22 +55,14 @@ class ArenaJsonSink
     utils::Arena &arena_;
     std::string buffer_;
 };
-
-// ---------------------------------------------------------------------------
-// String escaping (SWAR fast scan, byte-identical to the scalar rules)
-// ---------------------------------------------------------------------------
-
 namespace json_escape_detail
 {
 inline constexpr std::uint64_t kOnes = 0x0101010101010101ULL;
 inline constexpr std::uint64_t kHighs = 0x8080808080808080ULL;
-
-// True when any byte of w is < n (classic SWAR has-less-than).
 inline bool hasByteLessThan(std::uint64_t w, std::uint64_t n) noexcept
 {
     return ((w - kOnes * n) & ~w & kHighs) != 0;
 }
-// True when any byte of w equals broadcast byte b.
 inline bool hasByteEqual(std::uint64_t w, std::uint64_t b) noexcept
 {
     const std::uint64_t x = w ^ (kOnes * b);
@@ -178,9 +113,7 @@ inline void appendEscapedByte(Sink &sink, unsigned char c)
         }
     }
 }
-}  // namespace json_escape_detail
-
-// Appends text to sink as a quoted, escaped JSON string.
+}
 template <JsonSink Sink>
 inline void appendJsonString(Sink &sink, std::string_view text)
 {
@@ -226,19 +159,10 @@ inline void appendJsonString(Sink &sink, std::string_view text)
     flush(n);
     appendJsonChar(sink, '"');
 }
-
-// ---------------------------------------------------------------------------
-// Trait customization point for structs
-// ---------------------------------------------------------------------------
-
 template <typename T>
-struct JsonSerializeTraits;  // primary template intentionally undefined
-
-// Forward declaration of the recursive entry point.
+struct JsonSerializeTraits;
 template <JsonSink Sink, typename T>
 void writeJsonValue(Sink &sink, const T &value);
-
-// Stateful builder handed to trait specializations by writeObject().
 template <JsonSink Sink>
 class JsonObjectBuilder
 {
@@ -255,8 +179,6 @@ class JsonObjectBuilder
         appendJsonChar(sink_, ':');
         writeJsonValue(sink_, value);
     }
-
-    // Members whose value is conditionally present.
     template <typename T>
     void memberIf(bool condition, std::string_view name, const T &value)
     {
@@ -277,11 +199,6 @@ inline void writeObject(Sink &sink, F &&writeMembers)
     std::forward<F>(writeMembers)(builder);
     appendJsonChar(sink, '}');
 }
-
-// ---------------------------------------------------------------------------
-// Element helpers for tuples/pairs
-// ---------------------------------------------------------------------------
-
 template <JsonSink Sink, typename Tuple, std::size_t... I>
 inline void writeTupleElements(Sink &sink,
                                const Tuple &tuple,
@@ -298,11 +215,6 @@ inline void writeTupleElements(Sink &sink,
     (emitOne(std::get<I>(tuple)), ...);
     appendJsonChar(sink, ']');
 }
-
-// ---------------------------------------------------------------------------
-// Category concepts
-// ---------------------------------------------------------------------------
-
 template <typename T>
 concept JsonStringLike =
     std::same_as<std::decay_t<T>, std::string> ||
@@ -335,11 +247,6 @@ template <typename T, typename Sink>
 concept HasJsonSerializeTraitsFor = requires(const T &v, Sink &sink) {
     JsonSerializeTraits<std::decay_t<T>>::write(v, sink);
 };
-
-// ---------------------------------------------------------------------------
-// Recursive entry point
-// ---------------------------------------------------------------------------
-
 template <JsonSink Sink, typename T>
 void writeJsonValue(Sink &sink, const T &value)
 {
@@ -407,7 +314,6 @@ void writeJsonValue(Sink &sink, const T &value)
     else if constexpr (requires { value.has_value(); } &&
                        requires { *value; })
     {
-        // std::optional<T> (and optional-like types with the same shape).
         if (!value.has_value())
             sink.append("null", 4);
         else
@@ -459,19 +365,10 @@ void writeJsonValue(Sink &sink, const T &value)
                       "drogon::detail::JsonSerializeTraits<T> for structs");
     }
 }
-
-// ---------------------------------------------------------------------------
-// Public convenience entry points (drogon::json:: namespace below)
-// ---------------------------------------------------------------------------
-
-}  // namespace detail
+}
 
 namespace json
 {
-
-// Serializes value into sink. Returns the number of bytes appended when
-// the sink reports them (a std::string sink drives the count); sinks
-// without a size() simply receive the bytes and report zero.
 template <detail::JsonSink Sink, typename T>
 inline std::size_t toJson(Sink &sink, const T &value)
 {
@@ -487,10 +384,6 @@ inline std::size_t toJson(Sink &sink, const T &value)
         return 0;
     }
 }
-
-// Serializes into a fresh std::string. Note: this allocates the result
-// string exactly once (plus growth); prefer a caller-owned sink on hot
-// paths.
 template <typename T>
 inline std::string toJsonString(const T &value)
 {
@@ -498,11 +391,5 @@ inline std::string toJsonString(const T &value)
     detail::writeJsonValue(out, value);
     return out;
 }
-
-// Serializes into a trantor::MsgBuffer (defined against the buffer's
-// append() surface; include <trantor/utils/MsgBuffer.h> at the call site
-// if the type is not already complete there). Instantiation happens in
-// user translation units, so no trantor header is forced on includers.
-
-}  // namespace json
-}  // namespace drogon
+}
+}

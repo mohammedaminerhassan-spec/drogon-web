@@ -27,9 +27,6 @@ class DROGON_EXPORT AccessLogger : public drogon::Plugin<AccessLogger>
     bool useLocalTime_{true};
     bool showMicroseconds_{true};
     bool useCustomTimeFormat_{false};
-    // Structured audit mode: log_format == "json" emits one JSON
-    // object per request (method/path/status/latency/trace-id/
-    // subject/remote) and never headers, bodies, or query strings.
     bool jsonAuditMode_{false};
     std::string timeFormat_;
     static bool useRealIp_;

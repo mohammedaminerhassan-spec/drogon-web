@@ -334,12 +334,6 @@ void Sqlite3Connection::execSqlInQueue(
         resultPtr->columnNames_.push_back(name);
         resultPtr->columnNamesMap_.insert({name, i});
     }
-
-    // Abort a long-running step once the deadline expires. The
-    // handler is consulted every N VM instructions; returning 1
-    // makes sqlite3_step() stop with SQLITE_INTERRUPT. It is always
-    // cleared again before any callback runs, so later statements on
-    // this connection are unaffected.
     const bool hasDeadline = !deadline.isNone();
     if (hasDeadline)
     {
@@ -406,15 +400,6 @@ void Sqlite3Connection::execSqlInQueue(
     }
     if (paraNum > 0 && newStmt)
     {
-        // Bound the per-connection statement cache. Without a cap,
-        // every distinct parameterized SQL text ever executed on this
-        // long-lived connection retains its SQL copy and prepared
-        // statement forever. Evicting an arbitrary entry (the
-        // lexicographically smallest SQL text) is safe here: this
-        // connection is serialised on its own loop thread, the
-        // evicted statement is not the one just executed (that SQL
-        // text is not in the cache yet), and a later execution of the
-        // evicted SQL simply re-prepares it.
         if (kMaxCachedStmts != 0 &&
             stmts_.size() >= kMaxCachedStmts)
         {

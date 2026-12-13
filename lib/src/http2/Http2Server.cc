@@ -45,10 +45,6 @@ struct Http2ResponseHolder
     uint64_t remaining{0};
     std::function<std::size_t(char *, std::size_t)> streamCallback;
     bool streamFinished{false};
-    // kAsyncStream (push-model async streams such as SSE bridged onto
-    // HTTP/2): producer appends under asyncMutex; the nghttp2 read
-    // callback drains. asyncOffset is the consumed prefix of
-    // asyncPending; the buffer is cleared when fully drained.
     std::mutex asyncMutex;
     std::string asyncPending;
     size_t asyncOffset{0};
@@ -56,11 +52,6 @@ struct Http2ResponseHolder
     std::vector<std::string> storage;
     std::vector<nghttp2_nv> nvs;
 };
-
-// Push-model async stream feeding an HTTP/2 stream's DATA frames.
-// Producers (for example SseEmitter through a raw-mode ResponseStream)
-// append bytes from any thread; each append schedules a resume of the
-// suspended nghttp2 data source on the connection loop.
 class Http2AsyncStream final : public trantor::AsyncStream
 {
   public:
@@ -364,15 +355,6 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
             flushWrites();
         }
     }
-
-    // Loop-thread only: resumes a stream whose data source returned
-    // NGHTTP2_ERR_DEFERRED after an async-stream producer appended
-    // more bytes (or closed the stream). resume_data moves the
-    // deferred DATA frame back to the outgoing queue; the flush
-    // that follows drives the read callback again. Calling
-    // resume_data on a stream with no deferred DATA frame is a
-    // harmless NGHTTP2_ERR_INVALID_ARGUMENT, so producers may wake
-    // unconditionally after every append/close.
     void resumeAsyncStream(int32_t streamId)
     {
         if (closed || !session)
@@ -776,12 +758,6 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
         if (respImpl->asyncStreamCallback() && !state->isHead &&
             respImpl->contentLengthIsAllowed())
         {
-            // Push-model async stream (e.g. SSE): bridge onto HTTP/2
-            // DATA frames. The producer writes into the holder queue
-            // through Http2AsyncStream (raw mode: no chunked framing);
-            // the read callback drains it and defers the DATA frame
-            // (NGHTTP2_ERR_DEFERRED) when empty but not closed; the
-            // producer wakes the stream via resumeAsyncStream().
             auto holder = acquireResponseHolder();
             holder->kind = Http2ResponseHolder::Kind::kAsyncStream;
             state->responded = true;
@@ -1213,15 +1189,6 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
                     *dataFlags |= NGHTTP2_DATA_FLAG_EOF;
                     return 0;
                 }
-                // Producer has not written yet: defer the DATA frame.
-                // NGHTTP2_ERR_DEFERRED (not NGHTTP2_ERR_WOULDBLOCK)
-                // is the documented suspension mechanism for data
-                // source read callbacks: nghttp2 removes the DATA
-                // frame from the outgoing queue until
-                // nghttp2_session_resume_data() moves it back.
-                // Returning WOULDBLOCK here never defers anything,
-                // resume_data then fails with INVALID_ARGUMENT and
-                // the stream stalls after the first chunk.
                 return NGHTTP2_ERR_DEFERRED;
             }
         }
@@ -1673,8 +1640,6 @@ int http2OnStreamClose(nghttp2_session *session,
             state->dataHolder->kind ==
                 Http2ResponseHolder::Kind::kAsyncStream)
         {
-            // Producer writes after this point fail cleanly instead
-            // of queueing bytes for a dead stream.
             std::lock_guard<std::mutex> lock(state->dataHolder->asyncMutex);
             state->dataHolder->asyncClosed = true;
             state->dataHolder->asyncPending.clear();

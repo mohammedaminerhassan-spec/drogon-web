@@ -401,10 +401,6 @@ std::unique_ptr<::grpc::ClientContext> makeGrpcClientContext(
     {
         context->AddMetadata(entry.first, entry.second);
     }
-    // W3C trace-context propagation: inject the current context
-    // unless the caller already supplied traceparent explicitly.
-    // (metadata keys are case-insensitive in gRPC; drogon callers
-    // conventionally use lowercase, matching the HTTP header name.)
     bool hasTraceparent = false;
     for (const auto &entry : options.metadata)
     {

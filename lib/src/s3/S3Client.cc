@@ -65,7 +65,6 @@ bool isDnsCompatibleBucket(const std::string &bucket)
         return false;
     if (bucket.find("..") != std::string::npos)
         return false;
-    // IPv4 address shaped names are not DNS compatible buckets.
     bool allDigitsAndDots = true;
     for (const char ch : bucket)
     {
@@ -185,7 +184,7 @@ S3Result makeValidationResult(std::string message)
     result.errorMessage = std::move(message);
     return result;
 }
-}  // namespace
+}
 
 S3Client::S3Client(S3Config config, HttpClientPtr defaultClient)
     : config_(std::move(config)), defaultClient_(std::move(defaultClient))
@@ -545,9 +544,6 @@ void S3Client::completeMultipartUpload(
                "application/xml",
                [callback = std::move(callback)](const S3Result &result) {
                    S3Result out = result;
-                   // S3 can report an error inside a 200 response to
-                   // CompleteMultipartUpload. Surface it as a failure
-                   // instead of reporting success.
                    if (out.ok() && out.response &&
                        out.response->getBody().find("<Error>") !=
                            std::string_view::npos)
@@ -782,5 +778,5 @@ Task<S3Result> S3Client::deleteObjectCoro(const std::string &bucket,
 }
 #endif
 
-}  // namespace s3
-}  // namespace drogon
+}
+}

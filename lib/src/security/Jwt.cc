@@ -31,10 +31,6 @@ constexpr std::size_t kMaxTokenLength = 16384;
 constexpr std::size_t kMaxKeyMaterialLength = 1024 * 1024;
 constexpr std::size_t kMaxJwkComponentLength = 2048;
 constexpr int64_t kMaxClockSkewSeconds = 86400;
-
-// Struct deleters (default-constructible) so that `return nullptr;`
-// works for these unique_ptr aliases in C++20; function-pointer
-// deleters are not default-initializable there.
 struct EvpPkeyDeleter
 {
     void operator()(EVP_PKEY *p) const noexcept
@@ -114,12 +110,6 @@ bool endsWithIgnoreCase(std::string_view value, std::string_view suffix)
     return startsWithIgnoreCase(value.substr(value.size() - suffix.size()),
                                 suffix);
 }
-
-// Load an EVP_PKEY from PEM or DER key material. When wantPrivate is
-// false, a private key is also accepted as a fallback so that tokens
-// can be verified with a combined PEM during tests; production callers
-// should pass a public key. Returns nullptr and clears the OpenSSL
-// error queue on failure.
 EvpPkeyPtr loadEvpKey(const JwtKey &key, bool wantPrivate)
 {
     if (!key.pem.empty())
@@ -195,8 +185,6 @@ bool evpKeyMatchesAlgorithm(const EVP_PKEY *pkey, JwtAlgorithm algorithm)
     switch (algorithm)
     {
         case JwtAlgorithm::RS256:
-            // EVP_PKEY_RSA_PSS is deliberately not accepted: RS256 is
-            // PKCS#1 v1.5 padding, not PSS.
             return baseId == EVP_PKEY_RSA;
         case JwtAlgorithm::EdDSA:
             return baseId == EVP_PKEY_ED25519;
@@ -215,8 +203,6 @@ bool evpKeyMatchesAlgorithm(const EVP_PKEY *pkey, JwtAlgorithm algorithm)
                 ERR_clear_error();
                 return false;
             }
-            // OpenSSL reports the short name "prime256v1" for P-256
-            // groups (the long name is "P-256"); accept both.
             const std::string_view group(groupName, groupLen);
             return group == "P-256" || group == "prime256v1";
 #else
@@ -237,10 +223,6 @@ void setRsaPkcs1Padding(EVP_PKEY_CTX *pctx)
         (void)EVP_PKEY_CTX_set_signature_md(pctx, EVP_sha256());
     }
 }
-
-// Sign signingInput. Returns the JWS signature form: raw R||S for
-// ES256, the EVP signature for RS256 and Ed25519. HS256 is handled by
-// the caller through HMAC.
 std::optional<std::string> signWithEvp(JwtAlgorithm algorithm,
                                        EVP_PKEY *pkey,
                                        std::string_view signingInput)
@@ -253,7 +235,6 @@ std::optional<std::string> signWithEvp(JwtAlgorithm algorithm,
     std::string signature;
     if (algorithm == JwtAlgorithm::EdDSA)
     {
-        // Ed25519 in OpenSSL requires the one-shot EVP_DigestSign API.
         EVP_PKEY_CTX *pctx = nullptr;
         if (EVP_DigestSignInit(ctx.get(), &pctx, nullptr, nullptr, pkey) != 1)
         {
@@ -316,8 +297,6 @@ std::optional<std::string> signWithEvp(JwtAlgorithm algorithm,
     signature.resize(sigLen);
     if (algorithm == JwtAlgorithm::ES256)
     {
-        // JWS ES256 signatures are raw R||S. EVP produces DER, so
-        // convert through ECDSA_SIG without touching the components.
         const unsigned char *p =
             reinterpret_cast<const unsigned char *>(signature.data());
         EcdsaSigPtr sig(
@@ -503,8 +482,6 @@ std::optional<std::string> decodeStrictImpl(std::string_view input)
         bytes[outPos++] =
             static_cast<unsigned char>(((v1 & 0xF) << 4) | (v2 >> 2));
     }
-    // Canonical form check rejects non-zero trailing bits that a lax
-    // decoder would silently drop.
     if (encodeSegment(out) != input)
         return std::nullopt;
     return out;
@@ -622,7 +599,7 @@ std::optional<JwtKey> derPublicKeyFromParams(JwtAlgorithm algorithm,
 }
 #endif
 
-} // namespace
+}
 
 std::string_view toString(JwtAlgorithm algorithm) noexcept
 {

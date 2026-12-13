@@ -83,9 +83,6 @@ class Sqlite3Connection : public DbConnection,
     trantor::EventLoopThread loopThread_;
     std::shared_ptr<sqlite3> connectionPtr_;
     std::shared_ptr<SharedMutex> sharedMutexPtr_;
-    // Cap on stmtsMap_/stmts_ entries per connection, mirroring the
-    // bounded prepared-statement caches in the PostgreSQL (256) and
-    // MySQL (64) connections.
     static constexpr size_t kMaxCachedStmts = 256;
     std::unordered_map<std::string_view, std::shared_ptr<sqlite3_stmt>>
         stmtsMap_;

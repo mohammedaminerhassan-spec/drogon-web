@@ -396,8 +396,6 @@ void DbClientImpl::handleNewTask(const DbConnectionPtr &connPtr)
     std::function<void(const std::shared_ptr<Transaction> &)> transCallback;
     TransactionType transType{TransactionType::Deferred};
     std::shared_ptr<SqlCmd> cmd;
-    // Loop so that buffered commands whose deadline expired while
-    // waiting are failed and skipped without losing the connection.
     for (;;)
     {
         transCallback = nullptr;

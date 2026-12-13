@@ -1,22 +1,4 @@
 #pragma once
-
-// Lock-free single-producer/multi-consumer broadcast ring for media
-// frames and segments.
-//
-// Semantics are fan-out, not competing-consumer: every Cursor sees
-// every item in publish order. The producer never blocks; when it
-// laps a slow consumer the consumer's next read jumps to the oldest
-// still-resident item and the gap is accounted in Cursor::dropped.
-// Items are held as shared_ptr<const T>, so a reader keeps its frame
-// alive after the slot is overwritten (ref-counted frames), and the
-// producer's overwrite only replaces the slot's pointer.
-//
-// Threading: push() is single-producer (call externally serialized
-// if several producer threads exist). read() may be called from any
-// number of threads, each with its own Cursor (a Cursor itself must
-// not be read concurrently). All atomics are lock-free operations on
-// the hot path; slots are cache-line aligned.
-
 #include <drogon/exports.h>
 
 #include <atomic>
@@ -61,14 +43,10 @@ class MediaRingBuffer
     {
         return slots_.size();
     }
-
-    // Sequence of the most recently published item (0 when empty).
     uint64_t latestSequence() const
     {
         return writeSequence_.load(std::memory_order_acquire);
     }
-
-    // Sequence of the oldest item still resident in the ring.
     uint64_t oldestSequence() const
     {
         const uint64_t latest = latestSequence();
@@ -76,8 +54,6 @@ class MediaRingBuffer
             return 1;
         return latest >= slots_.size() ? latest - slots_.size() + 1 : 1;
     }
-
-    // Publishes one item. Returns its 1-based sequence number.
     uint64_t push(T value)
     {
         const uint64_t sequence =
@@ -89,13 +65,6 @@ class MediaRingBuffer
         slot.sequence.store(sequence, std::memory_order_release);
         return sequence;
     }
-
-    // Reads the next unread item for `cursor`. Returns nullptr when
-    // caught up. On return *sequenceOut (when given) holds the
-    // item's sequence and cursor.nextSequence has advanced past it.
-    // If the producer lapped this cursor, the gap is added to
-    // cursor.dropped and reading resumes at the oldest resident
-    // item.
     std::shared_ptr<const T> read(Cursor &cursor,
                                   uint64_t *sequenceOut = nullptr) const
     {
@@ -115,9 +84,6 @@ class MediaRingBuffer
                                        static_cast<uint64_t>(mask_)];
             if (slot.sequence.load(std::memory_order_acquire) != current)
             {
-                // Overwritten between the bounds check and the slot
-                // load (or a torn publish): count one drop and retry
-                // from the next sequence.
                 ++cursor.dropped;
                 cursor.nextSequence = current + 1;
                 continue;
@@ -129,8 +95,6 @@ class MediaRingBuffer
                 cursor.nextSequence = current + 1;
                 continue;
             }
-            // Re-validate: the publish may have been overwritten
-            // while we loaded the frame pointer.
             if (slot.sequence.load(std::memory_order_acquire) != current)
             {
                 ++cursor.dropped;
@@ -158,9 +122,6 @@ class MediaRingBuffer
     const std::size_t mask_;
     alignas(64) std::atomic<uint64_t> writeSequence_{0};
 };
-
-// One video/audio frame as published by capture or transcoding.
-// Payload is shared so fan-out readers never copy media bytes.
 struct MediaFrame
 {
     uint64_t ptsUs{0};
@@ -169,5 +130,5 @@ struct MediaFrame
     std::shared_ptr<const std::string> payload;
 };
 
-}  // namespace media
-}  // namespace drogon
+}
+}

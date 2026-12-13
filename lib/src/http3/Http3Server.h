@@ -17,15 +17,6 @@
 
 namespace drogon
 {
-// HTTP/3 over QUIC listener (Transport::kQuic), compiled only when
-// USE_HTTP3 is defined and the ngtcp2/nghttp3 libraries are linked.
-//
-// Current state: this is a scaffold, not a working HTTP/3 server.
-// start() creates the UDP socket on Linux and registers read/write
-// callbacks, and altSvcHeaderValue() builds the Alt-Svc advertisement
-// header. The QUIC connection pump, request dispatch and response
-// sending are no-ops, so no HTTP/3 requests are served yet. Do not
-// advertise h3 to clients until the pump is implemented.
 class Http3Server : public trantor::NonCopyable
 {
   public:

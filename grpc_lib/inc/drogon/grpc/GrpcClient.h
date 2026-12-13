@@ -117,11 +117,6 @@ struct GrpcCallOptions
     std::chrono::milliseconds timeout{0};
     std::chrono::system_clock::time_point deadline{};
     bool hasDeadline{false};
-    // Application deadline from drogon::Deadline (steady-clock
-    // based). When set and not none, it takes precedence over
-    // deadline/timeout: an already-expired deadline fails the call
-    // before it starts, otherwise the remaining time is converted
-    // to a system-clock deadline for grpc::ClientContext.
     std::optional<Deadline> drogonDeadline;
     std::map<std::string, std::string> metadata;
 

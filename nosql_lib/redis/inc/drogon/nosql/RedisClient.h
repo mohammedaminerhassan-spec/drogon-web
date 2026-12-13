@@ -82,14 +82,6 @@ class DROGON_EXPORT RedisClient
                                   RedisExceptionCallback &&exceptionCallback,
                                   std::string command,
                                   ...) noexcept = 0;
-    // Deadline-aware variant of execCommandAsync. The deadline is
-    // checked before dispatch and again before a buffered command is
-    // sent; the client layer also arms a timer for the remaining
-    // time. hiredis has no per-command cancel, so a command already
-    // sent may still run on the server after the deadline fires; the
-    // connection is intentionally not closed, because other commands
-    // may be pipelined on it. Deadline::none() is exactly
-    // execCommandAsync.
     template <typename... Args>
     void execCommandAsyncWithDeadline(Deadline deadline,
                                       RedisResultCallback &&resultCallback,
@@ -232,9 +224,6 @@ class DROGON_EXPORT RedisTransaction : public RedisClient
   public:
     virtual void execute(RedisResultCallback &&resultCallback,
                          RedisExceptionCallback &&exceptionCallback) = 0;
-    // The deadline applies to the whole pipeline: it is published for
-    // the EXEC dispatch in execute(), and the transaction client
-    // layer checks it for every queued command as commands are sent.
     void executeWithDeadline(Deadline deadline,
                              RedisResultCallback &&resultCallback,
                              RedisExceptionCallback &&exceptionCallback)

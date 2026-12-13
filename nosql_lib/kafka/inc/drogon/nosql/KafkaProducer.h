@@ -53,12 +53,6 @@ class DROGON_EXPORT KafkaProducer
         produce(topic, key, value, {}, std::move(resultCallback),
                 std::move(exceptionCallback));
     }
-    // Deadline-aware produce. An already-expired deadline fails
-    // through the exception callback without enqueueing. A deadline
-    // that expires after enqueue is not enforced per-message here:
-    // delivery timing on an in-flight message is governed by the
-    // librdkafka configuration (message.timeout.ms), which this
-    // wrapper deliberately does not rewrite for all messages.
     void produceWithDeadline(
         Deadline deadline,
         const std::string &topic,
@@ -86,9 +80,6 @@ class DROGON_EXPORT KafkaProducer
                 std::move(exceptionCallback));
     }
     virtual int flush(int timeoutMs) = 0;
-    // Flush bounded by the deadline instead of an explicit timeout:
-    // flushes with whatever time remains (0 when already expired).
-    // Returns the number of messages still unflushed, like flush().
     int flushWithDeadline(const Deadline &deadline)
     {
         if (deadline.isNone())

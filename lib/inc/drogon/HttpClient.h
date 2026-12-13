@@ -132,12 +132,6 @@ class DROGON_EXPORT HttpClient : public trantor::NonCopyable
     virtual void setMaxRetries(size_t maxRetries) = 0;
     virtual void setRetryNonIdempotent(bool allow) = 0;
     virtual void setDnsCacheTimeout(size_t seconds) = 0;
-    // SSRF protection for outbound requests. Disabled by default
-    // (local/dev endpoints keep working). When a policy is set,
-    // every resolved destination is checked after DNS resolution
-    // and before connecting; blocked destinations fail the request
-    // with ReqResult::BadServerAddress. Default implementation is
-    // a no-op for interface compatibility.
     virtual void setSsrfPolicy(const security::SsrfPolicy &policy)
     {
         (void)policy;

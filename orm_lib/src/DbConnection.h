@@ -41,9 +41,6 @@ struct SqlCmd
     std::vector<int> formats_;
     QueryCallback callback_;
     ExceptPtrCallback exceptionCallback_;
-    // Per-command deadline captured at dispatch time. Deadline::none()
-    // (the default) means no per-command deadline; the client-wide
-    // timeout configured with DbClient::setTimeout still applies.
     Deadline deadline_;
     std::string preparingStatement_;
 #if LIBPQ_SUPPORTS_BATCH_MODE
@@ -108,13 +105,6 @@ class DbConnection : public trantor::NonCopyable
         std::function<void(const std::exception_ptr &)> &&exceptCallback) = 0;
     virtual void batchSql(
         std::deque<std::shared_ptr<SqlCmd>> &&sqlCommands) = 0;
-
-    // execSql with a per-command deadline. The default implementation
-    // ignores the deadline and forwards to execSql; connection types
-    // with a real cancellation mechanism override it (PostgreSQL
-    // PQcancel, SQLite3 progress handler). MySQL currently only
-    // checks the deadline before the statement starts, because a
-    // KILL QUERY from a second connection is not wired up.
     virtual void execSqlWithDeadline(
         std::string_view &&sql,
         size_t paraNum,

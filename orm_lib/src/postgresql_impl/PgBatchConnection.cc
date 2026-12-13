@@ -25,7 +25,6 @@ bool checkSql(const std::string_view &sql_)
 {
     if (sql_.length() > 1024)
         return true;
-    // Case-insensitive substring search without copying the SQL text.
     static const char *const keywords[] = {"update",
                                            "into",
                                            "delete",

@@ -48,8 +48,6 @@ class DROGON_EXPORT KafkaConsumer
                       int32_t partition,
                       int64_t offset,
                       int timeoutMs = 5000) = 0;
-    // seek() bounded by a deadline instead of an explicit timeout.
-    // An already-expired deadline seeks with a 0 ms timeout.
     void seekWithDeadline(const std::string &topic,
                           int32_t partition,
                           int64_t offset,

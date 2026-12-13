@@ -911,11 +911,6 @@ void MysqlConnection::execSqlInLoop(
     }
     if (drogon::internal::deadlineExpired(deadline))
     {
-        // Checked before the statement starts. There is no
-        // in-flight cancellation here: no second connection is kept
-        // for KILL QUERY, so a statement that already started runs
-        // to completion on the server while the client layer has
-        // already reported the timeout to the caller.
         exceptCallback(std::make_exception_ptr(TimeoutError(
             "SQL execution deadline exceeded before dispatch")));
         if (idleCb_)

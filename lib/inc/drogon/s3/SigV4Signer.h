@@ -27,14 +27,6 @@ struct SigV4Credentials
     std::string region;
     std::string service{"s3"};
 };
-
-// Request data handed to the signer. canonicalUri must already be
-// URI encoded (see uriEncode) and canonicalQuery must be the joined,
-// sorted "name=value&..." string; S3 does not normalize the URI
-// further. headers must contain at least host and x-amz-date; header
-// names are lowercased and values trimmed by the signer. payloadHash
-// is the lowercase hex SHA-256 of the request body (use
-// sha256Hex("") for an empty body, see also kUnsignedPayload).
 struct SigV4Request
 {
     std::string method;
@@ -46,13 +38,6 @@ struct SigV4Request
     std::string dateStamp;
     std::string authorization;
 };
-
-// Header only AWS Signature Version 4 signer. SHA-256 and HMAC-SHA256
-// reuse the helpers in drogon::utils (trantor SHA-256 and the OpenSSL
-// EVP_MAC HMAC implementation behind utils::hmacSha256), so no new
-// cryptographic dependency is introduced. HMAC failures in the utils
-// layer throw std::runtime_error; sign() catches that and reports
-// failure through its return value.
 class DROGON_EXPORT SigV4Signer
 {
   public:
@@ -68,9 +53,6 @@ class DROGON_EXPORT SigV4Signer
     {
         return credentials_;
     }
-
-    // Lowercase hex SHA-256 of the input. (utils::getSha256 returns
-    // uppercase hex; SigV4 requires lowercase.)
     static std::string sha256Hex(std::string_view data)
     {
         std::string hex = data.empty()
@@ -83,9 +65,6 @@ class DROGON_EXPORT SigV4Signer
         }
         return hex;
     }
-
-    // RFC 3986 percent encoding. Unreserved characters and, unless
-    // encodeSlash is set, '/' pass through unchanged.
     static std::string uriEncode(std::string_view value, bool encodeSlash)
     {
         static constexpr char kHexDigits[] = "0123456789ABCDEF";
@@ -111,8 +90,6 @@ class DROGON_EXPORT SigV4Signer
         }
         return out;
     }
-
-    // Current UTC time as {amzDate, dateStamp} for SigV4 headers.
     static std::pair<std::string, std::string> nowAmzDate()
     {
         const std::time_t now = std::time(nullptr);
@@ -122,8 +99,6 @@ class DROGON_EXPORT SigV4Signer
 #else
         gmtime_r(&now, &tm);
 #endif
-        // to_chars instead of snprintf: no truncation warnings, and the
-        // zero padding to the fixed SigV4 widths is explicit.
         const auto appendField = [](std::string &out, int value, int width) {
             char buf[16];
             const auto result =
@@ -153,9 +128,6 @@ class DROGON_EXPORT SigV4Signer
         appendField(dateStamp, tm.tm_mday, 2);
         return {amzDate, dateStamp};
     }
-
-    // Canonical headers string (each "name:value" line LF terminated)
-    // paired with the semicolon joined signed header list.
     static std::pair<std::string, std::string> canonicalHeaders(
         const std::vector<std::pair<std::string, std::string>> &headers)
     {
@@ -222,9 +194,6 @@ class DROGON_EXPORT SigV4Signer
         canonical.append(request.payloadHash);
         return canonical;
     }
-
-    // Fills request.authorization. Returns false, leaving it empty,
-    // when credentials are incomplete or the HMAC computation fails.
     bool sign(SigV4Request &request) const
     {
         request.authorization.clear();
@@ -327,5 +296,5 @@ class DROGON_EXPORT SigV4Signer
     SigV4Credentials credentials_;
 };
 
-}  // namespace s3
-}  // namespace drogon
+}
+}

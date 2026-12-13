@@ -21,34 +21,10 @@ enum class CircuitState
 
 struct CircuitBreakerConfig
 {
-    // Consecutive failures in Closed state that trip the breaker to Open.
     std::size_t failureThreshold{5};
-    // How long the breaker stays Open before a probe is allowed.
     std::chrono::milliseconds resetTimeout{30000};
-    // Consecutive probe successes in HalfOpen state that close the breaker.
     std::size_t successThreshold{1};
 };
-
-// Thread-safe circuit breaker with Closed, Open, and HalfOpen states.
-//
-// Usage contract:
-// - Call allow() before every attempt. In Closed state it always returns
-//   true. In Open state it returns false until resetTimeout has elapsed,
-//   after which the breaker moves to HalfOpen. In HalfOpen state allow()
-//   reserves one probe slot and returns true while fewer than
-//   successThreshold probes are in flight; extra calls return false.
-// - Pair every allowed attempt with exactly one recordSuccess() or
-//   recordFailure() call. In HalfOpen state a reserved probe slot is held
-//   until its outcome is recorded.
-// - recordFailure() in Closed state increments the consecutive failure
-//   counter; reaching failureThreshold opens the breaker. Any success in
-//   Closed state resets that counter. A failure in HalfOpen reopens the
-//   breaker immediately. Outcomes recorded while Open (late completions
-//   of attempts started before the breaker opened) are ignored.
-//
-// Concurrency: state transitions and counters are guarded by a short
-// internal mutex that is never held while user code runs. The rejected
-// counter is a lock-free atomic.
 class CircuitBreaker : public trantor::NonCopyable
 {
   public:
@@ -79,9 +55,6 @@ class CircuitBreaker : public trantor::NonCopyable
         }
         return false;
     }
-
-    // Alias for allow(), without the probe reservation semantics change:
-    // it behaves exactly like allow().
     bool canExecute() noexcept
     {
         return allow();
@@ -131,9 +104,6 @@ class CircuitBreaker : public trantor::NonCopyable
                 return;
         }
     }
-
-    // Current state. Calling state() can perform the lazy Open-to-HalfOpen
-    // transition once resetTimeout has elapsed.
     CircuitState state() const noexcept
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -167,11 +137,6 @@ class CircuitBreaker : public trantor::NonCopyable
         std::lock_guard<std::mutex> lock(mutex_);
         closeLocked();
     }
-
-    // Runs fn() only when allow() returns true. Records success when fn()
-    // returns normally and failure when fn() throws (the exception is
-    // rethrown). Returns false without calling fn() when the breaker
-    // rejects the call.
     template <typename F>
     bool executeIfAllowed(F &&fn)
     {
@@ -189,9 +154,6 @@ class CircuitBreaker : public trantor::NonCopyable
         recordSuccess();
         return true;
     }
-
-    // Runs fn() when allowed and fallback() otherwise. Outcome recording
-    // matches executeIfAllowed(). Returns true when fn() ran.
     template <typename F, typename Fallback>
     bool executeOrFallback(F &&fn, Fallback &&fallback)
     {
@@ -264,4 +226,4 @@ class CircuitBreaker : public trantor::NonCopyable
     std::atomic<uint64_t> rejectedCount_{0};
 };
 
-}  // namespace drogon
+}

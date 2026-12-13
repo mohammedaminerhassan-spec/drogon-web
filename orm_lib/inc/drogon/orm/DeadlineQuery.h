@@ -10,11 +10,6 @@ namespace drogon
 {
 namespace orm
 {
-
-// Free-function convenience wrappers over the deadline-aware DbClient
-// overloads. See QueryDeadline.h for how the deadline travels from the
-// dispatching thread to the queued command and to the connection.
-
 template <typename... Arguments>
 Result execSqlSyncWithDeadline(DbClient &client,
                                Deadline deadline,

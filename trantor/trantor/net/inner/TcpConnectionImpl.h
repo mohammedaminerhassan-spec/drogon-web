@@ -212,10 +212,6 @@ class TcpConnectionImpl : public TcpConnection,
     {
         tlsHandshakeTimeout_ = timeoutSeconds;
     }
-
-    // Opt-in Linux MSG_ZEROCOPY for large memory-node sends (see
-    // sendZeroCopyInLoop). Off by default; enabling requires the
-    // SO_ZEROCOPY socket option to succeed.
     void setZeroCopyEnabled(bool enabled);
     bool isZeroCopyEnabled() const
     {
@@ -245,12 +241,6 @@ class TcpConnectionImpl : public TcpConnection,
     std::unique_ptr<Socket> socketPtr_;
     MsgBuffer readBuffer_;
     std::list<BufferNodePtr> writeBufferList_;
-    // MSG_ZEROCOPY bookkeeping (loop thread only). Nodes whose
-    // buffers were handed to the kernel with MSG_ZEROCOPY stay
-    // alive here until the error-queue completion arrives (or a
-    // timeout force-completes them); while listed in zcInFlight_
-    // they are never returned to the reusable node pool, so their
-    // storage cannot be mutated under the in-flight kernel reads.
     struct ZeroCopyPending
     {
         BufferNodePtr node;
@@ -261,11 +251,6 @@ class TcpConnectionImpl : public TcpConnection,
     bool zeroCopyFailed_{false};
     bool zeroCopyTimerArmed_{false};
     std::list<ZeroCopyPending> zcPending_;
-    // Node pointer -> number of its sendmsg chunks still awaiting
-    // a zerocopy completion. A single node can hold several
-    // pending entries (one per chunk), so a plain set would drop
-    // the pool gate on the first completion while later chunks
-    // are still pinned by the kernel.
     std::unordered_map<BufferNode *, size_t> zcInFlight_;
     void readCallback();
     void writeCallback();
@@ -281,9 +266,6 @@ class TcpConnectionImpl : public TcpConnection,
                              const char *data,
                              size_t len);
     ssize_t sendNodeInLoop(const BufferNodePtr &node);
-    // Returns bytes sent via MSG_ZEROCOPY, -1 on hard error, or -2
-    // when zerocopy is unavailable for this send (caller falls back
-    // to writeInLoop with the same data, nothing sent yet).
     ssize_t sendZeroCopyInLoop(const char *data, size_t length);
     void drainZeroCopyCompletions();
     void ensureZeroCopyTimer();
@@ -303,11 +285,6 @@ class TcpConnectionImpl : public TcpConnection,
     size_t highWaterMarkLen_{0};
     bool readPaused_{false};
     static constexpr size_t kMaxQueuedMemWriteBytes = 16 * 1024 * 1024;
-
-    // Byte counters on their own cache lines: written on the loop
-    // thread for every read/write, read from monitoring threads via
-    // bytesSent()/bytesReceived() — separate lines avoid false
-    // sharing with each other and with adjacent hot state.
     alignas(64) size_t bytesSent_{0};
     alignas(64) size_t bytesReceived_{0};
     std::shared_ptr<TLSProvider> tlsProviderPtr_;

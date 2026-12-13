@@ -328,9 +328,6 @@ class HttpClientImpl final : public HttpClient,
     std::atomic<size_t> maxRetries_{0};
     std::atomic<bool> retryNonIdempotent_{false};
     std::atomic<size_t> dnsCacheTimeout_{600};
-    // SSRF policy snapshot (nullptr = guard disabled, the default).
-    // Guarded by ssrfPolicyMutex_ (load is a short locked copy);
-    // setSsrfPolicy() may be called from any thread.
     mutable std::mutex ssrfPolicyMutex_;
     std::shared_ptr<const security::SsrfPolicy> ssrfPolicy_;
     std::atomic<size_t> maxInFlightRequests_{0};

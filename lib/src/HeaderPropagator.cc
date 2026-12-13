@@ -344,10 +344,6 @@ void HeaderPropagator::onRequest(const HttpRequestPtr &req)
     }
     if (propagateTraceContext_)
     {
-        // W3C trace context: validate + canonicalize like the
-        // deadline below; malformed values are dropped, never
-        // forwarded verbatim. tracestate follows the same
-        // size/CTL discipline as other propagated headers.
         const auto &rawTraceparent = req->getHeader("traceparent");
         if (!rawTraceparent.empty())
         {
@@ -382,8 +378,6 @@ void HeaderPropagator::onRequest(const HttpRequestPtr &req)
         {
             if (const auto parsed = Deadline::fromHeaderValue(raw))
             {
-                // Store the canonical serialized form so downstream
-                // consumers see a normalized, validated value.
                 captured[deadlineKey] = parsed->toHeaderValue();
             }
             else

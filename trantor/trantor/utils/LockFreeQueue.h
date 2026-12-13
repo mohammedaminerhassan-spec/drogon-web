@@ -67,16 +67,9 @@ class MpscQueue : public NonCopyable
         explicit BufferNode(T &&data) : data_(std::move(data))
         {
         }
-        // The payload lives inside the queue node itself: one
-        // heap allocation per cell instead of two (node plus a
-        // separately allocated T).
         T data_;
         std::atomic<BufferNode *> next_{nullptr};
     };
-
-    // head_ is written by producers and tail_ by the single
-    // consumer; separate cache lines keep the two sides from
-    // false-sharing the same line on every enqueue/dequeue.
     alignas(64) std::atomic<BufferNode *> head_;
     alignas(64) std::atomic<BufferNode *> tail_;
 };

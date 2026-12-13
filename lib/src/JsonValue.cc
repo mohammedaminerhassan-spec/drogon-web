@@ -148,11 +148,6 @@ void writeJsonValue(const JsonValue &value,
             return;
         case JsonValue::Type::String:
         {
-            // Borrow the stored bytes instead of copying them through
-            // asString(): toJsonString() is called per string node on the
-            // serialize hot path. size() and asCString() both read the
-            // same stored string, and the explicit length preserves any
-            // embedded NUL bytes exactly as the copy did.
             drogon::detail::appendJsonQuotedString(out,
                                                   value.asCString(),
                                                   value.size(),

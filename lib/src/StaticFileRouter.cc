@@ -194,11 +194,6 @@ void StaticFileRouter::route(
     std::function<void(const HttpResponsePtr &)> &&callback)
 {
     const std::string &path = req->path();
-
-    // Defense in depth: a decoded NUL (%00) in the path can never be
-    // legitimate and interacts unpredictably with C-string based
-    // filesystem layers downstream (truncation mismatches between
-    // lexical checks and syscalls). Reject before any path joining.
     if (path.find('\0') != std::string::npos)
     {
         callback(app().getCustomErrorHandler()(k403Forbidden, req));

@@ -62,11 +62,6 @@ class DROGON_EXPORT RabbitProducer
         publish(exchange, routingKey, body, RabbitPublishProperties{},
                 std::move(resultCallback), std::move(exceptionCallback));
     }
-    // Deadline-aware publish. An already-expired deadline fails
-    // through the exception callback without enqueueing. Confirm
-    // timing for a publish already in flight stays governed by the
-    // producer confirm timeout (confirmTimeoutMs), which this
-    // wrapper does not rewrite per message.
     void publishWithDeadline(
         Deadline deadline,
         const std::string &exchange,

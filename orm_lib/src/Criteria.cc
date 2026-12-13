@@ -11,8 +11,6 @@ namespace orm
 {
 namespace
 {
-// JsonValue::asString rejects non-string scalars, while a JSON criteria
-// operand may legitimately be a number or a bool bound as a SQL string.
 std::string scalarToString(const JsonValue &value)
 {
     if (value.isString())
@@ -33,7 +31,7 @@ std::string scalarToString(const JsonValue &value)
     }
     throw std::runtime_error("Json format error");
 }
-}  // namespace
+}
 
 void Criteria::validateColumnName(const std::string &colName)
 {

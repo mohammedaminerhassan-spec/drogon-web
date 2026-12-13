@@ -56,13 +56,8 @@ class TRANTOR_EXPORT MsgBuffer
     }
     size_t writableBytes() const
     {
-        // Lazy allocation: buffer_ may be empty (tail_ == head_ ==
-        // initial offset) until the first append/read.
         return buffer_.size() > tail_ ? buffer_.size() - tail_ : 0;
     }
-    // Releases all storage (back to the lazy empty state). Callers
-    // must have consumed all readable bytes first; used to drop the
-    // per-connection buffer footprint of idle connections to zero.
     void releaseAll()
     {
         std::vector<char> empty;
@@ -78,12 +73,7 @@ class TRANTOR_EXPORT MsgBuffer
     }
     void append(const char *buf, size_t len);
 #ifndef _WIN32
-    // Scatter-gather append: copies every segment in order.
-    // iov must point to iovcnt valid segments; each iov_base
-    // must be non-null when its iov_len is greater than zero.
     void append(const struct iovec *iov, size_t iovcnt);
-    // The readable region as a single iovec, ready to hand to
-    // writev() without copying.  Valid until the next mutation.
     struct iovec readableIov() const
     {
         struct iovec iov;

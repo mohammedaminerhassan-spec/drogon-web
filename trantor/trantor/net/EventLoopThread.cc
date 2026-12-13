@@ -26,12 +26,6 @@ std::atomic<bool> gAffinityErrorLogged{false};
 #ifdef __linux__
 void applyCpuAffinityIfEnabled()
 {
-    // Called twice per loop thread: once before its EventLoop is
-    // created and once right before EventLoop::loop() starts.
-    // The second call makes configuration applied after the
-    // thread was spawned (the usual pool order) still take
-    // effect, and lets a disable between the two calls undo an
-    // early pin.  pinnedCpu records the state of this thread.
     static thread_local int pinnedCpu = -1;
     if (!gAffinityEnabled.load(std::memory_order_relaxed))
     {
@@ -129,8 +123,6 @@ void EventLoopThread::loopFuncs()
     promiseForLoopPointer_.set_value(loop);
     auto f = promiseForRun_.get_future();
     (void)f.get();
-    // Re-check affinity now that the pool had its chance to
-    // configure it in start(); see applyCpuAffinityIfEnabled().
     applyCpuAffinityIfEnabled();
     loop->loop();
 }

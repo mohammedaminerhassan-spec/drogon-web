@@ -788,10 +788,6 @@ void HttpResponse::addCorsHeaders(
 
 namespace
 {
-// Pre-formatted status-line prefixes for the standard codes, so the
-// per-request render path memcpy's a literal instead of paying
-// snprintf format parsing. Returns an empty view for codes outside
-// the table (caller falls back to snprintf).
 std::string_view statusLinePrefix(Version version, int code)
 {
     const bool http11 = version == Version::kHttp11;
@@ -834,7 +830,7 @@ std::string_view statusLinePrefix(Version version, int code)
         default: return {};
     }
 }
-}  // namespace
+}
 
 void HttpResponseImpl::makeHeaderString(trantor::MsgBuffer &buffer)
 {
@@ -846,8 +842,6 @@ void HttpResponseImpl::makeHeaderString(trantor::MsgBuffer &buffer)
     const std::string_view prefix = statusLinePrefix(version_, effectiveCode);
     if (!prefix.empty())
     {
-        // Same contract as the snprintf branches: copy into the
-        // reserved writable region, hasWritten() below commits it.
         std::memcpy(buffer.beginWrite(), prefix.data(), prefix.size());
         len = static_cast<int>(prefix.size());
     }

@@ -29,12 +29,7 @@ DROGON_EXPORT void clearCurrentPropagatedHeaders();
 DROGON_EXPORT bool clearCurrentPropagatedHeadersIfGeneration(
     uint64_t generation);
 DROGON_EXPORT void injectPropagatedHeaders(const HttpRequestPtr &req);
-// Deadline carried by the thread-local propagated headers, parsed from
-// the x-drogon-deadline entry. Returns std::nullopt when no valid
-// deadline is currently propagated on this thread.
 DROGON_EXPORT std::optional<Deadline> currentDeadline();
-// Deadline parsed directly from a request header. Returns std::nullopt
-// when the header is absent or malformed.
 DROGON_EXPORT std::optional<Deadline> deadlineFromRequest(
     const HttpRequestPtr &req);
 
@@ -69,8 +64,6 @@ class DROGON_EXPORT HeaderPropagator
     }
     static utils::PropagatedHeaders propagatedHeadersFromRequest(
         const HttpRequestPtr &req);
-    // Deadline parsed directly from a request header, independent of the
-    // configured propagated header list.
     static std::optional<Deadline> deadlineFromRequest(
         const HttpRequestPtr &req);
     bool propagateDeadline() const

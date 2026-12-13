@@ -109,7 +109,6 @@ const char *v4BlockReason(const std::array<std::uint8_t, 4> &b,
 const char *v6BlockReason(const std::array<std::uint8_t, 16> &b,
                           const SsrfPolicy &policy)
 {
-    // IPv4-mapped ::ffff:a.b.c.d: judge by the embedded v4 rules.
     bool mapped = b[10] == 0xff && b[11] == 0xff;
     if (mapped)
     {
@@ -141,8 +140,6 @@ const char *v6BlockReason(const std::array<std::uint8_t, 16> &b,
         return "loopback address";
     if (unspecified && policy.blockUnspecified)
         return "unspecified address";
-    // fd00:ec2::254 is the IMDSv6 link-local-ish metadata address;
-    // it also falls under fc00::/7 below.
     if ((b[0] & 0xfe) == 0xfc && policy.blockPrivate)
         return "unique-local (private) address";
     if (b[0] == 0xfe && (b[1] & 0xc0) == 0x80 && policy.blockLinkLocal)
@@ -161,7 +158,7 @@ const char *reasonForIpString(std::string_view ip, const SsrfPolicy &policy)
     return "";
 }
 
-}  // namespace
+}
 
 bool SsrfGuard::isBlocked(const trantor::InetAddress &address,
                           const SsrfPolicy &policy,
@@ -187,5 +184,5 @@ std::string SsrfGuard::blockReason(std::string_view ip,
     return reasonForIpString(ip, policy);
 }
 
-}  // namespace security
-}  // namespace drogon
+}
+}

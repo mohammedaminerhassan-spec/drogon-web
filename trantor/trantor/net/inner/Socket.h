@@ -86,9 +86,6 @@ class Socket : NonCopyable
     void setReuseAddr(bool on);
     void setReusePort(bool on);
     void setKeepAlive(bool on);
-    // Linux SO_ZEROCOPY opt-in for MSG_ZEROCOPY sends. Returns false
-    // (and changes nothing) on non-Linux or when the kernel rejects
-    // the option; callers must fall back to plain send/write.
     bool setZeroCopy(bool on);
     int getSocketError();
 

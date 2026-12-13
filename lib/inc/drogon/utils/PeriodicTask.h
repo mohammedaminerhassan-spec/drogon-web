@@ -1,19 +1,4 @@
 #pragma once
-
-// userver-style periodic background task runner on an EventLoop.
-//
-// Each firing is scheduled with runAfter(interval + jitter), where
-// the jitter is uniform in [0, jitterFraction * interval] (drawn
-// per firing from a thread-local generator) so fleets of instances
-// do not synchronize their background work. A task that throws (or,
-// for coroutine tasks, escapes with an exception) backs off
-// exponentially: 2x, 4x, ... up to 8x the interval; success resets
-// the multiplier. An optional Deadline stops the task permanently
-// once expired. stop() (or destruction) cancels the pending timer
-// and invalidates in-flight scheduling via a generation counter,
-// which is also what guards coroutine completions that finish
-// after stop().
-
 #include <drogon/exports.h>
 #include <drogon/utils/Deadline.h>
 #include <trantor/net/EventLoop.h>
@@ -40,7 +25,6 @@ class DROGON_EXPORT PeriodicTask
   public:
     struct Options
     {
-        // Uniform jitter within [0, interval * jitterFraction].
         double jitterFraction{0.1};
         std::chrono::milliseconds backoffMaxMultiplier{8};
         std::optional<Deadline> deadline;
@@ -105,5 +89,5 @@ class DROGON_EXPORT PeriodicTask
     void start();
 };
 
-}  // namespace utils
-}  // namespace drogon
+}
+}

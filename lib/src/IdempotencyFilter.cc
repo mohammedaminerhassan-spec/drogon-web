@@ -22,10 +22,6 @@ namespace drogon
 {
 namespace
 {
-
-// The capture/replay helpers below are used only by the coroutine
-// invoke() path. Guarding them keeps the non-coroutine build free of
-// unused-function warnings (which are errors under -Werror).
 #if defined(__cpp_impl_coroutine)
 struct CompletedRecord
 {
@@ -33,7 +29,6 @@ struct CompletedRecord
     int status{0};
     std::string contentType;
     std::string body;
-    // Small allowlist of headers worth replaying verbatim.
     std::vector<std::pair<std::string, std::string>> headers;
 };
 
@@ -58,14 +53,10 @@ struct MemoryStore
 
 MemoryStore &memoryStore(const IdempotencyFilter::Config &cfg)
 {
-    // Intentionally leaked singleton: configuration is process-wide
-    // and fixed at startup (see IdempotencyFilter::setConfig), and
-    // a static here avoids destruction-order issues with drogon's
-    // own static teardown.
     static MemoryStore *store = new MemoryStore(cfg);
     return *store;
 }
-#endif  // defined(__cpp_impl_coroutine)
+#endif
 
 std::mutex &configMutex()
 {
@@ -139,8 +130,6 @@ std::string scopedKey(const HttpRequestPtr &req, const std::string &key)
 
 std::string requestFingerprint(const HttpRequestPtr &req)
 {
-    // BLAKE3 over method + path + body: tight binding between key
-    // and payload so a reused key with a different body is caught.
     std::string material;
     const char *method = req->methodString();
     if (method != nullptr)
@@ -164,9 +153,6 @@ struct LookupResult
     LookupState state{LookupState::Missing};
     std::optional<CompletedRecord> record;
 };
-
-// --- In-memory backend (synchronous, wrapped as Task for symmetry) ---
-
 LookupResult memoryLookup(MemoryStore &store, const std::string &key)
 {
     std::lock_guard<std::mutex> lock(store.mutex);
@@ -202,9 +188,6 @@ void memoryRelease(MemoryStore &store, const std::string &key)
     std::lock_guard<std::mutex> lock(store.mutex);
     store.inflight.erase(key);
 }
-
-// --- Redis record (de)serialization -----------------------------------
-
 constexpr std::string_view kRedisKeyPrefix = "drogon:idem:";
 
 std::string redisRecordToJson(const std::string &fingerprint,
@@ -283,9 +266,9 @@ nosql::RedisClientPtr redisClientFor(
         return nullptr;
     }
 }
-#endif  // defined(__cpp_impl_coroutine)
+#endif
 
-}  // namespace
+}
 
 std::shared_ptr<const IdempotencyFilter::Config>
 IdempotencyFilter::configSnapshot()
@@ -343,8 +326,6 @@ Task<HttpResponsePtr> IdempotencyFilter::invoke(
     const auto lookupMemory = [&]() -> LookupResult {
         return memoryLookup(store, scope);
     };
-
-    // Backend-neutral lookup returning Found/Inflight/Missing.
     auto lookup = [&]() -> Task<LookupResult> {
         if (client)
         {
@@ -420,7 +401,7 @@ Task<HttpResponsePtr> IdempotencyFilter::invoke(
                     {
                         break;
                     }
-                    continue;  // lost the race; loop to observe state
+                    continue;
                 }
                 catch (const std::exception &e)
                 {
@@ -434,8 +415,6 @@ Task<HttpResponsePtr> IdempotencyFilter::invoke(
                 break;
             }
         }
-        // In-flight (or lost the election): wait briefly, then retry
-        // the lookup until the wait budget is exhausted.
         if (loop == nullptr ||
             std::chrono::steady_clock::now() >= waitDeadline)
         {
@@ -447,10 +426,6 @@ Task<HttpResponsePtr> IdempotencyFilter::invoke(
         }
         co_await sleepCoro(loop, 0.025);
     }
-
-    // Leader path: execute downstream exactly once. (co_await is
-    // not permitted inside a catch handler, so the failure cleanup
-    // runs after the handler, before rethrowing.)
     HttpResponsePtr resp;
     std::exception_ptr leaderError;
     try
@@ -536,9 +511,6 @@ void IdempotencyFilter::invoke(const HttpRequestPtr &req,
                                MiddlewareCallback &&mcb)
 {
     (void)req;
-    // Without coroutine support the capture/replay protocol cannot
-    // be implemented safely; pass through untouched (documented
-    // limitation of non-coroutine builds).
     nextCb(std::move(mcb));
 }
 
@@ -568,7 +540,7 @@ std::optional<int64_t> jsonInt(const JsonValue &cfg, const char *name)
     return std::nullopt;
 }
 
-}  // namespace
+}
 
 void Idempotency::initAndStart(const JsonValue &config)
 {
@@ -602,5 +574,5 @@ void Idempotency::initAndStart(const JsonValue &config)
     IdempotencyFilter::setConfig(std::move(filterConfig));
 }
 
-}  // namespace plugin
-}  // namespace drogon
+}
+}

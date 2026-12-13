@@ -42,26 +42,7 @@ inline StallRegistry &stallRegistry()
     static StallRegistry registry;
     return registry;
 }
-}  // namespace detail
-
-// RAII guard that detects a blocked event loop thread (development aid).
-//
-// Construct a StallGuard at the top of work that runs on an event loop
-// thread. While the guard is alive the registry holds an entry keyed by
-// the loop returned from EventLoop::getEventLoopOfCurrentThread() at
-// construction time; a guard constructed off a loop thread is a no-op.
-// Call checkForStalledEventLoops() periodically (for example from a
-// runEvery timer on another loop, or from a watchdog thread); for every
-// guard whose elapsed time exceeds its threshold and that has not been
-// reported yet, the callback is invoked once with the elapsed time.
-//
-// Threading contract for the callback: it is invoked by whichever thread
-// calls checkForStalledEventLoops(), never by the possibly blocked loop
-// thread. The callback must therefore be safe to run on that thread and
-// must return promptly, typically by logging. Exceptions escaping the
-// callback are swallowed so a faulty callback cannot break the checker.
-//
-// Build with DROGON_ENABLE_BLOCKING_DETECTOR=ON to enable this detector.
+}
 class StallGuard
 {
   public:
@@ -147,10 +128,6 @@ class StallGuard
     uint64_t id_{0};
     bool active_{false};
 };
-
-// Invokes the callback of every registered guard that has exceeded its
-// threshold and has not been reported yet. Each guard is reported at most
-// once while it stays registered. Safe to call from any thread.
 inline void checkForStalledEventLoops() noexcept
 {
     struct Due
@@ -187,7 +164,6 @@ inline void checkForStalledEventLoops() noexcept
         }
         catch (...)
         {
-            // A throwing callback must not break the checker thread.
         }
     }
 }
@@ -199,28 +175,24 @@ inline std::size_t activeStallGuards() noexcept
     return registry.entries.size();
 }
 
-}  // namespace drogon
+}
 
 #else
 
 namespace drogon
 {
-
-// No-op StallGuard used when DROGON_ENABLE_BLOCKING_DETECTOR is not
-// defined. The API matches the enabled version so call sites do not need
-// preprocessor guards.
 class StallGuard
 {
   public:
     StallGuard() noexcept = default;
 
-    explicit StallGuard(std::chrono::milliseconds /*threshold*/) noexcept
+    explicit StallGuard(std::chrono::milliseconds ) noexcept
     {
     }
 
     StallGuard(
-        std::chrono::milliseconds /*threshold*/,
-        std::function<void(std::chrono::milliseconds)> /*callback*/) noexcept
+        std::chrono::milliseconds ,
+        std::function<void(std::chrono::milliseconds)> ) noexcept
     {
     }
 
@@ -245,6 +217,6 @@ inline std::size_t activeStallGuards() noexcept
     return 0;
 }
 
-}  // namespace drogon
+}
 
 #endif

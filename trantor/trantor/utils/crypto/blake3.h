@@ -6,13 +6,6 @@
 
 namespace trantor
 {
-
-// BLAKE3 (unkeyed, keyed and derive-key modes) with an incremental
-// hasher API. The compression core follows the official BLAKE3
-// reference implementation; on x86-64 the one-shot hash path processes
-// four chunks in parallel with AVX2 when the CPU supports it (runtime
-// dispatch, scalar fallback). Incremental update() always uses the
-// portable core.
 class Blake3
 {
   public:
@@ -25,8 +18,6 @@ class Blake3
     static Blake3 deriveKey(const char *context, std::size_t contextLen);
 
     void update(const void *data, std::size_t len);
-    // Writes outLen bytes of (possibly extended) output. Does not
-    // mutate the hasher; may be called repeatedly.
     void final(std::uint8_t *out, std::size_t outLen) const;
     std::array<std::uint8_t, kOutLen> digest() const
     {
@@ -82,7 +73,7 @@ class Blake3
         }
         out.counter = 0;
         out.blockLen = 64;
-        out.flags = (1u << 2) | flags_;  // PARENT | flags_
+        out.flags = (1u << 2) | flags_;
         return out;
     }
     std::array<std::uint32_t, 8> outputChainingValue(
@@ -95,9 +86,6 @@ class Blake3
                            std::size_t len,
                            std::uint8_t out[32]);
 };
-
-// One-shot unkeyed BLAKE3 hash. Uses the AVX2 four-chunk parallel path
-// when available and the input is at least four full chunks.
 void blake3Hash(const void *data, std::size_t len, std::uint8_t out[32]);
 
-}  // namespace trantor
+}

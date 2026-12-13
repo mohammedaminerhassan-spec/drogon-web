@@ -12,37 +12,6 @@
 
 namespace drogon
 {
-
-// SchemaValidator performs declarative validation over JsonValue.
-//
-// A Rule describes one JSON node. Validation walks the value and the rule
-// in parallel and collects every violation it finds (except that a type
-// mismatch stops descent into that node, avoiding cascade errors).
-//
-// Rule semantics:
-// - type: Any accepts every JSON type. Int accepts integral values. Double
-//   and Number accept any numeric value (integers included). All other
-//   types require an exact type match.
-// - minimum / maximum: inclusive numeric bounds, compared as long double
-//   so 64-bit integers do not lose the comparison to double rounding for
-//   values near 2^63.
-// - minLength / maxLength: for strings this is the byte length of the
-//   string value (not a Unicode code point count); for arrays it is the
-//   element count. Ignored for other types.
-// - pattern: ECMAScript regular expression applied with std::regex_match
-//   (the whole string must match) to string values. An invalid pattern is
-//   reported as a validation error at that path.
-// - enumValues: when set, the value must equal one entry (JsonValue
-//   equality).
-// - fields: object member rules. A member whose rule has required=true
-//   must be present. Present members are validated recursively.
-// - additionalFieldsAllowed: when false, any object member without a rule
-//   in fields is an error.
-// - items: when set on an array rule, every element is validated against
-//   the rule.
-//
-// Paths in errors use "$" for the root, ".name" for object members, and
-// "[index]" for array elements, for example "$.user.tags[2]".
 struct SchemaValidator
 {
     enum class Type
@@ -79,8 +48,6 @@ struct SchemaValidator
         std::string path;
         std::string message;
     };
-
-    // Returns all violations; an empty result means the value is valid.
     static std::vector<Error> validate(const JsonValue &value, const Rule &rule)
     {
         std::vector<Error> errors;
@@ -182,9 +149,6 @@ struct SchemaValidator
 
         if (value.isString())
         {
-            // Length checks read the stored size directly. The string
-            // copy through asString() is only needed for the pattern
-            // match below, so it is deferred until a pattern applies.
             const std::size_t textSize = value.size();
             if (rule.minLength.has_value() &&
                 textSize < *rule.minLength)
@@ -201,13 +165,6 @@ struct SchemaValidator
                 try
                 {
                     const std::string text = value.asString();
-                    // Cache compiled patterns per thread: a rule with a
-                    // pattern may validate many string nodes, and
-                    // compiling the expression per node dominated the
-                    // cost. The cache is bounded and cleared when full,
-                    // so a miss only recompiles. An invalid pattern
-                    // throws during try_emplace without being stored,
-                    // which keeps the error reported below unchanged.
                     thread_local std::map<std::string, std::regex>
                         patternCache;
                     auto cacheIt = patternCache.find(*rule.pattern);
@@ -299,4 +256,4 @@ struct SchemaValidator
 using SchemaRule = SchemaValidator::Rule;
 using SchemaError = SchemaValidator::Error;
 
-}  // namespace drogon
+}

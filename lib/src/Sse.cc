@@ -8,8 +8,6 @@ namespace drogon
 {
 namespace
 {
-// First line of a value, used for event and id fields which must not
-// contain CR or LF on the wire.
 std::string_view firstLine(std::string_view value)
 {
     const size_t end = value.find_first_of("\r\n");
@@ -52,7 +50,7 @@ bool parseRetryValue(std::string_view value, int64_t &out)
     out = static_cast<int64_t>(result);
     return true;
 }
-}  // namespace
+}
 
 void SseParser::reset()
 {
@@ -69,11 +67,6 @@ void SseParser::reset()
 void SseParser::feed(std::string_view chunk,
                      std::vector<SseEventView> &eventsOut)
 {
-    // Append semantics: eventsOut and the owning storage accumulate
-    // across calls (views stay valid until reset() or destruction;
-    // the deque keeps element addresses stable). Callers that stream
-    // indefinitely should reset() periodically or use the callback
-    // overload, which stores nothing.
     feedInternal(
         chunk, [this, &eventsOut](const SseEventView &event) {
             completed_.push_back(SseEvent{std::string(event.event),
@@ -185,7 +178,6 @@ void SseParser::processLine(
         if (parseRetryValue(value, retryMs))
             currentRetry_ = retryMs;
     }
-    // Unknown fields are ignored by specification.
 }
 
 void SseParser::dispatchEvent(
@@ -262,9 +254,6 @@ std::string SseEmitter::formatEvent(
         appendFieldLine(frame, "data", part);
         if (end == std::string_view::npos)
             break;
-        // Consume the terminator, treating CRLF as one ending. A
-        // trailing terminator ends the last line and does not add an
-        // extra empty data line.
         pos = end + 1;
         if (data[end] == '\r' && pos < data.size() && data[pos] == '\n')
             ++pos;
@@ -384,7 +373,6 @@ void SseEmitter::close()
     buffer_.clear();
     bufferOffset_ = 0;
     sink_ = nullptr;
-    // Destroying the ResponseStream sends the final chunk.
     stream_.reset();
 }
 
@@ -418,4 +406,4 @@ size_t SseEmitter::highWaterMark() const
     return options_.highWaterMarkBytes;
 }
 
-}  // namespace drogon
+}

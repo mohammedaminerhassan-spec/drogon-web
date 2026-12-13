@@ -20,31 +20,6 @@
 
 namespace drogon
 {
-
-// AdaptiveConcurrencyLimiter is a client-side adaptive concurrency limiter
-// in the style of the TCP Vegas / gradient algorithms (the same family as
-// Netflix concurrency-limits): an additive-increase, latency-gradient
-// AIMD limiter over a floating point limit.
-//
-// Algorithm (per completed sample):
-// - shortRttMs is an exponentially smoothed RTT with factor smoothing.
-// - longRttMs is a long-window RTT estimate decayed by
-//   1 - exp(-dt / longWindowSeconds) between samples.
-// - gradient = longRttMs / shortRttMs, clamped to [0.5, 1.0]. Rising
-//   latency (queueing) makes shortRttMs exceed longRttMs and shrinks the
-//   limit; steady latency keeps the gradient at 1.0.
-// - target = limit * gradient + queueSizeFactor * sqrt(limit), and the
-//   limit moves toward the target by smoothing. The result is clamped to
-//   [minLimit, maxLimit].
-//
-// tryAcquire() is lock-free (CAS loop over the atomic in-flight counter
-// against the atomic limit). recordSample() takes a short internal mutex;
-// no user code runs under it.
-//
-// This limiter is standalone client-side state. The server-side
-// CongestionControl plugin implements the same gradient idea internally;
-// the two are intentionally not shared, because wiring a second limiter
-// object into the plugin would maintain parallel limit state.
 class AdaptiveConcurrencyLimiter
 {
   public:
@@ -57,11 +32,6 @@ class AdaptiveConcurrencyLimiter
         double longWindowSeconds{60.0};
         double queueSizeFactor{1.0};
     };
-
-    // RAII admission permit. Destroying a held permit releases the slot
-    // without recording a sample. Call complete(rttMs) to record the
-    // sample latency and release, or release() to release without a
-    // sample. A permit releases at most once. Movable, not copyable.
     class Permit
     {
         friend class AdaptiveConcurrencyLimiter;
@@ -125,10 +95,6 @@ class AdaptiveConcurrencyLimiter
         AdaptiveConcurrencyLimiter *limiter_{nullptr};
         bool held_{false};
     };
-
-    // Default construction goes through a delegating constructor:
-    // a `= {}` default argument here would need Config's NSDMIs
-    // before the enclosing class is complete (rejected by GCC).
     AdaptiveConcurrencyLimiter() : AdaptiveConcurrencyLimiter(Config{})
     {
     }
@@ -159,9 +125,6 @@ class AdaptiveConcurrencyLimiter
     AdaptiveConcurrencyLimiter(const AdaptiveConcurrencyLimiter &) = delete;
     AdaptiveConcurrencyLimiter &operator=(const AdaptiveConcurrencyLimiter &) =
         delete;
-
-    // Attempts to take one admission slot. Returns false (without side
-    // effects) when the in-flight count has reached admissionLimit().
     bool tryAcquire() noexcept
     {
         const auto limit = admissionLimit();
@@ -182,9 +145,6 @@ class AdaptiveConcurrencyLimiter
             }
         }
     }
-
-    // Acquires a slot and wraps it in a Permit. Check permit.valid()
-    // before use; an invalid permit holds no slot.
     Permit acquire() noexcept
     {
         Permit permit(this);
@@ -193,8 +153,6 @@ class AdaptiveConcurrencyLimiter
             permit.limiter_ = nullptr;
         return permit;
     }
-
-    // Releases one slot, clamped so the counter never goes negative.
     void release() noexcept
     {
         auto current = inFlight_.load(std::memory_order_relaxed);
@@ -207,9 +165,6 @@ class AdaptiveConcurrencyLimiter
         {
         }
     }
-
-    // Records one latency sample (milliseconds) and adapts the limit.
-    // Non-positive or non-finite samples are ignored.
     void recordSample(double rttMs) noexcept
     {
         if (!(rttMs > 0.0) || !std::isfinite(rttMs))
@@ -251,8 +206,6 @@ class AdaptiveConcurrencyLimiter
             limit = maxLimit_;
         limitDouble_.store(limit, std::memory_order_relaxed);
     }
-
-    // Records a sample and releases one slot.
     void onComplete(double rttMs) noexcept
     {
         recordSample(rttMs);
@@ -305,11 +258,6 @@ class AdaptiveConcurrencyLimiter
 #if defined(__cpp_impl_coroutine)
 namespace internal
 {
-
-// Awaiter behind drogon::hedged(). See the documentation on hedged() for
-// the exact semantics. The factory must produce a fresh drogon::Task<T> on
-// every call; it is invoked once for the primary attempt and at most once
-// more for the hedge attempt.
 template <typename T, typename Factory>
 struct HedgedAwaiter : public CallbackAwaiter<std::optional<T>>
 {
@@ -378,7 +326,6 @@ struct HedgedAwaiter : public CallbackAwaiter<std::optional<T>>
                 onFailure(std::current_exception());
                 return;
             }
-            // AsyncTask starts eagerly (suspend_never initial suspend).
             runAttempt(this->shared_from_this(), std::move(*task));
         }
 
@@ -426,8 +373,6 @@ struct HedgedAwaiter : public CallbackAwaiter<std::optional<T>>
             }
             if (launchHedge)
             {
-                // The primary attempt failed before the hedge delay
-                // elapsed: hedge immediately instead of waiting.
                 launchAttempt(true);
                 return;
             }
@@ -443,7 +388,6 @@ struct HedgedAwaiter : public CallbackAwaiter<std::optional<T>>
                 if (done)
                     return;
                 done = true;
-                // Deadline expiry supersedes earlier attempt failures.
                 failure = nullptr;
                 value = std::nullopt;
                 handle = parent;
@@ -457,10 +401,6 @@ struct HedgedAwaiter : public CallbackAwaiter<std::optional<T>>
                 return;
             if (loop != nullptr)
             {
-                // queueInLoop (not runInLoop): the resume is deferred to
-                // the loop even when completion happened synchronously
-                // during await_suspend, so the parent coroutine is never
-                // resumed from inside its own await_suspend.
                 loop->queueInLoop([handle]() { handle.resume(); });
             }
             else
@@ -483,8 +423,6 @@ struct HedgedAwaiter : public CallbackAwaiter<std::optional<T>>
 
     bool await_ready() noexcept
     {
-        // An already-expired deadline resolves immediately to nullopt
-        // without launching any attempt.
         return state_->deadline.expired();
     }
 
@@ -542,40 +480,7 @@ struct HedgedAwaiter : public CallbackAwaiter<std::optional<T>>
     std::shared_ptr<State> state_;
 };
 
-}  // namespace internal
-
-// hedged() races a primary operation against a delayed duplicate (hedge)
-// attempt and returns the first success.
-//
-// - factory is a callable invoked as factory() returning a fresh
-//   drogon::Task<T> per call. It is called once for the primary attempt
-//   and at most once more for the hedge attempt. The result type T must
-//   be named explicitly because it cannot be deduced from such a factory:
-//     auto result = co_await drogon::hedged<HttpResponsePtr>(
-//         [&client, req]() -> drogon::Task<HttpResponsePtr> {
-//             co_return co_await client->sendRequestCoro(req);
-//         },
-//         deadline, std::chrono::milliseconds{50}, loop);
-// - The hedge attempt launches when hedgeDelay elapses without a success,
-//   or immediately when the primary attempt fails first.
-// - The first successful value wins and is returned inside the optional.
-//   Values from losing attempts are discarded. Losing attempts are NOT
-//   cancelled (drogon::Task has no cancellation): they run to completion
-//   in the background and their outcomes are ignored, so the factory
-//   operations must tolerate being abandoned and must not assume the
-//   caller still waits for them. Use hedged() only for idempotent
-//   operations.
-// - If every launched attempt fails, the first captured exception is
-//   rethrown at the co_await point.
-// - If the Deadline expires before any attempt succeeds, the result is
-//   std::nullopt and any stored failure is discarded. An already-expired
-//   deadline launches no attempt at all. A deadline-less Deadline never
-//   expires the race.
-// - loop is used for the hedge and deadline timers and to resume the
-//   awaiting coroutine (always via queueInLoop). Pass the event loop the
-//   awaiting coroutine runs on; it must be running. When loop is nullptr
-//   the current thread loop is resolved at suspension time, and when that
-//   is also unavailable the result is std::nullopt without any attempt.
+}
 template <typename T, typename Factory>
 inline internal::HedgedAwaiter<T, std::decay_t<Factory>> hedged(
     Factory &&factory,
@@ -590,6 +495,6 @@ inline internal::HedgedAwaiter<T, std::decay_t<Factory>> hedged(
         loop);
 }
 
-#endif  // defined(__cpp_impl_coroutine)
+#endif
 
-}  // namespace drogon
+}

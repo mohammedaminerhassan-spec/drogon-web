@@ -286,13 +286,6 @@ class PgConnection : public DbConnection,
     std::list<std::string_view> preparedStatementsLru_;
     size_t maxPreparedStatements_{maxPreparedStatementsCount};
     std::string_view sql_;
-    // Deadline state for the in-flight query (non-batch mode). The
-    // generation counter makes a stale cancel timer harmless: it only
-    // cancels when the generation still matches the running query.
-    // In batch (pipeline) mode the per-command deadline lives in
-    // SqlCmd and is checked before a command is sent; PQcancel is
-    // not issued there because its effect on a pipeline is not the
-    // same as cancelling a single outstanding query.
     uint64_t deadlineGeneration_{0};
     bool deadlineCancelled_{false};
     void armDeadlineCancelTimer(Deadline deadline)

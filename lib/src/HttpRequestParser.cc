@@ -20,11 +20,6 @@ using namespace drogon;
 static constexpr size_t CRLF_LEN = 2;
 static constexpr size_t METHOD_MAX_LEN = 7;
 static constexpr size_t TRUNK_LEN_MAX_LEN = 16;
-// True when the buffer contains a bare LF (not preceded by CR).
-// Request lines and header lines must end CRLF; a bare LF is a
-// classic request-smuggling primitive (front/back ends disagreeing
-// on line boundaries), so reject it as soon as it appears instead
-// of waiting for the size caps to trip.
 static bool hasBareLf(const char *begin, const char *end)
 {
     for (const char *p = begin; p != end; ++p)

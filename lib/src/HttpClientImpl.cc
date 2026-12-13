@@ -492,9 +492,6 @@ std::shared_ptr<const security::SsrfPolicy> ssrfPolicySnapshot(
     std::lock_guard<std::mutex> lock(mutex);
     return slot;
 }
-
-// True when a destination must be refused by the SSRF guard.
-// `configuredHost` feeds allowHosts exemptions (exact match).
 bool ssrfBlocksDestination(std::mutex &mutex,
                            const std::shared_ptr<const security::SsrfPolicy> &slot,
                            const trantor::InetAddress &address,
@@ -514,10 +511,6 @@ bool ssrfBlocksDestination(std::mutex &mutex,
     }
     return false;
 }
-
-// String-literal variant used for proxy destinations, where only
-// IP-literal targets can be checked locally (hostnames are resolved
-// by the proxy; see connectToEndpoint).
 bool ssrfBlocksDestinationLiteral(
     std::mutex &mutex,
     const std::shared_ptr<const security::SsrfPolicy> &slot,
@@ -810,11 +803,6 @@ void HttpClientImpl::connectToEndpoint()
 
     const auto &connectHost = proxy_ ? proxy_->host : domain_;
     const auto &address = connectAddress();
-    // SSRF with a proxy configured: the destination hostname is
-    // resolved by the proxy and cannot be checked locally, but an
-    // IP-literal destination can (and must) be refused before the
-    // request ever reaches the proxy. The proxy's own address is
-    // checked by the branches below.
     if (proxy_ &&
         ssrfBlocksDestinationLiteral(ssrfPolicyMutex_, ssrfPolicy_, domain_))
     {
@@ -831,7 +819,6 @@ void HttpClientImpl::connectToEndpoint()
                                        address,
                                        connectHost))
             {
-                // Policy failures are terminal: never retry them.
                 failPendingRequests(ReqResult::BadServerAddress, false);
                 return;
             }
@@ -865,8 +852,6 @@ void HttpClientImpl::connectToEndpoint()
 
                 if (isValidIpAddr(address))
                 {
-                    // Post-resolution, pre-connect check on the exact
-                    // address about to be dialed (anti-rebinding).
                     if (ssrfBlocksDestination(thisPtr->ssrfPolicyMutex_,
                                                thisPtr->ssrfPolicy_,
                                                address,

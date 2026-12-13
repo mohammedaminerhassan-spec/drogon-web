@@ -5,11 +5,6 @@
 
 namespace drogon
 {
-
-// Clock abstracts time sources so time-dependent logic can be tested with
-// MockClock instead of sleeping. monitoring/StopWatch.h does not expose
-// this abstraction (it reads std::chrono::steady_clock directly), so this
-// header is purely additive and StopWatch is left unchanged.
 class Clock
 {
   public:
@@ -22,8 +17,6 @@ class Clock
         return std::chrono::system_clock::now();
     }
 };
-
-// Production clock backed by std::chrono.
 class SteadyClock : public Clock
 {
   public:
@@ -43,9 +36,6 @@ class SteadyClock : public Clock
         return clock;
     }
 };
-
-// Manually advanced clock for tests. Thread-safe. Time only moves when
-// advanceFor(), setSteady(), setSystem(), or reset() is called.
 class MockClock : public Clock
 {
   public:
@@ -72,8 +62,6 @@ class MockClock : public Clock
         std::lock_guard<std::mutex> lock(mutex_);
         return system_;
     }
-
-    // Advances both clocks by the same duration.
     template <typename Duration>
     void advanceFor(Duration duration)
     {
@@ -114,4 +102,4 @@ class MockClock : public Clock
     std::chrono::system_clock::time_point system_;
 };
 
-}  // namespace drogon
+}

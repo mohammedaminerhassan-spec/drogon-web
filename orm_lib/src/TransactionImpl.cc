@@ -145,9 +145,6 @@ void TransactionImpl::execSqlInLoop(
     {
         if (drogon::internal::deadlineExpired(deadline))
         {
-            // Not sent to the database; the transaction itself is
-            // left untouched so the caller may still commit or roll
-            // back explicitly.
             exceptCallback(std::make_exception_ptr(TimeoutError(
                 "SQL execution deadline exceeded before dispatch")));
             return;

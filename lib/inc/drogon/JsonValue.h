@@ -64,8 +64,6 @@ class DROGON_EXPORT JsonValue
     JsonValue() noexcept;
     JsonValue(std::nullptr_t) noexcept;
     JsonValue(Type type);
-    // Constrained to bool so that a string literal cannot select this
-    // constructor through a standard pointer-to-bool conversion.
     template <typename T>
         requires std::same_as<T, bool>
     JsonValue(T value) noexcept : storage_(static_cast<bool>(value))
@@ -138,8 +136,6 @@ class DROGON_EXPORT JsonValue
     JsonValue &operator[](std::string_view key);
     const JsonValue &operator[](int index) const;
     JsonValue &operator[](int index);
-    // Integral index access for index types other than int, so that
-    // size_t and 64-bit indices do not narrow through the int overload.
     template <typename T>
         requires(std::integral<T> && !std::same_as<T, bool> &&
                  !std::same_as<T, int>)

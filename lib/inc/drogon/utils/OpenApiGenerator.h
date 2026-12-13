@@ -1,13 +1,4 @@
 #pragma once
-
-// OpenAPI 3.1 document generation from route registrations and
-// SchemaValidator rules. Pure value transformation (no I/O, no
-// reflection over live handlers): applications register their
-// routes explicitly and render toJson()/toJsonString() for docs
-// tooling or a /openapi.json endpoint. The same SchemaValidator
-// Rule objects used for request validation drive the generated
-// JSON Schemas, so docs and validation cannot drift apart.
-
 #include <drogon/JsonValue.h>
 #include <drogon/utils/SchemaValidator.h>
 
@@ -25,8 +16,8 @@ namespace utils
 
 struct OpenApiRoute
 {
-    std::string method;  // any case; emitted lowercased
-    std::string path;    // e.g. "/api/v1/payments/{id}"
+    std::string method;
+    std::string path;
     std::string summary;
     std::vector<std::string> tags;
     std::optional<SchemaValidator::Rule> requestBody;
@@ -51,8 +42,6 @@ class OpenApiGenerator
     {
         return routes_.size();
     }
-
-    // Converts a validation Rule into a JSON Schema object value.
     static JsonValue schemaFromRule(const SchemaValidator::Rule &rule)
     {
         JsonValue schema(JsonValue::Type::Object);
@@ -227,5 +216,5 @@ class OpenApiGenerator
     std::vector<OpenApiRoute> routes_;
 };
 
-}  // namespace utils
-}  // namespace drogon
+}
+}

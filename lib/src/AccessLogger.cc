@@ -264,10 +264,6 @@ void AccessLogger::logging(trantor::LogStream &stream,
 {
     if (jsonAuditMode_)
     {
-        // Structured audit record. Deliberately excludes headers,
-        // bodies, cookies and the query string (which may carry
-        // tokens): only routing/status/timing/trace fields that are
-        // safe to retain for banking-grade audit trails.
         JsonValue audit(JsonValue::Type::Object);
         const auto start = req->creationDate();
         const auto end = trantor::Date::now();

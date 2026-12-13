@@ -146,14 +146,6 @@ class DROGON_EXPORT DbClient : public trantor::NonCopyable
         }
         return r;
     }
-
-    // Deadline-aware variants. The deadline is checked before dispatch
-    // and is carried with the queued command: the client layer arms a
-    // timeout for the remaining time and the connection layer applies
-    // its cancellation mechanism where one exists (PostgreSQL cancel
-    // request, SQLite progress handler; MySQL checks the deadline
-    // before the statement starts, see MysqlConnection). A deadline of
-    // Deadline::none() behaves exactly like the overloads above.
     template <typename... Arguments>
     void execSqlAsync(Deadline deadline,
                       const std::string &sql,

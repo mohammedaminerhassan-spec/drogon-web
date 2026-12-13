@@ -384,9 +384,6 @@ void DbClientLockFree::handleNewTask(const DbConnectionPtr &conn)
 #if LIBPQ_SUPPORTS_BATCH_MODE
         if (type_ != ClientType::PostgreSQL)
         {
-            // Fail buffered commands whose deadline expired while
-            // waiting; PgBatchConnection applies the same check per
-            // command on the batch path below.
             while (!sqlCmdBuffer_.empty() &&
                    drogon::internal::deadlineExpired(
                        sqlCmdBuffer_.front()->deadline_))

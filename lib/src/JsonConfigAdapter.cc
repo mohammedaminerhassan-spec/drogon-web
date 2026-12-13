@@ -7,8 +7,6 @@ using namespace drogon;
 
 namespace
 {
-// Config files in the wild carry // and block comments, which strict
-// JSON parsing rejects. Strip them outside string literals and retry.
 std::string stripJsonComments(const std::string &content)
 {
     std::string out;
@@ -72,7 +70,7 @@ std::string stripJsonComments(const std::string &content)
     }
     return out;
 }
-}  // namespace
+}
 
 JsonValue JsonConfigAdapter::getJson(const std::string &content) const
     noexcept(false)

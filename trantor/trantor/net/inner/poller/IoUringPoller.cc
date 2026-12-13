@@ -11,13 +11,12 @@ namespace trantor
 {
 namespace
 {
-// Same index protocol as EpollPoller: Channel starts at -1.
 const int kNew = -1;
 const int kAdded = 1;
 const int kDeleted = 2;
 constexpr unsigned kInitialRingEntries = 1024;
 constexpr unsigned kMinimumRingEntries = 64;
-}  // namespace
+}
 
 IoUringPoller::IoUringPoller(EventLoop *loop) : Poller(loop)
 {
@@ -53,8 +52,6 @@ bool IoUringPoller::initRing()
         lastRet = ret;
         if (ret == -EINVAL)
         {
-            // COOP_TASKRUN needs a newer kernel than the ring
-            // itself; retry once without it at the same size.
             std::memset(&params, 0, sizeof(params));
             params.cq_entries = entries * 4;
             ret = io_uring_queue_init_params(entries, &ring_, &params);
@@ -74,15 +71,6 @@ bool IoUringPoller::initRing()
 
 bool IoUringPoller::tryRegisterBuffers()
 {
-    // Register a fixed buffer group for the ring lifetime. The
-    // poll_add readiness path does not consume registered buffers
-    // (poll ops never touch buffer groups), so nothing in the
-    // current data path depends on this call; the group is
-    // provisioned now so future multishot-recv / send-zc data
-    // paths can consume buffer ids without a registration round
-    // trip, and so unsupported kernels/limits are detected once
-    // at ring creation instead of mid-flight. Failure is clean:
-    // storage is dropped and the poller continues unregistered.
     registeredStorage_.assign(kRegisteredBufferCount *
                                   kRegisteredBufferSize,
                               0);
@@ -119,10 +107,6 @@ bool IoUringPoller::tryRegisterBuffers()
 
 void IoUringPoller::resetAfterFork()
 {
-    // The inherited ring fd shares kernel state with the parent,
-    // so drop it and create a fresh ring.  The registration maps
-    // survive; inflight requests do not, so clearing them makes
-    // the next poll() re-arm every wanted channel.
     if (ringValid_)
     {
         if (registeredBuffers_)
@@ -145,9 +129,6 @@ struct io_uring_sqe *IoUringPoller::getSqe()
     struct io_uring_sqe *sqe = io_uring_get_sqe(&ring_);
     if (sqe != nullptr)
         return sqe;
-    // SQ ring is full: flush what is queued and retry once.
-    // This is the only path that submits before the single
-    // submit at the end of poll().
     submitPending();
     sqe = io_uring_get_sqe(&ring_);
     if (sqe == nullptr)
@@ -183,9 +164,6 @@ bool IoUringPoller::preparePollRemove(Channel *channel)
     struct io_uring_sqe *sqe = getSqe();
     if (sqe == nullptr)
         return false;
-    // The argument identifies the poll_add request by the exact
-    // user_data it was submitted with; the SQE own user_data
-    // carries the poll_remove tag back in its completion.
     io_uring_prep_poll_remove(sqe, encodeUserData(channel, kTagChannel));
     sqe->user_data = encodeUserData(channel, kTagPollRemove);
     return true;
@@ -220,16 +198,10 @@ void IoUringPoller::flushPendingRemovals()
         if (sameChannel && it->second.inflightEvents == rec.inflightEvents &&
             it->second.desiredEvents == rec.inflightEvents)
         {
-            // Disabled and re-enabled with the same mask between
-            // two polls: the kernel request never stopped being
-            // exactly what the channel wants, so keep it.
             continue;
         }
         if (!preparePollRemove(channel))
         {
-            // Retry on the next poll() instead of dropping the
-            // state: inflightEvents stays set, so poll() will
-            // not submit a duplicate poll_add meanwhile.
             pendingRemovals_.push_back(rec);
             continue;
         }
@@ -256,16 +228,10 @@ void IoUringPoller::updateChannel(Channel *channel)
         }
         else if (it->second.channel == channel)
         {
-            // Re-adding a previously disabled channel: keep any
-            // still-inflight poll record for it, the desire mask
-            // is refreshed and poll() reconciles the difference.
             it->second.desiredEvents = channel->events();
         }
         else
         {
-            // fd reused by a new channel while the old state was
-            // still present: retire the old inflight poll by its
-            // own user_data and start the new channel fresh.
             if (it->second.inflightEvents != 0)
             {
                 queueRemoval(fd,
@@ -300,9 +266,6 @@ void IoUringPoller::updateChannel(Channel *channel)
 
 void IoUringPoller::removeChannel(Channel *channel, bool fdClosed)
 {
-    // poll_remove identifies its target by user_data, not by fd,
-    // so it stays correct when the fd is already closed and when
-    // the fd number has been reused for another channel.
     (void)fdClosed;
     assertInLoopThread();
     assert(channel->isNoneEvent());
@@ -332,14 +295,7 @@ void IoUringPoller::poll(int timeoutMs, ChannelList *activeChannels)
             ::poll(nullptr, 0, timeoutMs);
         return;
     }
-
-    // Removals queued by updateChannel()/removeChannel() since
-    // the last round go first, in the same submission batch.
     flushPendingRemovals();
-
-    // Prepare phase: arm every channel whose wanted mask is not
-    // already inflight.  Nothing is submitted yet unless the SQ
-    // ring fills up (see getSqe()).
     for (auto &entry : channelsByFd_)
     {
         const int fd = entry.first;
@@ -359,9 +315,6 @@ void IoUringPoller::poll(int timeoutMs, ChannelList *activeChannels)
             continue;
         if (state.inflightEvents != 0)
         {
-            // Mask changed while the old poll is still pending.
-            // Remove it now and defer the new poll_add until its
-            // completion is drained (see removeAwaiting_).
             if (removeAwaiting_.count(state.channel) == 0 &&
                 preparePollRemove(state.channel))
             {
@@ -375,13 +328,6 @@ void IoUringPoller::poll(int timeoutMs, ChannelList *activeChannels)
         if (preparePollAdd(state.channel, fd, state.desiredEvents))
             state.inflightEvents = state.desiredEvents;
     }
-
-    // Timeout as its own unlinked SQE, armed once and reused
-    // across rounds until its completion is drained.  Linking it
-    // to the poll_adds would sequence it behind them instead of
-    // bounding the wait, so it stays independent; a channel
-    // completion arriving first simply leaves it pending for
-    // the next wait, bounded by its original deadline.
     if (timeoutMs >= 0 && !timeoutPending_)
     {
         struct io_uring_sqe *sqe = getSqe();
@@ -394,8 +340,6 @@ void IoUringPoller::poll(int timeoutMs, ChannelList *activeChannels)
             timeoutPending_ = true;
         }
     }
-
-    // The one submission for this round.
     submitPending();
 
     bool anyPending = timeoutPending_ || !removeAwaiting_.empty();
@@ -412,12 +356,6 @@ void IoUringPoller::poll(int timeoutMs, ChannelList *activeChannels)
     }
     if (!anyPending)
     {
-        // No kernel request could wake the wait below.  Sleep
-        // out the requested timeout instead of blocking in
-        // io_uring_wait_cqe() forever; the eventfd wakeup
-        // channel is a registered channel like any other, so
-        // this only happens with no armed channel at all or
-        // after a submission failure.
         if (timeoutMs != 0)
             ::poll(nullptr, 0, timeoutMs);
         return;
@@ -444,9 +382,6 @@ void IoUringPoller::poll(int timeoutMs, ChannelList *activeChannels)
         struct io_uring_cqe *cur = nullptr;
         if (io_uring_peek_cqe(&ring_, &cur) != 0 || cur == nullptr)
             break;
-        // Copy the fields we need, then consume the entry:
-        // peek+seen stays correct across liburing versions,
-        // unlike the for_each_cqe head accounting which changed.
         const std::uintptr_t userData =
             static_cast<std::uintptr_t>(cur->user_data);
         const int res = cur->res;
@@ -474,11 +409,6 @@ void IoUringPoller::poll(int timeoutMs, ChannelList *activeChannels)
             LOG_ERROR << "IoUringPoller: unknown CQE tag " << tag;
             continue;
         }
-
-        // The channel pointer from user_data is used by value
-        // only until both registries confirm it is still the
-        // registered channel for its fd; the dereferences below
-        // happen solely behind that check.
         auto fdIt = fdByChannel_.find(channel);
         if (fdIt == fdByChannel_.end())
             continue;
@@ -489,7 +419,7 @@ void IoUringPoller::poll(int timeoutMs, ChannelList *activeChannels)
             continue;
         }
         ChannelState &state = stateIt->second;
-        state.inflightEvents = 0;  // single-shot request consumed
+        state.inflightEvents = 0;
         if (res < 0)
         {
             if (res != -ECANCELED)
@@ -514,6 +444,6 @@ void IoUringPoller::poll(int timeoutMs, ChannelList *activeChannels)
         activeChannels->push_back(channel);
     }
 }
-}  // namespace trantor
+}
 
-#endif  // defined(__linux__) && defined(TRANTOR_USE_IO_URING)
+#endif

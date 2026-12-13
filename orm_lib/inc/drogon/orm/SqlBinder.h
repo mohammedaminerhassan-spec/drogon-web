@@ -367,10 +367,6 @@ class DROGON_EXPORT SqlBinder : public trantor::NonCopyable
         std::shared_ptr<void> obj = std::make_shared<ParaType>(parameter);
         if (type_ == ClientType::PostgreSQL)
         {
-            // NOTE: sizeof(ParaType), not sizeof(T): T is a forwarding
-            // reference, so for an lvalue argument sizeof(T) is the
-            // size of a reference (8 on LP64) while the allocation
-            // above holds exactly sizeof(ParaType) bytes.
             switch (sizeof(ParaType))
             {
                 case 2:

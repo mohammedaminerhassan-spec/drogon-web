@@ -372,10 +372,6 @@ void appendDoubleFast(std::string &out,
         }
         return;
     }
-    // Format into a stack buffer first: std::string(64) exceeds the
-    // small-string capacity and was allocated on the heap for every
-    // finite double. The heap path below remains as the fallback for output
-    // that does not fit, and runs the identical formatting steps.
     char stackBuffer[512];
     const int stackLen = std::snprintf(stackBuffer,
                                        sizeof(stackBuffer),

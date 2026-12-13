@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
-# Enforce Linux-only build target (Ubuntu / WSL / Linux servers)
 if [ "$(uname -s)" != "Linux" ]; then
     echo "Error: web-drogon targets Linux servers only (run inside Linux or WSL Ubuntu)." >&2
     exit 1
@@ -31,13 +29,9 @@ build_drogon() {
         -DCMAKE_BUILD_TYPE=Release
         -DCMAKE_CXX_STANDARD=20
     )
-
-    # Prefer Clang/LLVM if available and CC/CXX not explicitly overridden
     if [ -z "${CC:-}" ] && [ -z "${CXX:-}" ] && command -v clang >/dev/null 2>&1 && command -v clang++ >/dev/null 2>&1; then
         cmake_args+=(-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++)
     fi
-
-    # Optional: pass EXTRA_CMAKE_FLAGS or enable shared build with -shared
     if [ "$mode" -eq 2 ]; then
         cmake_args+=(
             -DBUILD_SHARED_LIBS=ON

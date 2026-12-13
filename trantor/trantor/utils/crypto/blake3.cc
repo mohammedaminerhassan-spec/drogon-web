@@ -161,9 +161,6 @@ __attribute__((target("avx2"))) inline void g256(__m256i &a,
     c = _mm256_add_epi32(c, d);
     b = rotr256(_mm256_xor_si256(b, c), 7);
 }
-
-// Computes the chaining values of four full 1024-byte chunks in
-// parallel. Lane L of every vector belongs to chunk L.
 __attribute__((target("avx2"))) void chunkCvsAvx2(
     const std::uint8_t *const chunks[4],
     const std::uint64_t counters[4],
@@ -257,10 +254,6 @@ __attribute__((target("avx2"))) void chunkCvsAvx2(
             cv[i] = state[i];
         }
     }
-    // Each cv vector holds four meaningful lanes in its low 128 bits:
-    // _mm256_set_epi32 placed chunk words in lanes 0..3 (and duplicated
-    // them in lanes 4..7). Store each vector to a scratch row and pick
-    // out lanes 0..3.
     for (std::size_t i = 0; i < 8; ++i)
     {
         alignas(32) std::uint32_t row[8];
@@ -274,9 +267,9 @@ bool cpuHasAvx2() noexcept
 {
     return __builtin_cpu_supports("avx2") != 0;
 }
-#endif  // TRANTOR_BLAKE3_AVX2
+#endif
 
-}  // namespace
+}
 
 Blake3::Blake3(const std::array<std::uint32_t, 8> &keyWords,
                std::uint32_t flags)
@@ -366,7 +359,6 @@ void Blake3::update(const void *data, std::size_t len)
         }
         const std::size_t want = kChunkLen - chunk_.len();
         const std::size_t take = std::min(want, len);
-        // ChunkState::update equivalent, inlined against chunk_.
         const std::uint8_t *in = input;
         std::size_t remaining = take;
         while (remaining > 0)
@@ -446,10 +438,6 @@ void blake3Hash(const void *data, std::size_t len, std::uint8_t out[32])
         Blake3 hasher;
         std::size_t offset = 0;
         std::uint64_t chunkIndex = 0;
-        // Keep at least one chunk for the scalar tail path: the
-        // incremental finalizer expects the last chunk to still be
-        // in the chunk state, so parallel chunks must never consume
-        // the input exactly to its end.
         while (len - offset > 4 * kChunkLen)
         {
             const std::uint8_t *chunks[4] = {input + offset,
@@ -478,4 +466,4 @@ void blake3Hash(const void *data, std::size_t len, std::uint8_t out[32])
     std::memcpy(out, digest.data(), 32);
 }
 
-}  // namespace trantor
+}

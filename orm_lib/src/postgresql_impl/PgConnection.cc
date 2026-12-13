@@ -484,8 +484,6 @@ void PgConnection::handleFatalError(PGresult *result)
         std::exception_ptr exceptPtr;
         if (deadlineCancelled_)
         {
-            // The server reports a cancelled statement (SQLSTATE
-            // 57014); surface the deadline as the cause.
             exceptPtr = std::make_exception_ptr(TimeoutError(
                 "SQL execution deadline exceeded"));
         }

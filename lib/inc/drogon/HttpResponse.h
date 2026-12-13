@@ -60,11 +60,6 @@ class DROGON_EXPORT ResponseStream
     {
         close();
     }
-
-    // Raw mode passes bytes through to the underlying stream without
-    // HTTP/1.1 chunked-transfer framing. Used by transports whose
-    // framing is length-based (HTTP/2 DATA frames), where chunk
-    // headers would corrupt the payload.
     void setRawMode(bool raw)
     {
         raw_ = raw;
@@ -89,11 +84,6 @@ class DROGON_EXPORT ResponseStream
         oss << data << "\r\n";
         return asyncStream_->send(oss.str());
     }
-
-    // Zero-copy sibling of send(const std::string &): identical wire
-    // bytes, but the payload is never materialized into a temporary
-    // std::string. In chunked mode the frame is emitted as header /
-    // payload / CRLF sends on the same underlying stream.
     bool send(std::string_view data)
     {
         if (!asyncStream_)
@@ -282,10 +272,6 @@ class DROGON_EXPORT HttpResponse
         const HttpRequestPtr &req = HttpRequestPtr());
     static HttpResponsePtr newHttpJsonResponse(const JsonValue &data);
     static HttpResponsePtr newHttpJsonResponse(JsonValue &&data);
-    // Zero-DOM fast path: serializes any JsonSerialize-supported value
-    // (primitives, containers, optionals, trait-serializable structs)
-    // directly into the response body without building a JsonValue DOM.
-    // The JsonValue overloads above remain preferred for JsonValue data.
     template <typename T>
     static HttpResponsePtr newHttpJsonResponse(const T &data)
     {
