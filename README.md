@@ -3,30 +3,27 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/C%2B%2B-20%20%2F%2023%20Native-00599C?style=for-the-badge&logo=cplusplus&logoColor=white" alt="C++20/23" />
-  <img src="https://img.shields.io/badge/Target-Linux%20Server%20Only-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux Server Only" />
-  <img src="https://img.shields.io/badge/Core-Drogon%20%2B%20Trantor-6E40C9?style=for-the-badge" alt="Drogon + Trantor" />
-  <img src="https://img.shields.io/badge/I%2FO-io__uring%20%2B%20epoll-10B981?style=for-the-badge" alt="io_uring + epoll" />
-  <img src="https://img.shields.io/badge/Resilience-userver--inspired-FF6B00?style=for-the-badge" alt="userver-inspired" />
-  <img src="https://img.shields.io/badge/JSON-simdjson%20%2B%20Zero--DOM-00B4D8?style=for-the-badge" alt="simdjson" />
-</p>
-
-<p align="center">
-  <img src="https://img.shields.io/badge/HTTP-1.1%20%7C%202%20%7C%203%20(QUIC)-2563EB?style=for-the-badge" alt="HTTP/1.1 HTTP/2 HTTP/3" />
-  <img src="https://img.shields.io/badge/WebSocket-AVX2%20SIMD-7C3AED?style=for-the-badge" alt="WebSocket AVX2" />
-  <img src="https://img.shields.io/badge/gRPC-Native%20Async-244C5A?style=for-the-badge" alt="gRPC" />
-  <img src="https://img.shields.io/badge/PostgreSQL-Batch%20%26%20PQcancel-336791?style=for-the-badge&logo=postgresql&logoColor=white" alt="PostgreSQL" />
-  <img src="https://img.shields.io/badge/Redis-RESP3%20%2B%20Lock--Free-DC382D?style=for-the-badge&logo=redis&logoColor=white" alt="Redis" />
-  <img src="https://img.shields.io/badge/MongoDB-Async-47A248?style=for-the-badge&logo=mongodb&logoColor=white" alt="MongoDB" />
-</p>
-
-<p align="center">
-  <img src="https://img.shields.io/badge/ClickHouse-Analytics-FFCC01?style=for-the-badge&logo=clickhouse&logoColor=black" alt="ClickHouse" />
-  <img src="https://img.shields.io/badge/Kafka-Producer%20%2F%20Consumer-231F20?style=for-the-badge&logo=apachekafka&logoColor=white" alt="Kafka" />
-  <img src="https://img.shields.io/badge/RabbitMQ-AMQP-FF6600?style=for-the-badge&logo=rabbitmq&logoColor=white" alt="RabbitMQ" />
-  <img src="https://img.shields.io/badge/Object%20Storage-S3%20SigV4-569A31?style=for-the-badge&logo=amazons3&logoColor=white" alt="S3 SigV4" />
-  <img src="https://img.shields.io/badge/Security-JWT%20%7C%20mTLS%20%7C%20BLAKE3-DC2626?style=for-the-badge" alt="Security" />
-  <img src="https://img.shields.io/badge/License-Apache--2.0%20%2F%20MIT-1E293B?style=for-the-badge" alt="License" />
+  <img src="https://img.shields.io/badge/C%2B%2B-20%20%2F%2023%20Native-00599C?style=flat-square&logo=cplusplus&logoColor=white" alt="C++20/23" />
+  <img src="https://img.shields.io/badge/Linux-Server%20Only-FCC624?style=flat-square&logo=linux&logoColor=black" alt="Linux Server Only" />
+  <img src="https://img.shields.io/badge/Core-Drogon%20%2B%20Trantor-6E40C9?style=flat-square" alt="Drogon + Trantor" />
+  <img src="https://img.shields.io/badge/I%2FO-io__uring%20%2B%20epoll-10B981?style=flat-square" alt="io_uring + epoll" />
+  <img src="https://img.shields.io/badge/Resilience-userver--inspired-FF6B00?style=flat-square" alt="userver-inspired" />
+  <img src="https://img.shields.io/badge/JSON-simdjson%20%2B%20Zero--DOM-00B4D8?style=flat-square" alt="simdjson" />
+  <img src="https://img.shields.io/badge/HTTP-1.1%20%7C%202%20%7C%203-2563EB?style=flat-square" alt="HTTP/1.1 HTTP/2 HTTP/3" />
+  <img src="https://img.shields.io/badge/WebSocket-AVX2%20SIMD-7C3AED?style=flat-square" alt="WebSocket AVX2" />
+  <img src="https://img.shields.io/badge/gRPC-Native-244C5A?style=flat-square" alt="gRPC" />
+  <br />
+  <img src="https://img.shields.io/badge/PostgreSQL-336791?style=flat-square&logo=postgresql&logoColor=white" alt="PostgreSQL" />
+  <img src="https://img.shields.io/badge/Redis-RESP3-DC382D?style=flat-square&logo=redis&logoColor=white" alt="Redis" />
+  <img src="https://img.shields.io/badge/MongoDB-47A248?style=flat-square&logo=mongodb&logoColor=white" alt="MongoDB" />
+  <img src="https://img.shields.io/badge/ClickHouse-FFCC01?style=flat-square&logo=clickhouse&logoColor=black" alt="ClickHouse" />
+  <img src="https://img.shields.io/badge/Kafka-231F20?style=flat-square&logo=apachekafka&logoColor=white" alt="Kafka" />
+  <img src="https://img.shields.io/badge/RabbitMQ-FF6600?style=flat-square&logo=rabbitmq&logoColor=white" alt="RabbitMQ" />
+  <img src="https://img.shields.io/badge/S3-SigV4-569A31?style=flat-square&logo=amazons3&logoColor=white" alt="S3 SigV4" />
+  <img src="https://img.shields.io/badge/OpenSSL%203-JWT%20%7C%20mTLS-721412?style=flat-square&logo=openssl&logoColor=white" alt="OpenSSL 3" />
+  <img src="https://img.shields.io/badge/CMake-064F8C?style=flat-square&logo=cmake&logoColor=white" alt="CMake" />
+  <img src="https://img.shields.io/badge/Docker-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker" />
+  <img src="https://img.shields.io/badge/License-Apache--2.0%20%2F%20MIT-1E293B?style=flat-square" alt="License" />
 </p>
 
 <p align="center">
