@@ -66,13 +66,31 @@ Whether you are building **infinite-scroll social feeds (Reels / Shorts)**, **li
 
 ## Architecture & Core Engine
 
-```mermaid
-flowchart LR
-  Client([Clients / AI Agents / Media]) --> Edge["Linux Edge Transport<br/>io_uring · kTLS · HTTP/1.1 · HTTP/2 · HTTP/3"]
-  Edge --> Core["Core Engine<br/>AVX2/SWAR Parser · Radix Router · Arena · simdjson"]
-  Core --> Security["Security & IAM<br/>JWT · OIDC · SAML · WebAuthn · ABAC · Multi-Tenancy"]
-  Core --> Data["Data, Search & Vector<br/>ORM (PG/MySQL/SQLite/ODBC) · Redis · Kafka · ES · Qdrant"]
-  Core --> Ecosystem["AI, Media & Cloud<br/>LLM Gateway · MCP · LL-HLS/DASH · S3/GCS/Azure · Wasmtime"]
+```text
+┌────────────────────────────────────────────────────────────────────────────────────┐
+│                        Clients  ·  AI Agents  ·  Media Streams                     │
+└─────────────────────────────────────────┬──────────────────────────────────────────┘
+                                          ▼
+┌────────────────────────────────────────────────────────────────────────────────────┐
+│  LINUX EDGE TRANSPORT (trantor/)                                                   │
+│  io_uring (RECV_MULTISHOT + SEND_ZC) · kTLS · SO_REUSEPORT · HTTP/1.1 · HTTP/2 · 3 │
+└─────────────────────────────────────────┬──────────────────────────────────────────┘
+                                          ▼
+┌────────────────────────────────────────────────────────────────────────────────────┐
+│  CORE ENGINE (lib/)                                                                │
+│  AVX2/SWAR Parser · Radix Tree Router · Thread-Local Arena · simdjson · Zero-DOM   │
+└──────────────┬──────────────────────────┼──────────────────────────┬───────────────┘
+               │                          │                          │
+               ▼                          ▼                          ▼
+┌─────────────────────────┐  ┌──────────────────────────┐  ┌─────────────────────────┐
+│     SECURITY & IAM      │  │   DATA, SEARCH & VECTOR  │  │   AI, MEDIA & CLOUD     │
+├─────────────────────────┤  ├──────────────────────────┤  ├─────────────────────────┤
+│ • JWT / OIDC / SAML 2.0 │  │ • ORM (PG/MySQL/SQLite)  │  │ • LLM Gateway & SSE     │
+│ • WebAuthn / Passkeys   │  │ • Oracle & MSSQL (ODBC)  │  │ • MCP Client & Server   │
+│ • ABAC / RBAC / API Key │  │ • Redis Cluster / RESP3  │  │ • LL-HLS / DASH / SRT   │
+│ • mTLS / SSRF Guard     │  │ • Kafka / RabbitMQ       │  │ • S3 / GCS / Azure Blob │
+│ • Multi-Tenancy         │  │ • ES / Meili / Qdrant    │  │ • Wasmtime Sandbox      │
+└─────────────────────────┘  └──────────────────────────┘  └─────────────────────────┘
 ```
 
 | Subsystem | Key Capabilities |
