@@ -40,6 +40,9 @@ optional simdjson DOM adapter. It is not yet a complete production framework.
 - Response parser supports Content-Length, chunked bodies, HEAD/no-body statuses and
   close-delimited responses at EOF. The client decodes chunked bodies into a fixed
   output buffer and validates trailers; unsupported transfer codings are rejected.
+- `HttpRouter` registers exact method/path handlers before start, strips query strings
+  for path lookup, performs allocation-free dispatch, and emits a bounded 404 response
+  for unknown paths. `Http1Server` can be constructed directly from the router.
 - HTTP request/response views point into caller/connection-owned buffers and expire
   when those buffers are moved, mutated or released.
 - By default, user handlers execute synchronously on the event-loop thread and must not block.

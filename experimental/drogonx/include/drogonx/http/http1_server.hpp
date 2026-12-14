@@ -1,6 +1,7 @@
 #pragma once
 #if defined(__linux__)
 #include <drogonx/http/connection_state.hpp>
+#include <drogonx/http/http_router.hpp>
 #include <drogonx/net/epoll_reactor.hpp>
 #include <drogonx/net/tls.hpp>
 #include <drogonx/ws/websocket_handshake.hpp>
@@ -46,6 +47,8 @@ class Http1Server final {
     using ConnectionState = Http1Connection<
         RxCapacity, TxCapacity, MaxHeaders, MaxHeaderBytes>;
     using Request = RequestView<MaxHeaders, MaxHeaderBytes, RxCapacity - MaxHeaderBytes>;
+    using Router = HttpRouter<MaxHeaders, MaxHeaderBytes,
+                              RxCapacity - MaxHeaderBytes>;
     using WebSocketState = ws::WebSocketSession<MaxWebSocketMessageBytes, RxCapacity>;
 
 public:
@@ -63,6 +66,9 @@ public:
         for (auto &connection : std::span<Connection>{connections_.get(), MaxConnections})
             connection.owner = this;
     }
+
+    explicit Http1Server(Router &router)
+        : Http1Server(&Router::dispatch, &router) {}
 
     // Enable TLS for every accepted connection. The caller owns the context
     // and must keep it alive until the server has stopped.

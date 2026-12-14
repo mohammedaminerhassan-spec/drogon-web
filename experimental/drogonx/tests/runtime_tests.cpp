@@ -11,6 +11,7 @@
 #include <drogonx/http/http1_client.hpp>
 #include <drogonx/http/connection_state.hpp>
 #include <drogonx/http/http1_server.hpp>
+#include <drogonx/http/http_router.hpp>
 #include <drogonx/runtime/timer_queue.hpp>
 #include <drogonx/runtime/numa_topology.hpp>
 #include <drogonx/http/response_writer.hpp>
@@ -640,6 +641,69 @@ bool echo_http_handler(void *, const drogonx::http::RequestView<16, 2048, 6144> 
         return false;
     response_size = writer.size();
     return true;
+}
+
+bool routed_hello_handler(
+    void *, const drogonx::http::RequestView<16, 2048, 6144> &request,
+    std::span<char> output, std::size_t &response_size,
+    bool keep_alive) noexcept
+{
+    if (request.method != "GET")
+        return false;
+    drogonx::http::ResponseWriter writer{output};
+    if (writer.write(200, "OK", {}, "routed", keep_alive) !=
+        drogonx::http::WriteStatus::complete)
+        return false;
+    response_size = writer.size();
+    return true;
+}
+
+void test_http_router_server_end_to_end()
+{
+    using Server = drogonx::http::Http1Server<8, 8192, 8192, 16, 2048>;
+    using Router = drogonx::http::HttpRouter<16, 2048, 6144>;
+
+    Router router;
+    require(router.add("GET", "/hello", &routed_hello_handler),
+            "HTTP router registers a route");
+    require(!router.add("GET", "/hello", &routed_hello_handler),
+            "HTTP router rejects duplicate method/path pairs");
+    require(router.add("POST", "/hello", &routed_hello_handler),
+            "HTTP router allows a second method on the same path");
+    require(router.route_count() == 2, "HTTP router reports route count");
+
+    Server server{router};
+    const auto port = server.start(0, "127.0.0.1");
+    std::thread loop{[&server] { server.run(); }};
+
+    drogonx::http::Http1Client<8192, 8192, 16, 2048> client;
+    const auto routed = client.perform(
+        "127.0.0.1", port, "GET", "/hello?source=test",
+        std::span<const drogonx::http::HeaderView>{}, {},
+        std::chrono::milliseconds{3000});
+    const auto *routed_response = client.response();
+    const bool route_ok =
+        routed == drogonx::http::ClientStatus::complete &&
+        routed_response != nullptr &&
+        routed_response->response.status_code == 200 &&
+        routed_response->response.body == "routed";
+
+    const auto missing = client.perform(
+        "127.0.0.1", port, "GET", "/missing",
+        std::span<const drogonx::http::HeaderView>{}, {},
+        std::chrono::milliseconds{3000});
+    const auto *missing_response = client.response();
+    const bool not_found_ok =
+        missing == drogonx::http::ClientStatus::complete &&
+        missing_response != nullptr &&
+        missing_response->response.status_code == 404 &&
+        missing_response->response.body == "Not Found";
+
+    server.request_stop();
+    loop.join();
+    require(route_ok,
+            "HTTP server routes query-bearing requests through the exact path router");
+    require(not_found_ok, "HTTP router returns a bounded 404 for unknown paths");
 }
 
 void test_http_server_end_to_end()
@@ -2183,6 +2247,7 @@ int main()
     test_simdjson_adapter();
 #if defined(__linux__)
     test_epoll_reactor();
+    test_http_router_server_end_to_end();
     test_http_server_end_to_end();
     test_http_client_chunked_response();
     test_http_server_async_overload();
