@@ -165,6 +165,100 @@ void test_pinned_worker()
             "worker CPU must belong to the process affinity mask");
 }
 
+
+void test_pinned_scheduler()
+{
+    const auto cpus = drogonx::runtime::available_cpus();
+    require(!cpus.empty(), "scheduler test requires at least one available CPU");
+    const std::size_t worker_count = cpus.size() < 4 ? cpus.size() : 4;
+    std::atomic<std::uint64_t> completed{0};
+    {
+        drogonx::runtime::PinnedScheduler<64> scheduler{
+            std::span<const drogonx::runtime::CpuId>{cpus.data(), worker_count}};
+        require(scheduler.worker_count() == worker_count,
+                "scheduler creates one worker for each selected CPU");
+        constexpr std::uint64_t task_count = 50000;
+        for (std::uint64_t i = 0; i < task_count;)
+        {
+            if (scheduler.submit({&increment_task, &completed}))
+                ++i;
+            else
+                std::this_thread::yield();
+        }
+        while (completed.load(std::memory_order_acquire) != task_count)
+            std::this_thread::yield();
+        scheduler.stop();
+        require(!scheduler.submit({&increment_task, &completed}),
+                "stopped scheduler rejects new tasks");
+    }
+    require(completed.load(std::memory_order_relaxed) == 50000,
+            "scheduler executes every accepted task");
+}
+
+void test_http_request_parser()
+{
+    using drogonx::http::ParseStatus;
+    constexpr std::string_view wire =
+        "POST /v1/items HTTP/1.1\r\n"
+        "Host: example.test\r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: 8\r\n"
+        "\r\n"
+        "{\"ok\":1}NEXT";
+
+    const auto parsed = drogonx::http::parse_request(wire);
+    require(parsed.status == ParseStatus::complete, "valid HTTP request parses");
+    require(parsed.request.method == "POST", "HTTP method view");
+    require(parsed.request.target == "/v1/items", "HTTP target view");
+    require(parsed.request.version == "HTTP/1.1", "HTTP version view");
+    require(parsed.request.header("host") == "example.test",
+            "header lookup is case-insensitive");
+    require(parsed.request.body == "{\"ok\":1}", "body view respects content length");
+    require(parsed.request.consumed_bytes == wire.size() - 4,
+            "parser reports exact first-request boundary for pipelined bytes");
+
+    const auto partial_head = drogonx::http::parse_request(
+        "GET / HTTP/1.1\r\nHost: example.test\r\n");
+    require(partial_head.status == ParseStatus::need_more,
+            "incomplete header requests more input");
+
+    const auto partial_body = drogonx::http::parse_request(
+        "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nxy");
+    require(partial_body.status == ParseStatus::need_more,
+            "incomplete body requests more input");
+
+    const auto duplicate_length = drogonx::http::parse_request(
+        "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n"
+        "Content-Length: 1\r\n\r\nx");
+    require(duplicate_length.status == ParseStatus::malformed,
+            "duplicate content length is rejected");
+
+    const auto chunked = drogonx::http::parse_request(
+        "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n");
+    require(chunked.status == ParseStatus::unsupported_transfer_encoding,
+            "chunked transfer coding is explicitly rejected");
+
+    const auto too_many = drogonx::http::parse_request<1>(
+        "GET / HTTP/1.1\r\nHost: x\r\nX-Test: y\r\n\r\n");
+    require(too_many.status == ParseStatus::too_many_headers,
+            "header count is bounded");
+
+    const auto too_large_body = drogonx::http::parse_request<64, 1024, 3>(
+        "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nabcd");
+    require(too_large_body.status == ParseStatus::body_too_large,
+            "body size is bounded before exposing a view");
+
+    const auto no_host = drogonx::http::parse_request(
+        "GET / HTTP/1.1\r\n\r\n");
+    require(no_host.status == ParseStatus::malformed,
+            "HTTP/1.1 requires exactly one non-empty Host header");
+
+    const auto too_large_header = drogonx::http::parse_request<64, 16>(
+        "GET / HTTP/1.1\r\nHost: example.test\r\n\r\n");
+    require(too_large_header.status == ParseStatus::header_too_large,
+            "header byte limit is enforced");
+}
+
 } // namespace
 
 int main()
@@ -175,5 +269,7 @@ int main()
     test_fixed_buffer_resource();
     test_cpu_discovery();
     test_pinned_worker();
+    test_pinned_scheduler();
+    test_http_request_parser();
     std::cout << "All DrogonX runtime foundation tests passed.\n";
 }
