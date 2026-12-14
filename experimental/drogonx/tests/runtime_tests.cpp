@@ -703,9 +703,17 @@ void test_http_router_server_end_to_end()
 
     server.request_stop();
     loop.join();
+    const auto stats = server.stats();
     require(route_ok,
             "HTTP server routes query-bearing requests through the exact path router");
     require(not_found_ok, "HTTP router returns a bounded 404 for unknown paths");
+    require(stats.accepted_connections == 2 && stats.requests == 2,
+            "HTTP server stats count accepted connections and parsed requests");
+    require(stats.closed_connections == 2 && stats.active_connections == 0,
+            "HTTP server stats track connection close and active slots");
+    require(stats.bytes_received > 0 && stats.bytes_sent > 0 &&
+            stats.malformed_requests == 0 && stats.overload_responses == 0,
+            "HTTP server stats report I/O bytes and clean request processing");
 }
 
 void test_http_server_idle_timeout()

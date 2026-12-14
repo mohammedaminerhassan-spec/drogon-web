@@ -58,6 +58,24 @@ public:
         std::span<const std::byte>, std::span<std::byte>,
         std::size_t &, std::uint8_t &) noexcept;
 
+    struct StatsSnapshot {
+        std::uint64_t accepted_connections{0};
+        std::uint64_t rejected_connections{0};
+        std::uint64_t closed_connections{0};
+        std::uint64_t active_connections{0};
+        std::uint64_t requests{0};
+        std::uint64_t malformed_requests{0};
+        std::uint64_t overload_responses{0};
+        std::uint64_t bytes_received{0};
+        std::uint64_t bytes_sent{0};
+        std::uint64_t tls_handshakes_completed{0};
+        std::uint64_t tls_handshakes_failed{0};
+        std::uint64_t websocket_upgrades{0};
+        std::uint64_t websocket_messages{0};
+        std::uint64_t websocket_pings{0};
+    };
+
+
     explicit Http1Server(Handler handler, void *context = nullptr)
         : handler_(handler), handler_context_(context),
           connections_(std::make_unique<Connection[]>(MaxConnections)) {
@@ -199,10 +217,27 @@ public:
     }
 
     [[nodiscard]] std::size_t active_connections() const noexcept {
-        std::size_t count = 0;
-        for (const auto &connection : std::span<const Connection>{connections_.get(), MaxConnections})
-            if (connection.active) ++count;
-        return count;
+        return static_cast<std::size_t>(
+            active_connection_count_.load(std::memory_order_relaxed));
+    }
+
+    [[nodiscard]] StatsSnapshot stats() const noexcept {
+        return {
+            accepted_connections_.load(std::memory_order_relaxed),
+            rejected_connections_.load(std::memory_order_relaxed),
+            closed_connections_.load(std::memory_order_relaxed),
+            active_connection_count_.load(std::memory_order_relaxed),
+            requests_.load(std::memory_order_relaxed),
+            malformed_requests_.load(std::memory_order_relaxed),
+            overload_responses_.load(std::memory_order_relaxed),
+            bytes_received_.load(std::memory_order_relaxed),
+            bytes_sent_.load(std::memory_order_relaxed),
+            tls_handshakes_completed_.load(std::memory_order_relaxed),
+            tls_handshakes_failed_.load(std::memory_order_relaxed),
+            websocket_upgrades_.load(std::memory_order_relaxed),
+            websocket_messages_.load(std::memory_order_relaxed),
+            websocket_pings_.load(std::memory_order_relaxed)
+        };
     }
 
 private:
@@ -269,11 +304,13 @@ private:
                 return;
             }
 
+            accepted_connections_.fetch_add(1, std::memory_order_relaxed);
             Connection *slot = nullptr;
             for (auto &candidate : std::span<Connection>{connections_.get(), MaxConnections}) {
                 if (!candidate.active) { slot = &candidate; break; }
             }
             if (slot == nullptr) {
+                rejected_connections_.fetch_add(1, std::memory_order_relaxed);
                 ::close(fd);
                 continue;
             }
@@ -281,6 +318,7 @@ private:
             slot->state = ConnectionState{};
             slot->fd = fd;
             slot->active = true;
+            active_connection_count_.fetch_add(1, std::memory_order_relaxed);
             slot->peer_half_closed = false;
             slot->last_activity = std::chrono::steady_clock::now();
             slot->close_after_response = false;
@@ -316,6 +354,7 @@ private:
                     slot->tls_handshake_pending = true;
                     drive_tls_handshake(*slot);
                 } catch (...) {
+                    tls_handshakes_failed_.fetch_add(1, std::memory_order_relaxed);
                     close_connection(*slot);
                 }
             }
@@ -433,6 +472,8 @@ private:
             }
             if (received > 0) {
                 connection.last_activity = std::chrono::steady_clock::now();
+                bytes_received_.fetch_add(static_cast<std::uint64_t>(received),
+                                          std::memory_order_relaxed);
                 const auto status = connection.state.feed(
                     std::span<const char>{connection.read_buffer.data(),
                                           static_cast<std::size_t>(received)});
@@ -443,6 +484,7 @@ private:
                     return;
                 }
                 if (status != ConnectionStatus::need_more) {
+                    malformed_requests_.fetch_add(1, std::memory_order_relaxed);
                     close_connection(connection);
                     return;
                 }
@@ -488,6 +530,7 @@ private:
             close_connection(connection);
             return;
         }
+        requests_.fetch_add(1, std::memory_order_relaxed);
 
 #if defined(DROGONX_HAS_OPENSSL)
         if (websocket_handler_ != nullptr &&
@@ -553,6 +596,7 @@ private:
     }
 
     void reject_overloaded(Connection &connection) noexcept {
+        overload_responses_.fetch_add(1, std::memory_order_relaxed);
         static constexpr char response[] =
             "HTTP/1.1 503 Service Unavailable\r\n"
             "Content-Length: 0\r\n"
@@ -659,6 +703,7 @@ private:
                     continue;
 
                 case ws::SessionStatus::ping:
+                    websocket_pings_.fetch_add(1, std::memory_order_relaxed);
                     (void)queue_websocket_frame(connection, 10, event.payload);
                     if (!connection.active)
                         return;
@@ -673,6 +718,7 @@ private:
                     return;
 
                 case ws::SessionStatus::message: {
+                    websocket_messages_.fetch_add(1, std::memory_order_relaxed);
                     std::size_t reply_size = 0;
                     std::uint8_t reply_opcode = event.opcode;
                     const bool handled = websocket_handler_(
@@ -764,6 +810,9 @@ private:
                 close_connection(connection);
                 return;
             }
+            bytes_received_.fetch_add(static_cast<std::uint64_t>(received),
+                                      std::memory_order_relaxed);
+            connection.last_activity = std::chrono::steady_clock::now();
             if (!connection.websocket_storage->session.feed(std::span<const std::byte>{
                     reinterpret_cast<const std::byte *>(connection.read_buffer.data()),
                     static_cast<std::size_t>(received)})) {
@@ -819,6 +868,9 @@ private:
                 close_connection(connection);
                 return;
             }
+            bytes_sent_.fetch_add(static_cast<std::uint64_t>(sent),
+                                  std::memory_order_relaxed);
+            connection.last_activity = std::chrono::steady_clock::now();
             connection.websocket_output_offset += static_cast<std::size_t>(sent);
         }
 
@@ -836,6 +888,7 @@ private:
                 return;
             }
             connection.websocket = true;
+            websocket_upgrades_.fetch_add(1, std::memory_order_relaxed);
             if (!reactor_.modify(connection.registration, EPOLLIN | EPOLLRDHUP))
                 close_connection(connection);
             return;
@@ -863,6 +916,7 @@ private:
             return;
         const auto result = connection.tls->handshake();
         if (result.status == net::TlsStatus::complete) {
+            tls_handshakes_completed_.fetch_add(1, std::memory_order_relaxed);
             connection.tls_handshake_pending = false;
             connection.tls_read_wait_write = false;
             connection.tls_write_wait_read = false;
@@ -929,6 +983,8 @@ private:
                 }
                 if (sent > 0) {
                     connection.last_activity = std::chrono::steady_clock::now();
+                    bytes_sent_.fetch_add(static_cast<std::uint64_t>(sent),
+                                          std::memory_order_relaxed);
                     (void)connection.state.consume_output(static_cast<std::size_t>(sent));
                     continue;
                 }
@@ -961,6 +1017,8 @@ private:
         if (!connection.active) return;
         (void)reactor_.remove(connection.registration);
 #if defined(DROGONX_HAS_OPENSSL)
+        if (connection.tls_handshake_pending)
+            tls_handshakes_failed_.fetch_add(1, std::memory_order_relaxed);
         connection.tls.reset();
         connection.tls_handshake_pending = false;
         connection.tls_read_wait_write = false;
@@ -976,6 +1034,8 @@ private:
         ::close(connection.fd);
         connection.fd = -1;
         connection.active = false;
+        active_connection_count_.fetch_sub(1, std::memory_order_relaxed);
+        closed_connections_.fetch_add(1, std::memory_order_relaxed);
         connection.state = ConnectionState{};
         connection.peer_half_closed = false;
         connection.close_after_response = false;
@@ -1028,6 +1088,21 @@ private:
     net::EpollReactor::Registration listener_registration_{};
     std::atomic<bool> stop_requested_{false};
     bool stopped_{false};
+
+    std::atomic<std::uint64_t> accepted_connections_{0};
+    std::atomic<std::uint64_t> rejected_connections_{0};
+    std::atomic<std::uint64_t> closed_connections_{0};
+    std::atomic<std::uint64_t> active_connection_count_{0};
+    std::atomic<std::uint64_t> requests_{0};
+    std::atomic<std::uint64_t> malformed_requests_{0};
+    std::atomic<std::uint64_t> overload_responses_{0};
+    std::atomic<std::uint64_t> bytes_received_{0};
+    std::atomic<std::uint64_t> bytes_sent_{0};
+    std::atomic<std::uint64_t> tls_handshakes_completed_{0};
+    std::atomic<std::uint64_t> tls_handshakes_failed_{0};
+    std::atomic<std::uint64_t> websocket_upgrades_{0};
+    std::atomic<std::uint64_t> websocket_messages_{0};
+    std::atomic<std::uint64_t> websocket_pings_{0};
 };
 } // namespace drogonx::http
 #endif // __linux__

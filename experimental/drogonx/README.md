@@ -50,6 +50,10 @@ optional simdjson DOM adapter. It is not yet a complete production framework.
 - Optional `set_idle_timeout()` closes inactive keep-alive and WebSocket connections;
   zero disables it. Connections with an active async handler are not reclaimed while
   worker code owns their request views.
+- `stats()` returns relaxed atomic counters for accepted/rejected/closed/active
+  connections, parsed/malformed requests, overload responses, bytes in/out, TLS
+  handshakes and WebSocket activity. Fields are independently sampled, not a
+  transactionally consistent snapshot.
 - By default, user handlers execute synchronously on the event-loop thread and must not block.
 - Optional `enable_async_workers(n)` executes handlers on a bounded MPMC worker pool;
   handlers must be thread-safe. While a worker owns a request view, the server pauses
