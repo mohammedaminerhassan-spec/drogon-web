@@ -1,6 +1,7 @@
 #include <drogonx/runtime/bounded_spsc_queue.hpp>
 #include <drogonx/runtime/cpu_topology.hpp>
 #include <drogonx/runtime/fixed_buffer_resource.hpp>
+#include <drogonx/runtime/pinned_worker.hpp>
 
 #include <array>
 #include <atomic>
@@ -136,5 +137,6 @@ int main()
     test_queue_two_threads();
     test_fixed_buffer_resource();
     test_cpu_discovery();
+    test_pinned_worker();
     std::cout << "All DrogonX runtime foundation tests passed.\n";
 }
