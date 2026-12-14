@@ -215,6 +215,11 @@ simdjson::dom::parser &threadLocalParser()
     return parser;
 }
 
+bool parseOnDemandToOwn(simdjson::padded_string_view view,
+                        JsonValue &out,
+                        std::string *errorOut,
+                        const SimdJsonParseOptions &options);
+
 bool parseDomToOwn(simdjson::padded_string_view view,
                    JsonValue &out,
                    std::string *errorOut,
@@ -243,6 +248,13 @@ bool parseDomToOwn(simdjson::padded_string_view view,
         const auto error = std::move(document).get(root);
         if (error)
         {
+            // simdjson stage-2 rejects BIGINT integers at parse time;
+            // when degradation is enabled, retry through On-Demand,
+            // which can hand us the raw token for a lossy double.
+            if (error == simdjson::BIGINT_ERROR && options.bigintAsDouble)
+            {
+                return parseOnDemandToOwn(view, out, errorOut, options);
+            }
             return failWith(errorOut, simdErrorString(error));
         }
         JsonValue converted;
@@ -520,6 +532,93 @@ bool parseOnDemandToOwn(simdjson::padded_string_view view,
         auto valueResult = document.get_value();
         simdjson::ondemand::value root{};
         const auto valueError = std::move(valueResult).get(root);
+        if (valueError == simdjson::SCALAR_DOCUMENT_AS_VALUE)
+        {
+            // Scalar roots (number/bool/null/string) cannot be obtained
+            // as a value; read them straight from the document.
+            simdjson::ondemand::json_type dtype{};
+            const auto typeError = document.type().get(dtype);
+            if (typeError)
+            {
+                return failWith(errorOut, simdErrorString(typeError));
+            }
+            switch (dtype)
+            {
+                case simdjson::ondemand::json_type::null:
+                    out = JsonValue();
+                    return true;
+                case simdjson::ondemand::json_type::boolean:
+                {
+                    bool flag = false;
+                    const auto err = document.get_bool().get(flag);
+                    if (err)
+                    {
+                        return failWith(errorOut, simdErrorString(err));
+                    }
+                    out = JsonValue(flag);
+                    return true;
+                }
+                case simdjson::ondemand::json_type::string:
+                {
+                    std::string_view text;
+                    const auto err = document.get_string().get(text);
+                    if (err)
+                    {
+                        return failWith(errorOut, simdErrorString(err));
+                    }
+                    out = JsonValue(text);
+                    return true;
+                }
+                case simdjson::ondemand::json_type::number:
+                {
+                    std::string_view token;
+                    const auto tokenError =
+                        document.raw_json_token().get(token);
+                    simdjson::ondemand::number number{};
+                    const auto err = document.get_number().get(number);
+                    if (!err)
+                    {
+                        switch (number.get_number_type())
+                        {
+                            case simdjson::ondemand::number_type::
+                                signed_integer:
+                                out = JsonValue(number.get_int64());
+                                return true;
+                            case simdjson::ondemand::number_type::
+                                unsigned_integer:
+                                out = JsonValue(number.get_uint64());
+                                return true;
+                            case simdjson::ondemand::number_type::
+                                floating_point_number:
+                                out = JsonValue(number.get_double());
+                                return true;
+                            default:
+                                break;
+                        }
+                    }
+                    if (err == simdjson::BIGINT_ERROR &&
+                        options.bigintAsDouble && !tokenError &&
+                        !token.empty())
+                    {
+                        const std::string tokenText(token);
+                        char *end = nullptr;
+                        const double parsed =
+                            std::strtod(tokenText.c_str(), &end);
+                        if (end != tokenText.c_str())
+                        {
+                            out = JsonValue(parsed);
+                            return true;
+                        }
+                    }
+                    return failWith(errorOut,
+                                    simdErrorString(err ? err
+                                                        : tokenError));
+                }
+                default:
+                    return failWith(errorOut,
+                                    simdErrorString(valueError));
+            }
+        }
         if (valueError)
         {
             return failWith(errorOut, simdErrorString(valueError));
