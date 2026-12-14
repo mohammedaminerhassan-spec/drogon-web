@@ -230,9 +230,9 @@ bool DevTools::enable()
         std::lock_guard<std::mutex> lock(authMutex_);
         if (!authCallback_)
         {
-            LOG_WARN << "DevTools: enabled without token, basic auth, or "
-                        "auth callback. Restrict network reachability of "
-                     << basePath_;
+            LOG_ERROR << "DevTools: enabled without token, basic auth, or "
+                         "auth callback. All DevTools requests will be "
+                         "rejected until authentication is configured.";
         }
     }
     startOtlpTimer();
@@ -335,7 +335,11 @@ bool DevTools::authorized(const HttpRequestPtr &req, std::string &reason) const
         }
         return true;
     }
-    return true;
+    // Fail closed: DevTools exposes SQL text and a state-changing
+    // dead-letter retry. Without any configured credential or auth
+    // callback, nothing is authorized.
+    reason = "no authentication configured for DevTools";
+    return false;
 }
 
 void DevTools::registerRoutes()

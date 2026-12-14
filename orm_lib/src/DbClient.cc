@@ -34,10 +34,9 @@ std::shared_ptr<DbClient> DbClient::newPgClient(const std::string &connInfo,
     client->init();
     return client;
 #else
-    LOG_FATAL << "PostgreSQL is not supported!";
-    exit(1);
-    (void)(connInfo);
-    (void)(connNum);
+    throw Failure(
+        "PostgreSQL support is not compiled in. Build with "
+        "BUILD_POSTGRESQL ON and install the libpq development files.");
 #endif
 }
 
@@ -56,10 +55,9 @@ std::shared_ptr<DbClient> DbClient::newMysqlClient(const std::string &connInfo,
     client->init();
     return client;
 #else
-    LOG_FATAL << "Mysql is not supported!";
-    exit(1);
-    (void)(connInfo);
-    (void)(connNum);
+    throw Failure(
+        "MySQL support is not compiled in. Build with BUILD_MYSQL ON and "
+        "install the MariaDB/MySQL client development files.");
 #endif
 }
 
@@ -89,11 +87,9 @@ std::shared_ptr<DbClient> DbClient::newSqlite3Client(
     client->init();
     return client;
 #else
-    LOG_FATAL << "Sqlite3 is not supported!";
-    exit(1);
-    (void)(connInfo);
-    (void)(connNum);
-    (void)(initializationQueries);
+    throw Failure(
+        "SQLite3 support is not compiled in. Build with BUILD_SQLITE ON "
+        "and install the sqlite3 development files.");
 #endif
 }
 

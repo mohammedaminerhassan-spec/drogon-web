@@ -19,8 +19,12 @@
 #include <drogon/MultiPart.h>
 #include <drogon/RateLimiter.h>
 #include <drogon/config.h>
+#include <drogon/plugins/CsrfFilter.h>
+#include <drogon/plugins/JwtAuth.h>
+#include <drogon/plugins/RbacFilter.h>
 #include <drogon/security/Jwt.h>
 #include <drogon/security/SsrfGuard.h>
+#include <drogon/security/TenantFilter.h>
 #include <drogon/utils/CircuitBreaker.h>
 #include <drogon/utils/LruCache.h>
 #include <drogon/utils/PasswordHash.h>
@@ -205,6 +209,141 @@ void ssrfTests()
     CHECK(SsrfGuard::isBlockedIpString("127.0.0.2",
                                        allowLocal,
                                        "127.0.0.1"));
+
+    // Encoded IPv4 forms that inet_aton/getaddrinfo accept must not slip
+    // past the literal check: single-integer, short, octal and hex forms.
+    CHECK(SsrfGuard::isBlockedIpString("2130706433", policy));
+    CHECK(SsrfGuard::isBlockedIpString("127.1", policy));
+    CHECK(SsrfGuard::isBlockedIpString("0177.0.0.1", policy));
+    CHECK(SsrfGuard::isBlockedIpString("0x7f000001", policy));
+    CHECK(SsrfGuard::isBlockedIpString("2852039166", policy));
+    // Ordinary hostnames are not literal IPs: they are judged on their
+    // resolved addresses, so the literal check must not block them.
+    CHECK(!SsrfGuard::isBlockedIpString("example.com", policy));
+    CHECK(!SsrfGuard::isBlockedIpString("api.internal.example", policy));
+}
+
+struct FilterOutcome
+{
+    bool passed{false};
+    int status{0};
+};
+
+template <typename Filter>
+FilterOutcome runFilter(Filter &filter, const drogon::HttpRequestPtr &req)
+{
+    FilterOutcome out;
+    filter.doFilter(
+        req,
+        [&out](const drogon::HttpResponsePtr &resp) {
+            out.status =
+                resp ? static_cast<int>(resp->statusCode()) : 0;
+        },
+        [&out]() { out.passed = true; });
+    return out;
+}
+
+drogon::HttpRequestPtr makeRequest(drogon::HttpMethod method,
+                                   const std::string &path)
+{
+    auto req = drogon::HttpRequest::newHttpRequest();
+    req->setMethod(method);
+    req->setPath(path);
+    return req;
+}
+
+void filterFailClosedTests()
+{
+    // RBAC: no claims at all is unauthenticated, and a verified identity
+    // with no configured role policy must be rejected, not waved through.
+    {
+        drogon::RbacFilter filter;
+        auto noClaims = makeRequest(drogon::Get, "/admin");
+        auto out1 = runFilter(filter, noClaims);
+        CHECK(!out1.passed);
+        CHECK(out1.status == 401);
+
+        JsonValue claims(JsonValue::Type::Object);
+        claims["sub"] = JsonValue("user1");
+        JsonValue roles(JsonValue::Type::Array);
+        roles.append(JsonValue("admin"));
+        claims["roles"] = std::move(roles);
+
+        auto withClaims = makeRequest(drogon::Get, "/admin");
+        withClaims->attributes()->insert(
+            std::string(drogon::kJwtClaimsAttribute), std::any(claims));
+        const auto out2 = runFilter(filter, withClaims);
+        CHECK(!out2.passed);
+        CHECK(out2.status == 403);
+
+        drogon::RbacFilter::Config cfg;
+        cfg.requiredRoles = {"admin"};
+        drogon::RbacFilter::setConfig(cfg);
+        const auto out3 = runFilter(filter, withClaims);
+        CHECK(out3.passed);
+
+        JsonValue userClaims(JsonValue::Type::Object);
+        JsonValue userRoles(JsonValue::Type::Array);
+        userRoles.append(JsonValue("user"));
+        userClaims["roles"] = std::move(userRoles);
+        auto userReq = makeRequest(drogon::Get, "/admin");
+        userReq->attributes()->insert(
+            std::string(drogon::kJwtClaimsAttribute),
+            std::any(userClaims));
+        const auto out4 = runFilter(filter, userReq);
+        CHECK(!out4.passed);
+        CHECK(out4.status == 403);
+    }
+
+    // Tenant: by default a plain header must not select a tenant. The
+    // header source only works when the application explicitly opts in.
+    {
+        auto req = makeRequest(drogon::Get, "/");
+        req->addHeader("X-Tenant-Id", "tenant1");
+        bool conflict = true;
+        const drogon::TenantFilter::Config defaults;
+        CHECK(drogon::TenantFilter::extractTenantId(req, defaults,
+                                                    conflict)
+                  .empty());
+        CHECK(!conflict);
+        drogon::TenantFilter::Config optIn;
+        optIn.allowHeader = true;
+        CHECK(drogon::TenantFilter::extractTenantId(req, optIn, conflict) ==
+              "tenant1");
+    }
+
+    // CSRF: a bare Bearer scheme word grants no exemption; a real token
+    // does (browser cross-site requests cannot attach it).
+    {
+        drogon::CsrfFilter filter;
+        auto bare = makeRequest(drogon::Post, "/transfer");
+        bare->addHeader("Authorization", "Bearer");
+        const auto out1 = runFilter(filter, bare);
+        CHECK(!out1.passed);
+        CHECK(out1.status == 403);
+
+        auto real = makeRequest(drogon::Post, "/transfer");
+        real->addHeader("Authorization", "Bearer abc123token");
+        const auto out2 = runFilter(filter, real);
+        CHECK(out2.passed);
+    }
+
+    // JwtAuth exempt prefixes must end at a path boundary: exempting
+    // "/public" must not exempt "/public-admin".
+    {
+        drogon::JwtAuthFilter::Config cfg;
+        cfg.exemptPathPrefixes = {"/public"};
+        drogon::JwtAuthFilter::setConfig(std::move(cfg));
+        drogon::JwtAuthFilter filter;
+        CHECK(runFilter(filter, makeRequest(drogon::Get, "/public"))
+                  .passed);
+        CHECK(runFilter(filter, makeRequest(drogon::Get, "/public/docs"))
+                  .passed);
+        const auto sneaky =
+            runFilter(filter, makeRequest(drogon::Get, "/public-admin"));
+        CHECK(!sneaky.passed);
+        CHECK(sneaky.status == 401);
+    }
 }
 
 void jwtPolicyTests()
@@ -571,6 +710,16 @@ void ormSqliteTests()
     trans.reset();
     const auto after = client->execSqlSync("SELECT name FROM t");
     CHECK(after.size() == 1);
+
+    // Destroying a transaction without commit must roll back, never
+    // silently commit the partial work.
+    {
+        auto abandoned = client->newTransaction();
+        abandoned->execSqlSync("INSERT INTO t(name) VALUES(?)",
+                               std::string("destructor-rolled-back"));
+    }
+    const auto afterAbandoned = client->execSqlSync("SELECT name FROM t");
+    CHECK(afterAbandoned.size() == 1);
 }
 #endif
 
@@ -580,6 +729,7 @@ std::pair<int, int> runPhase4Tests()
 {
     runSection("decompressLimited", decompressLimitedTests);
     runSection("ssrf", ssrfTests);
+    runSection("filterFailClosed", filterFailClosedTests);
     runSection("jwtPolicy", jwtPolicyTests);
     runSection("headerAndCookie", headerAndCookieTests);
     runSection("range", rangeTests);

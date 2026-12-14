@@ -1,5 +1,6 @@
 #include <drogon/plugins/JwtAuth.h>
 #include <drogon/plugins/RbacFilter.h>
+#include <trantor/utils/Logger.h>
 #include <any>
 #include <mutex>
 #include <utility>
@@ -70,8 +71,16 @@ void RbacFilter::doFilter(const HttpRequestPtr &req,
     auto cfg = configSnapshot();
     static const Config kDefaultConfig;
     const Config &effective = cfg ? *cfg : kDefaultConfig;
-    if (effective.requiredRoles.empty() ||
-        security::hasAnyRole(claims,
+    // Fail closed: an empty role set means the route was never configured
+    // with an authorization policy, so authenticated alone is not enough.
+    if (effective.requiredRoles.empty())
+    {
+        LOG_ERROR << "RbacFilter: no required roles configured, rejecting "
+                     "request (fail-closed)";
+        fcb(makeTextResponse(k403Forbidden, "Forbidden"));
+        return;
+    }
+    if (security::hasAnyRole(claims,
                              effective.requiredRoles,
                              effective.rolesClaim))
     {

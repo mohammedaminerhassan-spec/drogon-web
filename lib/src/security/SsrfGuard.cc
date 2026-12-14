@@ -152,12 +152,70 @@ const char *v6BlockReason(const std::array<std::uint8_t, 16> &b,
     return "";
 }
 
+bool isAllDigits(std::string_view token)
+{
+    if (token.empty())
+        return false;
+    for (const char c : token)
+    {
+        if (c < '0' || c > '9')
+            return false;
+    }
+    return true;
+}
+
+bool isHexToken(std::string_view token)
+{
+    if (token.size() <= 2 || token[0] != '0' ||
+        (token[1] != 'x' && token[1] != 'X'))
+        return false;
+    for (const char c : token.substr(2))
+    {
+        const bool digit = c >= '0' && c <= '9';
+        const bool lower = c >= 'a' && c <= 'f';
+        const bool upper = c >= 'A' && c <= 'F';
+        if (!digit && !lower && !upper)
+            return false;
+    }
+    return true;
+}
+
+// Resolver libraries (inet_aton/getaddrinfo) also accept encoded IPv4 forms
+// that parseV4 rejects: a single decimal integer (2130706433), short forms
+// (127.1), octal parts (0177.0.0.1) and hex parts (0x7f000001). A literal
+// made only of numeric or 0x-hex labels can never be a public hostname (a
+// TLD is never all-numeric), so treating it as a blocked address is safe:
+// ordinary hostnames still return no reason here and are judged after DNS
+// resolution on their resolved addresses. The phase4 ssrfTests cover
+// both shapes.
+bool looksLikeEncodedIp(std::string_view ip)
+{
+    if (ip.empty())
+        return false;
+    size_t partStart = 0;
+    while (true)
+    {
+        const size_t dot = ip.find('.', partStart);
+        const std::string_view token =
+            (dot == std::string_view::npos)
+                ? ip.substr(partStart)
+                : ip.substr(partStart, dot - partStart);
+        if (!isAllDigits(token) && !isHexToken(token))
+            return false;
+        if (dot == std::string_view::npos)
+            return true;
+        partStart = dot + 1;
+    }
+}
+
 const char *reasonForIpString(std::string_view ip, const SsrfPolicy &policy)
 {
     if (auto v4 = parseV4(ip))
         return v4BlockReason(*v4, policy);
     if (auto v6 = parseV6(ip))
         return v6BlockReason(*v6, policy);
+    if (looksLikeEncodedIp(ip))
+        return "encoded IP address";
     return "";
 }
 

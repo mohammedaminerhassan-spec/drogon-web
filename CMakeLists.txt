@@ -1516,6 +1516,11 @@ if(EXISTS ${PROJECT_SOURCE_DIR}/phase3_tests/phase3_tests.cc)
     set_property(TARGET phase3_tests PROPERTY CXX_STANDARD ${DROGON_CXX_STANDARD})
     set_property(TARGET phase3_tests PROPERTY CXX_STANDARD_REQUIRED ON)
     set_property(TARGET phase3_tests PROPERTY CXX_EXTENSIONS OFF)
+    # Register with CTest so `ctest --output-on-failure` actually runs the
+    # suite (previously the binary existed but was invisible to CTest).
+    enable_testing()
+    add_test(NAME phase3_tests COMMAND phase3_tests)
+    set_tests_properties(phase3_tests PROPERTIES TIMEOUT 600)
 endif()
 
 if (COZ_PROFILING)

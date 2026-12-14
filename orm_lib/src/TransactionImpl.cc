@@ -10,51 +10,6 @@
 using namespace drogon::orm;
 using namespace drogon;
 
-namespace
-{
-#if USE_SQLITE3
-void rollbackFailedSqliteCommit(const DbConnectionPtr &conn,
-                                const std::function<void()> &usedUpCallback,
-                                const std::function<void(bool)> &commitCallback)
-{
-    conn->setIdleCallback([]() {});
-    conn->loop()->queueInLoop([conn, usedUpCallback, commitCallback]() {
-        auto sqlite = std::static_pointer_cast<Sqlite3Connection>(conn);
-        auto finish = [sqlite, usedUpCallback, commitCallback](bool reusable) {
-            sqlite->loop()->queueInLoop(
-                [sqlite, usedUpCallback, commitCallback, reusable]() {
-                    if (!reusable)
-                        sqlite->invalidate();
-                    if (commitCallback)
-                        commitCallback(false);
-                    if (reusable && usedUpCallback)
-                        usedUpCallback();
-                });
-        };
-        if (!sqlite->hasActiveTransaction())
-        {
-            finish(true);
-            return;
-        }
-        conn->execSql(
-            "rollback",
-            0,
-            {},
-            {},
-            {},
-            [sqlite, finish](const Result &) {
-                LOG_TRACE << "Transaction rolled back after failed commit";
-                finish(!sqlite->hasActiveTransaction());
-            },
-            [sqlite, finish](const std::exception_ptr &) {
-                LOG_ERROR << "Transaction rollback after failed commit failed";
-                finish(!sqlite->hasActiveTransaction());
-            });
-    });
-}
-#endif
-}
-
 TransactionImpl::TransactionImpl(ClientType type,
                                  const DbConnectionPtr &connPtr,
                                  std::function<void(bool)> commitCallback,
@@ -75,9 +30,14 @@ TransactionImpl::~TransactionImpl()
     assert(sqlCmdBuffer_.empty());
     if (!isCommitedOrRolledback_)
     {
+        // Destroying a transaction that was neither committed nor rolled
+        // back must discard its work. Committing here (the previous
+        // behavior) silently persisted partial operations whenever a
+        // transaction object simply went out of scope.
+        LOG_WARN << "Transaction destroyed without commit or rollback; "
+                    "rolling back";
         auto loop = connectionPtr_->loop();
         loop->queueInLoop([conn = connectionPtr_,
-                           type = type_,
                            ucb = std::move(usedUpCallback_),
                            commitCb = std::move(commitCallback_)]() {
             conn->setIdleCallback([ucb]() {
@@ -85,34 +45,28 @@ TransactionImpl::~TransactionImpl()
                     ucb();
             });
             conn->execSql(
-                "commit",
+                "rollback",
                 0,
                 {},
                 {},
                 {},
                 [commitCb](const Result &) {
-                    LOG_TRACE << "Transaction committed!";
+                    LOG_TRACE << "Transaction rolled back on destroy";
                     if (commitCb)
                     {
-                        commitCb(true);
+                        commitCb(false);
                     }
                 },
-                [conn, type, ucb, commitCb](const std::exception_ptr &ePtr) {
+                [commitCb](const std::exception_ptr &ePtr) {
                     try
                     {
                         std::rethrow_exception(ePtr);
                     }
                     catch (const DrogonDbException &e)
                     {
-                        LOG_ERROR << "Transaction submission failed:"
+                        LOG_ERROR << "Transaction rollback on destroy "
+                                     "failed:"
                                   << e.base().what();
-#if USE_SQLITE3
-                        if (type == ClientType::Sqlite3)
-                        {
-                            rollbackFailedSqliteCommit(conn, ucb, commitCb);
-                            return;
-                        }
-#endif
                         if (commitCb)
                         {
                             commitCb(false);

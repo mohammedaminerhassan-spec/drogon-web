@@ -234,8 +234,19 @@ void JwtAuthFilter::doFilter(const HttpRequestPtr &req,
     }
     for (const std::string &prefix : cfg->exemptPathPrefixes)
     {
-        if (req->path().size() >= prefix.size() &&
-            req->path().compare(0, prefix.size(), prefix) == 0)
+        const std::string &path = req->path();
+        if (path.size() < prefix.size() ||
+            path.compare(0, prefix.size(), prefix) != 0)
+        {
+            continue;
+        }
+        // Raw prefix match is not enough: exempting "/public" must not
+        // exempt "/public-admin". Require an exact match, a prefix that
+        // itself ends at a path boundary, or a '/' right after the prefix.
+        const bool boundary =
+            path.size() == prefix.size() || prefix.empty() ||
+            prefix.back() == '/' || path[prefix.size()] == '/';
+        if (boundary)
         {
             fccb();
             return;

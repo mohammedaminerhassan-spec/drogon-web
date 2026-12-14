@@ -17,7 +17,12 @@ class DROGON_EXPORT TenantFilter : public HttpMiddleware<TenantFilter>
     {
         std::string headerName{"X-Tenant-Id"};
         std::string jwtTenantClaim{"tenant_id"};
-        bool allowHeader{true};
+        // Secure by default: a plain request header is unauthenticated, so
+        // it must never select a tenant unless the application explicitly
+        // opts in with allowHeader=true (e.g. behind a trusted gateway that
+        // strips and sets the header). The verified JWT claim remains the
+        // default tenant source.
+        bool allowHeader{false};
         bool allowJwtClaim{true};
         bool requireTenant{false};
     };

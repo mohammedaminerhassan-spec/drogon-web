@@ -27,7 +27,16 @@ bool isBearerHeader(std::string_view header)
     const std::size_t sep = header.find_first_of(" \t");
     if (sep == std::string_view::npos)
         return false;
-    return drogon::utils::ci_equals(header.substr(0, sep), "Bearer");
+    if (!drogon::utils::ci_equals(header.substr(0, sep), "Bearer"))
+        return false;
+    // The exemption exists for browser requests that cannot attach an
+    // Authorization header without a CORS preflight, so the token itself
+    // must be present and well-formed (mirrors JwtAuthFilter parsing).
+    // A bare "Bearer" scheme word grants nothing.
+    std::string_view token = header.substr(sep + 1);
+    drogon::utils::trim_inplace(token);
+    return !token.empty() &&
+           token.find_first_of(" \t") == std::string_view::npos;
 }
 
 }
