@@ -21,6 +21,12 @@ add_library(drogonx_net INTERFACE)
 add_library(DrogonX::Net ALIAS drogonx_net)
 target_link_libraries(drogonx_net INTERFACE DrogonX::Runtime)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_library(drogonx_io_uring INTERFACE)
+    add_library(DrogonX::IoUring ALIAS drogonx_io_uring)
+    target_link_libraries(drogonx_io_uring INTERFACE DrogonX::Net)
+endif()
+
 add_library(drogonx_server INTERFACE)
 add_library(DrogonX::Server ALIAS drogonx_server)
 target_link_libraries(drogonx_server INTERFACE DrogonX::HTTP DrogonX::Net)

@@ -829,6 +829,57 @@ bool gated_http_handler(
 }
 
 
+
+void test_io_uring_socket_sqe_preparation()
+{
+    try {
+        drogonx::net::IoUring ring{8};
+        sockaddr_storage address{};
+        socklen_t address_length = sizeof(address);
+        std::array<char, 64> buffer{};
+
+        const auto *accept = ring.prepare_accept(
+            7, reinterpret_cast<sockaddr *>(&address), &address_length,
+            SOCK_NONBLOCK | SOCK_CLOEXEC, 0xA1U);
+        require(accept != nullptr && accept->opcode == IORING_OP_ACCEPT &&
+                accept->fd == 7 && accept->user_data == 0xA1U,
+                "io_uring prepares an accept operation");
+
+        const auto *receive = ring.prepare_recv(
+            8, buffer.data(), static_cast<unsigned>(buffer.size()),
+            MSG_DONTWAIT, 0xA2U);
+        require(receive != nullptr && receive->opcode == IORING_OP_RECV &&
+                receive->fd == 8 && receive->len == buffer.size() &&
+                receive->user_data == 0xA2U,
+                "io_uring prepares a bounded receive operation");
+
+        const auto *send = ring.prepare_send(
+            9, buffer.data(), 12U, MSG_NOSIGNAL, 0xA3U);
+        require(send != nullptr && send->opcode == IORING_OP_SEND &&
+                send->fd == 9 && send->len == 12U &&
+                send->user_data == 0xA3U,
+                "io_uring prepares a bounded send operation");
+
+        const auto *close = ring.prepare_close(10, 0xA4U);
+        require(close != nullptr && close->opcode == IORING_OP_CLOSE &&
+                close->fd == 10 && close->user_data == 0xA4U,
+                "io_uring prepares a close operation");
+
+        const auto *cancel = ring.prepare_cancel(0xA3U, 0xA5U);
+        require(cancel != nullptr && cancel->opcode == IORING_OP_ASYNC_CANCEL &&
+                cancel->addr == 0xA3U && cancel->user_data == 0xA5U,
+                "io_uring prepares cancellation by user_data");
+    } catch (const std::system_error &error) {
+        const int code = error.code().value();
+        if (code == EPERM || code == EACCES || code == ENOSYS || code == EINVAL) {
+            std::cout << "SKIPPED: io_uring unavailable in this environment ("
+                      << code << ").\n";
+            return;
+        }
+        throw;
+    }
+}
+
 void test_io_uring_nop()
 {
     try {
@@ -1547,6 +1598,7 @@ int main()
     test_http_server_end_to_end();
     test_http_client_chunked_response();
     test_http_server_async_overload();
+    test_io_uring_socket_sqe_preparation();
     test_io_uring_nop();
 #endif
     test_http_connection_state();

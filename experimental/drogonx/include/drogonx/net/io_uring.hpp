@@ -15,6 +15,7 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <sys/socket.h>
 
 namespace drogonx::net {
 
@@ -63,6 +64,83 @@ public:
         std::memset(entry, 0, sizeof(*entry));
         sq_array_[index] = index;
         ++local_sq_tail_;
+        return entry;
+    }
+
+    [[nodiscard]] io_uring_sqe *prepare_nop(std::uint64_t user_data) noexcept {
+        auto *entry = get_sqe();
+        if (entry == nullptr)
+            return nullptr;
+        entry->opcode = IORING_OP_NOP;
+        entry->user_data = user_data;
+        return entry;
+    }
+
+    [[nodiscard]] io_uring_sqe *prepare_accept(
+        int socket_fd, sockaddr *address, socklen_t *address_length,
+        int accept_flags, std::uint64_t user_data) noexcept {
+        auto *entry = get_sqe();
+        if (entry == nullptr)
+            return nullptr;
+        entry->opcode = IORING_OP_ACCEPT;
+        entry->fd = socket_fd;
+        entry->addr = reinterpret_cast<std::uint64_t>(address);
+        entry->off = reinterpret_cast<std::uint64_t>(address_length);
+        entry->accept_flags = static_cast<std::uint32_t>(accept_flags);
+        entry->user_data = user_data;
+        return entry;
+    }
+
+    [[nodiscard]] io_uring_sqe *prepare_recv(
+        int socket_fd, void *buffer, unsigned length, int flags,
+        std::uint64_t user_data) noexcept {
+        auto *entry = get_sqe();
+        if (entry == nullptr)
+            return nullptr;
+        entry->opcode = IORING_OP_RECV;
+        entry->fd = socket_fd;
+        entry->addr = reinterpret_cast<std::uint64_t>(buffer);
+        entry->len = length;
+        entry->msg_flags = static_cast<std::uint32_t>(flags);
+        entry->user_data = user_data;
+        return entry;
+    }
+
+    [[nodiscard]] io_uring_sqe *prepare_send(
+        int socket_fd, const void *buffer, unsigned length, int flags,
+        std::uint64_t user_data) noexcept {
+        auto *entry = get_sqe();
+        if (entry == nullptr)
+            return nullptr;
+        entry->opcode = IORING_OP_SEND;
+        entry->fd = socket_fd;
+        entry->addr = reinterpret_cast<std::uint64_t>(buffer);
+        entry->len = length;
+        entry->msg_flags = static_cast<std::uint32_t>(flags);
+        entry->user_data = user_data;
+        return entry;
+    }
+
+    [[nodiscard]] io_uring_sqe *prepare_close(
+        int socket_fd, std::uint64_t user_data) noexcept {
+        auto *entry = get_sqe();
+        if (entry == nullptr)
+            return nullptr;
+        entry->opcode = IORING_OP_CLOSE;
+        entry->fd = socket_fd;
+        entry->user_data = user_data;
+        return entry;
+    }
+
+    [[nodiscard]] io_uring_sqe *prepare_cancel(
+        std::uint64_t target_user_data, std::uint64_t user_data) noexcept {
+        auto *entry = get_sqe();
+        if (entry == nullptr)
+            return nullptr;
+        entry->opcode = IORING_OP_ASYNC_CANCEL;
+        entry->addr = target_user_data;
+        entry->cancel_flags = 0;
+        entry->user_data = user_data;
         return entry;
     }
 
