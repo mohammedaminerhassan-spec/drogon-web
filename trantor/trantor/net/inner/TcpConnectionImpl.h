@@ -345,6 +345,7 @@ class TcpConnectionImpl : public TcpConnection,
 
   private:
     void extendLife();
+    void releaseReadBufferIfOversized();
     void sendFile(BufferNodePtr &&fileNode);
     size_t zcInFlightCount(BufferNode *node) const;
     void zcInFlightInc(BufferNode *node);

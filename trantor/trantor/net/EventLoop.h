@@ -106,6 +106,20 @@ class TRANTOR_EXPORT EventLoop : NonCopyable
         return looping_.load(std::memory_order_acquire) &&
                (!quit_.load(std::memory_order_acquire));
     }
+    // Current time, cached once per loop iteration. Loop thread only.
+    // Hot paths that need "now" on every event (idle-timeout bookkeeping
+    // in TcpConnectionImpl) share this single clock read per turn
+    // instead of one gettimeofday per read/write chunk.
+    const Date &now()
+    {
+        assertInLoopThread();
+        if (!iterationNowValid_)
+        {
+            iterationNow_ = Date::date();
+            iterationNowValid_ = true;
+        }
+        return iterationNow_;
+    }
     bool isCallingFunctions()
     {
         return callingFuncs_;
@@ -157,6 +171,9 @@ class TRANTOR_EXPORT EventLoop : NonCopyable
 #endif
 
     void doRunInLoopFuncs();
+    uint64_t iteration_{0};
+    Date iterationNow_;
+    bool iterationNowValid_{false};
 #ifdef _WIN32
     size_t index_{size_t(-1)};
 #else

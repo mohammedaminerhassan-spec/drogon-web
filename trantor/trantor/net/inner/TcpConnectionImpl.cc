@@ -142,6 +142,10 @@ TcpConnectionImpl::TcpConnectionImpl(EventLoop *loop,
     ioChannelPtr_->setCloseCallback([this]() { handleClose(); });
     ioChannelPtr_->setErrorCallback([this]() { handleError(); });
     socketPtr_->setKeepAlive(true);
+    // Latency-sensitive by default: Nagle + delayed-ACK stalls split
+    // header/body writes by up to 40ms. Callers doing large streaming
+    // writes can opt back out via setTcpNoDelay(false).
+    socketPtr_->setTcpNoDelay(true);
     if (policy != nullptr)
     {
         tlsHandshakePending_ = true;
@@ -236,7 +240,7 @@ void TcpConnectionImpl::readCallback()
             {
                 tlsProviderPtr_->recvData(&readBuffer_);
                 if (readBuffer_.readableBytes() == 0)
-                    readBuffer_.releaseAll();
+                    releaseReadBufferIfOversized();
                 return;
             }
             if (encryptionPending_)
@@ -258,7 +262,7 @@ void TcpConnectionImpl::readCallback()
                         break;
                 }
                 if (readBuffer_.readableBytes() == 0)
-                    readBuffer_.releaseAll();
+                    releaseReadBufferIfOversized();
                 handleClose();
                 return;
             }
@@ -268,13 +272,13 @@ void TcpConnectionImpl::readCallback()
                 extendLife();
                 if (status_ == ConnStatus::Connected &&
                     readBuffer_.readableBytes() == 0)
-                    readBuffer_.releaseAll();
+                    releaseReadBufferIfOversized();
                 return;
             }
             if (multishotArmed)
             {
                 if (readBuffer_.readableBytes() == 0)
-                    readBuffer_.releaseAll();
+                    releaseReadBufferIfOversized();
                 return;
             }
         }
@@ -333,7 +337,7 @@ void TcpConnectionImpl::readCallback()
         }
         if (readBuffer_.readableBytes() == 0)
         {
-            readBuffer_.releaseAll();
+            releaseReadBufferIfOversized();
         }
         return;
     }
@@ -359,7 +363,7 @@ void TcpConnectionImpl::readCallback()
                 if (totalReceived > 0)
                     extendLife();
                 if (readBuffer_.readableBytes() == 0)
-                    readBuffer_.releaseAll();
+                    releaseReadBufferIfOversized();
                 return;
             }
             if (errno == EPIPE || errno == ECONNRESET)
@@ -390,21 +394,41 @@ void TcpConnectionImpl::readCallback()
             extendLife();
             if (status_ == ConnStatus::Connected &&
                 readBuffer_.readableBytes() == 0)
-                readBuffer_.releaseAll();
+                releaseReadBufferIfOversized();
             return;
         }
     }
     extendLife();
     if (readBuffer_.readableBytes() == 0)
     {
-        readBuffer_.releaseAll();
+        releaseReadBufferIfOversized();
     }
 }
+void TcpConnectionImpl::releaseReadBufferIfOversized()
+{
+    // Retain capacity for the next read cycle instead of freeing on
+    // every drain (the common keep-alive pattern paid alloc+free plus
+    // regrowth copies per request). Buffers grown past 64 KiB are
+    // released so one huge request cannot pin memory on this
+    // connection for its lifetime.
+    if (readBuffer_.capacityBytes() > 64 * 1024)
+    {
+        readBuffer_.releaseAll();
+    }
+    else
+    {
+        readBuffer_.retrieveAll();
+    }
+}
+
 void TcpConnectionImpl::extendLife()
 {
     if (idleTimeout_ > 0)
     {
-        auto now = Date::date();
+        // Loop-cached clock: one gettimeofday per loop turn, shared by
+        // every extendLife() call in that turn (was one per call, and
+        // extendLife runs on every read/write chunk).
+        auto now = loop_->now();
         if (now < lastTimingWheelUpdateTime_.after(1.0))
             return;
         lastTimingWheelUpdateTime_ = now;

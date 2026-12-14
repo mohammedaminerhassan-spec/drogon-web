@@ -197,6 +197,8 @@ void EventLoop::loop()
         while (!quit_.load(std::memory_order_acquire))
         {
             {
+                ++iteration_;
+                iterationNowValid_ = false;
                 eventHandling_ = true;
                 auto finishEventHandling = makeScopeExit([this]() {
                     currentActiveChannel_ = nullptr;
