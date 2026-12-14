@@ -629,7 +629,7 @@ void test_http_server_end_to_end()
         } else {
             std::cerr << " no parsed response";
         }
-        std::cerr << '\\n';
+        std::cerr << '\n';
     }
     require(client_response_ok, "HTTP/1 client parses the server response");
     server.request_stop();
