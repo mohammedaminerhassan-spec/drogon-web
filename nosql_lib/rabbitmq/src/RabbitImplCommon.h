@@ -1,9 +1,24 @@
 #pragma once
 #include <drogon/nosql/RabbitException.h>
 #include <drogon/nosql/RabbitResult.h>
+// rabbitmq-c >= 2.x deprecates the flat <amqp.h> spellings with #warning
+// and canonicalizes to <rabbitmq-c/...>; older installs only ship the
+// flat headers. Prefer the canonical path when present.
+#if defined(__has_include)
+#if __has_include(<rabbitmq-c/amqp.h>)
+#include <rabbitmq-c/amqp.h>
+#include <rabbitmq-c/ssl_socket.h>
+#include <rabbitmq-c/tcp_socket.h>
+#else
 #include <amqp.h>
 #include <amqp_ssl_socket.h>
 #include <amqp_tcp_socket.h>
+#endif
+#else
+#include <amqp.h>
+#include <amqp_ssl_socket.h>
+#include <amqp_tcp_socket.h>
+#endif
 #include <atomic>
 #include <chrono>
 #include <cstdint>
