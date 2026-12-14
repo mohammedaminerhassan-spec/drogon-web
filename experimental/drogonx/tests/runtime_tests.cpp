@@ -11,6 +11,7 @@
 #include <drogonx/http/http1_client.hpp>
 #include <drogonx/http/connection_state.hpp>
 #include <drogonx/http/http1_server.hpp>
+#include <drogonx/http/http1_server_group.hpp>
 #include <drogonx/http/http_router.hpp>
 #include <drogonx/runtime/timer_queue.hpp>
 #include <drogonx/runtime/numa_topology.hpp>
@@ -41,6 +42,7 @@
 #endif
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <initializer_list>
@@ -715,6 +717,81 @@ void test_http_router_server_end_to_end()
             stats.malformed_requests == 0 && stats.overload_responses == 0,
             "HTTP server stats report I/O bytes and clean request processing");
 }
+
+#if defined(__linux__)
+void test_http_server_group_end_to_end()
+{
+    const auto cpus = drogonx::runtime::available_cpus();
+    if (cpus.size() < 2) {
+        std::cout << "SKIPPED: multi-core server group requires two allowed CPUs.\n";
+        return;
+    }
+
+    using Group = drogonx::http::Http1ServerGroup<8, 8192, 8192, 16, 2048>;
+    constexpr std::size_t worker_count = 2;
+    Group group{&echo_http_handler, nullptr, worker_count};
+    const auto port = group.start(0, "127.0.0.1");
+    require(port != 0 && group.running() && group.worker_count() == worker_count,
+            "multi-core group starts all listeners on one port");
+
+    bool requests_ok = true;
+    for (std::size_t i = 0; i < 12; ++i) {
+        drogonx::http::Http1Client<8192, 8192, 16, 2048> client;
+        std::array<char, 32> target{};
+        const int length = std::snprintf(
+            target.data(), target.size(), "/worker/%zu", i);
+        if (length <= 0 || static_cast<std::size_t>(length) >= target.size()) {
+            requests_ok = false;
+            break;
+        }
+        const auto status = client.perform(
+            "127.0.0.1", port, "GET",
+            std::string_view{target.data(), static_cast<std::size_t>(length)},
+            std::span<const drogonx::http::HeaderView>{}, {},
+            std::chrono::milliseconds{3000});
+        const auto *response = client.response();
+        if (status != drogonx::http::ClientStatus::complete ||
+            response == nullptr || response->response.status_code != 200 ||
+            response->response.body !=
+                std::string_view{target.data(), static_cast<std::size_t>(length)}) {
+            requests_ok = false;
+            break;
+        }
+    }
+
+    // Wait for each worker thread to publish its affinity result.
+    bool affinity_ready = true;
+    for (std::size_t attempt = 0; attempt < 100; ++attempt) {
+        affinity_ready = true;
+        for (std::size_t i = 0; i < worker_count; ++i) {
+            if (group.worker_affinity(i).status ==
+                drogonx::runtime::AffinityStatus::unsupported) {
+                affinity_ready = false;
+                break;
+            }
+        }
+        if (affinity_ready)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+
+    const auto affinities = std::array{
+        group.worker_affinity(0), group.worker_affinity(1)};
+    group.stop();
+    const auto stats = group.stats();
+
+    require(requests_ok, "multi-core group serves sequential requests on the shared port");
+    require(affinity_ready &&
+            affinities[0].status == drogonx::runtime::AffinityStatus::applied &&
+            affinities[1].status == drogonx::runtime::AffinityStatus::applied &&
+            affinities[0].cpu != affinities[1].cpu,
+            "each event-loop worker is pinned to a distinct allowed CPU");
+    require(stats.accepted_connections == 12 && stats.requests == 12 &&
+            stats.closed_connections == 12 && stats.active_connections == 0,
+            "multi-core stats aggregate all worker listeners and connections");
+    require(!group.running(), "multi-core group reports stopped after joining workers");
+}
+#endif // defined(__linux__)
 
 void test_http_server_idle_timeout()
 {
@@ -2325,6 +2402,7 @@ int main()
     test_epoll_reactor();
     test_http_router_server_end_to_end();
     test_http_server_idle_timeout();
+    test_http_server_group_end_to_end();
     test_http_server_end_to_end();
     test_http_client_chunked_response();
     test_http_server_async_overload();

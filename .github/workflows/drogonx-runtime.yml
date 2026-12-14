@@ -80,7 +80,9 @@ jobs:
       - name: Build benchmark
         run: cmake --build build/drogonx-bench --parallel
       - name: Run loopback benchmark smoke
-        run: ./build/drogonx-bench/drogonx_http1_bench --threads 2 --requests 1000
+        run: |
+          ./build/drogonx-bench/drogonx_http1_bench --threads 2 --workers 1 --requests 1000
+          ./build/drogonx-bench/drogonx_http1_bench --threads 2 --workers 2 --requests 1000
 
   fuzz-smoke:
     name: Clang libFuzzer smoke

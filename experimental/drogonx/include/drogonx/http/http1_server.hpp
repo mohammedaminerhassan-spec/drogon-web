@@ -7,6 +7,7 @@
 #include <drogonx/ws/websocket_handshake.hpp>
 #include <drogonx/ws/websocket_session.hpp>
 #include <drogonx/runtime/bounded_worker_pool.hpp>
+#include <drogonx/runtime/cpu_topology.hpp>
 
 #include <array>
 #include <atomic>
@@ -88,6 +89,18 @@ public:
     explicit Http1Server(Router &router)
         : Http1Server(&Router::dispatch, &router) {}
 
+    void set_reuse_port(bool enabled = true) {
+        if (listener_fd_ >= 0 || stopped_)
+            throw std::logic_error("SO_REUSEPORT must be configured before start");
+#if defined(SO_REUSEPORT)
+        reuse_port_ = enabled;
+#else
+        if (enabled)
+            throw std::system_error(ENOTSUP, std::generic_category(),
+                                    "SO_REUSEPORT is unavailable");
+#endif
+    }
+
     // Enable TLS for every accepted connection. The caller owns the context
     // and must keep it alive until the server has stopped.
 #if defined(DROGONX_HAS_OPENSSL)
@@ -152,8 +165,16 @@ public:
         if (::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) != 0) {
             const int error = errno;
             ::close(fd);
-            throw std::system_error(error, std::generic_category(), "setsockopt");
+            throw std::system_error(error, std::generic_category(), "setsockopt SO_REUSEADDR");
         }
+#if defined(SO_REUSEPORT)
+        if (reuse_port_ &&
+            ::setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &reuse, sizeof(reuse)) != 0) {
+            const int error = errno;
+            ::close(fd);
+            throw std::system_error(error, std::generic_category(), "setsockopt SO_REUSEPORT");
+        }
+#endif
 
         sockaddr_in endpoint{};
         endpoint.sin_family = AF_INET;
@@ -1084,6 +1105,7 @@ private:
     void *websocket_context_{nullptr};
 #endif
     int listener_fd_{-1};
+    bool reuse_port_{false};
     std::chrono::milliseconds idle_timeout_{0};
     net::EpollReactor::Registration listener_registration_{};
     std::atomic<bool> stop_requested_{false};

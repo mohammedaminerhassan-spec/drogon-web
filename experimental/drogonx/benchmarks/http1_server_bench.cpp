@@ -1,6 +1,7 @@
 #if defined(__linux__)
 
 #include <drogonx/http/http1_server.hpp>
+#include <drogonx/http/http1_server_group.hpp>
 #include <drogonx/http/response_writer.hpp>
 #include <drogonx/http/response_parser.hpp>
 
@@ -23,6 +24,7 @@
 #include <exception>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -30,6 +32,7 @@
 namespace {
 
 using Server = drogonx::http::Http1Server<256, 16 * 1024, 4096, 32, 2048>;
+using ServerGroup = drogonx::http::Http1ServerGroup<256, 16 * 1024, 4096, 32, 2048>;
 using Request = drogonx::http::RequestView<32, 2048, 14 * 1024>;
 
 bool benchmark_handler(void *, const Request &, std::span<char> output,
@@ -102,6 +105,7 @@ bool benchmark_handler(void *, const Request &, std::span<char> output,
 int main(int argc, char **argv)
 {
     std::size_t thread_count = 4;
+    std::size_t worker_count = 1;
     std::size_t requests_per_thread = 10000;
 
     for (int i = 1; i < argc; ++i) {
@@ -111,13 +115,18 @@ int main(int argc, char **argv)
                 std::cerr << "Invalid --threads value (1..256).\n";
                 return 2;
             }
+        } else if (argument == "--workers" && i + 1 < argc) {
+            if (!parse_size(argv[++i], worker_count) || worker_count > 256) {
+                std::cerr << "Invalid --workers value (1..256).\n";
+                return 2;
+            }
         } else if (argument == "--requests" && i + 1 < argc) {
             if (!parse_size(argv[++i], requests_per_thread)) {
                 std::cerr << "Invalid --requests value.\n";
                 return 2;
             }
         } else {
-            std::cerr << "Usage: drogonx_http1_bench [--threads N] [--requests N]\n";
+            std::cerr << "Usage: drogonx_http1_bench [--threads N] [--workers N] [--requests N]\n";
             return 2;
         }
     }
@@ -129,15 +138,24 @@ int main(int argc, char **argv)
         return 2;
     }
 
-    Server server{&benchmark_handler};
+    std::unique_ptr<Server> single_server;
+    std::unique_ptr<ServerGroup> server_group;
+    std::thread event_loop;
     std::uint16_t port = 0;
     try {
-        port = server.start(0, "127.0.0.1");
+        if (worker_count == 1) {
+            single_server = std::make_unique<Server>(&benchmark_handler);
+            port = single_server->start(0, "127.0.0.1");
+            event_loop = std::thread([&server = *single_server] { server.run(); });
+        } else {
+            server_group = std::make_unique<ServerGroup>(
+                &benchmark_handler, nullptr, worker_count);
+            port = server_group->start(0, "127.0.0.1");
+        }
     } catch (const std::exception &error) {
         std::cerr << "Server start failed: " << error.what() << '\n';
         return 1;
     }
-    std::thread event_loop([&server] { server.run(); });
 
     std::atomic<std::uint64_t> completed{0};
     std::atomic<std::uint64_t> errors{0};
@@ -211,8 +229,12 @@ int main(int argc, char **argv)
         client.join();
     const auto end = std::chrono::steady_clock::now();
 
-    server.request_stop();
-    event_loop.join();
+    if (server_group) {
+        server_group->stop();
+    } else {
+        single_server->request_stop();
+        event_loop.join();
+    }
 
     const double elapsed =
         std::chrono::duration<double>(end - begin).count();
@@ -234,7 +256,8 @@ int main(int argc, char **argv)
 
     std::cout << std::fixed << std::setprecision(3)
               << "DrogonX HTTP/1 Keep-Alive benchmark\n"
-              << "threads: " << thread_count << '\n'
+              << "client_threads: " << thread_count << '\n'
+              << "server_workers: " << worker_count << '\n'
               << "requests_per_thread: " << requests_per_thread << '\n'
               << "completed_requests: " << total << '\n'
               << "failed_requests: " << failed << '\n'
