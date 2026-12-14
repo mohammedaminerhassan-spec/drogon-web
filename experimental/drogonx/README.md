@@ -54,7 +54,11 @@ optional simdjson DOM adapter. It is not yet a complete production framework.
 
 ### Networking and routing
 - Character-trie exact method/path router; registration allocates, lookup does not.
-- Linux epoll + eventfd reactor. Registration objects are caller-owned and must outlive
+- Linux epoll + eventfd reactor.
+- Low-level single-owner io_uring ring with SQE/CQE mapping, submission, waiting and
+  completion consumption. It is independently tested with a NOP operation when the
+  kernel and environment permit it; the HTTP server still uses epoll, not io_uring.
+  Registration objects are caller-owned and must outlive
   registration. Register/modify/remove/run operations are single-owner; wake is
   cross-thread safe.
 
@@ -108,7 +112,8 @@ Linux NUMA, epoll, HTTP server and synchronous client primitives are Linux-only.
 1. HTTP asynchronous handler completion, bounded worker handoff, overload policy and
    application-level backpressure.
 2. Non-blocking/persistent HTTP client, DNS cache/resolver strategy and TLS/kTLS.
-3. io_uring backend with runtime feature detection, fallback and correctness tests.
+3. Integrate the tested io_uring primitive as an HTTP transport backend with runtime
+   feature detection, epoll fallback and full network correctness tests.
 4. Chunked response parsing and transfer-decoded response handling in the client.
 5. WebSocket Upgrade handshake, live socket integration and automatic control-frame
    response scheduling.

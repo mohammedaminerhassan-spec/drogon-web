@@ -17,6 +17,7 @@
 #include <drogonx/http/chunked_decoder.hpp>
 #include <drogonx/net/radix_router.hpp>
 #include <drogonx/net/epoll_reactor.hpp>
+#include <drogonx/net/io_uring.hpp>
 #include <drogonx/ws/frame_parser.hpp>
 #include <drogonx/ws/websocket_session.hpp>
 #include <drogonx/db/connection_pool.hpp>
@@ -826,6 +827,37 @@ bool gated_http_handler(
     return true;
 }
 
+
+void test_io_uring_nop()
+{
+    try {
+        drogonx::net::IoUring ring{8};
+        require(ring.submission_capacity() >= 8,
+                "io_uring reports an available submission ring");
+        auto *entry = ring.get_sqe();
+        require(entry != nullptr, "io_uring provides an SQE");
+        entry->opcode = IORING_OP_NOP;
+        entry->user_data = 0xD06U;
+
+        (void)ring.submit_and_wait(1);
+        const auto *completion = ring.wait_cqe();
+        require(completion != nullptr, "io_uring returns a completion event");
+        require(completion->user_data == 0xD06U,
+                "io_uring preserves user_data through NOP completion");
+        require(completion->res == 0,
+                "io_uring NOP completes successfully");
+        ring.advance_cq();
+    } catch (const std::system_error &error) {
+        const int code = error.code().value();
+        if (code == EPERM || code == EACCES || code == ENOSYS || code == EINVAL) {
+            std::cout << "SKIPPED: io_uring unavailable in this environment ("
+                      << code << ").\n";
+            return;
+        }
+        throw;
+    }
+}
+
 void test_http_server_async_overload()
 {
     using Server = drogonx::http::Http1Server<8, 8192, 8192, 16, 2048, 2>;
@@ -1419,6 +1451,7 @@ int main()
     test_http_server_end_to_end();
     test_http_client_chunked_response();
     test_http_server_async_overload();
+    test_io_uring_nop();
 #endif
     test_http_connection_state();
     test_timer_queue();
