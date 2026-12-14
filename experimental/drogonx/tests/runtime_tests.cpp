@@ -5,6 +5,7 @@
 #include <drogonx/runtime/pinned_scheduler.hpp>
 #include <drogonx/http/request_parser.hpp>
 #include <drogonx/http/connection_state.hpp>
+#include <drogonx/http/http1_server.hpp>
 #include <drogonx/runtime/timer_queue.hpp>
 #include <drogonx/runtime/numa_topology.hpp>
 #include <drogonx/http/response_writer.hpp>
@@ -17,6 +18,12 @@
 
 #include <array>
 #include <chrono>
+#if defined(__linux__)
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <sys/time.h>
+#endif
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -521,6 +528,82 @@ void test_numa_topology_and_arena()
 }
 
 
+
+#if defined(__linux__)
+bool echo_http_handler(void *, const drogonx::http::RequestView<16, 2048, 6144> &request,
+                       std::span<char> output, std::size_t &response_size,
+                       bool keep_alive) noexcept
+{
+    drogonx::http::ResponseWriter writer{output};
+    const auto status = writer.write(200, "OK", {}, request.target, keep_alive);
+    if (status != drogonx::http::WriteStatus::complete)
+        return false;
+    response_size = writer.size();
+    return true;
+}
+
+void test_http_server_end_to_end()
+{
+    using Server = drogonx::http::Http1Server<8, 8192, 8192, 16, 2048>;
+    Server server{&echo_http_handler};
+    const std::uint16_t port = server.start(0, "127.0.0.1");
+    std::thread loop([&server] { server.run(); });
+
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    require(fd >= 0, "HTTP test client socket opens");
+    timeval timeout{3, 0};
+    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    sockaddr_in endpoint{};
+    endpoint.sin_family = AF_INET;
+    endpoint.sin_port = htons(port);
+    require(::inet_pton(AF_INET, "127.0.0.1", &endpoint.sin_addr) == 1,
+            "HTTP test client address parses");
+    require(::connect(fd, reinterpret_cast<const sockaddr *>(&endpoint),
+                      sizeof(endpoint)) == 0,
+            "HTTP test client connects to epoll server");
+
+    constexpr std::string_view requests =
+        "GET /one HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        "GET /two HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    std::size_t sent = 0;
+    while (sent < requests.size()) {
+        const auto count = ::send(fd, requests.data() + sent, requests.size() - sent, 0);
+        require(count > 0, "HTTP test client sends pipelined requests");
+        sent += static_cast<std::size_t>(count);
+    }
+
+    std::array<char, 2048> response_buffer{};
+    std::size_t received = 0;
+    while (received < response_buffer.size()) {
+        const auto count = ::recv(fd, response_buffer.data() + received,
+                                  response_buffer.size() - received, 0);
+        if (count <= 0) break;
+        received += static_cast<std::size_t>(count);
+        const std::string_view response{response_buffer.data(), received};
+        if (response.find("/one") != std::string_view::npos &&
+            response.find("/two") != std::string_view::npos)
+            break;
+    }
+    const std::string_view response{response_buffer.data(), received};
+    require(response.find("HTTP/1.1 200 OK") != std::string_view::npos,
+            "HTTP server writes a valid status line");
+    require(response.find("Content-Length: 4") != std::string_view::npos,
+            "HTTP server writes exact body lengths");
+    require(response.find("/one") != std::string_view::npos &&
+            response.find("/two") != std::string_view::npos,
+            "HTTP server handles two pipelined requests in order");
+    require(response.find("Connection: keep-alive") != std::string_view::npos,
+            "HTTP/1.1 persistent connections are advertised");
+
+    ::close(fd);
+    server.request_stop();
+    loop.join();
+    require(server.active_connections() == 0,
+            "HTTP server closes active connections during graceful stop");
+}
+#endif
+
+
 } // namespace
 
 int main()
@@ -540,6 +623,7 @@ int main()
     test_connection_pool();
 #if defined(__linux__)
     test_epoll_reactor();
+    test_http_server_end_to_end();
 #endif
     test_http_connection_state();
     test_timer_queue();

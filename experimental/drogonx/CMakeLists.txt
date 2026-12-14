@@ -20,6 +20,10 @@ add_library(drogonx_net INTERFACE)
 add_library(DrogonX::Net ALIAS drogonx_net)
 target_link_libraries(drogonx_net INTERFACE DrogonX::Runtime)
 
+add_library(drogonx_server INTERFACE)
+add_library(DrogonX::Server ALIAS drogonx_server)
+target_link_libraries(drogonx_server INTERFACE DrogonX::HTTP DrogonX::Net)
+
 add_library(drogonx_websocket INTERFACE)
 add_library(DrogonX::WebSocket ALIAS drogonx_websocket)
 target_link_libraries(drogonx_websocket INTERFACE DrogonX::HTTP)
@@ -43,7 +47,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_compile_definitions(drogonx_runtime INTERFACE _GNU_SOURCE)
 endif()
 
-foreach(target drogonx_runtime drogonx_http drogonx_net drogonx_websocket drogonx_db drogonx_json)
+foreach(target drogonx_runtime drogonx_http drogonx_net drogonx_server drogonx_websocket drogonx_db drogonx_json)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(${target} INTERFACE -Wall -Wextra -Wpedantic)
     endif()
@@ -52,7 +56,7 @@ endforeach()
 if(BUILD_TESTING)
     add_executable(drogonx_runtime_tests tests/runtime_tests.cpp)
     target_link_libraries(drogonx_runtime_tests PRIVATE
-        DrogonX::Runtime DrogonX::HTTP DrogonX::Net
+        DrogonX::Runtime DrogonX::HTTP DrogonX::Net DrogonX::Server
         DrogonX::WebSocket DrogonX::DB DrogonX::Json Threads::Threads)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(drogonx_runtime_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)

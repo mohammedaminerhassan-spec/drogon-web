@@ -15,7 +15,7 @@ public:
     explicit ResponseWriter(std::span<char> output) noexcept : output_(output) {}
 
     [[nodiscard]] WriteStatus write(unsigned status, std::string_view reason,
-        std::span<const ResponseHeaderView> headers, std::string_view body) noexcept {
+        std::span<const ResponseHeaderView> headers, std::string_view body, bool keep_alive = true) noexcept {
         size_ = 0;
         if (status < 100 || status > 599 || !safe_text(reason))
             return WriteStatus::invalid_status;
@@ -35,7 +35,7 @@ public:
                 return WriteStatus::output_too_small;
         }
         if (!append("Content-Length: ") || !append_decimal(body.size()) ||
-            !append("\r\nConnection: keep-alive\r\n\r\n") || !append(body))
+            !append(keep_alive ? "\r\nConnection: keep-alive\r\n\r\n" : "\r\nConnection: close\r\n\r\n") || !append(body))
             return WriteStatus::output_too_small;
         return WriteStatus::complete;
     }
