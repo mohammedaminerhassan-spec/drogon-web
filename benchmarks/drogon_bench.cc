@@ -441,6 +441,11 @@ int runClient(const Options &opt)
     for (size_t w = 0; w < quotas.size(); ++w)
     {
         threads.emplace_back([&opt, &outcomes, w, windowPerWorker, quotas]() {
+            // Declaration order is lifetime order: elt is declared first
+            // so it is destroyed LAST. HttpClientImpl's destructor calls
+            // queueInLoop on its loop, so the client state must die
+            // before the loop thread (ASan heap-use-after-free otherwise).
+            trantor::EventLoopThread elt{"drogon-bench-client"};
             auto st = std::make_shared<HttpClientState>();
             st->total = quotas[w];
             st->window = windowPerWorker;
@@ -456,7 +461,6 @@ int runClient(const Options &opt)
                 outcomes[w].errors = 0;
                 return;
             }
-            trantor::EventLoopThread elt{"drogon-bench-client"};
             elt.run();
             st->loop = elt.getLoop();
             st->client = drogon::HttpClient::newHttpClient(opt.host, opt.port,
@@ -561,13 +565,15 @@ void wsFinishConnection(const std::shared_ptr<WsConnectionState> &cs,
 
 int runWsClient(const Options &opt)
 {
+    // elt declared first so it is destroyed last: WebSocketClient
+    // teardown may queue work on the loop, which must outlive it.
+    trantor::EventLoopThread elt{"drogon-bench-ws"};
     auto st = std::make_shared<WsState>();
     st->perConnection = opt.messages;
     st->totalClients = opt.clients;
     st->done = std::make_shared<std::promise<void>>();
     st->latenciesUs.reserve(static_cast<size_t>(opt.clients * opt.messages));
 
-    trantor::EventLoopThread elt{"drogon-bench-ws"};
     elt.run();
     st->loop = elt.getLoop();
     auto doneFuture = st->done->get_future();
