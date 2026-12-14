@@ -3,6 +3,8 @@
 #include <drogonx/http/connection_state.hpp>
 #include <drogonx/net/epoll_reactor.hpp>
 #include <drogonx/net/tls.hpp>
+#include <drogonx/ws/websocket_handshake.hpp>
+#include <drogonx/ws/websocket_session.hpp>
 #include <drogonx/runtime/bounded_worker_pool.hpp>
 
 #include <array>
@@ -33,16 +35,25 @@ template <std::size_t MaxConnections = 128,
           std::size_t TxCapacity = 64 * 1024,
           std::size_t MaxHeaders = 64,
           std::size_t MaxHeaderBytes = 16 * 1024,
-          std::size_t AsyncQueueCapacity = 1024>
+          std::size_t AsyncQueueCapacity = 1024,
+          std::size_t MaxWebSocketMessageBytes = (RxCapacity > 14 ? RxCapacity - 14 : 0)>
 class Http1Server final {
     static_assert(MaxConnections > 0, "server requires at least one connection slot");
+    static_assert(RxCapacity > 14, "receive capacity must fit a WebSocket frame header");
+    static_assert(MaxWebSocketMessageBytes > 0 &&
+                  MaxWebSocketMessageBytes <= RxCapacity - 14,
+                  "WebSocket message limit must fit the bounded receive buffer");
     using ConnectionState = Http1Connection<
         RxCapacity, TxCapacity, MaxHeaders, MaxHeaderBytes>;
     using Request = RequestView<MaxHeaders, MaxHeaderBytes, RxCapacity - MaxHeaderBytes>;
+    using WebSocketState = ws::WebSocketSession<MaxWebSocketMessageBytes, RxCapacity>;
 
 public:
     using Handler = bool (*)(void *, const Request &, std::span<char>,
                              std::size_t &, bool keep_alive) noexcept;
+    using WebSocketHandler = bool (*)(void *, std::uint8_t,
+        std::span<const std::byte>, std::span<std::byte>,
+        std::size_t &, std::uint8_t &) noexcept;
 
     explicit Http1Server(Handler handler, void *context = nullptr)
         : handler_(handler), handler_context_(context),
@@ -62,6 +73,19 @@ public:
         if (context.role() != net::TlsRole::server)
             throw std::invalid_argument("HTTP server requires a server TLS context");
         tls_context_ = &context;
+    }
+#endif
+
+    // Enable RFC 6455 Upgrade handling before start(). The callback executes
+    // synchronously on the event-loop thread and must not block.
+#if defined(DROGONX_HAS_OPENSSL)
+    void enable_websocket(WebSocketHandler handler, void *context = nullptr) {
+        if (listener_fd_ >= 0 || stopped_ || websocket_handler_ != nullptr)
+            throw std::logic_error("WebSocket handler must be enabled once before start");
+        if (handler == nullptr)
+            throw std::invalid_argument("WebSocket handler cannot be null");
+        websocket_handler_ = handler;
+        websocket_context_ = context;
     }
 #endif
 
@@ -179,6 +203,16 @@ private:
         ConnectionState state{};
         std::array<char, 16 * 1024> read_buffer{};
         std::array<char, TxCapacity> response_buffer{};
+#if defined(DROGONX_HAS_OPENSSL)
+        bool websocket{false};
+        bool websocket_handshake_pending{false};
+        bool websocket_close_after_write{false};
+        bool websocket_read_paused_for_write{false};
+        std::size_t websocket_output_size{0};
+        std::size_t websocket_output_offset{0};
+        std::optional<WebSocketState> websocket_session;
+        std::array<std::byte, MaxWebSocketMessageBytes> websocket_payload_buffer{};
+#endif
     };
 
     static void listener_ready(void *context, int, std::uint32_t events) noexcept {
@@ -229,6 +263,13 @@ private:
             slot->tls_handshake_pending = false;
             slot->tls_read_wait_write = false;
             slot->tls_write_wait_read = false;
+            slot->websocket = false;
+            slot->websocket_handshake_pending = false;
+            slot->websocket_close_after_write = false;
+            slot->websocket_read_paused_for_write = false;
+            slot->websocket_output_size = 0;
+            slot->websocket_output_offset = 0;
+            slot->websocket_session.reset();
 #endif
             slot->owner = this;
             slot->registration = {fd, &Http1Server::connection_ready, slot};
@@ -300,14 +341,28 @@ private:
     }
 
     void read_ready(Connection &connection) noexcept {
+#if defined(DROGONX_HAS_OPENSSL)
+        if (connection.websocket) {
+            websocket_read_ready(connection);
+            return;
+        }
+#endif
         while (connection.active && !connection.async_pending &&
                !connection.state.response_pending()) {
+            const std::size_t buffered = connection.state.buffered_input();
+            if (buffered >= RxCapacity) {
+                close_connection(connection);
+                return;
+            }
+            const std::size_t read_capacity =
+                (RxCapacity - buffered < connection.read_buffer.size())
+                    ? RxCapacity - buffered : connection.read_buffer.size();
             std::ptrdiff_t received = -1;
 #if defined(DROGONX_HAS_OPENSSL)
             if (connection.tls) {
                 const auto result = connection.tls->read(std::span<std::byte>{
                     reinterpret_cast<std::byte *>(connection.read_buffer.data()),
-                    connection.read_buffer.size()});
+                    read_capacity});
                 if (result.status == net::TlsStatus::complete) {
                     received = static_cast<std::ptrdiff_t>(result.bytes);
                     connection.tls_read_wait_write = false;
@@ -327,7 +382,7 @@ private:
 #endif
             {
                 const auto plain_received = ::recv(connection.fd, connection.read_buffer.data(),
-                                                   connection.read_buffer.size(), 0);
+                                                   read_capacity, 0);
                 if (plain_received > 0)
                     received = static_cast<std::ptrdiff_t>(plain_received);
                 else if (plain_received == 0) {
@@ -398,6 +453,28 @@ private:
             close_connection(connection);
             return;
         }
+
+#if defined(DROGONX_HAS_OPENSSL)
+        if (websocket_handler_ != nullptr &&
+            !request->header("upgrade").empty()) {
+            const auto handshake = ws::write_websocket_handshake(
+                *request, std::span<char>{connection.response_buffer});
+            if (handshake.status != ws::HandshakeStatus::accepted) {
+                close_connection(connection);
+                return;
+            }
+            connection.websocket_handshake_pending = true;
+            connection.websocket_output_size = handshake.response_bytes;
+            connection.websocket_output_offset = 0;
+            connection.websocket_close_after_write = false;
+            if (!reactor_.modify(connection.registration, EPOLLOUT | EPOLLRDHUP)) {
+                close_connection(connection);
+                return;
+            }
+            websocket_write_ready(connection);
+            return;
+        }
+#endif
 
         const auto connection_header = request->header("connection");
         bool keep_alive = request->version == "HTTP/1.1";
@@ -502,6 +579,244 @@ private:
     }
 
 #if defined(DROGONX_HAS_OPENSSL)
+    [[nodiscard]] bool queue_websocket_frame(
+        Connection &connection, std::uint8_t opcode,
+        std::span<const std::byte> payload, bool close_after_write = false) noexcept {
+        std::size_t written = 0;
+        auto output = std::span<std::byte>{
+            reinterpret_cast<std::byte *>(connection.response_buffer.data()),
+            connection.response_buffer.size()};
+        if (ws::encode_frame(opcode, true, payload, false, {}, output, written) !=
+            ws::EncodeStatus::complete) {
+            close_connection(connection);
+            return false;
+        }
+        connection.websocket_output_size = written;
+        connection.websocket_output_offset = 0;
+        connection.websocket_close_after_write = close_after_write;
+        if (!reactor_.modify(connection.registration, EPOLLOUT | EPOLLRDHUP)) {
+            close_connection(connection);
+            return false;
+        }
+        websocket_write_ready(connection);
+        return connection.active;
+    }
+
+    void queue_websocket_close(Connection &connection, std::uint16_t code) noexcept {
+        const std::array<std::byte, 2> payload{
+            static_cast<std::byte>((code >> 8) & 0xffU),
+            static_cast<std::byte>(code & 0xffU)};
+        (void)queue_websocket_frame(connection, 8, payload, true);
+    }
+
+    void websocket_read_ready(Connection &connection) noexcept {
+        while (connection.active && connection.websocket &&
+               connection.websocket_session.has_value() &&
+               connection.websocket_output_size == 0) {
+            // Always drain already-buffered frames before reading another socket chunk.
+            const auto event = connection.websocket_session->next();
+            switch (event.status) {
+                case ws::SessionStatus::need_more:
+                    break;
+
+                case ws::SessionStatus::pong:
+                    continue;
+
+                case ws::SessionStatus::ping:
+                    (void)queue_websocket_frame(connection, 10, event.payload);
+                    if (!connection.active)
+                        return;
+                    if (connection.websocket_output_size != 0) {
+                        connection.websocket_read_paused_for_write = true;
+                        return;
+                    }
+                    continue;
+
+                case ws::SessionStatus::close:
+                    (void)queue_websocket_frame(connection, 8, event.payload, true);
+                    return;
+
+                case ws::SessionStatus::message: {
+                    std::size_t reply_size = 0;
+                    std::uint8_t reply_opcode = event.opcode;
+                    const bool handled = websocket_handler_(
+                        websocket_context_, event.opcode, event.payload,
+                        std::span<std::byte>{connection.websocket_payload_buffer},
+                        reply_size, reply_opcode);
+                    if (!handled || reply_size > connection.websocket_payload_buffer.size() ||
+                        (reply_opcode != 1 && reply_opcode != 2) ||
+                        (reply_opcode == 1 &&
+                         !WebSocketState::is_valid_utf8(
+                             std::span<const std::byte>{
+                                 connection.websocket_payload_buffer.data(), reply_size}))) {
+                        queue_websocket_close(connection, 1011);
+                        return;
+                    }
+
+                    (void)queue_websocket_frame(connection, reply_opcode,
+                        std::span<const std::byte>{
+                            connection.websocket_payload_buffer.data(), reply_size});
+                    if (!connection.active)
+                        return;
+                    if (connection.websocket_output_size != 0) {
+                        connection.websocket_read_paused_for_write = true;
+                        return;
+                    }
+                    continue;
+                }
+
+                case ws::SessionStatus::message_too_large:
+                    queue_websocket_close(connection, 1009);
+                    return;
+
+                case ws::SessionStatus::protocol_error:
+                    queue_websocket_close(connection, 1002);
+                    return;
+
+                case ws::SessionStatus::input_full:
+                    queue_websocket_close(connection, 1009);
+                    return;
+            }
+
+            const std::size_t buffered =
+                connection.websocket_session->buffered_input();
+            if (buffered >= RxCapacity) {
+                queue_websocket_close(connection, 1009);
+                return;
+            }
+            const std::size_t read_capacity =
+                (RxCapacity - buffered < connection.read_buffer.size())
+                    ? RxCapacity - buffered : connection.read_buffer.size();
+
+            std::ptrdiff_t received = -1;
+            if (connection.tls) {
+                const auto result = connection.tls->read(std::span<std::byte>{
+                    reinterpret_cast<std::byte *>(connection.read_buffer.data()),
+                    read_capacity});
+                if (result.status == net::TlsStatus::complete) {
+                    received = static_cast<std::ptrdiff_t>(result.bytes);
+                    connection.tls_read_wait_write = false;
+                } else if (result.status == net::TlsStatus::want_read) {
+                    connection.tls_read_wait_write = false;
+                    (void)reactor_.modify(connection.registration, EPOLLIN | EPOLLRDHUP);
+                    return;
+                } else if (result.status == net::TlsStatus::want_write) {
+                    connection.tls_read_wait_write = true;
+                    (void)reactor_.modify(connection.registration, EPOLLOUT | EPOLLRDHUP);
+                    return;
+                } else {
+                    close_connection(connection);
+                    return;
+                }
+            } else {
+                const auto plain_received = ::recv(
+                    connection.fd, connection.read_buffer.data(), read_capacity, 0);
+                if (plain_received > 0)
+                    received = static_cast<std::ptrdiff_t>(plain_received);
+                else if (plain_received < 0 && errno == EINTR)
+                    continue;
+                else if (plain_received < 0 &&
+                         (errno == EAGAIN || errno == EWOULDBLOCK))
+                    return;
+                else {
+                    close_connection(connection);
+                    return;
+                }
+            }
+
+            if (received <= 0) {
+                close_connection(connection);
+                return;
+            }
+            if (!connection.websocket_session->feed(std::span<const std::byte>{
+                    reinterpret_cast<const std::byte *>(connection.read_buffer.data()),
+                    static_cast<std::size_t>(received)})) {
+                queue_websocket_close(connection, 1009);
+                return;
+            }
+        }
+    }
+
+    void websocket_write_ready(Connection &connection) noexcept {
+        while (connection.active &&
+               connection.websocket_output_offset < connection.websocket_output_size) {
+            const char *data = connection.response_buffer.data() +
+                               connection.websocket_output_offset;
+            const std::size_t remaining = connection.websocket_output_size -
+                                          connection.websocket_output_offset;
+            std::ptrdiff_t sent = -1;
+            if (connection.tls) {
+                const auto result = connection.tls->write(std::span<const std::byte>{
+                    reinterpret_cast<const std::byte *>(data), remaining});
+                if (result.status == net::TlsStatus::complete) {
+                    sent = static_cast<std::ptrdiff_t>(result.bytes);
+                    connection.tls_write_wait_read = false;
+                } else if (result.status == net::TlsStatus::want_write) {
+                    connection.tls_write_wait_read = false;
+                    (void)reactor_.modify(connection.registration, EPOLLOUT | EPOLLRDHUP);
+                    return;
+                } else if (result.status == net::TlsStatus::want_read) {
+                    connection.tls_write_wait_read = true;
+                    (void)reactor_.modify(connection.registration, EPOLLIN | EPOLLRDHUP);
+                    return;
+                } else {
+                    close_connection(connection);
+                    return;
+                }
+            } else {
+                const auto plain_sent = ::send(
+                    connection.fd, data, remaining, MSG_NOSIGNAL);
+                if (plain_sent > 0)
+                    sent = static_cast<std::ptrdiff_t>(plain_sent);
+                else if (plain_sent < 0 && errno == EINTR)
+                    continue;
+                else if (plain_sent < 0 &&
+                         (errno == EAGAIN || errno == EWOULDBLOCK))
+                    return;
+                else {
+                    close_connection(connection);
+                    return;
+                }
+            }
+
+            if (sent <= 0) {
+                close_connection(connection);
+                return;
+            }
+            connection.websocket_output_offset += static_cast<std::size_t>(sent);
+        }
+
+        if (!connection.active)
+            return;
+        connection.websocket_output_size = 0;
+        connection.websocket_output_offset = 0;
+
+        if (connection.websocket_handshake_pending) {
+            connection.websocket_handshake_pending = false;
+            connection.websocket_session.emplace(true);
+            connection.websocket = true;
+            if (!reactor_.modify(connection.registration, EPOLLIN | EPOLLRDHUP))
+                close_connection(connection);
+            return;
+        }
+
+        if (connection.websocket_close_after_write) {
+            close_connection(connection);
+            return;
+        }
+
+        if (!reactor_.modify(connection.registration, EPOLLIN | EPOLLRDHUP)) {
+            close_connection(connection);
+            return;
+        }
+        if (connection.websocket_read_paused_for_write) {
+            connection.websocket_read_paused_for_write = false;
+            websocket_read_ready(connection);
+        }
+    }
+#endif
+
+#if defined(DROGONX_HAS_OPENSSL)
     void drive_tls_handshake(Connection &connection) noexcept {
         if (!connection.active || !connection.tls)
             return;
@@ -525,6 +840,12 @@ private:
 #endif
 
     void write_ready(Connection &connection) noexcept {
+#if defined(DROGONX_HAS_OPENSSL)
+        if (connection.websocket || connection.websocket_handshake_pending) {
+            websocket_write_ready(connection);
+            return;
+        }
+#endif
         while (connection.active) {
             const auto output = connection.state.pending_output();
             if (!output.empty()) {
@@ -602,6 +923,13 @@ private:
         connection.tls_handshake_pending = false;
         connection.tls_read_wait_write = false;
         connection.tls_write_wait_read = false;
+        connection.websocket = false;
+        connection.websocket_handshake_pending = false;
+        connection.websocket_close_after_write = false;
+        connection.websocket_read_paused_for_write = false;
+        connection.websocket_output_size = 0;
+        connection.websocket_output_offset = 0;
+        connection.websocket_session.reset();
 #endif
         ::close(connection.fd);
         connection.fd = -1;
@@ -637,6 +965,8 @@ private:
     std::unique_ptr<runtime::BoundedWorkerPool<AsyncQueueCapacity>> async_pool_;
 #if defined(DROGONX_HAS_OPENSSL)
     const net::TlsContext *tls_context_{nullptr};
+    WebSocketHandler websocket_handler_{nullptr};
+    void *websocket_context_{nullptr};
 #endif
     int listener_fd_{-1};
     net::EpollReactor::Registration listener_registration_{};

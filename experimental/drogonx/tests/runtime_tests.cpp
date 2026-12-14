@@ -27,6 +27,7 @@
 #include <drogonx/net/tls.hpp>
 #include <drogonx/json/simdjson_adapter.hpp>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #if defined(__linux__)
@@ -1692,6 +1693,217 @@ make_test_tls_identity()
 #endif
 
 
+
+#if defined(DROGONX_HAS_OPENSSL) && defined(__linux__)
+bool websocket_fallback_http_handler(
+    void *, const drogonx::http::RequestView<16, 2048, 6144> &,
+    std::span<char> output, std::size_t &response_size,
+    bool keep_alive) noexcept
+{
+    drogonx::http::ResponseWriter writer{output};
+    if (writer.write(404, "Not Found", {}, "not found", keep_alive) !=
+        drogonx::http::WriteStatus::complete)
+        return false;
+    response_size = writer.size();
+    return true;
+}
+
+bool websocket_echo_handler(
+    void *, std::uint8_t request_opcode,
+    std::span<const std::byte> request_payload,
+    std::span<std::byte> response_payload,
+    std::size_t &response_size,
+    std::uint8_t &response_opcode) noexcept
+{
+    if (request_payload.size() > response_payload.size())
+        return false;
+    if (!request_payload.empty())
+        std::memcpy(response_payload.data(), request_payload.data(),
+                    request_payload.size());
+    response_size = request_payload.size();
+    response_opcode = request_opcode;
+    return true;
+}
+#endif
+
+void test_websocket_server_end_to_end()
+{
+#if defined(DROGONX_HAS_OPENSSL) && defined(__linux__)
+    using Server = drogonx::http::Http1Server<8, 8192, 8192, 16, 2048, 1024, 4096>;
+    Server server{&websocket_fallback_http_handler};
+    server.enable_websocket(&websocket_echo_handler);
+    const std::uint16_t port = server.start(0, "127.0.0.1");
+    std::thread loop([&server] { server.run(); });
+
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    require(fd >= 0, "WebSocket test client socket opens");
+    timeval timeout{5, 0};
+    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+
+    sockaddr_in endpoint{};
+    endpoint.sin_family = AF_INET;
+    endpoint.sin_port = htons(port);
+    require(::inet_pton(AF_INET, "127.0.0.1", &endpoint.sin_addr) == 1,
+            "WebSocket client loopback address parses");
+    require(::connect(fd, reinterpret_cast<const sockaddr *>(&endpoint),
+                      sizeof(endpoint)) == 0,
+            "WebSocket client connects to server");
+
+    auto send_all = [&](const char *data, std::size_t size) {
+        std::size_t offset = 0;
+        while (offset < size) {
+            const auto sent = ::send(fd, data + offset, size - offset, MSG_NOSIGNAL);
+            if (sent <= 0) return false;
+            offset += static_cast<std::size_t>(sent);
+        }
+        return true;
+    };
+    auto receive_exact = [&](std::byte *data, std::size_t size) {
+        std::size_t offset = 0;
+        while (offset < size) {
+            const auto received = ::recv(fd, data + offset, size - offset, 0);
+            if (received <= 0) return false;
+            offset += static_cast<std::size_t>(received);
+        }
+        return true;
+    };
+
+    constexpr std::string_view upgrade =
+        "GET /chat HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: keep-alive, Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    bool exchange_ok = send_all(upgrade.data(), upgrade.size());
+
+    std::array<char, 512> handshake_response{};
+    std::size_t handshake_size = 0;
+    while (exchange_ok && handshake_size < handshake_response.size()) {
+        const auto received = ::recv(fd, handshake_response.data() + handshake_size,
+            handshake_response.size() - handshake_size, 0);
+        if (received <= 0) { exchange_ok = false; break; }
+        handshake_size += static_cast<std::size_t>(received);
+        if (std::string_view{handshake_response.data(), handshake_size}.find(
+                "\r\n\r\n") != std::string_view::npos)
+            break;
+    }
+    const std::string_view handshake_wire{
+        handshake_response.data(), handshake_size};
+    exchange_ok = exchange_ok &&
+        handshake_wire.find("HTTP/1.1 101 Switching Protocols\r\n") == 0 &&
+        handshake_wire.find("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") !=
+            std::string_view::npos;
+
+    constexpr std::array<std::byte, 4> mask_key{
+        std::byte{0x12}, std::byte{0x34}, std::byte{0x56}, std::byte{0x78}};
+    constexpr std::array<std::byte, 5> message{
+        std::byte{'h'}, std::byte{'e'}, std::byte{'l'},
+        std::byte{'l'}, std::byte{'o'}};
+    std::array<std::byte, 128> frame{};
+    std::size_t frame_size = 0;
+    if (exchange_ok) {
+        exchange_ok = drogonx::ws::encode_frame(
+            1, true, message, true, mask_key, frame, frame_size) ==
+                drogonx::ws::EncodeStatus::complete &&
+            send_all(reinterpret_cast<const char *>(frame.data()), frame_size);
+    }
+
+    std::array<std::byte, 128> response_frame{};
+    if (exchange_ok)
+        exchange_ok = receive_exact(response_frame.data(), 7);
+    auto parsed_message = drogonx::ws::parse_frame(
+        std::span<const std::byte>{response_frame.data(), 7}, false, 4096);
+    exchange_ok = exchange_ok &&
+        parsed_message.status == drogonx::ws::FrameStatus::complete &&
+        parsed_message.frame.opcode == 1 &&
+        parsed_message.frame.payload.size() == message.size() &&
+        std::equal(message.begin(), message.end(),
+                   parsed_message.frame.payload.begin());
+
+    constexpr std::array<std::byte, 1> ping_payload{std::byte{'!'}};
+    constexpr std::array<std::byte, 3> second_message{
+        std::byte{'b'}, std::byte{'y'}, std::byte{'e'}};
+    std::array<std::byte, 256> coalesced_frames{};
+    std::size_t coalesced_size = 0;
+    std::size_t ping_size = 0;
+    if (exchange_ok) {
+        exchange_ok = drogonx::ws::encode_frame(
+            9, true, ping_payload, true, mask_key, frame, ping_size) ==
+                drogonx::ws::EncodeStatus::complete;
+        if (exchange_ok) {
+            std::memcpy(coalesced_frames.data(), frame.data(), ping_size);
+            coalesced_size = ping_size;
+            std::size_t second_size = 0;
+            exchange_ok = drogonx::ws::encode_frame(
+                1, true, second_message, true, mask_key, frame, second_size) ==
+                    drogonx::ws::EncodeStatus::complete;
+            if (exchange_ok) {
+                std::memcpy(coalesced_frames.data() + coalesced_size,
+                            frame.data(), second_size);
+                coalesced_size += second_size;
+                exchange_ok = send_all(
+                    reinterpret_cast<const char *>(coalesced_frames.data()),
+                    coalesced_size);
+            }
+        }
+    }
+
+    response_frame.fill(std::byte{0});
+    if (exchange_ok)
+        exchange_ok = receive_exact(response_frame.data(), 3);
+    const auto parsed_pong = drogonx::ws::parse_frame(
+        std::span<const std::byte>{response_frame.data(), 3}, false, 4096);
+    exchange_ok = exchange_ok &&
+        parsed_pong.status == drogonx::ws::FrameStatus::complete &&
+        parsed_pong.frame.opcode == 10 &&
+        parsed_pong.frame.payload.size() == 1 &&
+        parsed_pong.frame.payload[0] == std::byte{'!'};
+
+    response_frame.fill(std::byte{0});
+    if (exchange_ok)
+        exchange_ok = receive_exact(response_frame.data(), 5);
+    const auto second_echo = drogonx::ws::parse_frame(
+        std::span<const std::byte>{response_frame.data(), 5}, false, 4096);
+    exchange_ok = exchange_ok &&
+        second_echo.status == drogonx::ws::FrameStatus::complete &&
+        second_echo.frame.opcode == 1 &&
+        second_echo.frame.payload.size() == second_message.size() &&
+        std::equal(second_message.begin(), second_message.end(),
+                   second_echo.frame.payload.begin());
+
+    constexpr std::array<std::byte, 2> close_payload{
+        std::byte{0x03}, std::byte{0xe8}};
+    frame_size = 0;
+    if (exchange_ok) {
+        exchange_ok = drogonx::ws::encode_frame(
+            8, true, close_payload, true, mask_key, frame, frame_size) ==
+                drogonx::ws::EncodeStatus::complete &&
+            send_all(reinterpret_cast<const char *>(frame.data()), frame_size);
+    }
+    response_frame.fill(std::byte{0});
+    if (exchange_ok)
+        exchange_ok = receive_exact(response_frame.data(), 4);
+    const auto parsed_close = drogonx::ws::parse_frame(
+        std::span<const std::byte>{response_frame.data(), 4}, false, 4096);
+    exchange_ok = exchange_ok &&
+        parsed_close.status == drogonx::ws::FrameStatus::complete &&
+        parsed_close.frame.opcode == 8 &&
+        parsed_close.frame.payload.size() == 2 &&
+        parsed_close.frame.payload[0] == close_payload[0] &&
+        parsed_close.frame.payload[1] == close_payload[1];
+
+    ::close(fd);
+    server.request_stop();
+    loop.join();
+    require(exchange_ok,
+            "WebSocket server upgrades, echoes text, responds to ping and closes cleanly");
+#else
+    require(true, "WebSocket server integration skipped without Linux and OpenSSL");
+#endif
+}
+
 void test_https_server_end_to_end()
 {
 #if defined(DROGONX_HAS_OPENSSL) && defined(__linux__)
@@ -1936,6 +2148,7 @@ int main()
     test_postgres_connection();
     test_tls_local_handshake();
     test_https_server_end_to_end();
+    test_websocket_server_end_to_end();
     test_simdjson_adapter();
 #if defined(__linux__)
     test_epoll_reactor();

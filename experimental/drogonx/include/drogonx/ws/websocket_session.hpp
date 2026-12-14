@@ -168,6 +168,10 @@ public:
     [[nodiscard]] std::uint16_t close_code() const noexcept { return close_code_; }
     [[nodiscard]] std::size_t buffered_input() const noexcept { return input_size_; }
     [[nodiscard]] std::size_t max_message_bytes() const noexcept { return max_message_bytes_; }
+    [[nodiscard]] static bool is_valid_utf8(
+        std::span<const std::byte> bytes) noexcept {
+        return valid_utf8(bytes);
+    }
 
 private:
     void reset_input(std::size_t consumed) noexcept {
