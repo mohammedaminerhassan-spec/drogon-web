@@ -187,12 +187,21 @@ bool convertElementToOwn(const simdjson::dom::element &element,
             }
             // Degrade lossily to double (serde_json-compatible) instead
             // of failing the whole document for one out-of-range int.
-            auto result = element.get_double();
-            double value = 0.0;
-            const auto error = std::move(result).get(value);
+            // get_double() rejects BIGINT tape entries; get_bigint()
+            // returns the raw digit string to convert from.
+            std::string_view digits;
+            const auto error = element.get_bigint().get(digits);
             if (error)
             {
                 return failWith(errorOut, simdErrorString(error));
+            }
+            const std::string digitsText(digits);
+            char *end = nullptr;
+            const double value = std::strtod(digitsText.c_str(), &end);
+            if (end == digitsText.c_str())
+            {
+                return failWith(errorOut,
+                                "simdjson bridge: integer out of range");
             }
             out = JsonValue(value);
             return true;
@@ -313,6 +322,11 @@ bool convertValueToOwn(simdjson::ondemand::value &value,
 
         case simdjson::ondemand::json_type::number:
         {
+            // Capture the raw token before get_number(): after a
+            // BIGINT_ERROR the iterator state no longer reliably peeks
+            // the original token. raw_json_token() is a non-consuming
+            // peek at the current token.
+            const std::string_view rawToken = value.raw_json_token();
             simdjson::ondemand::number number{};
             const auto error = value.get_number().get(number);
             if (error)
@@ -328,7 +342,7 @@ bool convertValueToOwn(simdjson::ondemand::value &value,
                     // Degrade lossily to double via the raw token,
                     // mirroring the DOM path. ondemand::value's
                     // raw_json_token() returns the view directly.
-                    const std::string_view token = value.raw_json_token();
+                    const std::string_view token = rawToken;
                     if (token.empty())
                     {
                         return failWith(
