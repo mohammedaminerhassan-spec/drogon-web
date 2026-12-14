@@ -2,6 +2,7 @@
 #include <drogonx/runtime/cpu_topology.hpp>
 #include <drogonx/runtime/fixed_buffer_resource.hpp>
 #include <drogonx/runtime/pinned_worker.hpp>
+#include <drogonx/runtime/pinned_scheduler.hpp>
 
 #include <array>
 #include <atomic>
@@ -12,6 +13,7 @@
 #include <memory_resource>
 #include <new>
 #include <span>
+#include <stdexcept>
 #include <thread>
 
 namespace
