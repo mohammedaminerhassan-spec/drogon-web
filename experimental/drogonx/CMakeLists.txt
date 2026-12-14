@@ -11,6 +11,10 @@ target_include_directories(drogonx_runtime INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(drogonx_runtime INTERFACE _GNU_SOURCE)
+endif()
+
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(drogonx_runtime INTERFACE -Wall -Wextra -Wpedantic)
 endif()

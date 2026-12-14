@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <thread>
 #include <vector>
 
@@ -11,6 +12,7 @@
 #endif
 #include <windows.h>
 #elif defined(__linux__)
+#include <algorithm>
 #include <cerrno>
 #include <sched.h>
 #include <unistd.h>
@@ -41,19 +43,34 @@ struct AffinityResult
     const long configured = ::sysconf(_SC_NPROCESSORS_CONF);
     if (configured <= 0)
         return result;
-    const int count = static_cast<int>(configured);
-    const std::size_t bytes = CPU_ALLOC_SIZE(count);
-    cpu_set_t *set = CPU_ALLOC(count);
-    if (set == nullptr)
-        return result;
-    CPU_ZERO_S(bytes, set);
-    if (::sched_getaffinity(0, bytes, set) == 0)
+
+    std::size_t count = static_cast<std::size_t>(configured);
+    for (unsigned attempt = 0; attempt < 8; ++attempt)
     {
-        for (int cpu = 0; cpu < count; ++cpu)
-            if (CPU_ISSET_S(cpu, bytes, set))
-                result.push_back(static_cast<CpuId>(cpu));
+        if (count > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+            return result;
+        const int cpu_count = static_cast<int>(count);
+        const std::size_t bytes = CPU_ALLOC_SIZE(cpu_count);
+        cpu_set_t *set = CPU_ALLOC(cpu_count);
+        if (set == nullptr)
+            return result;
+
+        CPU_ZERO_S(bytes, set);
+        const int rc = ::sched_getaffinity(0, bytes, set);
+        if (rc == 0)
+        {
+            for (int cpu = 0; cpu < cpu_count; ++cpu)
+                if (CPU_ISSET_S(cpu, bytes, set))
+                    result.push_back(static_cast<CpuId>(cpu));
+            CPU_FREE(set);
+            return result;
+        }
+        const int error = errno;
+        CPU_FREE(set);
+        if (error != EINVAL || count > static_cast<std::size_t>(std::numeric_limits<int>::max()) / 2)
+            return result;
+        count *= 2;
     }
-    CPU_FREE(set);
 #elif defined(_WIN32)
     DWORD_PTR process_mask = 0;
     DWORD_PTR system_mask = 0;
@@ -77,14 +94,35 @@ struct AffinityResult
 [[nodiscard]] inline AffinityResult pin_current_thread(CpuId cpu) noexcept
 {
 #if defined(__linux__)
-    const long configured = ::sysconf(_SC_NPROCESSORS_CONF);
-    if (configured <= 0 || cpu >= static_cast<CpuId>(configured))
+    if (cpu > static_cast<CpuId>(std::numeric_limits<int>::max()))
         return {AffinityStatus::invalid_cpu, EINVAL};
-    const int count = static_cast<int>(configured);
-    const std::size_t bytes = CPU_ALLOC_SIZE(count);
-    cpu_set_t *set = CPU_ALLOC(count);
+    const long configured = ::sysconf(_SC_NPROCESSORS_CONF);
+    if (configured <= 0)
+        return {AffinityStatus::system_error, errno};
+
+    const std::size_t count = std::max(static_cast<std::size_t>(configured),
+                                       static_cast<std::size_t>(cpu) + 1U);
+    if (count > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        return {AffinityStatus::invalid_cpu, EINVAL};
+    const int cpu_count = static_cast<int>(count);
+    const std::size_t bytes = CPU_ALLOC_SIZE(cpu_count);
+    cpu_set_t *set = CPU_ALLOC(cpu_count);
     if (set == nullptr)
         return {AffinityStatus::system_error, ENOMEM};
+
+    CPU_ZERO_S(bytes, set);
+    if (::sched_getaffinity(0, bytes, set) != 0)
+    {
+        const int error = errno;
+        CPU_FREE(set);
+        return {AffinityStatus::system_error, error};
+    }
+    if (!CPU_ISSET_S(static_cast<int>(cpu), bytes, set))
+    {
+        CPU_FREE(set);
+        return {AffinityStatus::invalid_cpu, EINVAL};
+    }
+
     CPU_ZERO_S(bytes, set);
     CPU_SET_S(static_cast<int>(cpu), bytes, set);
     const int rc = ::pthread_setaffinity_np(::pthread_self(), bytes, set);

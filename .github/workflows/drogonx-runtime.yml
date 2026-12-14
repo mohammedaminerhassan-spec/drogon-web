@@ -1,0 +1,28 @@
+name: DrogonX runtime foundation
+
+on:
+  push:
+    paths:
+      - "experimental/drogonx/**"
+      - ".github/workflows/drogonx-runtime.yml"
+  pull_request:
+    paths:
+      - "experimental/drogonx/**"
+      - ".github/workflows/drogonx-runtime.yml"
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        build_type: [Debug, Release]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S experimental/drogonx -B build/drogonx -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+      - name: Build
+        run: cmake --build build/drogonx --config ${{ matrix.build_type }} --parallel
+      - name: Test
+        run: ctest --test-dir build/drogonx -C ${{ matrix.build_type }} --output-on-failure
