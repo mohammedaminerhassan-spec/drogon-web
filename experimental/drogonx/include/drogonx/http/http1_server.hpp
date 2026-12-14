@@ -136,7 +136,7 @@ private:
         bool active{false};
         bool peer_half_closed{false};
         bool close_after_response{false};
-        EpollReactor::Registration registration{};
+        net::EpollReactor::Registration registration{};
         ConnectionState state{};
         std::array<char, 16 * 1024> read_buffer{};
         std::array<char, TxCapacity> response_buffer{};
@@ -352,10 +352,10 @@ private:
 
     Handler handler_{nullptr};
     void *handler_context_{nullptr};
-    EpollReactor reactor_;
+    net::EpollReactor reactor_;
     std::unique_ptr<Connection[]> connections_;
     int listener_fd_{-1};
-    EpollReactor::Registration listener_registration_{};
+    net::EpollReactor::Registration listener_registration_{};
     std::atomic<bool> stop_requested_{false};
     bool stopped_{false};
 };
