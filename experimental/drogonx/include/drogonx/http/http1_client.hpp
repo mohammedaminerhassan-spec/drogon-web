@@ -40,10 +40,12 @@ enum class ClientStatus {
     protocol_error
 };
 
-// Bounded synchronous HTTP/1 client for Linux. Each perform() resolves, connects,
-// sends one request and reads one response, then closes the socket. DNS resolution
-// uses the system resolver and may block independently of the I/O timeout. The
-// response view is backed by this object and is invalidated by the next perform().
+// Bounded synchronous HTTP/1 client for Linux. perform()/perform_tls() use a
+// one-shot connection; perform_keep_alive()/perform_tls_keep_alive() retain one
+// exclusive socket for sequential requests to the same peer. This object is
+// single-thread-owned and does not pipeline concurrent requests. DNS resolution
+// uses the system resolver and may block independently of the I/O timeout. Response
+// views are backed by this object and invalidated by the next perform() call.
 template <std::size_t MaxRequestBytes = 16 * 1024,
           std::size_t MaxResponseBytes = 4 * 1024 * 1024,
           std::size_t MaxHeaders = 64,
@@ -58,6 +60,7 @@ class Http1Client final {
 
 public:
     Http1Client() = default;
+    ~Http1Client() { disconnect(); }
     Http1Client(const Http1Client &) = delete;
     Http1Client &operator=(const Http1Client &) = delete;
     Http1Client(Http1Client &&) = delete;
@@ -69,7 +72,22 @@ public:
         std::span<const HeaderView> headers = {},
         std::string_view body = {},
         std::chrono::milliseconds timeout = std::chrono::milliseconds{5000}) noexcept {
-        return perform_impl(host, port, method, target, headers, body, timeout
+        return perform_impl(host, port, method, target, headers, body, timeout,
+                            false
+#if defined(DROGONX_HAS_OPENSSL)
+                            , nullptr
+#endif
+        );
+    }
+
+    [[nodiscard]] ClientStatus perform_keep_alive(
+        std::string_view host, std::uint16_t port,
+        std::string_view method, std::string_view target,
+        std::span<const HeaderView> headers = {},
+        std::string_view body = {},
+        std::chrono::milliseconds timeout = std::chrono::milliseconds{5000}) noexcept {
+        return perform_impl(host, port, method, target, headers, body, timeout,
+                            true
 #if defined(DROGONX_HAS_OPENSSL)
                             , nullptr
 #endif
@@ -87,9 +105,40 @@ public:
         if (tls_context.role() != net::TlsRole::client)
             return ClientStatus::invalid_argument;
         return perform_impl(host, port, method, target, headers, body, timeout,
-                            &tls_context);
+                            false, &tls_context);
+    }
+
+    [[nodiscard]] ClientStatus perform_tls_keep_alive(
+        const net::TlsContext &tls_context,
+        std::string_view host, std::uint16_t port,
+        std::string_view method, std::string_view target,
+        std::span<const HeaderView> headers = {},
+        std::string_view body = {},
+        std::chrono::milliseconds timeout = std::chrono::milliseconds{5000}) noexcept {
+        if (tls_context.role() != net::TlsRole::client)
+            return ClientStatus::invalid_argument;
+        return perform_impl(host, port, method, target, headers, body, timeout,
+                            true, &tls_context);
     }
 #endif
+
+    // Explicitly close the currently pooled keep-alive transport.
+    void disconnect() noexcept {
+#if defined(DROGONX_HAS_OPENSSL)
+        persistent_tls_session_.reset();
+        persistent_tls_context_ = nullptr;
+#endif
+        if (persistent_fd_ >= 0) {
+            ::close(persistent_fd_);
+            persistent_fd_ = -1;
+        }
+        persistent_host_size_ = 0;
+        persistent_port_ = 0;
+    }
+
+    [[nodiscard]] bool connected() const noexcept {
+        return persistent_fd_ >= 0;
+    }
 
 private:
     [[nodiscard]] ClientStatus perform_impl(
@@ -97,7 +146,8 @@ private:
         std::string_view method, std::string_view target,
         std::span<const HeaderView> headers,
         std::string_view body,
-        std::chrono::milliseconds timeout
+        std::chrono::milliseconds timeout,
+        bool keep_alive
 #if defined(DROGONX_HAS_OPENSSL)
         , const net::TlsContext *tls_context
 #endif
@@ -149,7 +199,7 @@ private:
         RequestWriter writer{std::span<char>{request_buffer_}};
         const auto write_status = writer.write(
             method, target, std::string_view{host_header.data(), host_size},
-            headers, body, false);
+            headers, body, keep_alive);
         if (write_status == RequestWriteStatus::invalid_method ||
             write_status == RequestWriteStatus::invalid_target ||
             write_status == RequestWriteStatus::invalid_host)
@@ -159,98 +209,143 @@ private:
         request_size_ = writer.size();
 
         const auto deadline = std::chrono::steady_clock::now() + timeout;
-        addrinfo hints{};
-        hints.ai_family = AF_UNSPEC;
-        hints.ai_socktype = SOCK_STREAM;
-        hints.ai_protocol = IPPROTO_TCP;
-        addrinfo *addresses = nullptr;
-        const int gai = ::getaddrinfo(resolver_host_.data(), service.data(),
-                                      &hints, &addresses);
-        if (gai != 0)
-            return ClientStatus::resolve_failed;
+        bool reuse_existing = keep_alive && persistent_fd_ >= 0 &&
+            persistent_port_ == port &&
+            persistent_host_size_ == resolver_name.size() &&
+            std::memcmp(persistent_host_.data(), resolver_name.data(),
+                        resolver_name.size()) == 0
+#if defined(DROGONX_HAS_OPENSSL)
+            && persistent_tls_context_ == tls_context
+#endif
+            ;
+        if (!reuse_existing)
+            disconnect();
 
-        int fd = -1;
+        int fd = reuse_existing ? persistent_fd_ : -1;
         ClientStatus connect_status = ClientStatus::connect_failed;
-        for (addrinfo *address = addresses; address != nullptr; address = address->ai_next) {
-            fd = ::socket(address->ai_family,
-                          address->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC,
-                          address->ai_protocol);
-            if (fd < 0)
-                continue;
+        if (fd < 0) {
+            addrinfo hints{};
+            hints.ai_family = AF_UNSPEC;
+            hints.ai_socktype = SOCK_STREAM;
+            hints.ai_protocol = IPPROTO_TCP;
+            addrinfo *addresses = nullptr;
+            const int gai = ::getaddrinfo(resolver_host_.data(), service.data(),
+                                          &hints, &addresses);
+            if (gai != 0)
+                return ClientStatus::resolve_failed;
 
-            int no_delay = 1;
-            (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY,
-                               &no_delay, sizeof(no_delay));
-            const int rc = ::connect(fd, address->ai_addr,
-                                     static_cast<socklen_t>(address->ai_addrlen));
-            if (rc == 0) {
-                connect_status = ClientStatus::complete;
-                break;
-            }
-            if (errno == EINPROGRESS) {
-                if (!wait_ready(fd, POLLOUT, deadline)) {
-                    connect_status = timed_out(deadline)
-                                         ? ClientStatus::timeout
-                                         : ClientStatus::connect_failed;
-                } else {
-                    int error = 0;
-                    socklen_t error_size = sizeof(error);
-                    if (::getsockopt(fd, SOL_SOCKET, SO_ERROR,
-                                     &error, &error_size) == 0 && error == 0) {
-                        connect_status = ClientStatus::complete;
-                        break; // Keep the successfully connected socket open.
+            for (addrinfo *address = addresses; address != nullptr;
+                 address = address->ai_next) {
+                fd = ::socket(address->ai_family,
+                              address->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC,
+                              address->ai_protocol);
+                if (fd < 0)
+                    continue;
+
+                int no_delay = 1;
+                (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY,
+                                   &no_delay, sizeof(no_delay));
+                const int rc = ::connect(fd, address->ai_addr,
+                                         static_cast<socklen_t>(address->ai_addrlen));
+                if (rc == 0) {
+                    connect_status = ClientStatus::complete;
+                    break;
+                }
+                if (errno == EINPROGRESS) {
+                    if (!wait_ready(fd, POLLOUT, deadline)) {
+                        connect_status = timed_out(deadline)
+                                             ? ClientStatus::timeout
+                                             : ClientStatus::connect_failed;
+                    } else {
+                        int error = 0;
+                        socklen_t error_size = sizeof(error);
+                        if (::getsockopt(fd, SOL_SOCKET, SO_ERROR,
+                                         &error, &error_size) == 0 && error == 0) {
+                            connect_status = ClientStatus::complete;
+                            break;
+                        }
                     }
                 }
-            }
-            ::close(fd);
-            fd = -1;
-            if (connect_status == ClientStatus::timeout)
-                break;
-        }
-        ::freeaddrinfo(addresses);
-        if (fd < 0)
-            return connect_status;
-
-#if defined(DROGONX_HAS_OPENSSL)
-        std::optional<net::TlsSession> tls_session;
-        auto close_transport = [&]() noexcept {
-            tls_session.reset();
-            if (fd >= 0) {
                 ::close(fd);
                 fd = -1;
+                if (connect_status == ClientStatus::timeout)
+                    break;
+            }
+            ::freeaddrinfo(addresses);
+            if (fd < 0)
+                return connect_status;
+
+            if (keep_alive) {
+                persistent_fd_ = fd;
+                persistent_host_size_ = resolver_name.size();
+                std::memcpy(persistent_host_.data(), resolver_name.data(),
+                            resolver_name.size());
+                persistent_port_ = port;
+#if defined(DROGONX_HAS_OPENSSL)
+                persistent_tls_context_ = tls_context;
+#endif
+            }
+        }
+
+#if defined(DROGONX_HAS_OPENSSL)
+        std::optional<net::TlsSession> local_tls_session;
+        net::TlsSession *tls_session = nullptr;
+        auto close_transport = [&]() noexcept {
+            if (keep_alive) {
+                disconnect();
+                fd = -1;
+            } else {
+                local_tls_session.reset();
+                if (fd >= 0) {
+                    ::close(fd);
+                    fd = -1;
+                }
             }
         };
         if (tls_context != nullptr) {
             try {
-                tls_session.emplace(*tls_context, fd, resolver_name);
+                if (keep_alive) {
+                    if (!persistent_tls_session_)
+                        persistent_tls_session_.emplace(*tls_context, fd, resolver_name);
+                    tls_session = &*persistent_tls_session_;
+                } else {
+                    local_tls_session.emplace(*tls_context, fd, resolver_name);
+                    tls_session = &*local_tls_session;
+                }
             } catch (...) {
                 close_transport();
                 return ClientStatus::protocol_error;
             }
-            for (;;) {
-                const auto handshake = tls_session->handshake();
-                if (handshake.status == net::TlsStatus::complete)
-                    break;
-                short readiness = 0;
-                if (handshake.status == net::TlsStatus::want_read)
-                    readiness = POLLIN;
-                else if (handshake.status == net::TlsStatus::want_write)
-                    readiness = POLLOUT;
-                else {
-                    close_transport();
-                    return ClientStatus::protocol_error;
-                }
-                if (!wait_ready(fd, readiness, deadline)) {
-                    const bool timeout_expired = timed_out(deadline);
-                    close_transport();
-                    return timeout_expired ? ClientStatus::timeout
-                                            : ClientStatus::protocol_error;
+
+            if (!tls_session->handshake_complete()) {
+                for (;;) {
+                    const auto handshake = tls_session->handshake();
+                    if (handshake.status == net::TlsStatus::complete)
+                        break;
+                    short readiness = 0;
+                    if (handshake.status == net::TlsStatus::want_read)
+                        readiness = POLLIN;
+                    else if (handshake.status == net::TlsStatus::want_write)
+                        readiness = POLLOUT;
+                    else {
+                        close_transport();
+                        return ClientStatus::protocol_error;
+                    }
+                    if (!wait_ready(fd, readiness, deadline)) {
+                        const bool timeout_expired = timed_out(deadline);
+                        close_transport();
+                        return timeout_expired ? ClientStatus::timeout
+                                                : ClientStatus::protocol_error;
+                    }
                 }
             }
         }
 #else
         auto close_transport = [&]() noexcept {
-            if (fd >= 0) {
+            if (keep_alive) {
+                disconnect();
+                fd = -1;
+            } else if (fd >= 0) {
                 ::close(fd);
                 fd = -1;
             }
@@ -258,8 +353,7 @@ private:
 #endif
 
 #if defined(DROGONX_HAS_OPENSSL)
-        const ClientStatus sent = send_all(fd, deadline,
-            tls_session ? &*tls_session : nullptr);
+        const ClientStatus sent = send_all(fd, deadline, tls_session);
 #else
         const ClientStatus sent = send_all(fd, deadline);
 #endif
@@ -295,7 +389,14 @@ private:
                     response_.response.consumed_bytes =
                         body_offset + decoded.consumed_bytes;
                     response_available_ = true;
-                    close_transport();
+                    if (response_.response.consumed_bytes != response_size_) {
+                        response_available_ = false;
+                        close_transport();
+                        return ClientStatus::protocol_error;
+                    }
+                    if (!keep_alive ||
+                        !response_allows_keep_alive(response_.response, method))
+                        close_transport();
                     return ClientStatus::complete;
                 }
                 if (decoded.status == ChunkedStatus::body_too_large) {
@@ -330,7 +431,14 @@ private:
                 }
                 response_ = parsed;
                 response_available_ = true;
-                close_transport();
+                if (response_.response.consumed_bytes != response_size_) {
+                    response_available_ = false;
+                    close_transport();
+                    return ClientStatus::protocol_error;
+                }
+                if (!keep_alive ||
+                    !response_allows_keep_alive(response_.response, method))
+                    close_transport();
                 return ClientStatus::complete;
             }
             if (parsed.status == ResponseParseStatus::body_too_large ||
@@ -424,6 +532,52 @@ public:
     }
 
 private:
+    [[nodiscard]] static bool header_has_token(
+        std::string_view value, std::string_view wanted) noexcept {
+        while (!value.empty()) {
+            const std::size_t comma = value.find(',');
+            std::string_view token = value.substr(0, comma);
+            while (!token.empty() && (token.front() == ' ' || token.front() == '\t'))
+                token.remove_prefix(1);
+            while (!token.empty() && (token.back() == ' ' || token.back() == '\t'))
+                token.remove_suffix(1);
+            if (detail::iequals(token, wanted))
+                return true;
+            if (comma == std::string_view::npos)
+                break;
+            value.remove_prefix(comma + 1);
+        }
+        return false;
+    }
+
+    [[nodiscard]] static bool response_allows_keep_alive(
+        const auto &response, std::string_view request_method) noexcept {
+        const bool no_body = request_method == "HEAD" ||
+                             response.status_code == 204 ||
+                             response.status_code == 304;
+        const bool content_length = !response.header("content-length").empty();
+        const bool chunked =
+            detail::iequals(response.header("transfer-encoding"), "chunked");
+        if (!no_body && !content_length && !chunked)
+            return false;
+
+        bool connection_close = false;
+        bool connection_keep_alive = false;
+        for (std::size_t i = 0; i < response.header_count; ++i) {
+            if (!detail::iequals(response.headers[i].name, "connection"))
+                continue;
+            connection_close = connection_close ||
+                header_has_token(response.headers[i].value, "close");
+            connection_keep_alive = connection_keep_alive ||
+                header_has_token(response.headers[i].value, "keep-alive");
+        }
+        if (connection_close)
+            return false;
+        if (response.version == "HTTP/1.0")
+            return connection_keep_alive;
+        return response.version == "HTTP/1.1";
+    }
+
     [[nodiscard]] static bool append_host(std::span<char> output,
                                           std::size_t &size,
                                           std::string_view value) noexcept {
@@ -516,6 +670,14 @@ private:
     }
 
     std::array<char, 256> resolver_host_{};
+    std::array<char, 256> persistent_host_{};
+    std::size_t persistent_host_size_{0};
+    std::uint16_t persistent_port_{0};
+    int persistent_fd_{-1};
+#if defined(DROGONX_HAS_OPENSSL)
+    const net::TlsContext *persistent_tls_context_{nullptr};
+    std::optional<net::TlsSession> persistent_tls_session_;
+#endif
     std::array<char, MaxRequestBytes> request_buffer_{};
     std::array<char, MaxResponseBytes> response_buffer_{};
     std::array<char, max_response_body> response_body_{};

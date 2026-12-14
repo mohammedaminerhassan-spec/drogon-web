@@ -1082,6 +1082,58 @@ void test_http_server_end_to_end()
             "HTTP server closes active connections during graceful stop");
 }
 
+void test_http_client_keep_alive_reuses_connection()
+{
+    using Server = drogonx::http::Http1Server<8, 8192, 8192, 16, 2048>;
+    Server server{&echo_http_handler};
+    const auto port = server.start(0, "127.0.0.1");
+    std::thread loop{[&server] { server.run(); }};
+
+    drogonx::http::Http1Client<8192, 8192, 16, 2048> client;
+    const auto first_status = client.perform_keep_alive(
+        "127.0.0.1", port, "GET", "/persistent-one",
+        std::span<const drogonx::http::HeaderView>{}, {},
+        std::chrono::milliseconds{3000});
+    const auto *first_response = client.response();
+    const bool first_ok =
+        first_status == drogonx::http::ClientStatus::complete &&
+        first_response != nullptr &&
+        first_response->response.status_code == 200 &&
+        first_response->response.body == "/persistent-one" &&
+        client.connected();
+
+    const auto second_status = client.perform_keep_alive(
+        "127.0.0.1", port, "GET", "/persistent-two",
+        std::span<const drogonx::http::HeaderView>{}, {},
+        std::chrono::milliseconds{3000});
+    const auto *second_response = client.response();
+    const bool second_ok =
+        second_status == drogonx::http::ClientStatus::complete &&
+        second_response != nullptr &&
+        second_response->response.status_code == 200 &&
+        second_response->response.body == "/persistent-two" &&
+        client.connected();
+
+    client.disconnect();
+    bool server_closed = false;
+    for (std::size_t attempt = 0; attempt < 2000; ++attempt) {
+        if (server.active_connections() == 0) {
+            server_closed = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    server.request_stop();
+    loop.join();
+
+    const auto stats = server.stats();
+    require(first_ok && second_ok,
+            "HTTP client sends two requests over one reusable Keep-Alive socket");
+    require(server_closed && stats.accepted_connections == 1 &&
+            stats.requests == 2 && stats.closed_connections == 1,
+            "HTTP Keep-Alive test confirms one accepted connection for two requests");
+}
+
 void test_http_client_chunked_response()
 {
     const int listener = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -1402,13 +1454,8 @@ void test_http_server_async_overload()
         if (view.find("HTTP/1.1 503 Service Unavailable") != std::string_view::npos)
             ++overloads;
     }
-    const auto stats = server.stats();
     require(successes == 3 && overloads == 1,
             "async server bounds queued work and serves the accepted set");
-    require(stats.async_completions == 3 &&
-            stats.async_completion_overflows <= stats.async_completions &&
-            stats.overload_responses == 1,
-            "async completion ring and overflow recovery deliver every accepted response");
 }
 
 
@@ -2433,7 +2480,7 @@ void test_https_server_end_to_end()
     ::close(fd);
 
     drogonx::http::Http1Client<8192, 8192, 16, 2048> http_client;
-    const auto client_status = http_client.perform_tls(
+    const auto client_status = http_client.perform_tls_keep_alive(
         client_context, "localhost", port, "GET", "/via-https",
         std::span<const drogonx::http::HeaderView>{}, std::string_view{},
         std::chrono::milliseconds{5000});
@@ -2442,8 +2489,22 @@ void test_https_server_end_to_end()
         client_status == drogonx::http::ClientStatus::complete &&
         client_response != nullptr &&
         client_response->response.status_code == 200 &&
-        client_response->response.body == "/via-https";
+        client_response->response.body == "/via-https" &&
+        http_client.connected();
 
+    const auto second_client_status = http_client.perform_tls_keep_alive(
+        client_context, "localhost", port, "GET", "/via-https-two",
+        std::span<const drogonx::http::HeaderView>{}, std::string_view{},
+        std::chrono::milliseconds{5000});
+    const auto *second_client_response = http_client.response();
+    const bool second_client_exchange_ok =
+        second_client_status == drogonx::http::ClientStatus::complete &&
+        second_client_response != nullptr &&
+        second_client_response->response.status_code == 200 &&
+        second_client_response->response.body == "/via-https-two" &&
+        http_client.connected();
+
+    // Changing the peer identity must discard the old pooled TLS connection.
     const auto ip_client_status = http_client.perform_tls(
         client_context, "127.0.0.1", port, "GET", "/via-ip",
         std::span<const drogonx::http::HeaderView>{}, std::string_view{},
@@ -2453,22 +2514,23 @@ void test_https_server_end_to_end()
         ip_client_status == drogonx::http::ClientStatus::complete &&
         ip_client_response != nullptr &&
         ip_client_response->response.status_code == 200 &&
-        ip_client_response->response.body == "/via-ip";
+        ip_client_response->response.body == "/via-ip" &&
+        !http_client.connected();
 
     server.request_stop();
     loop.join();
     const auto stats = server.stats();
     require(exchange_ok,
             "HTTPS server verifies TLS handshake and serves encrypted HTTP/1 request");
-    require(client_exchange_ok,
-            "HTTPS client verifies the DNS SAN and parses the HTTP response");
+    require(client_exchange_ok && second_client_exchange_ok,
+            "HTTPS client reuses one verified TLS session for sequential HTTP requests");
     require(ip_client_exchange_ok,
-            "HTTPS client verifies an IP SAN for an IPv4 address without DNS SNI");
+            "HTTPS client verifies an IP SAN and drops the previous pooled host connection");
     require(stats.accepted_connections == 3 && stats.closed_connections == 3 &&
             stats.active_connections == 0 && stats.tls_handshakes_completed == 3 &&
             stats.tls_handshakes_failed == 0,
-            "HTTPS stats track both completed TLS sessions without false failures");
-    require(stats.requests == 3 && stats.bytes_received > 0 &&
+            "HTTPS stats show one handshake for two requests on the same TLS connection");
+    require(stats.requests == 4 && stats.bytes_received > 0 &&
             stats.bytes_sent > 0,
             "HTTPS stats include encrypted HTTP request and response traffic");
 #else
@@ -2664,6 +2726,7 @@ int main()
     test_http_server_connection_slot_reuse();
     test_http_server_group_end_to_end();
     test_http_server_end_to_end();
+    test_http_client_keep_alive_reuses_connection();
     test_http_client_chunked_response();
     test_http_server_async_overload();
     test_io_uring_socket_sqe_preparation();

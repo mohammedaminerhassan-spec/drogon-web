@@ -53,9 +53,9 @@ optional simdjson DOM adapter. It is not yet a complete production framework.
   zero disables it. Connections with an active async handler are not reclaimed while
   worker code owns their request views.
 - `stats()` returns relaxed atomic counters for accepted/rejected/closed/active
-  connections, parsed/malformed requests, overload responses, async completions and
-  completion-ring overflows, bytes in/out, TLS handshakes and WebSocket activity.
-  Fields are independently sampled, not a transactionally consistent snapshot.
+  connections, parsed/malformed requests, overload responses, bytes in/out, TLS
+  handshakes and WebSocket activity. Fields are independently sampled, not a
+  transactionally consistent snapshot.
 - By default, user handlers execute synchronously on the event-loop thread and must not block.
 - Optional `enable_async_workers(n)` executes handlers on a bounded MPMC worker pool;
   handlers must be thread-safe. While a worker owns a request view, the server pauses
@@ -65,10 +65,13 @@ optional simdjson DOM adapter. It is not yet a complete production framework.
   overflow flag triggers a bounded recovery scan using per-connection completion state.
   Task-queue saturation returns a bounded `503 Service Unavailable` response and closes
   that connection; queues never grow. Task/completion capacity is fixed at compile time.
-- Http1Client is a bounded synchronous one-request client with optional verified
-  TLS via `perform_tls()`, connect/read/write deadlines and chunked response decoding.
-  DNS uses the system resolver and may block; it opens one connection per request and
-  does not pool keep-alive connections.
+- Http1Client is a bounded synchronous client with one-shot `perform()` /
+  `perform_tls()` methods and sequential persistent `perform_keep_alive()` /
+  `perform_tls_keep_alive()` methods. Keep-Alive reuses one exclusive socket only for
+  the same host, port and TLS context; response framing and Connection headers are
+  checked before reuse. `disconnect()` closes it explicitly. It does not pipeline or
+  multiplex concurrent requests. DNS uses the system resolver and may block outside
+  the I/O timeout.
 
 ### TLS
 - Optional OpenSSL TLS context/session with TLS 1.2 minimum, compression and
