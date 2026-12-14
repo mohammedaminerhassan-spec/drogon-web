@@ -337,7 +337,34 @@ void issueMore(const std::shared_ptr<HttpClientState> &st)
         st->starts[static_cast<size_t>(seq)] = Clock::now();
         auto req = drogon::HttpRequest::newHttpRequest();
         req->setMethod(st->method);
-        req->setPath(st->path);
+        const auto qpos = st->path.find('?');
+        if (qpos == std::string::npos)
+        {
+            req->setPath(st->path);
+        }
+        else
+        {
+            req->setPath(st->path.substr(0, qpos));
+            const std::string query = st->path.substr(qpos + 1);
+            size_t start = 0;
+            while (start < query.size())
+            {
+                const auto amp = query.find('&', start);
+                const std::string pair =
+                    query.substr(start, amp == std::string::npos
+                                            ? std::string::npos
+                                            : amp - start);
+                const auto eq = pair.find('=');
+                if (eq != std::string::npos)
+                {
+                    req->setQueryParameter(pair.substr(0, eq),
+                                           pair.substr(eq + 1));
+                }
+                if (amp == std::string::npos)
+                    break;
+                start = amp + 1;
+            }
+        }
         if (!st->body.empty())
             req->setBody(st->body);
         st->client->sendRequest(

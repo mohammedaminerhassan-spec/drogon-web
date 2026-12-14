@@ -9,6 +9,7 @@ on:
     paths:
       - "experimental/drogonx/**"
       - ".github/workflows/drogonx-runtime.yml"
+  workflow_dispatch:
 
 permissions:
   contents: read
