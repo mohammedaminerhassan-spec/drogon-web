@@ -68,9 +68,9 @@ optional simdjson DOM adapter. It is not yet a complete production framework.
 
 ### TLS
 - Optional OpenSSL TLS context/session with TLS 1.2 minimum, compression and
-  renegotiation disabled, client certificate-chain and host-name verification by
-  default, SNI, caller-provided trust anchors, and non-blocking WANT_READ/WANT_WRITE
-  result states.
+  renegotiation disabled, client certificate-chain and peer identity verification by
+  default, DNS SNI/hostname checks, IPv4/IPv6 IP-SAN checks, caller-provided trust
+  anchors, and non-blocking WANT_READ/WANT_WRITE result states.
 - Linux CI performs a local TLS handshake with a generated self-signed certificate,
   explicitly adds it to the client trust store, validates the localhost SAN, and
   exchanges encrypted application data.

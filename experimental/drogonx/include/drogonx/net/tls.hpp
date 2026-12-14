@@ -12,6 +12,7 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 
 namespace drogonx::net {
 
@@ -155,11 +156,30 @@ public:
                     throw std::invalid_argument("TLS peer name contains NUL");
                 }
                 const std::string host{peer_name};
-                if (SSL_set_tlsext_host_name(ssl_, host.c_str()) != 1 ||
-                    (verify_peer_ && SSL_set1_host(ssl_, host.c_str()) != 1)) {
-                    SSL_free(ssl_);
-                    ssl_ = nullptr;
-                    throw_ssl_error("configure TLS peer name");
+                // IP literals must be checked against iPAddress SAN entries and
+                // must not be sent as DNS SNI host names.
+                ASN1_OCTET_STRING *ip_address = a2i_IPADDRESS(host.c_str());
+                if (ip_address != nullptr) {
+                    if (verify_peer_ &&
+                        X509_VERIFY_PARAM_set1_ip(
+                            SSL_get0_param(ssl_),
+                            ASN1_STRING_get0_data(ip_address),
+                            static_cast<std::size_t>(
+                                ASN1_STRING_length(ip_address))) != 1) {
+                        ASN1_OCTET_STRING_free(ip_address);
+                        SSL_free(ssl_);
+                        ssl_ = nullptr;
+                        throw_ssl_error("configure TLS IP address verification");
+                    }
+                    ASN1_OCTET_STRING_free(ip_address);
+                } else {
+                    ERR_clear_error();
+                    if (SSL_set_tlsext_host_name(ssl_, host.c_str()) != 1 ||
+                        (verify_peer_ && SSL_set1_host(ssl_, host.c_str()) != 1)) {
+                        SSL_free(ssl_);
+                        ssl_ = nullptr;
+                        throw_ssl_error("configure TLS DNS peer name");
+                    }
                 }
             }
         } else {

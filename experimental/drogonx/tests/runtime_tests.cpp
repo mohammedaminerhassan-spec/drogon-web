@@ -1809,7 +1809,7 @@ make_test_tls_identity()
     require(X509_set_issuer_name(certificate.get(), subject) == 1,
             "TLS fixture sets self-signed issuer");
     X509_EXTENSION *san = X509V3_EXT_conf_nid(
-        nullptr, nullptr, NID_subject_alt_name, "DNS:localhost");
+        nullptr, nullptr, NID_subject_alt_name, "DNS:localhost,IP:127.0.0.1");
     require(san != nullptr && X509_add_ext(certificate.get(), san, -1) == 1,
             "TLS fixture adds localhost subject alternative name");
     X509_EXTENSION_free(san);
@@ -2110,18 +2110,31 @@ void test_https_server_end_to_end()
         client_response->response.status_code == 200 &&
         client_response->response.body == "/via-https";
 
+    const auto ip_client_status = http_client.perform_tls(
+        client_context, "127.0.0.1", port, "GET", "/via-ip",
+        std::span<const drogonx::http::HeaderView>{}, std::string_view{},
+        std::chrono::milliseconds{5000});
+    const auto *ip_client_response = http_client.response();
+    const bool ip_client_exchange_ok =
+        ip_client_status == drogonx::http::ClientStatus::complete &&
+        ip_client_response != nullptr &&
+        ip_client_response->response.status_code == 200 &&
+        ip_client_response->response.body == "/via-ip";
+
     server.request_stop();
     loop.join();
     const auto stats = server.stats();
     require(exchange_ok,
             "HTTPS server verifies TLS handshake and serves encrypted HTTP/1 request");
     require(client_exchange_ok,
-            "HTTPS client verifies the server certificate and parses the HTTP response");
-    require(stats.accepted_connections == 2 && stats.closed_connections == 2 &&
-            stats.active_connections == 0 && stats.tls_handshakes_completed == 2 &&
+            "HTTPS client verifies the DNS SAN and parses the HTTP response");
+    require(ip_client_exchange_ok,
+            "HTTPS client verifies an IP SAN for an IPv4 address without DNS SNI");
+    require(stats.accepted_connections == 3 && stats.closed_connections == 3 &&
+            stats.active_connections == 0 && stats.tls_handshakes_completed == 3 &&
             stats.tls_handshakes_failed == 0,
             "HTTPS stats track both completed TLS sessions without false failures");
-    require(stats.requests == 2 && stats.bytes_received > 0 &&
+    require(stats.requests == 3 && stats.bytes_received > 0 &&
             stats.bytes_sent > 0,
             "HTTPS stats include encrypted HTTP request and response traffic");
 #else
