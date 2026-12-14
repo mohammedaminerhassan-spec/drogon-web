@@ -148,11 +148,29 @@ bounded libFuzzer smoke runs for HTTP request/response parsing, chunked decoding
 WebSocket frame parsing and WebSocket session state. They validate build/runtime safety
 only; they do not produce publishable performance claims.
 
-## Build and test
+## Build, install and consume
+
+Build and test from the repository:
 
     cmake -S experimental/drogonx -B build/drogonx -DCMAKE_BUILD_TYPE=Release
     cmake --build build/drogonx --parallel
     ctest --test-dir build/drogonx --output-on-failure
+
+Install a reusable CMake package:
+
+    cmake --install build/drogonx --prefix /your/prefix
+
+Then consume it from another CMake project:
+
+    find_package(DrogonX 0.2 CONFIG REQUIRED)
+    target_link_libraries(your_target PRIVATE
+        DrogonX::Runtime DrogonX::HTTP DrogonX::Server
+        DrogonX::Client DrogonX::TLS DrogonX::WebSocket
+        DrogonX::DB DrogonX::SQLite DrogonX::Postgres DrogonX::Json)
+
+Optional external dependencies are discovered by the installed package config only
+when they were available while configuring the DrogonX build. Linux additionally
+exports the `DrogonX::IoUring` target.
 
 GitHub Actions builds Linux and Windows Debug/Release and runs Linux ASan + UBSan.
 Linux NUMA, epoll, HTTP server and synchronous client primitives are Linux-only.

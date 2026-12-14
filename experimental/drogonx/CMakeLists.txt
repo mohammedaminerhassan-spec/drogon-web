@@ -2,6 +2,8 @@ cmake_minimum_required(VERSION 3.20)
 project(drogonx_runtime_foundation VERSION 0.2.0 LANGUAGES CXX)
 
 include(CTest)
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
 find_package(Threads REQUIRED)
 find_package(simdjson CONFIG QUIET)
 find_package(SQLite3 QUIET)
@@ -131,3 +133,65 @@ if(DROGONX_BUILD_FUZZERS)
             -fsanitize=fuzzer,address,undefined)
     endforeach()
 endif()
+
+
+# Installable CMake package for external consumers.
+set(DROGONX_WITH_OPENSSL OFF)
+set(DROGONX_WITH_SQLITE3 OFF)
+set(DROGONX_WITH_POSTGRESQL OFF)
+set(DROGONX_WITH_SIMDJSON OFF)
+if(OpenSSL_FOUND)
+    set(DROGONX_WITH_OPENSSL ON)
+endif()
+if(TARGET SQLite::SQLite3)
+    set(DROGONX_WITH_SQLITE3 ON)
+endif()
+if(TARGET PostgreSQL::PostgreSQL)
+    set(DROGONX_WITH_POSTGRESQL ON)
+endif()
+if(TARGET simdjson::simdjson OR TARGET simdjson)
+    set(DROGONX_WITH_SIMDJSON ON)
+endif()
+
+set_target_properties(drogonx_runtime PROPERTIES EXPORT_NAME Runtime)
+set_target_properties(drogonx_http PROPERTIES EXPORT_NAME HTTP)
+set_target_properties(drogonx_net PROPERTIES EXPORT_NAME Net)
+set_target_properties(drogonx_tls PROPERTIES EXPORT_NAME TLS)
+set_target_properties(drogonx_server PROPERTIES EXPORT_NAME Server)
+set_target_properties(drogonx_client PROPERTIES EXPORT_NAME Client)
+set_target_properties(drogonx_websocket PROPERTIES EXPORT_NAME WebSocket)
+set_target_properties(drogonx_db PROPERTIES EXPORT_NAME DB)
+set_target_properties(drogonx_sqlite PROPERTIES EXPORT_NAME SQLite)
+set_target_properties(drogonx_postgres PROPERTIES EXPORT_NAME Postgres)
+set_target_properties(drogonx_json PROPERTIES EXPORT_NAME Json)
+
+set(DROGONX_INSTALL_TARGETS
+    drogonx_runtime drogonx_http drogonx_net drogonx_tls
+    drogonx_server drogonx_client drogonx_websocket
+    drogonx_db drogonx_sqlite drogonx_postgres drogonx_json)
+if(TARGET drogonx_io_uring)
+    set_target_properties(drogonx_io_uring PROPERTIES EXPORT_NAME IoUring)
+    list(APPEND DROGONX_INSTALL_TARGETS drogonx_io_uring)
+endif()
+
+configure_package_config_file(
+    cmake/DrogonXConfig.cmake.in
+    "\${CMAKE_CURRENT_BINARY_DIR}/DrogonXConfig.cmake"
+    INSTALL_DESTINATION "\${CMAKE_INSTALL_LIBDIR}/cmake/DrogonX")
+write_basic_package_version_file(
+    "\${CMAKE_CURRENT_BINARY_DIR}/DrogonXConfigVersion.cmake"
+    VERSION "\${PROJECT_VERSION}"
+    COMPATIBILITY SameMajorVersion)
+
+install(TARGETS \${DROGONX_INSTALL_TARGETS}
+    EXPORT DrogonXTargets)
+install(DIRECTORY include/
+    DESTINATION "\${CMAKE_INSTALL_INCLUDEDIR}")
+install(EXPORT DrogonXTargets
+    FILE DrogonXTargets.cmake
+    NAMESPACE DrogonX::
+    DESTINATION "\${CMAKE_INSTALL_LIBDIR}/cmake/DrogonX")
+install(FILES
+    "\${CMAKE_CURRENT_BINARY_DIR}/DrogonXConfig.cmake"
+    "\${CMAKE_CURRENT_BINARY_DIR}/DrogonXConfigVersion.cmake"
+    DESTINATION "\${CMAKE_INSTALL_LIBDIR}/cmake/DrogonX")
