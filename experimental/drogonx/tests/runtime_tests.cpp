@@ -746,10 +746,12 @@ void test_http_server_idle_timeout()
     ::close(fd);
     server.request_stop();
     loop.join();
+    const auto stats = server.stats();
     require(received == 0,
             "HTTP server closes connections after configured idle timeout");
-    require(server.active_connections() == 0,
-            "idle timeout releases the connection slot");
+    require(server.active_connections() == 0 && stats.active_connections == 0 &&
+            stats.accepted_connections == 1 && stats.closed_connections == 1,
+            "idle timeout releases its slot and updates connection metrics");
 }
 
 void test_http_server_end_to_end()
@@ -2023,8 +2025,15 @@ void test_websocket_server_end_to_end()
     ::close(fd);
     server.request_stop();
     loop.join();
+    const auto stats = server.stats();
     require(exchange_ok,
             "WebSocket server upgrades, echoes text, responds to ping and closes cleanly");
+    require(stats.accepted_connections == 1 && stats.closed_connections == 1 &&
+            stats.active_connections == 0 && stats.websocket_upgrades == 1,
+            "WebSocket stats track accepted, upgraded and closed sessions");
+    require(stats.websocket_messages == 2 && stats.websocket_pings == 1 &&
+            stats.bytes_received > 0 && stats.bytes_sent > 0,
+            "WebSocket stats track messages, Ping control frames and network bytes");
 #else
     require(true, "WebSocket server integration skipped without Linux and OpenSSL");
 #endif
@@ -2103,10 +2112,18 @@ void test_https_server_end_to_end()
 
     server.request_stop();
     loop.join();
+    const auto stats = server.stats();
     require(exchange_ok,
             "HTTPS server verifies TLS handshake and serves encrypted HTTP/1 request");
     require(client_exchange_ok,
             "HTTPS client verifies the server certificate and parses the HTTP response");
+    require(stats.accepted_connections == 2 && stats.closed_connections == 2 &&
+            stats.active_connections == 0 && stats.tls_handshakes_completed == 2 &&
+            stats.tls_handshakes_failed == 0,
+            "HTTPS stats track both completed TLS sessions without false failures");
+    require(stats.requests == 2 && stats.bytes_received > 0 &&
+            stats.bytes_sent > 0,
+            "HTTPS stats include encrypted HTTP request and response traffic");
 #else
     require(true, "HTTPS server integration skipped without Linux and OpenSSL");
 #endif
