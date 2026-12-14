@@ -326,14 +326,14 @@ bool convertValueToOwn(simdjson::ondemand::value &value,
                             "simdjson bridge: integer out of range");
                     }
                     // Degrade lossily to double via the raw token,
-                    // mirroring the DOM path.
-                    std::string_view token;
-                    const auto tokenError =
-                        value.raw_json_token().get(token);
-                    if (tokenError)
+                    // mirroring the DOM path. ondemand::value's
+                    // raw_json_token() returns the view directly.
+                    const std::string_view token = value.raw_json_token();
+                    if (token.empty())
                     {
-                        return failWith(errorOut,
-                                        simdErrorString(tokenError));
+                        return failWith(
+                            errorOut,
+                            "simdjson bridge: integer out of range");
                     }
                     const std::string tokenText(token);
                     char *end = nullptr;
