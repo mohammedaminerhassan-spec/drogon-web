@@ -1,81 +1,101 @@
-# DrogonX — experimental high-performance framework
+# DrogonX — experimental high-performance C++ framework
 
-DrogonX is being developed as an isolated C++20 runtime and networking framework
-alongside the existing Drogon/Trantor code. The existing production implementation,
-root CMake project, and `main` branch are not replaced or modified by this work.
+DrogonX is an isolated C++20 framework/runtime experiment under this directory. It is
+developed alongside the repository's existing Drogon/Trantor implementation; it does
+not replace that implementation or modify the root production CMake project.
 
-**Status: runtime and HTTP parsing foundations only. This is not yet a complete
-HTTP server, client, database layer, WebSocket stack, or production-ready framework.
-No throughput or memory-efficiency superiority is claimed.**
+**Current status: runtime primitives, HTTP/1 parsing/writing/framing, a radix-style
+exact-path router, a Linux epoll reactor primitive, WebSocket frame parsing, a bounded
+generic connection pool, and optional simdjson adapter. This is not yet a complete
+production HTTP server or a finished replacement for Drogon.**
 
 ## Implemented components
 
 ### Runtime
-
-- Process-allowed CPU discovery (Linux affinity mask, Windows process mask, portable
-  hardware-concurrency fallback).
-- Explicit current-thread CPU affinity.
+- Process-allowed CPU discovery and explicit current-thread affinity.
 - Fixed-capacity SPSC queue with cache-line-separated counters and acquire/release
   publication.
-- Fixed-buffer monotonic PMR resource that never grows or falls back to the heap.
-- `PinnedWorker`: one pinned worker, bounded task queue, C++20 atomic wait/notify,
-  and drain-on-stop behavior.
-- `PinnedScheduler`: fixed worker topology, round-robin queue selection, bounded
-  submission, and no allocation on the submission path.
+- Fixed-buffer monotonic PMR resource with no heap fallback.
+- Pinned worker with bounded task submission, C++20 atomic wait/notify, and drain-on-stop.
+- Fixed worker topology scheduler with round-robin submission.
 
-### HTTP foundation
+### HTTP/1 foundation
+- Zero-copy request parsing with bounded headers and Content-Length bodies.
+- Exact consumed-byte reporting to preserve pipelined input boundaries.
+- Response writer that emits a derived Content-Length into caller-provided storage.
+- Chunked transfer decoder with bounded output, trailer validation, and framing-header
+  rejection in trailers.
+- The request parser intentionally rejects Transfer-Encoding until the connection layer
+  can safely combine it with the chunk decoder.
 
-- Zero-copy HTTP/1.x request-head and Content-Length body views.
-- Bounded header count, header bytes, and body bytes.
-- Strict request-line and header-token validation.
-- Duplicate Host and Content-Length rejection; HTTP/1.1 Host requirement.
-- Explicit rejection of Transfer-Encoding until a separately tested streaming
-  decoder is implemented.
-- Reports the exact consumed byte count, allowing a connection layer to retain
-  pipelined bytes for the next parse.
+### Networking and routing
+- Character-trie exact method/path router. Registration allocates; lookup does not.
+- Linux epoll + eventfd reactor primitive. Registration objects are caller-owned and
+  must outlive their registration. The loop's registration operations are single-owner;
+  wake is cross-thread safe.
 
-The parser returns views into the caller's input buffer. The caller must keep that
-buffer alive and unchanged while using the request view.
+### WebSocket
+- RFC 6455 single-frame parser with canonical extended-length validation, RSV/opcode
+  validation, control-frame limits, mask-direction policy, and bounded payload copy.
+- Fragmentation sequencing, UTF-8 validation, ping/pong scheduling, and close-handshake
+  management still belong in a higher-level connection state machine.
+
+### Database and JSON
+- Generic bounded blocking connection pool with RAII leases, timeout acquisition,
+  close notification, and state lifetime retained by outstanding leases.
+- Optional simdjson DOM adapter is enabled when a compatible CMake package target is
+  discoverable. Each parser instance is stateful and must be owned by one thread.
 
 ## Build and test
 
-From this directory:
+    cmake -S experimental/drogonx -B build/drogonx -DCMAKE_BUILD_TYPE=Release
+    cmake --build build/drogonx --parallel
+    ctest --test-dir build/drogonx --output-on-failure
 
-    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-    cmake --build build --parallel
-    ctest --test-dir build --output-on-failure
+The dedicated Actions workflow builds Linux and Windows Debug/Release configurations
+and runs Linux ASan + UBSan. The Linux epoll component is compiled and tested only on
+Linux; other platforms do not expose that Linux-specific class.
 
-The dedicated GitHub Actions workflow builds Linux and Windows Debug/Release
-configurations and runs Linux ASan + UBSan.
+## Important contracts
 
-## Contracts and limitations
+- SPSC queue, worker and scheduler submission each have a single-producer contract.
+  Stop only after producers have stopped submitting.
+- Task context memory remains caller-owned until execution completes.
+- Fixed-buffer resource reset is legal only after all allocated objects are destroyed
+  and no pointer into the arena remains in use.
+- Router registration is not concurrent with lookup. Build routes before publishing
+  the router to request-processing threads.
+- HTTP parser views reference caller-owned input and become invalid when that storage
+  moves, changes, or is released.
+- ResponseWriter writes one response per caller-provided output buffer. It controls
+  Content-Length and Connection framing; callers must not inject those headers.
+- Chunked decoder restarts from the beginning when called with a larger accumulated
+  input. Integrate it with a per-connection state machine before serving chunked traffic.
+- Database pool acquisition blocks or times out by design; database I/O itself is not
+  made non-blocking by the pool.
+- The WebSocket parser handles frames, not the complete WebSocket protocol state machine.
 
-- `BoundedSpscQueue<T, N>` is strictly single-producer/single-consumer. Multiple
-  producers or consumers are invalid.
-- `PinnedWorker::submit` and `PinnedScheduler::submit` each have one-producer
-  contracts. Stop only after the producer has stopped submitting.
-- Task context lifetime remains the caller's responsibility until task execution.
-- Full queues reject work; they do not allocate, grow, or silently drop accepted work.
-- `FixedBufferResource` is monotonic. Destroy all allocated objects and release all
-  pointers before calling `reset()`.
-- CPU pinning is explicit and not automatically faster. NUMA locality, SMT siblings,
-  cpusets, quotas, interrupts, and I/O behavior must inform the final placement policy.
-- The HTTP parser currently supports Content-Length framing only. It does not yet
-  implement chunked decoding, connection management, TLS, HTTP/2, or HTTP/3.
+## Remaining framework work
 
-## Roadmap
+The next engineering milestones are not cosmetic wrappers; they need complete
+implementations and end-to-end tests:
 
-1. NUMA-aware topology discovery and per-node memory arenas.
-2. Scheduler lifecycle, cancellation, timers, work stealing, and justified MPSC
-   submission paths, each with concurrency and sanitizer tests.
-3. Incremental HTTP connection state machine, safe pipelining, chunked decoding,
-   response writer, backpressure, and socket transport.
-4. HTTP server and client with Linux io_uring/epoll paths and a portable fallback.
-5. simdjson integration behind a stable JSON API, with allocation and throughput tests.
-6. WebSocket, TLS/kTLS where supported, database pools, and bounded async I/O.
-7. Reproducible benchmarks against Drogon/Trantor, Actix Web, and other baselines.
+1. NUMA topology discovery, cgroup/cpuset awareness, per-node arenas, and memory policy.
+2. A bounded per-connection HTTP state machine, keep-alive, pipelining, safe chunked
+   integration, response queues, read/write backpressure, and connection lifecycle.
+3. A real non-blocking TCP acceptor and HTTP server integrated with epoll, plus an
+   io_uring backend with feature detection and a supported fallback.
+4. HTTP client, DNS/resolver behavior, connect timeout, TLS, and verified kTLS paths.
+5. WebSocket connection state machine: fragmentation, UTF-8, control frames, ping/pong,
+   close handshake, limits, and backpressure.
+6. simdjson-enabled request/response API and tests using the actual dependency in CI.
+7. Database driver adapters, cancellation/timeouts, pool health, transaction policy,
+   and async completion integration.
+8. Timers, cancellation, graceful shutdown, observability, and bounded overload behavior.
+9. Reproducible correctness, fuzz, sanitizer, latency, throughput, and memory benchmarks
+   against Drogon/Trantor and other baselines.
 
-The ambition is best-in-class latency, throughput, and resource efficiency. Targets
-such as 20 million HTTP requests/second depend on hardware, protocol, payload,
-connections, and benchmark methodology; they are not guarantees. Publish numbers
-only with reproducible workloads, raw results, and correctness checks.
+The ambition is best-in-class performance and resource efficiency. No performance
+superiority is claimed yet. Targets such as 20 million requests/second are workload-
+and hardware-dependent goals, not guarantees; publish a number only with reproducible
+hardware, configuration, workload, correctness validation, and raw results.

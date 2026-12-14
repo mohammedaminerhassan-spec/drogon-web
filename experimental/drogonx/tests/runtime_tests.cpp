@@ -4,8 +4,16 @@
 #include <drogonx/runtime/pinned_worker.hpp>
 #include <drogonx/runtime/pinned_scheduler.hpp>
 #include <drogonx/http/request_parser.hpp>
+#include <drogonx/http/response_writer.hpp>
+#include <drogonx/http/chunked_decoder.hpp>
+#include <drogonx/net/radix_router.hpp>
+#include <drogonx/net/epoll_reactor.hpp>
+#include <drogonx/ws/frame_parser.hpp>
+#include <drogonx/db/connection_pool.hpp>
+#include <drogonx/json/simdjson_adapter.hpp>
 
 #include <array>
+#include <chrono>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -259,6 +267,152 @@ void test_http_request_parser()
             "header byte limit is enforced");
 }
 
+
+void route_callback(void *context) noexcept
+{
+    static_cast<std::atomic<unsigned> *>(context)->fetch_add(1, std::memory_order_relaxed);
+}
+
+void test_response_writer()
+{
+    std::array<char, 256> storage{};
+    drogonx::http::ResponseWriter writer{std::span<char>{storage}};
+    const std::array<drogonx::http::ResponseHeaderView, 1> headers{{
+        {"Content-Type", "text/plain"}}};
+    require(writer.write(200, "OK", headers, "hi") ==
+                drogonx::http::WriteStatus::complete,
+            "response writer emits a complete response");
+    const std::string_view response{writer.bytes().data(), writer.size()};
+    require(response.find("Content-Length: 2\r\n") != std::string_view::npos,
+            "response writer derives exact content length");
+    require(response.ends_with("hi"), "response body is appended after headers");
+
+    const std::array<drogonx::http::ResponseHeaderView, 1> bad_headers{{
+        {"X-Test", "safe\r\nInjected: yes"}}};
+    require(writer.write(200, "OK", bad_headers, "") ==
+                drogonx::http::WriteStatus::invalid_header,
+            "response writer rejects header injection");
+
+    std::array<char, 4> tiny{};
+    drogonx::http::ResponseWriter small{std::span<char>{tiny}};
+    require(small.write(200, "OK", {}, "") ==
+                drogonx::http::WriteStatus::output_too_small,
+            "response writer rejects insufficient output storage");
+}
+
+void test_chunked_decoder()
+{
+    constexpr std::string_view wire =
+        "4\r\nWiki\r\n5\r\npedia\r\n0\r\nX-Trace: yes\r\n\r\nNEXT";
+    std::array<std::byte, 32> output{};
+    const auto decoded = drogonx::http::decode_chunked(wire, output, 32);
+    require(decoded.status == drogonx::http::ChunkedStatus::complete,
+            "chunked body decodes");
+    require(decoded.decoded_bytes == 9, "chunked decoded byte count");
+    const std::string_view body{reinterpret_cast<const char *>(output.data()),
+                                decoded.decoded_bytes};
+    require(body == "Wikipedia", "chunk data is concatenated in order");
+    require(decoded.consumed_bytes == wire.size() - 4,
+            "chunk decoder preserves pipelined bytes");
+
+    const auto forbidden = drogonx::http::decode_chunked(
+        "0\r\nContent-Length: 3\r\n\r\n", output, 32);
+    require(forbidden.status == drogonx::http::ChunkedStatus::forbidden_trailer,
+            "framing headers are rejected in trailers");
+
+    std::array<std::byte, 4> small{};
+    const auto too_large = drogonx::http::decode_chunked(
+        "5\r\n12345\r\n0\r\n\r\n", small, 4);
+    require(too_large.status == drogonx::http::ChunkedStatus::body_too_large,
+            "chunked body limit is enforced");
+}
+
+void test_radix_router()
+{
+    drogonx::net::RadixRouter router;
+    std::atomic<unsigned> called{0};
+    require(router.add("GET", "/health", &route_callback, &called),
+            "register route in radix trie");
+    require(!router.add("GET", "/health", &route_callback, &called),
+            "duplicate route registration is rejected");
+    require(router.add("POST", "/health", &route_callback, &called),
+            "same path supports a distinct method");
+    require(router.route_count() == 2, "router tracks unique routes");
+    auto match = router.find("GET", "/health");
+    require(static_cast<bool>(match), "router finds exact method and path");
+    match.handler(match.context);
+    require(called.load(std::memory_order_relaxed) == 1,
+            "router returns handler and opaque context");
+    require(!router.find("DELETE", "/health"),
+            "router rejects method mismatch");
+    require(!router.find("GET", "/health/"),
+            "router uses exact path matching");
+}
+
+void test_websocket_frame_parser()
+{
+    using drogonx::ws::FrameStatus;
+    std::array<std::byte, 8> masked{
+        std::byte{0x81}, std::byte{0x82},
+        std::byte{0x01}, std::byte{0x02}, std::byte{0x03}, std::byte{0x04},
+        static_cast<std::byte>('h' ^ 0x01), static_cast<std::byte>('i' ^ 0x02)};
+    const auto parsed = drogonx::ws::parse_frame(
+        std::span<const std::byte>{masked}, true, 125);
+    require(parsed.status == FrameStatus::complete,
+            "masked WebSocket text frame parses");
+    require(parsed.frame.opcode == 1 && parsed.frame.final,
+            "WebSocket opcode and FIN are exposed");
+    std::array<std::byte, 8> decoded{};
+    require(drogonx::ws::copy_payload(parsed.frame, decoded) == FrameStatus::complete,
+            "WebSocket masked payload decodes");
+    require(decoded[0] == static_cast<std::byte>('h') &&
+            decoded[1] == static_cast<std::byte>('i'),
+            "WebSocket masking key is applied");
+
+    require(drogonx::ws::parse_frame(
+                std::span<const std::byte>{masked}, false, 125).status ==
+                FrameStatus::mask_policy_violation,
+            "WebSocket mask direction is enforced");
+
+    const std::array<std::byte, 2> invalid_rsv{std::byte{0xC1}, std::byte{0x00}};
+    require(drogonx::ws::parse_frame(
+                std::span<const std::byte>{invalid_rsv}, false, 125).status ==
+                FrameStatus::malformed,
+            "reserved WebSocket bits are rejected");
+}
+
+void test_connection_pool()
+{
+    drogonx::db::ConnectionPool<int> pool{1, [](std::size_t index) {
+        return static_cast<int>(index + 41);
+    }};
+    auto lease = pool.acquire();
+    require(static_cast<bool>(lease) && *lease == 41,
+            "connection pool returns a valid lease");
+    require(pool.available() == 0, "leased connection is not available");
+    auto timed_out = pool.acquire_for(std::chrono::milliseconds{1});
+    require(!timed_out, "bounded pool acquisition times out");
+
+    lease = decltype(lease){};
+    require(pool.available() == 1, "released connection returns to the pool");
+    auto second = pool.acquire();
+    require(static_cast<bool>(second), "returned connection can be leased again");
+    pool.close();
+    auto closed = pool.acquire_for(std::chrono::milliseconds{1});
+    require(!closed, "closed pool refuses new leases");
+}
+
+#if defined(__linux__)
+void test_epoll_reactor()
+{
+    drogonx::net::EpollReactor reactor;
+    reactor.wake();
+    require(reactor.run_once(std::chrono::milliseconds{100}) == 0,
+            "eventfd wake is consumed without a fake socket callback");
+}
+#endif
+
+
 } // namespace
 
 int main()
@@ -271,5 +425,13 @@ int main()
     test_pinned_worker();
     test_pinned_scheduler();
     test_http_request_parser();
-    std::cout << "All DrogonX runtime foundation tests passed.\n";
+    test_response_writer();
+    test_chunked_decoder();
+    test_radix_router();
+    test_websocket_frame_parser();
+    test_connection_pool();
+#if defined(__linux__)
+    test_epoll_reactor();
+#endif
+    std::cout << "All DrogonX component tests passed.\n";
 }

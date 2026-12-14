@@ -1,8 +1,9 @@
 cmake_minimum_required(VERSION 3.20)
-project(drogonx_runtime_foundation VERSION 0.1.0 LANGUAGES CXX)
+project(drogonx_runtime_foundation VERSION 0.2.0 LANGUAGES CXX)
 
 include(CTest)
 find_package(Threads REQUIRED)
+find_package(simdjson CONFIG QUIET)
 
 add_library(drogonx_runtime INTERFACE)
 add_library(DrogonX::Runtime ALIAS drogonx_runtime)
@@ -11,17 +12,48 @@ target_include_directories(drogonx_runtime INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>)
 
+add_library(drogonx_http INTERFACE)
+add_library(DrogonX::HTTP ALIAS drogonx_http)
+target_link_libraries(drogonx_http INTERFACE DrogonX::Runtime)
+
+add_library(drogonx_net INTERFACE)
+add_library(DrogonX::Net ALIAS drogonx_net)
+target_link_libraries(drogonx_net INTERFACE DrogonX::Runtime)
+
+add_library(drogonx_websocket INTERFACE)
+add_library(DrogonX::WebSocket ALIAS drogonx_websocket)
+target_link_libraries(drogonx_websocket INTERFACE DrogonX::HTTP)
+
+add_library(drogonx_db INTERFACE)
+add_library(DrogonX::DB ALIAS drogonx_db)
+target_link_libraries(drogonx_db INTERFACE DrogonX::Runtime)
+
+add_library(drogonx_json INTERFACE)
+add_library(DrogonX::Json ALIAS drogonx_json)
+target_link_libraries(drogonx_json INTERFACE DrogonX::Runtime)
+if(TARGET simdjson::simdjson)
+    target_link_libraries(drogonx_json INTERFACE simdjson::simdjson)
+    target_compile_definitions(drogonx_json INTERFACE DROGONX_HAS_SIMDJSON=1)
+elseif(TARGET simdjson)
+    target_link_libraries(drogonx_json INTERFACE simdjson)
+    target_compile_definitions(drogonx_json INTERFACE DROGONX_HAS_SIMDJSON=1)
+endif()
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_compile_definitions(drogonx_runtime INTERFACE _GNU_SOURCE)
 endif()
 
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(drogonx_runtime INTERFACE -Wall -Wextra -Wpedantic)
-endif()
+foreach(target drogonx_runtime drogonx_http drogonx_net drogonx_websocket drogonx_db drogonx_json)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(${target} INTERFACE -Wall -Wextra -Wpedantic)
+    endif()
+endforeach()
 
 if(BUILD_TESTING)
     add_executable(drogonx_runtime_tests tests/runtime_tests.cpp)
-    target_link_libraries(drogonx_runtime_tests PRIVATE DrogonX::Runtime Threads::Threads)
+    target_link_libraries(drogonx_runtime_tests PRIVATE
+        DrogonX::Runtime DrogonX::HTTP DrogonX::Net
+        DrogonX::WebSocket DrogonX::DB DrogonX::Json Threads::Threads)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(drogonx_runtime_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
