@@ -30,7 +30,9 @@ optional simdjson DOM adapter. It is not yet a complete production framework.
 ### HTTP/1
 - Linux non-blocking IPv4 TCP acceptor and epoll-driven HTTP/1 server, with optional
   OpenSSL TLS and WebSocket Upgrade/message handling.
-- Fixed per-connection receive/transmit storage; capacity is selected at compile time.
+- Fixed per-connection HTTP receive/transmit storage; capacities are selected at compile
+  time. Larger WebSocket reassembly/output storage is allocated once per successful
+  Upgrade, not reserved in every ordinary HTTP connection slot.
 - Content-Length and chunked request framing, persistent HTTP/1.1 connections,
   pipelined requests, partial writes and explicit close policy.
 - Chunked decoding occurs inside bounded connection state; decoded body is stored in

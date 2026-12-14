@@ -206,6 +206,11 @@ public:
     }
 
 private:
+    struct WebSocketStorage {
+        WebSocketState session{true};
+        std::array<std::byte, MaxWebSocketMessageBytes> payload_buffer{};
+    };
+
     struct Connection {
         Http1Server *owner{nullptr};
         int fd{-1};
@@ -236,8 +241,8 @@ private:
         bool websocket_read_paused_for_write{false};
         std::size_t websocket_output_size{0};
         std::size_t websocket_output_offset{0};
-        std::optional<WebSocketState> websocket_session;
-        std::array<std::byte, MaxWebSocketMessageBytes> websocket_payload_buffer{};
+        // Large WebSocket buffers are allocated only after a successful Upgrade.
+        std::unique_ptr<WebSocketStorage> websocket_storage;
 #endif
     };
 
@@ -296,7 +301,7 @@ private:
             slot->websocket_read_paused_for_write = false;
             slot->websocket_output_size = 0;
             slot->websocket_output_offset = 0;
-            slot->websocket_session.reset();
+            slot->websocket_storage.reset();
 #endif
             slot->owner = this;
             slot->registration = {fd, &Http1Server::connection_ready, slot};
@@ -642,10 +647,10 @@ private:
 
     void websocket_read_ready(Connection &connection) noexcept {
         while (connection.active && connection.websocket &&
-               connection.websocket_session.has_value() &&
+               connection.websocket_storage != nullptr &&
                connection.websocket_output_size == 0) {
             // Always drain already-buffered frames before reading another socket chunk.
-            const auto event = connection.websocket_session->next();
+            const auto event = connection.websocket_storage->session.next();
             switch (event.status) {
                 case ws::SessionStatus::need_more:
                     break;
@@ -672,21 +677,21 @@ private:
                     std::uint8_t reply_opcode = event.opcode;
                     const bool handled = websocket_handler_(
                         websocket_context_, event.opcode, event.payload,
-                        std::span<std::byte>{connection.websocket_payload_buffer},
+                        std::span<std::byte>{connection.websocket_storage->payload_buffer},
                         reply_size, reply_opcode);
-                    if (!handled || reply_size > connection.websocket_payload_buffer.size() ||
+                    if (!handled || reply_size > connection.websocket_storage->payload_buffer.size() ||
                         (reply_opcode != 1 && reply_opcode != 2) ||
                         (reply_opcode == 1 &&
                          !WebSocketState::is_valid_utf8(
                              std::span<const std::byte>{
-                                 connection.websocket_payload_buffer.data(), reply_size}))) {
+                                 connection.websocket_storage->payload_buffer.data(), reply_size}))) {
                         queue_websocket_close(connection, 1011);
                         return;
                     }
 
                     (void)queue_websocket_frame(connection, reply_opcode,
                         std::span<const std::byte>{
-                            connection.websocket_payload_buffer.data(), reply_size});
+                            connection.websocket_storage->payload_buffer.data(), reply_size});
                     if (!connection.active)
                         return;
                     if (connection.websocket_output_size != 0) {
@@ -710,7 +715,7 @@ private:
             }
 
             const std::size_t buffered =
-                connection.websocket_session->buffered_input();
+                connection.websocket_storage->session.buffered_input();
             if (buffered >= RxCapacity) {
                 queue_websocket_close(connection, 1009);
                 return;
@@ -759,7 +764,7 @@ private:
                 close_connection(connection);
                 return;
             }
-            if (!connection.websocket_session->feed(std::span<const std::byte>{
+            if (!connection.websocket_storage->session.feed(std::span<const std::byte>{
                     reinterpret_cast<const std::byte *>(connection.read_buffer.data()),
                     static_cast<std::size_t>(received)})) {
                 queue_websocket_close(connection, 1009);
@@ -824,7 +829,12 @@ private:
 
         if (connection.websocket_handshake_pending) {
             connection.websocket_handshake_pending = false;
-            connection.websocket_session.emplace(true);
+            try {
+                connection.websocket_storage = std::make_unique<WebSocketStorage>();
+            } catch (...) {
+                close_connection(connection);
+                return;
+            }
             connection.websocket = true;
             if (!reactor_.modify(connection.registration, EPOLLIN | EPOLLRDHUP))
                 close_connection(connection);
@@ -961,7 +971,7 @@ private:
         connection.websocket_read_paused_for_write = false;
         connection.websocket_output_size = 0;
         connection.websocket_output_offset = 0;
-        connection.websocket_session.reset();
+        connection.websocket_storage.reset();
 #endif
         ::close(connection.fd);
         connection.fd = -1;
