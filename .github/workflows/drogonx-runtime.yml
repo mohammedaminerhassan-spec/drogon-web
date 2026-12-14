@@ -103,6 +103,33 @@ jobs:
           ./build/drogonx-fuzz/drogonx_fuzz_chunked_body -runs=1000 -max_len=16384
           ./build/drogonx-fuzz/drogonx_fuzz_websocket_frame -runs=1000 -max_len=16384
 
+
+  package-smoke:
+    name: Install and external find_package consumer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install optional package dependencies
+        run: sudo apt-get update && sudo apt-get install -y libsimdjson-dev libsqlite3-dev libpq-dev libssl-dev
+      - name: Configure DrogonX package
+        run: >-
+          cmake -S experimental/drogonx -B build/drogonx-package
+          -DCMAKE_BUILD_TYPE=Release
+          -DBUILD_TESTING=OFF
+      - name: Build DrogonX package
+        run: cmake --build build/drogonx-package --parallel
+      - name: Install DrogonX
+        run: cmake --install build/drogonx-package --prefix "$GITHUB_WORKSPACE/build/drogonx-install"
+      - name: Configure external consumer
+        run: >-
+          cmake -S experimental/drogonx/tests/package_consumer
+          -B build/drogonx-consumer
+          -DCMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/build/drogonx-install"
+      - name: Build external consumer
+        run: cmake --build build/drogonx-consumer --parallel
+      - name: Run external consumer
+        run: ./build/drogonx-consumer/drogonx_package_consumer
+
   sanitizers:
     name: Linux ASan + UBSan
     runs-on: ubuntu-latest

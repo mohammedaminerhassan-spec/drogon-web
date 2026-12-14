@@ -2,6 +2,8 @@ cmake_minimum_required(VERSION 3.20)
 project(drogonx_runtime_foundation VERSION 0.2.0 LANGUAGES CXX)
 
 include(CTest)
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
 find_package(Threads REQUIRED)
 find_package(simdjson CONFIG QUIET)
 find_package(SQLite3 QUIET)
@@ -73,6 +75,17 @@ endif()
 add_library(drogonx_json INTERFACE)
 add_library(DrogonX::Json ALIAS drogonx_json)
 target_link_libraries(drogonx_json INTERFACE DrogonX::Runtime)
+
+add_library(drogonx_framework INTERFACE)
+add_library(DrogonX::Framework ALIAS drogonx_framework)
+target_link_libraries(drogonx_framework INTERFACE
+    DrogonX::Runtime DrogonX::HTTP DrogonX::Net
+    DrogonX::Server DrogonX::Client DrogonX::TLS DrogonX::WebSocket
+    DrogonX::DB DrogonX::SQLite DrogonX::Postgres DrogonX::Json
+    Threads::Threads)
+if(TARGET DrogonX::IoUring)
+    target_link_libraries(drogonx_framework INTERFACE DrogonX::IoUring)
+endif()
 if(TARGET simdjson::simdjson)
     target_link_libraries(drogonx_json INTERFACE simdjson::simdjson)
     target_compile_definitions(drogonx_json INTERFACE DROGONX_HAS_SIMDJSON=1)
@@ -131,3 +144,68 @@ if(DROGONX_BUILD_FUZZERS)
             -fsanitize=fuzzer,address,undefined)
     endforeach()
 endif()
+
+# Installable CMake package.
+set_target_properties(drogonx_runtime PROPERTIES EXPORT_NAME Runtime)
+set_target_properties(drogonx_http PROPERTIES EXPORT_NAME HTTP)
+set_target_properties(drogonx_net PROPERTIES EXPORT_NAME Net)
+set_target_properties(drogonx_server PROPERTIES EXPORT_NAME Server)
+set_target_properties(drogonx_client PROPERTIES EXPORT_NAME Client)
+set_target_properties(drogonx_tls PROPERTIES EXPORT_NAME TLS)
+set_target_properties(drogonx_websocket PROPERTIES EXPORT_NAME WebSocket)
+set_target_properties(drogonx_db PROPERTIES EXPORT_NAME DB)
+set_target_properties(drogonx_sqlite PROPERTIES EXPORT_NAME SQLite)
+set_target_properties(drogonx_postgres PROPERTIES EXPORT_NAME Postgres)
+set_target_properties(drogonx_json PROPERTIES EXPORT_NAME Json)
+set_target_properties(drogonx_framework PROPERTIES EXPORT_NAME Framework)
+
+if(TARGET drogonx_io_uring)
+    set_target_properties(drogonx_io_uring PROPERTIES EXPORT_NAME IoUring)
+endif()
+
+set(DROGONX_PACKAGE_NEEDS_OPENSSL OFF)
+set(DROGONX_PACKAGE_NEEDS_SQLITE3 OFF)
+set(DROGONX_PACKAGE_NEEDS_POSTGRESQL OFF)
+set(DROGONX_PACKAGE_NEEDS_SIMDJSON OFF)
+if(OpenSSL_FOUND)
+    set(DROGONX_PACKAGE_NEEDS_OPENSSL ON)
+endif()
+if(TARGET SQLite::SQLite3)
+    set(DROGONX_PACKAGE_NEEDS_SQLITE3 ON)
+endif()
+if(TARGET PostgreSQL::PostgreSQL)
+    set(DROGONX_PACKAGE_NEEDS_POSTGRESQL ON)
+endif()
+if(TARGET simdjson::simdjson OR TARGET simdjson)
+    set(DROGONX_PACKAGE_NEEDS_SIMDJSON ON)
+endif()
+
+set(DROGONX_INSTALL_CMAKEDIR "${CMAKE_INSTALL_LIBDIR}/cmake/DrogonX")
+configure_package_config_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/DrogonXConfig.cmake.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/DrogonXConfig.cmake"
+    INSTALL_DESTINATION "${DROGONX_INSTALL_CMAKEDIR}")
+write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/DrogonXConfigVersion.cmake"
+    VERSION "${PROJECT_VERSION}"
+    COMPATIBILITY SameMajorVersion)
+
+install(TARGETS
+    drogonx_runtime drogonx_http drogonx_net drogonx_server drogonx_client
+    drogonx_tls drogonx_websocket drogonx_db drogonx_sqlite drogonx_postgres
+    drogonx_json drogonx_framework
+    EXPORT DrogonXTargets)
+if(TARGET drogonx_io_uring)
+    install(TARGETS drogonx_io_uring EXPORT DrogonXTargets)
+endif()
+
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/"
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+install(EXPORT DrogonXTargets
+    FILE DrogonXTargets.cmake
+    NAMESPACE DrogonX::
+    DESTINATION "${DROGONX_INSTALL_CMAKEDIR}")
+install(FILES
+    "${CMAKE_CURRENT_BINARY_DIR}/DrogonXConfig.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/DrogonXConfigVersion.cmake"
+    DESTINATION "${DROGONX_INSTALL_CMAKEDIR}")

@@ -140,14 +140,27 @@ Dedicated CI jobs compile the benchmark, run a small loopback smoke test and exe
 bounded libFuzzer smoke runs. They validate build/runtime safety only; they do not
 produce publishable performance claims.
 
-## Build and test
+## Build, install and consume
+
+Build and test from this repository:
 
     cmake -S experimental/drogonx -B build/drogonx -DCMAKE_BUILD_TYPE=Release
     cmake --build build/drogonx --parallel
     ctest --test-dir build/drogonx --output-on-failure
+    cmake --install build/drogonx --prefix /path/to/drogonx-install
 
-GitHub Actions builds Linux and Windows Debug/Release and runs Linux ASan + UBSan.
-Linux NUMA, epoll, HTTP server and synchronous client primitives are Linux-only.
+In another CMake project, use the exported package:
+
+    find_package(DrogonX CONFIG REQUIRED)
+    target_link_libraries(my_application PRIVATE DrogonX::Framework)
+
+The umbrella header is `<drogonx/drogonx.hpp>`. Optional OpenSSL, SQLite, libpq and
+simdjson integrations are exported only when their development packages were found
+when DrogonX was configured; the installed package config loads the matching imported
+dependencies. Linux NUMA, epoll, HTTP server/client and io_uring primitives are Linux-only.
+
+GitHub Actions covers Linux and Windows Debug/Release, PostgreSQL integration,
+ASan/UBSan, benchmark smoke, libFuzzer smoke and an install/find_package consumer build.
 
 ## Important contracts
 
@@ -158,7 +171,9 @@ Linux NUMA, epoll, HTTP server and synchronous client primitives are Linux-only.
 - Publish router only after registration is complete; do not mutate during lookup.
 - HTTP request/response views refer to backing buffers and must not outlive them.
 - Full connection buffers reject more input rather than silently grow.
-- HTTP user handlers run synchronously on the event-loop thread. They must not block.
+- HTTP handlers run on the event-loop thread by default and must not block. The optional
+  bounded async worker mode moves HTTP handlers to worker threads; callbacks must be
+  thread-safe. WebSocket callbacks remain synchronous on the event-loop thread.
 - The synchronous client timeout covers socket connect/send/read but not blocking DNS
   resolver time.
 - WebSocket session payload spans refer to internal session buffers and may be
@@ -168,19 +183,25 @@ Linux NUMA, epoll, HTTP server and synchronous client primitives are Linux-only.
 
 ## Remaining end-to-end work
 
-1. Integrate TLS into the HTTP server/client transport with certificate reload, shutdown,
-   and verified non-blocking socket tests.
-2. Non-blocking/persistent HTTP client, DNS cache/resolver strategy and TLS/kTLS.
-3. Integrate the tested io_uring primitive as an HTTP transport backend with runtime
-   feature detection, epoll fallback and full network correctness tests.
-4. Chunked response parsing and transfer-decoded response handling in the client.
-5. WebSocket Upgrade handshake, live socket integration and automatic control-frame
-   response scheduling.
-6. HTTP/2 and HTTP/3 support through audited protocol implementations and tests.
-7. simdjson-enabled CI dependency and request/response JSON APIs.
-8. Database driver adapters, transactions, cancellation and asynchronous completion.
-9. Observability, fuzzing, overload tests, and reproducible latency/throughput/CPU/memory
-   benchmarks against Drogon/Trantor, Actix Web and relevant alternatives.
+1. Integrate the tested io_uring ring as a live HTTP transport backend, with runtime
+   feature detection, epoll fallback, cancellation and full network correctness tests.
+2. Add persistent/non-blocking HTTP client connections, a bounded connection pool and
+   an asynchronous DNS/resolver strategy. The current client opens one connection per
+   request and system DNS resolution may block.
+3. Add audited HTTP/2 and HTTP/3 implementations and protocol negotiation.
+4. Complete WebSocket support with outbound fragmentation, subprotocol/extension
+   negotiation, async message callbacks, per-connection timers and broader close/error
+   lifecycle tests. The current server callback is synchronous and message responses
+   are single-frame.
+5. Expand the JSON layer beyond the optional simdjson DOM adapter with request/response
+   serialization, typed conversion and bounded output APIs.
+6. Integrate SQLite/PostgreSQL drivers with the generic pool, health checks, transaction
+   ownership, cancellation/timeouts and non-blocking database completion.
+7. Add TLS certificate reload, handshake/idle deadlines, graceful close-notify handling
+   and operational policy hooks.
+8. Add metrics, tracing, structured logs and overload/connection observability.
+9. Extend fuzzing beyond CI smoke runs and publish reproducible benchmark comparisons
+   against Drogon/Trantor and other relevant frameworks on controlled hardware.
 
 The goal is best-in-class latency and resource efficiency, not a predetermined benchmark
 claim. Targets such as 20 million requests/second depend on hardware, protocol, payload,
