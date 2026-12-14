@@ -123,7 +123,7 @@ drogon::HttpResponsePtr makeFallbackErrorResponse()
     JsonValue body(JsonValue::Type::Object);
     body["error"] = "internal_error";
     body["status"] = 500;
-    auto resp = drogon::HttpResponse::newHttpJsonResponse(body);
+    auto resp = drogon::HttpResponse::newHttpJsonResponse(std::move(body));
     resp->setStatusCode(drogon::k500InternalServerError);
     resp->addHeader("Cache-Control", "no-store");
     return resp;
@@ -192,7 +192,7 @@ HttpResponsePtr ExceptionHandler::makeErrorResponse(
         body["status"] = status;
     if (detail != nullptr)
         body["detail"] = *detail;
-    auto resp = HttpResponse::newHttpJsonResponse(body);
+    auto resp = HttpResponse::newHttpJsonResponse(std::move(body));
     resp->setStatusCode(static_cast<HttpStatusCode>(status));
     resp->addHeader("Cache-Control", "no-store");
     return resp;

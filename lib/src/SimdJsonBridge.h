@@ -12,6 +12,8 @@ struct SimdJsonParseOptions
 {
     size_t maxDepth = 512;
     size_t maxElements = 1000000;
+    size_t maxBytes = 64 * 1024 * 1024;
+    bool bigintAsDouble = true;
 };
 JsonValue parseJsonFast(std::string_view utf8Json,
                         std::string *errorOut = nullptr,

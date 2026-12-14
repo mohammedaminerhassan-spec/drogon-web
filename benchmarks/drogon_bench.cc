@@ -253,7 +253,7 @@ int runServer(const Options &opt)
             drogon::JsonValue body(drogon::JsonValue::Type::Object);
             body["hello"] = drogon::JsonValue("world");
             body["n"] = drogon::JsonValue(42);
-            cb(drogon::HttpResponse::newHttpJsonResponse(body));
+            cb(drogon::HttpResponse::newHttpJsonResponse(std::move(body)));
         },
         {drogon::Get});
     app.registerHandler(

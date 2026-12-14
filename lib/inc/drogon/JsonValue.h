@@ -20,6 +20,11 @@ struct JsonValueParseOptions
 {
     std::size_t maxDepth = 512;
     std::size_t maxElements = 1000000;
+    // Inputs larger than this are rejected before any parser allocation.
+    std::size_t maxBytes = 64 * 1024 * 1024;
+    // Integers outside int64/uint64 range: degrade to double (lossy)
+    // instead of failing the whole document.
+    bool bigintAsDouble = true;
 };
 
 struct JsonValueWriteOptions

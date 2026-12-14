@@ -5,6 +5,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <utility>
@@ -178,7 +179,24 @@ bool convertElementToOwn(const simdjson::dom::element &element,
         }
 
         case simdjson::dom::element_type::BIGINT:
-            return failWith(errorOut, "simdjson bridge: integer out of range");
+        {
+            if (!options.bigintAsDouble)
+            {
+                return failWith(errorOut,
+                                "simdjson bridge: integer out of range");
+            }
+            // Degrade lossily to double (serde_json-compatible) instead
+            // of failing the whole document for one out-of-range int.
+            auto result = element.get_double();
+            double value = 0.0;
+            const auto error = std::move(result).get(value);
+            if (error)
+            {
+                return failWith(errorOut, simdErrorString(error));
+            }
+            out = JsonValue(value);
+            return true;
+        }
     }
     return failWith(errorOut, "simdjson bridge: unknown element type");
 }
@@ -195,7 +213,23 @@ bool parseDomToOwn(simdjson::padded_string_view view,
 {
     try
     {
-        auto document = threadLocalParser().parse(view);
+        // Grow the thread-local parser only when the input exceeds its
+        // retained capacity (allocate() reallocates on any size change,
+        // so calling it per parse would thrash). Depth is applied here
+        // too so the parser itself enforces the configured bound.
+        auto &parser = threadLocalParser();
+        if (view.size() > parser.capacity())
+        {
+            const size_t depthForAllocate =
+                options.maxDepth < 1024 ? options.maxDepth : 1024;
+            const auto allocError =
+                parser.allocate(view.size(), depthForAllocate);
+            if (allocError)
+            {
+                return failWith(errorOut, simdErrorString(allocError));
+            }
+        }
+        auto document = parser.parse(view);
         simdjson::dom::element root;
         const auto error = std::move(document).get(root);
         if (error)
@@ -285,8 +319,34 @@ bool convertValueToOwn(simdjson::ondemand::value &value,
             {
                 if (error == simdjson::BIGINT_ERROR)
                 {
-                    return failWith(errorOut,
-                                    "simdjson bridge: integer out of range");
+                    if (!options.bigintAsDouble)
+                    {
+                        return failWith(
+                            errorOut,
+                            "simdjson bridge: integer out of range");
+                    }
+                    // Degrade lossily to double via the raw token,
+                    // mirroring the DOM path.
+                    std::string_view token;
+                    const auto tokenError =
+                        value.raw_json_token().get(token);
+                    if (tokenError)
+                    {
+                        return failWith(errorOut,
+                                        simdErrorString(tokenError));
+                    }
+                    const std::string tokenText(token);
+                    char *end = nullptr;
+                    const double parsed =
+                        std::strtod(tokenText.c_str(), &end);
+                    if (end == tokenText.c_str())
+                    {
+                        return failWith(
+                            errorOut,
+                            "simdjson bridge: integer out of range");
+                    }
+                    out = JsonValue(parsed);
+                    return true;
                 }
                 return failWith(errorOut, simdErrorString(error));
             }
@@ -749,18 +809,10 @@ void appendDoubleFastImpl(std::string &out,
 {
     if (!std::isfinite(value))
     {
-        if (std::isnan(value))
-        {
-            out.append("null");
-        }
-        else if (value < 0)
-        {
-            out.append("-1e+9999");
-        }
-        else
-        {
-            out.append("1e+9999");
-        }
+        // One policy everywhere (matches JsonSerialize): non-finite
+        // doubles have no JSON representation and serialize as null,
+        // never as sentinel exponents like 1e+9999.
+        out.append("null");
         return;
     }
     if constexpr (kHasFloatingToChars<Float>)
@@ -793,6 +845,20 @@ void appendDoubleFastImpl(std::string &out,
             {
                 std::size_t len =
                     static_cast<std::size_t>(result.ptr - buffer);
+                // Type preservation: shortest round-trip formatting of
+                // 1.0 is "1", which would re-parse as an integer. In
+                // non-decimal mode append ".0" when the text carries no
+                // fraction or exponent marker.
+                bool hasDotOrExp = false;
+                for (size_t i = 0; i < len; ++i)
+                {
+                    if (buffer[i] == '.' || buffer[i] == 'e' ||
+                        buffer[i] == 'E')
+                    {
+                        hasDotOrExp = true;
+                        break;
+                    }
+                }
                 if (decimalPlaces)
                 {
                     std::size_t end = len;
@@ -812,6 +878,10 @@ void appendDoubleFastImpl(std::string &out,
                     len = end;
                 }
                 out.append(buffer, len);
+                if (!decimalPlaces && !hasDotOrExp)
+                {
+                    out.append(".0");
+                }
                 return;
             }
         }
@@ -994,6 +1064,10 @@ bool tryParseJsonFastToOwn(std::string_view utf8Json,
     {
         return failWith(errorOut, "simdjson bridge: empty JSON input");
     }
+    if (utf8Json.size() > options.maxBytes)
+    {
+        return failWith(errorOut, "simdjson bridge: input size limit exceeded");
+    }
     const simdjson::padded_input input(utf8Json);
     return parseDomToOwn(static_cast<simdjson::padded_string_view>(input),
                          out,
@@ -1022,6 +1096,10 @@ bool tryParseJsonFastOnDemand(std::string_view utf8Json,
     if (utf8Json.empty())
     {
         return failWith(errorOut, "simdjson bridge: empty JSON input");
+    }
+    if (utf8Json.size() > options.maxBytes)
+    {
+        return failWith(errorOut, "simdjson bridge: input size limit exceeded");
     }
     const simdjson::padded_input input(utf8Json);
     return parseOnDemandToOwn(static_cast<simdjson::padded_string_view>(input),

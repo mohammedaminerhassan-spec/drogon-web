@@ -261,15 +261,6 @@ void KafkaConsumerImpl::handleRebalance(
     KafkaRebalanceEvent event,
     const rd_kafka_topic_partition_list_t *partitions)
 {
-    KafkaRebalanceCallback callback;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        callback = rebalanceCallback_;
-    }
-    if (!callback)
-    {
-        return;
-    }
     std::vector<KafkaTopicPartition> tps;
     if (partitions)
     {
@@ -283,6 +274,32 @@ void KafkaConsumerImpl::handleRebalance(
             }
             tps.push_back(KafkaTopicPartition{tp.topic, tp.partition});
         }
+    }
+    if (event != KafkaRebalanceEvent::kAssigned)
+    {
+        // Prune stored offsets for partitions this consumer no longer
+        // owns, so a later commit() cannot submit offsets for them.
+        // Done before the user callback so commits made inside it do
+        // not resurrect revoked partitions.
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto &tp : tps)
+        {
+            auto topicIt = storedOffsets_.find(tp.topic);
+            if (topicIt == storedOffsets_.end())
+                continue;
+            topicIt->second.erase(tp.partition);
+            if (topicIt->second.empty())
+                storedOffsets_.erase(topicIt);
+        }
+    }
+    KafkaRebalanceCallback callback;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        callback = rebalanceCallback_;
+    }
+    if (!callback)
+    {
+        return;
     }
     try
     {
@@ -385,29 +402,50 @@ void KafkaConsumerImpl::pollOnce()
     bool delivered = callback != nullptr;
     if (callback && loop_)
     {
-        if (delivered)
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            storedOffsets_[out.topic][message->partition] =
-                message->offset + 1;
-        }
-        loop_->queueInLoop(
-            [callback = std::move(callback), msg = std::move(out)]() mutable {
-                try
+        // Store the offset only after the handler completes successfully
+        // on the loop thread. Storing it here (before delivery) made
+        // commit() acknowledge messages that were still queued, had
+        // thrown, or were lost with a crashed handler: at-most-once
+        // loss. The weak_ptr keeps the offset bookkeeping safe if the
+        // consumer is destroyed while the delivery is still queued.
+        // Known limitation: if a handler throws for offset N and a later
+        // message N+1 on the same partition succeeds, committing the
+        // later offset still skips N. That gap is inherent without a
+        // contiguous-watermark API on the handler side.
+        std::weak_ptr<KafkaConsumerImpl> weakSelf = weak_from_this();
+        const std::string topic = out.topic;
+        const int32_t partition = message->partition;
+        const int64_t nextOffset = message->offset + 1;
+        loop_->queueInLoop([weakSelf,
+                            callback = std::move(callback),
+                            msg = std::move(out),
+                            topic,
+                            partition,
+                            nextOffset]() mutable {
+            bool handled = false;
+            try
+            {
+                callback(msg);
+                handled = true;
+            }
+            catch (const std::exception &e)
+            {
+                LOG_ERROR << "kafka message callback threw: " << e.what();
+            }
+            catch (...)
+            {
+                LOG_ERROR << "kafka message callback threw unknown "
+                             "exception";
+            }
+            if (handled)
+            {
+                if (auto self = weakSelf.lock())
                 {
-                    callback(msg);
+                    std::lock_guard<std::mutex> lock(self->mutex_);
+                    self->storedOffsets_[topic][partition] = nextOffset;
                 }
-                catch (const std::exception &e)
-                {
-                    LOG_ERROR << "kafka message callback threw: "
-                              << e.what();
-                }
-                catch (...)
-                {
-                    LOG_ERROR << "kafka message callback threw unknown "
-                                 "exception";
-                }
-            });
+            }
+        });
     }
     else if (callback)
     {

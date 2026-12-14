@@ -485,6 +485,8 @@ bool JsonValue::tryParse(std::string_view utf8Json,
     drogon::detail::SimdJsonParseOptions bridgeOptions;
     bridgeOptions.maxDepth = options.maxDepth;
     bridgeOptions.maxElements = options.maxElements;
+    bridgeOptions.maxBytes = options.maxBytes;
+    bridgeOptions.bigintAsDouble = options.bigintAsDouble;
     return drogon::detail::tryParseJsonFastToOwn(utf8Json,
                                                  out,
                                                  errorOut,
@@ -499,6 +501,8 @@ bool JsonValue::tryParseOnDemand(std::string_view utf8Json,
     drogon::detail::SimdJsonParseOptions bridgeOptions;
     bridgeOptions.maxDepth = options.maxDepth;
     bridgeOptions.maxElements = options.maxElements;
+    bridgeOptions.maxBytes = options.maxBytes;
+    bridgeOptions.bigintAsDouble = options.bigintAsDouble;
     return drogon::detail::tryParseJsonFastOnDemand(utf8Json,
                                                     out,
                                                     errorOut,

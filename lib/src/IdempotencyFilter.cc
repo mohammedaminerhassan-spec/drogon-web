@@ -87,7 +87,7 @@ HttpResponsePtr makeJsonError(HttpStatusCode code,
     JsonValue body(JsonValue::Type::Object);
     body["error"] = JsonValue(errorCode);
     body["message"] = JsonValue(message);
-    auto resp = HttpResponse::newHttpJsonResponse(body);
+    auto resp = HttpResponse::newHttpJsonResponse(std::move(body));
     resp->setStatusCode(code);
     return resp;
 }

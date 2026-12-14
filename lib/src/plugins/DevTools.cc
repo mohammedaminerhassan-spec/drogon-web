@@ -371,7 +371,7 @@ void DevTools::registerRoutes()
             JsonValue body(JsonValue::Type::Object);
             body["error"] = "unauthorized";
             body["reason"] = reason;
-            auto resp = HttpResponse::newHttpJsonResponse(body);
+            auto resp = HttpResponse::newHttpJsonResponse(std::move(body));
             resp->setStatusCode(k401Unauthorized);
             resp->addHeader("Cache-Control", "no-store");
             cb(resp);
@@ -387,14 +387,14 @@ void DevTools::registerRoutes()
             LOG_ERROR << "DevTools handler failed: " << e.what();
             JsonValue body(JsonValue::Type::Object);
             body["error"] = "internal_error";
-            resp = HttpResponse::newHttpJsonResponse(body);
+            resp = HttpResponse::newHttpJsonResponse(std::move(body));
             resp->setStatusCode(k500InternalServerError);
         }
         catch (...)
         {
             JsonValue body(JsonValue::Type::Object);
             body["error"] = "internal_error";
-            resp = HttpResponse::newHttpJsonResponse(body);
+            resp = HttpResponse::newHttpJsonResponse(std::move(body));
             resp->setStatusCode(k500InternalServerError);
         }
         cb(resp);
@@ -559,9 +559,9 @@ void DevTools::recordObserved(const HttpRequestPtr &req)
     entry.lastSeenUnixMs = nowUnixMs();
 }
 
-HttpResponsePtr DevTools::makeJson(const JsonValue &body, int statusCode) const
+HttpResponsePtr DevTools::makeJson(JsonValue &&body, int statusCode) const
 {
-    auto resp = HttpResponse::newHttpJsonResponse(body);
+    auto resp = HttpResponse::newHttpJsonResponse(std::move(body));
     resp->setStatusCode(static_cast<HttpStatusCode>(statusCode));
     resp->addHeader("Cache-Control", "no-store");
     return resp;
@@ -598,7 +598,7 @@ HttpResponsePtr DevTools::handleRoutes(const HttpRequestPtr &req)
     }
     body["observed"] = std::move(observed);
     body["handlerCount"] = JsonValue(static_cast<uint64_t>(infos.size()));
-    return makeJson(body, 200);
+    return makeJson(std::move(body), 200);
 }
 
 JsonValue DevTools::buildStatsJson() const
@@ -691,7 +691,7 @@ HttpResponsePtr DevTools::handleJobs(const HttpRequestPtr &req)
             "No JobQueue is attached. Call attachJobQueue() or "
             "setJobStatsProvider() from application wiring.";
     }
-    return makeJson(body, 200);
+    return makeJson(std::move(body), 200);
 }
 
 HttpResponsePtr DevTools::handleDeadLetterRetry(const HttpRequestPtr &req)
@@ -708,7 +708,7 @@ HttpResponsePtr DevTools::handleDeadLetterRetry(const HttpRequestPtr &req)
         body["detail"] =
             "Dead letter retry needs an application supplied callback. "
             "JobQueue public API has no dead letter requeue operation.";
-        return makeJson(body, 501);
+        return makeJson(std::move(body), 501);
     }
     std::string jobId = req->getParameter("id");
     if (jobId.empty())
@@ -726,7 +726,7 @@ HttpResponsePtr DevTools::handleDeadLetterRetry(const HttpRequestPtr &req)
         body["error"] = "invalid_request";
         body["detail"] = "Query parameter 'id' or JSON field 'id' is "
                          "required.";
-        return makeJson(body, 400);
+        return makeJson(std::move(body), 400);
     }
     std::string error;
     bool ok = false;
@@ -742,7 +742,7 @@ HttpResponsePtr DevTools::handleDeadLetterRetry(const HttpRequestPtr &req)
     body["ok"] = ok;
     if (!ok)
         body["error"] = error.empty() ? "retry_failed" : error;
-    return makeJson(body, ok ? 200 : 500);
+    return makeJson(std::move(body), ok ? 200 : 500);
 }
 
 void DevTools::record(const SqlTimingSample &sample)
@@ -802,7 +802,7 @@ HttpResponsePtr DevTools::handleSql(const HttpRequestPtr &req)
     body["note"] =
         "Entries exist only when an ORM execution path calls the "
         "SqlTimingHookRegistry sink. See SqlTimingHook.h.";
-    return makeJson(body, 200);
+    return makeJson(std::move(body), 200);
 }
 
 HttpResponsePtr DevTools::handleMetrics(const HttpRequestPtr &req)

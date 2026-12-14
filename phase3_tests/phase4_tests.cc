@@ -715,6 +715,33 @@ void jsonDepthTests()
     std::string shallow(50, '[');
     shallow.append(50, ']');
     CHECK(JsonValue::tryParse(shallow, out));
+
+    // Integers outside int64/uint64 range degrade to double instead of
+    // failing the whole document (both parse paths).
+    JsonValue bigDom;
+    CHECK(JsonValue::tryParse("{\"id\":18446744073709551616}", bigDom));
+    CHECK(bigDom["id"].type() == JsonValue::Type::Double);
+    CHECK(bigDom["id"] == JsonValue(18446744073709551616.0));
+    JsonValue bigOd;
+    CHECK(JsonValue::tryParseOnDemand("18446744073709551616", bigOd));
+    CHECK(bigOd.type() == JsonValue::Type::Double);
+
+    // Input byte cap is enforced before parsing.
+    JsonValueParseOptions tiny;
+    tiny.maxBytes = 16;
+    JsonValue capped;
+    CHECK(!JsonValue::tryParse("{\"a\":123456789012345}", capped, nullptr,
+                               tiny));
+    CHECK(JsonValue::tryParse("{\"a\":1}", capped, nullptr, tiny));
+
+    // Float type preservation across a serialize/parse round trip, and
+    // JsonSerialize writes char as a one-character string.
+    JsonValue roundTrip;
+    CHECK(JsonValue::tryParse(JsonValue(1.0).toJsonString(), roundTrip));
+    CHECK(roundTrip.type() == JsonValue::Type::Double);
+    CHECK(drogon::json::toJsonString('x') == "\"x\"");
+    CHECK(drogon::json::toJsonString(1.5) == "1.5");
+    CHECK(drogon::json::toJsonString(2.0) == "2.0");
 }
 
 void trantorTests()

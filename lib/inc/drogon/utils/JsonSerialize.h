@@ -322,6 +322,13 @@ void writeJsonValue(Sink &sink, const T &value)
     {
         writeJsonValue(sink, static_cast<std::underlying_type_t<U>>(value));
     }
+    else if constexpr (std::is_same_v<U, char>)
+    {
+        // Checked before integral: char is integral, so placing this
+        // after the integral branch made it unreachable and serialized
+        // characters as integer codepoints.
+        appendJsonString(sink, std::string_view(&value, 1));
+    }
     else if constexpr (std::integral<U>)
     {
         char buf[48];
@@ -340,8 +347,23 @@ void writeJsonValue(Sink &sink, const T &value)
             const auto result =
                 std::to_chars(buf, buf + sizeof(buf), value);
             if (result.ec == std::errc{})
-                sink.append(buf,
-                            static_cast<std::size_t>(result.ptr - buf));
+            {
+                const std::size_t written =
+                    static_cast<std::size_t>(result.ptr - buf);
+                sink.append(buf, written);
+                // Type preservation: "1" would re-parse as an integer.
+                bool hasDotOrExp = false;
+                for (std::size_t i = 0; i < written; ++i)
+                {
+                    if (buf[i] == '.' || buf[i] == 'e' || buf[i] == 'E')
+                    {
+                        hasDotOrExp = true;
+                        break;
+                    }
+                }
+                if (!hasDotOrExp)
+                    sink.append(".0", 2);
+            }
             else
                 sink.append("null", 4);
         }
@@ -365,12 +387,20 @@ void writeJsonValue(Sink &sink, const T &value)
                         ? maxWritten
                         : static_cast<std::size_t>(len);
                 sink.append(buf, written);
+                bool hasDotOrExp = false;
+                for (std::size_t i = 0; i < written; ++i)
+                {
+                    if (buf[i] == '.' || buf[i] == 'e' || buf[i] == 'E' ||
+                        buf[i] == ',')
+                    {
+                        hasDotOrExp = true;
+                        break;
+                    }
+                }
+                if (!hasDotOrExp)
+                    sink.append(".0", 2);
             }
         }
-    }
-    else if constexpr (std::is_same_v<U, char>)
-    {
-        appendJsonString(sink, std::string_view(&value, 1));
     }
     else if constexpr (JsonStringLike<U>)
     {

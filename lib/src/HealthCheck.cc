@@ -77,7 +77,7 @@ void tryFinish(const std::shared_ptr<ReadinessState> &state, bool timedOut)
         JsonValue body(JsonValue::Type::Object);
         body["status"] = allOk ? "ok" : "error";
         body["checks"] = std::move(checks);
-        resp = HttpResponse::newHttpJsonResponse(body);
+        resp = HttpResponse::newHttpJsonResponse(std::move(body));
         resp->setStatusCode(allOk ? k200OK : k503ServiceUnavailable);
         resp->addHeader("Cache-Control", "no-store");
     }
@@ -346,7 +346,7 @@ void HealthCheck::initAndStart(const JsonValue &config)
             }
             JsonValue body(JsonValue::Type::Object);
             body["status"] = "ok";
-            auto resp = HttpResponse::newHttpJsonResponse(body);
+            auto resp = HttpResponse::newHttpJsonResponse(std::move(body));
             resp->addHeader("Cache-Control", "no-store");
             callback(resp);
         },

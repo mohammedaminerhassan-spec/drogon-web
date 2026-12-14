@@ -104,18 +104,20 @@ static void jsonTests()
     CHECK(!JsonValue::tryParse("{not json", bad));
     CHECK(!JsonValue::tryParseOnDemand("{not json", bad));
 
-    // Float formatting: shortest round trip through std::to_chars.
+    // Float formatting: shortest round trip through std::to_chars, and
+    // type-preserving: 1.0 serializes as "1.0" so it re-parses as a
+    // double, not an integer.
     CHECK(drogon::json::toJsonString(0.1) == "0.1");
-    CHECK(drogon::json::toJsonString(1.0) == "1");
+    CHECK(drogon::json::toJsonString(1.0) == "1.0");
     CHECK(drogon::json::toJsonString(1e20) == "1e+20");
     const std::string styled01 = JsonValue(0.1).toStyledString();
     CHECK(styled01.find("0.1") != std::string::npos);
     CHECK(styled01.find("0.10000000000000001") == std::string::npos);
     const std::string styled10 = JsonValue(1.0).toStyledString();
-    CHECK(styled10.find("1.0") == std::string::npos);
-    // Non-finite values keep the documented per-writer forms.
+    CHECK(styled10.find("1.0") != std::string::npos);
+    // Non-finite values serialize as null on every writer path.
     const double inf = std::numeric_limits<double>::infinity();
-    CHECK(JsonValue(inf).toStyledString().find("1e+9999") !=
+    CHECK(JsonValue(inf).toStyledString().find("null") !=
           std::string::npos);
     const double nan = std::nan("");
     CHECK(JsonValue(nan).toStyledString().find("null") !=

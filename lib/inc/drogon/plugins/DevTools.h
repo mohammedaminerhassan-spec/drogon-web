@@ -93,7 +93,7 @@ class DROGON_EXPORT DevTools : public Plugin<DevTools>,
                         const HttpResponsePtr &resp);
     void recordObserved(const HttpRequestPtr &req);
 
-    HttpResponsePtr makeJson(const JsonValue &body, int statusCode) const;
+    HttpResponsePtr makeJson(JsonValue &&body, int statusCode) const;
     HttpResponsePtr handleRoutes(const HttpRequestPtr &req);
     HttpResponsePtr handleJobs(const HttpRequestPtr &req);
     HttpResponsePtr handleDeadLetterRetry(const HttpRequestPtr &req);
