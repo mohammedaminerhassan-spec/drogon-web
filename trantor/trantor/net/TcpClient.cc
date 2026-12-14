@@ -129,6 +129,16 @@ void TcpClient::setSockOptCallback(const SockOptCallback &cb)
     connector_->setSockOptCallback(cb);
 }
 
+void TcpClient::setConnectTimeout(double seconds)
+{
+    connector_->setConnectTimeout(seconds);
+}
+
+double TcpClient::connectTimeout() const
+{
+    return connector_->connectTimeoutSeconds();
+}
+
 void TcpClient::newConnection(int sockfd)
 {
     loop_->assertInLoopThread();

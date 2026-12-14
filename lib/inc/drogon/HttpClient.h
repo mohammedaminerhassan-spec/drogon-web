@@ -168,6 +168,17 @@ class DROGON_EXPORT HttpClient : public trantor::NonCopyable
     virtual void setMaxPooledBytes(size_t maxBytes) = 0;
     virtual void setMaxRetries(size_t maxRetries) = 0;
     virtual void setRetryNonIdempotent(bool allow) = 0;
+    // Bound each TCP connect attempt (Happy Eyeballs candidates race
+    // individually). 0 waits for the OS timeout. Default implementation
+    // keeps a 10 second bound in HttpClientImpl.
+    virtual void setConnectTimeout(double seconds)
+    {
+        (void)seconds;
+    }
+    virtual double connectTimeout() const
+    {
+        return 0.0;
+    }
     virtual void setDnsCacheTimeout(size_t seconds) = 0;
     virtual void setSsrfPolicy(const security::SsrfPolicy &policy)
     {

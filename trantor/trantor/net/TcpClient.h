@@ -79,6 +79,8 @@ class TRANTOR_EXPORT TcpClient : NonCopyable,
     }
     void setSockOptCallback(const SockOptCallback &cb);
     void setSockOptCallback(SockOptCallback &&cb);
+    void setConnectTimeout(double seconds);
+    double connectTimeout() const;
     void setZeroCopyEnabled(bool enabled)
     {
         zeroCopyEnabled_ = enabled;

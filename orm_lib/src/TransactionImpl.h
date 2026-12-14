@@ -131,6 +131,14 @@ class TransactionImpl : public Transaction,
     std::function<void()> usedUpCallback_;
     bool isCommitedOrRolledback_{false};
     bool isWorking_{false};
+    // Set on the loop thread: commit/rollback requested while commands
+    // are still queued or in flight. The drain in execNewTask performs
+    // the commit once the queue empties; the destructor stays out of
+    // the way (the queued operation holds shared_from_this captures
+    // until it completes and releases the connection itself).
+    bool commitRequested_{false};
+    bool rollbackRequested_{false};
+    void doCommitExec();
     void execNewTask();
     void releaseConnection();
     void failBufferedCommands(const std::exception_ptr &ePtr);

@@ -19,6 +19,7 @@ class HttpResponseParser : public trantor::NonCopyable
         kExpectBody,
         kExpectChunkLen,
         kExpectChunkBody,
+        kExpectChunkBodyCrlf,
         kExpectLastEmptyChunk,
         kExpectClose,
         kGotAll,

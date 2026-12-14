@@ -211,6 +211,8 @@ HttpClientImpl::ConnectionPtr HttpClientImpl::createConnection(
     // per-socket probing and plain-send fallback inside Trantor.
     conn->tcpClient->setZeroCopyEnabled(true);
 #endif
+    conn->tcpClient->setConnectTimeout(
+        connectTimeoutSeconds_.load(std::memory_order_relaxed));
     activeConns_.push_back(conn);
     LOG_TRACE << "New TcpClient," << address.toIpPort();
 
@@ -978,7 +980,60 @@ void HttpClientImpl::sendRequestInLoop(const drogon::HttpRequestPtr &req,
                             break;
                         }
                     }
-                    finishClientSpanForRequest(timedOutReq, 0);
+                    bool cancelledInFlight = false;
+                    if (!timedOutReq)
+                    {
+                        // Dispatched already: cancel by closing its
+                        // connection instead of letting the unwanted
+                        // response drain on it. failConnection invokes
+                        // the drained entry callbacks with Timeout;
+                        // ours is suppressed by timeoutFlag above, and
+                        // outstanding-count/span bookkeeping happens
+                        // there, so both are skipped below.
+                        ConnectionPtr matchedConn;
+                        for (auto &conn : thisPtr->activeConns_)
+                        {
+                            bool found = false;
+                            if (!conn->inflight.empty())
+                            {
+                                const auto *timed = conn->inflight.front()
+                                                        .callback.target<
+                                                            TimedRequestCallback>();
+                                found = timed &&
+                                        timed->params == callbackParamsPtr;
+                            }
+                            if (!found)
+                            {
+                                for (auto &kv : conn->http2Inflight)
+                                {
+                                    const auto *timed = kv.second.callback
+                                                            .target<
+                                                                TimedRequestCallback>();
+                                    if (timed &&
+                                        timed->params == callbackParamsPtr)
+                                    {
+                                        found = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (found)
+                            {
+                                matchedConn = conn;
+                                break;
+                            }
+                        }
+                        if (matchedConn)
+                        {
+                            cancelledInFlight = true;
+                            thisPtr->failConnection(matchedConn,
+                                                    ReqResult::Timeout);
+                        }
+                    }
+                    if (!cancelledInFlight)
+                    {
+                        finishClientSpanForRequest(timedOutReq, 0);
+                    }
                     callback(ReqResult::Timeout, nullptr);
                 }
             });
@@ -3393,6 +3448,17 @@ void HttpClientImpl::setMaxRetries(size_t maxRetries)
 void HttpClientImpl::setRetryNonIdempotent(bool allow)
 {
     retryNonIdempotent_.store(allow, std::memory_order_relaxed);
+}
+
+void HttpClientImpl::setConnectTimeout(double seconds)
+{
+    connectTimeoutSeconds_.store(seconds < 0 ? 0.0 : seconds,
+                                 std::memory_order_relaxed);
+}
+
+double HttpClientImpl::connectTimeout() const
+{
+    return connectTimeoutSeconds_.load(std::memory_order_relaxed);
 }
 
 void HttpClientImpl::setSsrfPolicy(const security::SsrfPolicy &policy)

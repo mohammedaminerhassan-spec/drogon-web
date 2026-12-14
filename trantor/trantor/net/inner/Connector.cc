@@ -41,6 +41,8 @@ void Connector::restart()
 void Connector::stop()
 {
     connect_ = false;
+    ++connectGeneration_;
+    invalidateConnectTimer();
     status_ = Status::Disconnected;
     if (loop_->isInLoopThread())
     {
@@ -154,6 +156,58 @@ void Connector::connecting(int sockfd)
         std::bind(&Connector::handleError, shared_from_this()));
     LOG_TRACE << "connecting:" << sockfd;
     channelPtr_->enableWriting();
+    if (connectTimeoutSeconds_ > 0)
+    {
+        const uint64_t generation = ++connectGeneration_;
+        connectTimerId_ = loop_->runAfter(
+            connectTimeoutSeconds_,
+            std::bind(&Connector::onConnectTimeout,
+                      shared_from_this(),
+                      generation));
+    }
+}
+
+void Connector::invalidateConnectTimer()
+{
+    if (connectTimerId_ != InvalidTimerId)
+    {
+        loop_->invalidateTimer(connectTimerId_);
+        connectTimerId_ = InvalidTimerId;
+    }
+}
+
+void Connector::onConnectTimeout(uint64_t generation)
+{
+    if (generation != connectGeneration_ || status_ != Status::Connecting)
+    {
+        return;
+    }
+    connectTimerId_ = InvalidTimerId;
+    LOG_WARN << "Connector::onConnectTimeout - connect to "
+             << serverAddr_.toIpPort() << " timed out after "
+             << connectTimeoutSeconds_ << " seconds";
+    socketHanded_ = true;
+    status_ = Status::Disconnected;
+    const int sockfd = removeAndResetChannel();
+    if (sockfd >= 0)
+    {
+        if (retry_)
+        {
+            retry(sockfd);
+        }
+        else
+        {
+#ifndef _WIN32
+            ::close(sockfd);
+#else
+            closesocket(sockfd);
+#endif
+        }
+    }
+    if (errorCallback_)
+    {
+        errorCallback_();
+    }
 }
 
 int Connector::removeAndResetChannel()
@@ -175,6 +229,7 @@ void Connector::handleWrite()
     socketHanded_ = true;
     if (status_ == Status::Connecting)
     {
+        invalidateConnectTimer();
         int sockfd = removeAndResetChannel();
         int err = Socket::getSocketError(sockfd);
         if (err)
@@ -249,6 +304,7 @@ void Connector::handleError()
     socketHanded_ = true;
     if (status_ == Status::Connecting)
     {
+        invalidateConnectTimer();
         status_ = Status::Disconnected;
         int sockfd = removeAndResetChannel();
         int err = Socket::getSocketError(sockfd);

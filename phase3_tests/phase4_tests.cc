@@ -858,6 +858,22 @@ void ormSqliteTests()
     const auto afterCommit = client->execSqlSync("SELECT name FROM t");
     CHECK(afterCommit.size() == 2);
 
+    // commit() requested while an async insert is still queued/in
+    // flight must commit after it, not race ahead of it.
+    {
+        auto asyncTrans = client->newTransaction();
+        asyncTrans->execSqlAsync(
+            "INSERT INTO t(name) VALUES(?)",
+            [](const Result &) {},
+            [](const DrogonDbException &) {},
+            std::string("async-committed"));
+        asyncTrans->commit();
+        asyncTrans.reset();
+    }
+    const auto asyncRows = client->execSqlSync(
+        "SELECT name FROM t WHERE name='async-committed'");
+    CHECK(asyncRows.size() == 1);
+
     // REAL columns round-trip at full double precision (the old %f
     // conversion truncated to 6 decimals).
     client->execSqlSync("CREATE TABLE tf(v REAL)");

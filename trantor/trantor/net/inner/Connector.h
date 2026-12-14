@@ -49,6 +49,17 @@ class Connector : public NonCopyable,
     void start();
     void restart();
     void stop();
+    // Bound a single connect attempt; 0 (default) waits for the OS.
+    // On expiry the attempt follows the normal handleError path
+    // (retry if enabled, then errorCallback).
+    void setConnectTimeout(double seconds)
+    {
+        connectTimeoutSeconds_ = seconds;
+    }
+    double connectTimeoutSeconds() const
+    {
+        return connectTimeoutSeconds_;
+    }
     void enableRetry()
     {
         retry_ = true;
@@ -79,6 +90,9 @@ class Connector : public NonCopyable,
     bool retry_;
     bool socketHanded_{false};
     int fd_{-1};
+    double connectTimeoutSeconds_{0.0};
+    TimerId connectTimerId_{InvalidTimerId};
+    uint64_t connectGeneration_{0};
 
     void startInLoop();
     void connect();
@@ -86,6 +100,8 @@ class Connector : public NonCopyable,
     int removeAndResetChannel();
     void handleWrite();
     void handleError();
+    void onConnectTimeout(uint64_t generation);
+    void invalidateConnectTimer();
     void retry(int sockfd);
 };
 

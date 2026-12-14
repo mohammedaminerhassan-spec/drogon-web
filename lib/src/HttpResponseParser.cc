@@ -574,6 +574,17 @@ bool HttpResponseParser::parseResponse(MsgBuffer *buf, bool forConnect)
                 {
                     return false;
                 }
+                // Reject a declared chunk that cannot fit the remaining
+                // body budget up front, instead of buffering it all in
+                // the socket buffer before appendBody ever sees it.
+                if (maxBodySize_ != 0 &&
+                    currentChunkLength_ >
+                        (bodySize_ <= maxBodySize_
+                             ? maxBodySize_ - bodySize_
+                             : 0))
+                {
+                    return false;
+                }
                 if (currentChunkLength_ != 0)
                 {
                     status_ = HttpResponseParseStatus::kExpectChunkBody;
@@ -595,20 +606,37 @@ bool HttpResponseParser::parseResponse(MsgBuffer *buf, bool forConnect)
         }
         else if (status_ == HttpResponseParseStatus::kExpectChunkBody)
         {
-            if (buf->readableBytes() >= (currentChunkLength_ + 2))
+            // Consume incrementally as bytes arrive instead of waiting
+            // for the whole chunk: a peer dripping a huge chunk slowly
+            // otherwise grows the socket buffer without bound while
+            // appendBody (and its cap check) never runs.
+            if (buf->readableBytes() == 0)
             {
-                if (*(buf->peek() + currentChunkLength_) == '\r' &&
-                    *(buf->peek() + currentChunkLength_ + 1) == '\n')
+                hasMore = false;
+            }
+            else
+            {
+                const size_t take =
+                    buf->readableBytes() < currentChunkLength_
+                        ? buf->readableBytes()
+                        : currentChunkLength_;
+                if (!appendBody(buf->peek(), take))
+                    return false;
+                buf->retrieve(take);
+                currentChunkLength_ -= take;
+                if (currentChunkLength_ == 0)
                 {
-                    if (!responsePtr_->bodyPtr_)
-                    {
-                        responsePtr_->bodyPtr_ =
-                            std::make_shared<HttpMessageStringBody>();
-                    }
-                    if (!appendBody(buf->peek(), currentChunkLength_))
-                        return false;
-                    buf->retrieve(currentChunkLength_ + 2);
-                    currentChunkLength_ = 0;
+                    status_ = HttpResponseParseStatus::kExpectChunkBodyCrlf;
+                }
+            }
+        }
+        else if (status_ == HttpResponseParseStatus::kExpectChunkBodyCrlf)
+        {
+            if (buf->readableBytes() >= 2)
+            {
+                if (*(buf->peek()) == '\r' && *(buf->peek() + 1) == '\n')
+                {
+                    buf->retrieve(2);
                     status_ = HttpResponseParseStatus::kExpectChunkLen;
                 }
                 else

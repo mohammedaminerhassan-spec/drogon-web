@@ -102,6 +102,8 @@ class HttpClientImpl final : public HttpClient,
     void setPoolIdleTimeout(std::chrono::seconds timeout) override;
     void setMaxRetries(size_t maxRetries) override;
     void setRetryNonIdempotent(bool allow) override;
+    void setConnectTimeout(double seconds) override;
+    double connectTimeout() const override;
     void setDnsCacheTimeout(size_t seconds) override;
     void setSsrfPolicy(const security::SsrfPolicy &policy) override;
     void disableSsrfGuard() override;
@@ -412,6 +414,7 @@ class HttpClientImpl final : public HttpClient,
     std::atomic<size_t> maxPooledConnections_{8};
     std::atomic<size_t> poolIdleTimeoutSeconds_{60};
     std::atomic<size_t> maxRetries_{0};
+    std::atomic<double> connectTimeoutSeconds_{10.0};
     std::atomic<bool> retryNonIdempotent_{false};
     std::atomic<size_t> dnsCacheTimeout_{600};
     mutable std::mutex ssrfPolicyMutex_;
