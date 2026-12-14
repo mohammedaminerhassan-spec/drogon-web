@@ -617,6 +617,7 @@ void test_http_server_end_to_end()
 {
     using Server = drogonx::http::Http1Server<8, 8192, 8192, 16, 2048>;
     Server server{&echo_http_handler};
+    server.enable_async_workers(2);
     const std::uint16_t port = server.start(0, "127.0.0.1");
     std::thread loop([&server] { server.run(); });
 

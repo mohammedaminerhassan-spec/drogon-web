@@ -40,7 +40,12 @@ optional simdjson DOM adapter. It is not yet a complete production framework.
   responses at EOF. Transfer-Encoding responses remain unsupported in the client.
 - HTTP request/response views point into caller/connection-owned buffers and expire
   when those buffers are moved, mutated or released.
-- User handlers execute synchronously on the event-loop thread and must not block.
+- By default, user handlers execute synchronously on the event-loop thread and must not block.
+- Optional `enable_async_workers(n)` executes handlers on a bounded MPMC worker pool;
+  handlers must be thread-safe. While a worker owns a request view, the server pauses
+  socket reads for that connection. Completed responses are handed back to the event
+  loop through an eventfd wake. Queue saturation closes the affected connection as
+  an explicit overload policy; it does not grow the queue.
 - Http1Client is a bounded synchronous one-request client: DNS uses the system
   resolver and may block; it opens one connection per request and does not yet pool
   keep-alive connections or support TLS.

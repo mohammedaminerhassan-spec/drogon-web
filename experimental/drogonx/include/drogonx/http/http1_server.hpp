@@ -2,6 +2,7 @@
 #if defined(__linux__)
 #include <drogonx/http/connection_state.hpp>
 #include <drogonx/net/epoll_reactor.hpp>
+#include <drogonx/runtime/bounded_worker_pool.hpp>
 
 #include <array>
 #include <atomic>
@@ -47,6 +48,16 @@ public:
             throw std::invalid_argument("Http1Server requires a request handler");
         for (auto &connection : std::span<Connection>{connections_.get(), MaxConnections})
             connection.owner = this;
+    }
+
+    // Enable bounded asynchronous handler execution before start(). The same
+    // Handler is then invoked on a fixed worker pool; it must be thread-safe.
+    // If the task queue is full, the connection is closed as explicit overload
+    // backpressure rather than blocking the epoll loop or allocating more work.
+    void enable_async_workers(std::size_t worker_count) {
+        if (listener_fd_ >= 0 || stopped_ || async_pool_)
+            throw std::logic_error("async workers must be enabled once before start");
+        async_pool_ = std::make_unique<runtime::BoundedWorkerPool<1024>>(worker_count);
     }
 
     ~Http1Server() { stop_on_loop_thread(); }
@@ -113,6 +124,7 @@ public:
                 stop_requested_.store(true, std::memory_order_release);
                 break;
             }
+            drain_async_completions();
         }
         stop_on_loop_thread();
     }
@@ -136,6 +148,12 @@ private:
         bool active{false};
         bool peer_half_closed{false};
         bool close_after_response{false};
+        bool async_pending{false};
+        bool async_abort{false};
+        bool async_success{false};
+        bool async_keep_alive{false};
+        std::size_t async_response_size{0};
+        std::atomic<bool> async_done{false};
         net::EpollReactor::Registration registration{};
         ConnectionState state{};
         std::array<char, 16 * 1024> read_buffer{};
@@ -179,6 +197,12 @@ private:
             slot->active = true;
             slot->peer_half_closed = false;
             slot->close_after_response = false;
+            slot->async_pending = false;
+            slot->async_abort = false;
+            slot->async_success = false;
+            slot->async_keep_alive = false;
+            slot->async_response_size = 0;
+            slot->async_done.store(false, std::memory_order_relaxed);
             slot->owner = this;
             slot->registration = {fd, &Http1Server::connection_ready, slot};
             if (!reactor_.add(slot->registration, EPOLLIN | EPOLLRDHUP))
@@ -187,6 +211,13 @@ private:
     }
 
     void connection_event(Connection &connection, std::uint32_t events) noexcept {
+        if (connection.async_pending) {
+            if ((events & (EPOLLERR | EPOLLHUP)) != 0)
+                connection.async_abort = true;
+            if ((events & EPOLLRDHUP) != 0)
+                connection.peer_half_closed = true;
+            return;
+        }
         if ((events & EPOLLERR) != 0) {
             close_connection(connection);
             return;
@@ -207,7 +238,8 @@ private:
     }
 
     void read_ready(Connection &connection) noexcept {
-        while (connection.active && !connection.state.response_pending()) {
+        while (connection.active && !connection.async_pending &&
+               !connection.state.response_pending()) {
             const auto received = ::recv(connection.fd, connection.read_buffer.data(),
                                          connection.read_buffer.size(), 0);
             if (received > 0) {
@@ -216,7 +248,8 @@ private:
                                           static_cast<std::size_t>(received)});
                 if (status == ConnectionStatus::request_ready) {
                     prepare_response(connection);
-                    if (connection.active) write_ready(connection);
+                    if (connection.active && !connection.async_pending)
+                        write_ready(connection);
                     return;
                 }
                 if (status != ConnectionStatus::need_more) {
@@ -278,6 +311,24 @@ private:
             keep_alive = false;
         connection.close_after_response = !keep_alive;
 
+        if (async_pool_) {
+            connection.async_pending = true;
+            connection.async_abort = false;
+            connection.async_keep_alive = keep_alive;
+            connection.async_done.store(false, std::memory_order_relaxed);
+            // Stop reading while worker code holds views into the connection buffer.
+            if (!reactor_.modify(connection.registration, EPOLLRDHUP)) {
+                connection.async_pending = false;
+                close_connection(connection);
+                return;
+            }
+            if (!async_pool_->submit({&Http1Server::run_async_handler, &connection})) {
+                connection.async_pending = false;
+                close_connection(connection);
+            }
+            return;
+        }
+
         std::size_t response_size = 0;
         const bool handled = handler_(handler_context_, *request,
             std::span<char>{connection.response_buffer}, response_size, keep_alive);
@@ -289,6 +340,52 @@ private:
         }
         if (!reactor_.modify(connection.registration, EPOLLOUT | EPOLLRDHUP))
             close_connection(connection);
+    }
+
+    static void run_async_handler(void *context) noexcept {
+        auto *connection = static_cast<Connection *>(context);
+        Http1Server *server = connection->owner;
+        const Request *request = connection->state.request();
+        std::size_t response_size = 0;
+        bool handled = false;
+        if (request != nullptr) {
+            handled = server->handler_(server->handler_context_, *request,
+                std::span<char>{connection->response_buffer},
+                response_size, connection->async_keep_alive);
+        }
+        connection->async_success =
+            handled && response_size != 0 && response_size <= TxCapacity;
+        connection->async_response_size =
+            connection->async_success ? response_size : 0;
+        connection->async_done.store(true, std::memory_order_release);
+        server->reactor_.wake();
+    }
+
+    void drain_async_completions() noexcept {
+        if (!async_pool_)
+            return;
+        for (auto &connection :
+             std::span<Connection>{connections_.get(), MaxConnections}) {
+            if (!connection.async_done.exchange(false, std::memory_order_acq_rel))
+                continue;
+            if (!connection.active || !connection.async_pending)
+                continue;
+            connection.async_pending = false;
+            if (connection.peer_half_closed)
+                connection.close_after_response = true;
+            if (connection.async_abort || !connection.async_success ||
+                !connection.state.begin_response(
+                    std::span<const char>{connection.response_buffer.data(),
+                                          connection.async_response_size})) {
+                close_connection(connection);
+                continue;
+            }
+            if (!reactor_.modify(connection.registration, EPOLLOUT | EPOLLRDHUP)) {
+                close_connection(connection);
+                continue;
+            }
+            write_ready(connection);
+        }
     }
 
     void write_ready(Connection &connection) noexcept {
@@ -314,7 +411,7 @@ private:
             const auto status = connection.state.complete_response();
             if (status == ConnectionStatus::request_ready) {
                 prepare_response(connection);
-                if (!connection.active) return;
+                if (!connection.active || connection.async_pending) return;
                 continue;
             }
             if (status == ConnectionStatus::need_more) {
@@ -336,11 +433,18 @@ private:
         connection.state = ConnectionState{};
         connection.peer_half_closed = false;
         connection.close_after_response = false;
+        connection.async_pending = false;
+        connection.async_abort = false;
+        connection.async_keep_alive = false;
+        connection.async_done.store(false, std::memory_order_relaxed);
     }
 
     void stop_on_loop_thread() noexcept {
         if (stopped_) return;
         stopped_ = true;
+        // Join worker callbacks before reclaiming their connection contexts.
+        if (async_pool_)
+            async_pool_->stop();
         if (listener_fd_ >= 0) {
             (void)reactor_.remove(listener_registration_);
             ::close(listener_fd_);
@@ -354,6 +458,7 @@ private:
     void *handler_context_{nullptr};
     net::EpollReactor reactor_;
     std::unique_ptr<Connection[]> connections_;
+    std::unique_ptr<runtime::BoundedWorkerPool<1024>> async_pool_;
     int listener_fd_{-1};
     net::EpollReactor::Registration listener_registration_{};
     std::atomic<bool> stop_requested_{false};
