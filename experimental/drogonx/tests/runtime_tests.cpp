@@ -23,6 +23,7 @@
 #include <drogonx/db/connection_pool.hpp>
 #include <drogonx/db/sqlite_connection.hpp>
 #include <drogonx/db/postgres_connection.hpp>
+#include <drogonx/net/tls.hpp>
 #include <drogonx/json/simdjson_adapter.hpp>
 
 #include <array>
@@ -33,12 +34,20 @@
 #include <arpa/inet.h>
 #include <sys/time.h>
 #include <poll.h>
+#include <unistd.h>
 #endif
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <initializer_list>
 #include <iostream>
+#if defined(DROGONX_HAS_OPENSSL) && defined(__linux__)
+#include <openssl/evp.h>
+#include <openssl/rsa.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+#endif
 #include <memory_resource>
 #include <new>
 #include <span>
@@ -1590,7 +1599,7 @@ void test_postgres_connection()
             sum.value(0, 0) == "42",
             "PostgreSQL executes a parameterized synchronous query");
 
-    database.exec("CREATE TEMP TABLE drogonx_test_items(value INTEGER NOT NULL)");
+    (void)database.exec("CREATE TEMP TABLE drogonx_test_items(value INTEGER NOT NULL)");
     database.begin();
     const std::array<drogonx::db::PostgresParam, 1> insert_value{{{"7", false}}};
     (void)database.exec_params(
@@ -1632,6 +1641,127 @@ void test_postgres_connection()
 }
 
 
+
+#if defined(DROGONX_HAS_OPENSSL) && defined(__linux__)
+std::pair<std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>,
+          std::unique_ptr<X509, decltype(&X509_free)>>
+make_test_tls_identity()
+{
+    std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> key_context{
+        EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr), &EVP_PKEY_CTX_free};
+    require(key_context != nullptr, "TLS fixture creates RSA key context");
+    require(EVP_PKEY_keygen_init(key_context.get()) > 0,
+            "TLS fixture initializes RSA key generation");
+    require(EVP_PKEY_CTX_set_rsa_keygen_bits(key_context.get(), 2048) > 0,
+            "TLS fixture chooses 2048-bit RSA");
+    EVP_PKEY *raw_key = nullptr;
+    require(EVP_PKEY_keygen(key_context.get(), &raw_key) > 0,
+            "TLS fixture generates private key");
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key{raw_key, &EVP_PKEY_free};
+
+    std::unique_ptr<X509, decltype(&X509_free)> certificate{X509_new(), &X509_free};
+    require(certificate != nullptr, "TLS fixture creates certificate");
+    require(X509_set_version(certificate.get(), 2) == 1,
+            "TLS fixture sets X.509 v3 version");
+    require(ASN1_INTEGER_set(X509_get_serialNumber(certificate.get()), 1) == 1,
+            "TLS fixture sets certificate serial");
+    require(X509_gmtime_adj(X509_getm_notBefore(certificate.get()), 0) != nullptr &&
+            X509_gmtime_adj(X509_getm_notAfter(certificate.get()), 3600) != nullptr,
+            "TLS fixture sets certificate validity");
+    require(X509_set_pubkey(certificate.get(), key.get()) == 1,
+            "TLS fixture embeds public key");
+
+    X509_NAME *subject = X509_get_subject_name(certificate.get());
+    require(subject != nullptr &&
+            X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_ASC,
+                reinterpret_cast<const unsigned char *>("localhost"), -1, -1, 0) == 1,
+            "TLS fixture sets localhost subject");
+    require(X509_set_issuer_name(certificate.get(), subject) == 1,
+            "TLS fixture sets self-signed issuer");
+    X509_EXTENSION *san = X509V3_EXT_conf_nid(
+        nullptr, nullptr, NID_subject_alt_name, "DNS:localhost");
+    require(san != nullptr && X509_add_ext(certificate.get(), san, -1) == 1,
+            "TLS fixture adds localhost subject alternative name");
+    X509_EXTENSION_free(san);
+    require(X509_sign(certificate.get(), key.get(), EVP_sha256()) > 0,
+            "TLS fixture signs certificate");
+
+    return {std::move(key), std::move(certificate)};
+}
+#endif
+
+void test_tls_local_handshake()
+{
+#if defined(DROGONX_HAS_OPENSSL) && defined(__linux__)
+    auto [key, certificate] = make_test_tls_identity();
+    drogonx::net::TlsContext server_context{drogonx::net::TlsRole::server, false};
+    server_context.set_server_identity(certificate.get(), key.get());
+    drogonx::net::TlsContext client_context{drogonx::net::TlsRole::client, true};
+    client_context.add_trusted_certificate(certificate.get());
+
+    int sockets[2]{-1, -1};
+    require(::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0,
+            "TLS fixture creates connected socket pair");
+    timeval tls_timeout{5, 0};
+    for (const int fd : sockets) {
+        (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tls_timeout, sizeof(tls_timeout));
+        (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tls_timeout, sizeof(tls_timeout));
+    }
+
+    std::atomic<bool> server_ok{false};
+    std::thread server([&] {
+        drogonx::net::TlsSession session{server_context, sockets[1]};
+        const auto handshake = session.handshake();
+        if (handshake.status != drogonx::net::TlsStatus::complete)
+            return;
+        std::array<std::byte, 4> request{};
+        const auto read = session.read(request);
+        if (read.status != drogonx::net::TlsStatus::complete ||
+            read.bytes != request.size() ||
+            request != std::array<std::byte, 4>{
+                std::byte{'p'}, std::byte{'i'}, std::byte{'n'}, std::byte{'g'}})
+            return;
+
+        constexpr std::array<std::byte, 4> response{
+            std::byte{'p'}, std::byte{'o'}, std::byte{'n'}, std::byte{'g'}};
+        const auto written = session.write(response);
+        if (written.status == drogonx::net::TlsStatus::complete &&
+            written.bytes == response.size())
+            server_ok.store(true, std::memory_order_release);
+    });
+
+    bool client_ok = false;
+    {
+        drogonx::net::TlsSession session{client_context, sockets[0], "localhost"};
+        const auto handshake = session.handshake();
+        if (handshake.status == drogonx::net::TlsStatus::complete &&
+            session.handshake_complete()) {
+            constexpr std::array<std::byte, 4> request{
+                std::byte{'p'}, std::byte{'i'}, std::byte{'n'}, std::byte{'g'}};
+            const auto written = session.write(request);
+            if (written.status == drogonx::net::TlsStatus::complete &&
+                written.bytes == request.size()) {
+                std::array<std::byte, 4> response{};
+                const auto read = session.read(response);
+                client_ok = read.status == drogonx::net::TlsStatus::complete &&
+                    read.bytes == response.size() &&
+                    response == std::array<std::byte, 4>{
+                        std::byte{'p'}, std::byte{'o'}, std::byte{'n'}, std::byte{'g'}};
+            }
+        }
+    }
+
+    server.join();
+    ::close(sockets[0]);
+    ::close(sockets[1]);
+    require(server_ok.load(std::memory_order_acquire) && client_ok,
+            "TLS validates the local certificate and hostname, then encrypts application data");
+#else
+    require(true, "TLS integration test skipped when OpenSSL or Linux is unavailable");
+#endif
+}
+
+
 } // namespace
 
 int main()
@@ -1658,6 +1788,7 @@ int main()
     test_connection_pool();
     test_sqlite_connection();
     test_postgres_connection();
+    test_tls_local_handshake();
     test_simdjson_adapter();
 #if defined(__linux__)
     test_epoll_reactor();

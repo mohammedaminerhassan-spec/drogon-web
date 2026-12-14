@@ -52,6 +52,16 @@ optional simdjson DOM adapter. It is not yet a complete production framework.
   resolver and may block; it opens one connection per request and does not yet pool
   keep-alive connections or support TLS.
 
+### TLS
+- Optional OpenSSL TLS context/session with TLS 1.2 minimum, compression and
+  renegotiation disabled, client certificate-chain and host-name verification by
+  default, SNI, caller-provided trust anchors, and non-blocking WANT_READ/WANT_WRITE
+  result states.
+- Linux CI performs a local TLS handshake with a generated self-signed certificate,
+  explicitly adds it to the client trust store, validates the localhost SAN, and
+  exchanges encrypted application data.
+- TLS is a transport primitive; it is not yet wired into the HTTP server/client acceptor.
+
 ### Networking and routing
 - Character-trie exact method/path router; registration allocates, lookup does not.
 - Linux epoll + eventfd reactor.
@@ -84,8 +94,9 @@ optional simdjson DOM adapter. It is not yet a complete production framework.
 - simdjson DOM adapter is built and exercised in Linux CI when the system package is
   available; Windows retains a clean optional fallback when no package is installed.
   Parser instances are stateful and must be owned by one thread.
-- The pool is not a PostgreSQL/MySQL driver; transaction semantics and async database
-  completion still need dedicated adapters.
+- SQLite and PostgreSQL adapters are optional system-library integrations; production
+  credentials, migrations, connection-pool wiring and operational policies remain
+  application responsibilities.
 
 ## Build and test
 
@@ -115,8 +126,8 @@ Linux NUMA, epoll, HTTP server and synchronous client primitives are Linux-only.
 
 ## Remaining end-to-end work
 
-1. HTTP asynchronous handler completion, bounded worker handoff, overload policy and
-   application-level backpressure.
+1. Integrate TLS into the HTTP server/client transport with certificate reload, shutdown,
+   and verified non-blocking socket tests.
 2. Non-blocking/persistent HTTP client, DNS cache/resolver strategy and TLS/kTLS.
 3. Integrate the tested io_uring primitive as an HTTP transport backend with runtime
    feature detection, epoll fallback and full network correctness tests.
