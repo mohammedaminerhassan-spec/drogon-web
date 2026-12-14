@@ -386,8 +386,10 @@ void issueMore(const std::shared_ptr<HttpClientState> &st)
                     st->completed.fetch_add(1, std::memory_order_acq_rel) + 1;
                 if (doneNow >= st->total)
                 {
+                    // Signal completion only; the worker thread stops
+                    // the loop after destroying the client (whose
+                    // destructor queues work on the loop).
                     st->done->set_value();
-                    st->loop->quit();
                     return;
                 }
                 issueMore(st);
@@ -475,7 +477,12 @@ int runClient(const Options &opt)
             doneFuture.get();
             outcomes[w].latenciesUs = std::move(st->latenciesUs);
             outcomes[w].errors = st->errors.load();
-            // elt destructor stops and joins the loop thread.
+            // Destroy client and state while the loop is still running
+            // (their destructors queue work on it), then stop the loop.
+            // elt is declared first, so joining happens at scope exit.
+            st->client.reset();
+            st.reset();
+            elt.getLoop()->quit();
         });
     }
     for (auto &thread : threads)
@@ -543,8 +550,8 @@ void wsSignalDoneIfComplete(const std::shared_ptr<WsState> &st)
             st->totalClients &&
         !st->signalled.exchange(true, std::memory_order_acq_rel))
     {
+        // Signal only; runWsClient stops the loop after teardown.
         st->done->set_value();
-        st->loop->quit();
     }
 }
 
@@ -579,9 +586,11 @@ int runWsClient(const Options &opt)
     auto doneFuture = st->done->get_future();
     const auto wallStart = Clock::now();
 
+    std::vector<std::shared_ptr<WsConnectionState>> allStates;
     for (long long i = 0; i < opt.clients; ++i)
     {
         auto cs = std::make_shared<WsConnectionState>();
+        allStates.push_back(cs);
         auto wsClient = drogon::WebSocketClient::newWebSocketClient(
             opt.host, opt.port, false, st->loop);
         cs->client = wsClient;
@@ -634,7 +643,6 @@ int runWsClient(const Options &opt)
                 if (!st->signalled.exchange(true, std::memory_order_acq_rel))
                 {
                     st->done->set_value();
-                    st->loop->quit();
                 }
                 return;
             }
@@ -646,10 +654,22 @@ int runWsClient(const Options &opt)
     watchdog.join();
     const double elapsed =
         std::chrono::duration<double>(Clock::now() - wallStart).count();
-    const long long total = static_cast<long long>(st->latenciesUs.size());
-    printPercentiles("websocket.client", st->latenciesUs, elapsed, total,
-                     st->errors.load());
-    return st->errors.load() == 0 ? 0 : 1;
+    auto latenciesUs = std::move(st->latenciesUs);
+    const long long total = static_cast<long long>(latenciesUs.size());
+    const long long errors = st->errors.load();
+    // Stop clients and release per-connection state while the loop is
+    // still running, then stop the loop itself.
+    for (auto &cs : allStates)
+    {
+        if (cs->client)
+            cs->client->stop();
+    }
+    allStates.clear();
+    st.reset();
+    elt.getLoop()->quit();
+    printPercentiles("websocket.client", latenciesUs, elapsed, total,
+                     errors);
+    return errors == 0 ? 0 : 1;
 }
 
 // ---------------------------------------------------------------- db

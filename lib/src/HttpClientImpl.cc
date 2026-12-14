@@ -640,11 +640,19 @@ HttpClientImpl::HttpClientImpl(trantor::EventLoop *loop,
 HttpClientImpl::~HttpClientImpl()
 {
     LOG_TRACE << "Deconstruction HttpClient";
-    if (resolverPtr_ && !(loop_->isInLoopThread()))
+    // Only queue onto a loop that is still running. If the loop thread
+    // already exited (loop quit and its EventLoop is being destroyed),
+    // queueInLoop would write into freed memory; destroying the
+    // resolver on this thread is the lesser evil. This narrows but
+    // cannot fully close the race with a raw loop pointer - callers
+    // must destroy clients before stopping their loop (the loop
+    // outlives the client), which drogon_bench now does explicitly.
+    if (resolverPtr_ && loop_ && loop_->isRunning() &&
+        !(loop_->isInLoopThread()))
     {
         loop_->queueInLoop([resolverPtr = std::move(resolverPtr_)]() {});
     }
-    if (loop_)
+    if (loop_ && loop_->isRunning())
     {
         auto *loopPtr = loop_;
         loop_->queueInLoop([loopPtr]() {
