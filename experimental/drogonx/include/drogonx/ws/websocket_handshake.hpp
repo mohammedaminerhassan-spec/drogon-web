@@ -74,7 +74,7 @@ namespace drogonx::ws {
 
     std::array<char, 25> canonical{};
     const int encoded_size = EVP_EncodeBlock(
-        canonical.data(), decoded.data(), 16);
+        reinterpret_cast<unsigned char *>(canonical.data()), decoded.data(), 16);
     return encoded_size == 24 &&
            std::string_view{canonical.data(), 24} == key;
 }
@@ -192,8 +192,8 @@ template <std::size_t MaxHeaders, std::size_t MaxHeaderBytes,
     }
 
     const int encoded = EVP_EncodeBlock(
-        result.accept_value.data(), digest.data(),
-        static_cast<int>(digest.size()));
+        reinterpret_cast<unsigned char *>(result.accept_value.data()),
+        digest.data(), static_cast<int>(digest.size()));
     if (encoded != 28) {
         result.status = HandshakeStatus::crypto_error;
         return result;
