@@ -4,6 +4,8 @@
 #include <drogonx/runtime/pinned_worker.hpp>
 #include <drogonx/runtime/pinned_scheduler.hpp>
 #include <drogonx/http/request_parser.hpp>
+#include <drogonx/http/connection_state.hpp>
+#include <drogonx/runtime/timer_queue.hpp>
 #include <drogonx/http/response_writer.hpp>
 #include <drogonx/http/chunked_decoder.hpp>
 #include <drogonx/net/radix_router.hpp>
@@ -294,8 +296,8 @@ void test_response_writer()
             "response writer rejects header injection");
 
     std::array<char, 4> tiny{};
-    drogonx::http::ResponseWriter small{std::span<char>{tiny}};
-    require(small.write(200, "OK", {}, "") ==
+    drogonx::http::ResponseWriter short_writer{std::span<char>{tiny}};
+    require(short_writer.write(200, "OK", {}, "") ==
                 drogonx::http::WriteStatus::output_too_small,
             "response writer rejects insufficient output storage");
 }
@@ -320,9 +322,9 @@ void test_chunked_decoder()
     require(forbidden.status == drogonx::http::ChunkedStatus::forbidden_trailer,
             "framing headers are rejected in trailers");
 
-    std::array<std::byte, 4> small{};
+    std::array<std::byte, 4> short_output{};
     const auto too_large = drogonx::http::decode_chunked(
-        "5\r\n12345\r\n0\r\n\r\n", small, 4);
+        "5\r\n12345\r\n0\r\n\r\n", short_output, 4);
     require(too_large.status == drogonx::http::ChunkedStatus::body_too_large,
             "chunked body limit is enforced");
 }
@@ -413,6 +415,72 @@ void test_epoll_reactor()
 #endif
 
 
+
+void test_http_connection_state()
+{
+    using Connection = drogonx::http::Http1Connection<1024, 128, 8, 256>;
+    Connection connection;
+    constexpr std::string_view pipelined =
+        "GET /one HTTP/1.1\r\nHost: x\r\n\r\n"
+        "GET /two HTTP/1.1\r\nHost: x\r\n\r\n";
+    const auto status = connection.feed(
+        std::span<const char>{pipelined.data(), pipelined.size()});
+    require(status == drogonx::http::ConnectionStatus::request_ready,
+            "connection state recognizes first pipelined request");
+    require(connection.request() != nullptr &&
+            connection.request()->target == "/one",
+            "connection exposes the first parsed request");
+
+    constexpr std::string_view response =
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK";
+    require(connection.begin_response(
+                std::span<const char>{response.data(), response.size()}),
+            "connection accepts a bounded response");
+    require(connection.pending_output().size() == response.size(),
+            "connection exposes pending output");
+    require(!connection.consume_output(5),
+            "partial socket write keeps response pending");
+    const auto remaining = connection.pending_output();
+    require(connection.consume_output(remaining.size()),
+            "final socket write drains response");
+    require(connection.complete_response() ==
+                drogonx::http::ConnectionStatus::request_ready,
+            "connection advances to next pipelined request");
+    require(connection.request() != nullptr &&
+            connection.request()->target == "/two",
+            "connection preserves second pipelined request");
+}
+
+void timer_callback(void *context) noexcept
+{
+    static_cast<std::atomic<unsigned> *>(context)->fetch_add(1, std::memory_order_relaxed);
+}
+
+void test_timer_queue()
+{
+    using Queue = drogonx::runtime::TimerQueue<2>;
+    const auto now = Queue::Clock::now();
+    std::atomic<unsigned> fired{0};
+    Queue timers;
+    const auto first = timers.schedule(now + std::chrono::seconds{1},
+                                       &timer_callback, &fired);
+    const auto second = timers.schedule(now + std::chrono::seconds{2},
+                                        &timer_callback, &fired);
+    require(static_cast<bool>(first) && static_cast<bool>(second),
+            "timer queue accepts timers up to fixed capacity");
+    require(!timers.schedule(now, &timer_callback, &fired),
+            "full timer queue rejects additional timers");
+    require(timers.cancel(first), "timer queue cancels an existing timer");
+    require(!timers.cancel(first), "cancelled timer cannot be cancelled twice");
+    require(timers.next_deadline() == now + std::chrono::seconds{2},
+            "timer heap exposes earliest remaining deadline");
+    require(timers.run_expired(now + std::chrono::seconds{3}) == 1,
+            "timer queue fires only expired live timers");
+    require(fired.load(std::memory_order_relaxed) == 1 && timers.size() == 0,
+            "timer callback runs exactly once");
+}
+
+
 } // namespace
 
 int main()
@@ -433,5 +501,7 @@ int main()
 #if defined(__linux__)
     test_epoll_reactor();
 #endif
+    test_http_connection_state();
+    test_timer_queue();
     std::cout << "All DrogonX component tests passed.\n";
 }
