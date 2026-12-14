@@ -1509,6 +1509,22 @@ void test_simdjson_adapter()
             "simdjson reads a boolean field");
     require(service == "DrogonX" && answer == 42 && enabled,
             "simdjson values match source JSON");
+
+    auto reused = parser.parse(R"({"generation":2,"ok":true})");
+    simdjson::dom::element reused_document;
+    require(reused.get(reused_document) == simdjson::SUCCESS,
+            "simdjson parser can be reused with its owned padded input");
+    std::uint64_t generation = 0;
+    bool reused_ok = false;
+    require(reused_document["generation"].get(generation) == simdjson::SUCCESS &&
+            reused_document["ok"].get(reused_ok) == simdjson::SUCCESS &&
+            generation == 2 && reused_ok,
+            "simdjson parser reuse reads the new document");
+
+    auto malformed = parser.parse(R"({"broken":)");
+    simdjson::dom::element invalid_document;
+    require(malformed.get(invalid_document) != simdjson::SUCCESS,
+            "simdjson adapter propagates malformed JSON errors");
 #else
     require(!drogonx::json::simdjson_available,
             "JSON adapter reports when simdjson is not configured");
