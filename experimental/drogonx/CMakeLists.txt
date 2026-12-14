@@ -39,7 +39,7 @@ endif()
 
 add_library(drogonx_server INTERFACE)
 add_library(DrogonX::Server ALIAS drogonx_server)
-target_link_libraries(drogonx_server INTERFACE DrogonX::HTTP DrogonX::Net)
+target_link_libraries(drogonx_server INTERFACE DrogonX::HTTP DrogonX::Net DrogonX::TLS)
 
 add_library(drogonx_client INTERFACE)
 add_library(DrogonX::Client ALIAS drogonx_client)

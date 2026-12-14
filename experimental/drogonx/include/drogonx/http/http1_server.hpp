@@ -2,6 +2,7 @@
 #if defined(__linux__)
 #include <drogonx/http/connection_state.hpp>
 #include <drogonx/net/epoll_reactor.hpp>
+#include <drogonx/net/tls.hpp>
 #include <drogonx/runtime/bounded_worker_pool.hpp>
 
 #include <array>
@@ -12,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
@@ -50,6 +52,18 @@ public:
         for (auto &connection : std::span<Connection>{connections_.get(), MaxConnections})
             connection.owner = this;
     }
+
+    // Enable TLS for every accepted connection. The caller owns the context
+    // and must keep it alive until the server has stopped.
+#if defined(DROGONX_HAS_OPENSSL)
+    void enable_tls(const net::TlsContext &context) {
+        if (listener_fd_ >= 0 || stopped_ || tls_context_ != nullptr)
+            throw std::logic_error("TLS must be enabled once before server start");
+        if (context.role() != net::TlsRole::server)
+            throw std::invalid_argument("HTTP server requires a server TLS context");
+        tls_context_ = &context;
+    }
+#endif
 
     // Enable bounded asynchronous handler execution before start(). The same
     // Handler is then invoked on a fixed worker pool; it must be thread-safe.
@@ -151,6 +165,12 @@ private:
         bool close_after_response{false};
         bool async_pending{false};
         bool async_abort{false};
+#if defined(DROGONX_HAS_OPENSSL)
+        std::optional<net::TlsSession> tls;
+        bool tls_handshake_pending{false};
+        bool tls_read_wait_write{false};
+        bool tls_write_wait_read{false};
+#endif
         bool async_success{false};
         bool async_keep_alive{false};
         std::size_t async_response_size{0};
@@ -204,14 +224,44 @@ private:
             slot->async_keep_alive = false;
             slot->async_response_size = 0;
             slot->async_done.store(false, std::memory_order_relaxed);
+#if defined(DROGONX_HAS_OPENSSL)
+            slot->tls.reset();
+            slot->tls_handshake_pending = false;
+            slot->tls_read_wait_write = false;
+            slot->tls_write_wait_read = false;
+#endif
             slot->owner = this;
             slot->registration = {fd, &Http1Server::connection_ready, slot};
-            if (!reactor_.add(slot->registration, EPOLLIN | EPOLLRDHUP))
+            if (!reactor_.add(slot->registration, EPOLLIN | EPOLLRDHUP)) {
                 close_connection(*slot);
+                continue;
+            }
+#if defined(DROGONX_HAS_OPENSSL)
+            if (tls_context_ != nullptr) {
+                try {
+                    slot->tls.emplace(*tls_context_, fd);
+                    slot->tls_handshake_pending = true;
+                    drive_tls_handshake(*slot);
+                } catch (...) {
+                    close_connection(*slot);
+                }
+            }
+#endif
         }
     }
 
     void connection_event(Connection &connection, std::uint32_t events) noexcept {
+#if defined(DROGONX_HAS_OPENSSL)
+        if (connection.tls_handshake_pending) {
+            if ((events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) != 0) {
+                close_connection(connection);
+                return;
+            }
+            if ((events & (EPOLLIN | EPOLLOUT)) != 0)
+                drive_tls_handshake(connection);
+            return;
+        }
+#endif
         if (connection.async_pending) {
             if ((events & (EPOLLERR | EPOLLHUP)) != 0)
                 connection.async_abort = true;
@@ -226,12 +276,23 @@ private:
         if ((events & EPOLLRDHUP) != 0)
             connection.peer_half_closed = true;
 
-        if ((events & EPOLLIN) != 0)
-            read_ready(connection);
-        if (!connection.active)
-            return;
-        if ((events & EPOLLOUT) != 0)
+#if defined(DROGONX_HAS_OPENSSL)
+        if (connection.tls && connection.tls_write_wait_read &&
+            (events & EPOLLIN) != 0) {
             write_ready(connection);
+        } else if (connection.tls && connection.tls_read_wait_write &&
+                   (events & EPOLLOUT) != 0) {
+            read_ready(connection);
+        } else
+#endif
+        {
+            if ((events & EPOLLIN) != 0)
+                read_ready(connection);
+            if (!connection.active)
+                return;
+            if ((events & EPOLLOUT) != 0)
+                write_ready(connection);
+        }
         if (!connection.active)
             return;
         if ((events & EPOLLHUP) != 0 && !connection.state.response_pending())
@@ -241,8 +302,46 @@ private:
     void read_ready(Connection &connection) noexcept {
         while (connection.active && !connection.async_pending &&
                !connection.state.response_pending()) {
-            const auto received = ::recv(connection.fd, connection.read_buffer.data(),
-                                         connection.read_buffer.size(), 0);
+            std::ptrdiff_t received = -1;
+#if defined(DROGONX_HAS_OPENSSL)
+            if (connection.tls) {
+                const auto result = connection.tls->read(std::span<std::byte>{
+                    reinterpret_cast<std::byte *>(connection.read_buffer.data()),
+                    connection.read_buffer.size()});
+                if (result.status == net::TlsStatus::complete) {
+                    received = static_cast<std::ptrdiff_t>(result.bytes);
+                    connection.tls_read_wait_write = false;
+                } else if (result.status == net::TlsStatus::want_read) {
+                    connection.tls_read_wait_write = false;
+                    (void)reactor_.modify(connection.registration, EPOLLIN | EPOLLRDHUP);
+                    return;
+                } else if (result.status == net::TlsStatus::want_write) {
+                    connection.tls_read_wait_write = true;
+                    (void)reactor_.modify(connection.registration, EPOLLOUT | EPOLLRDHUP);
+                    return;
+                } else {
+                    close_connection(connection);
+                    return;
+                }
+            } else
+#endif
+            {
+                const auto plain_received = ::recv(connection.fd, connection.read_buffer.data(),
+                                                   connection.read_buffer.size(), 0);
+                if (plain_received > 0)
+                    received = static_cast<std::ptrdiff_t>(plain_received);
+                else if (plain_received == 0) {
+                    close_connection(connection);
+                    return;
+                } else if (errno == EINTR) {
+                    continue;
+                } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    return;
+                } else {
+                    close_connection(connection);
+                    return;
+                }
+            }
             if (received > 0) {
                 const auto status = connection.state.feed(
                     std::span<const char>{connection.read_buffer.data(),
@@ -263,8 +362,6 @@ private:
                 close_connection(connection);
                 return;
             }
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) return;
             close_connection(connection);
             return;
         }
@@ -404,17 +501,74 @@ private:
         }
     }
 
+#if defined(DROGONX_HAS_OPENSSL)
+    void drive_tls_handshake(Connection &connection) noexcept {
+        if (!connection.active || !connection.tls)
+            return;
+        const auto result = connection.tls->handshake();
+        if (result.status == net::TlsStatus::complete) {
+            connection.tls_handshake_pending = false;
+            connection.tls_read_wait_write = false;
+            connection.tls_write_wait_read = false;
+            if (!reactor_.modify(connection.registration, EPOLLIN | EPOLLRDHUP))
+                close_connection(connection);
+        } else if (result.status == net::TlsStatus::want_read) {
+            if (!reactor_.modify(connection.registration, EPOLLIN | EPOLLRDHUP))
+                close_connection(connection);
+        } else if (result.status == net::TlsStatus::want_write) {
+            if (!reactor_.modify(connection.registration, EPOLLOUT | EPOLLRDHUP))
+                close_connection(connection);
+        } else {
+            close_connection(connection);
+        }
+    }
+#endif
+
     void write_ready(Connection &connection) noexcept {
         while (connection.active) {
             const auto output = connection.state.pending_output();
             if (!output.empty()) {
-                const auto sent = ::send(connection.fd, output.data(), output.size(), MSG_NOSIGNAL);
+                std::ptrdiff_t sent = -1;
+#if defined(DROGONX_HAS_OPENSSL)
+                if (connection.tls) {
+                    const auto result = connection.tls->write(std::span<const std::byte>{
+                        reinterpret_cast<const std::byte *>(output.data()),
+                        output.size()});
+                    if (result.status == net::TlsStatus::complete) {
+                        sent = static_cast<std::ptrdiff_t>(result.bytes);
+                        connection.tls_write_wait_read = false;
+                    } else if (result.status == net::TlsStatus::want_write) {
+                        connection.tls_write_wait_read = false;
+                        (void)reactor_.modify(connection.registration, EPOLLOUT | EPOLLRDHUP);
+                        return;
+                    } else if (result.status == net::TlsStatus::want_read) {
+                        connection.tls_write_wait_read = true;
+                        (void)reactor_.modify(connection.registration, EPOLLIN | EPOLLRDHUP);
+                        return;
+                    } else {
+                        close_connection(connection);
+                        return;
+                    }
+                } else
+#endif
+                {
+                    const auto plain_sent = ::send(connection.fd, output.data(),
+                                                   output.size(), MSG_NOSIGNAL);
+                    if (plain_sent > 0)
+                        sent = static_cast<std::ptrdiff_t>(plain_sent);
+                    else if (plain_sent < 0 && errno == EINTR)
+                        continue;
+                    else if (plain_sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                        return;
+                    else {
+                        close_connection(connection);
+                        return;
+                    }
+                }
                 if (sent > 0) {
                     (void)connection.state.consume_output(static_cast<std::size_t>(sent));
                     continue;
                 }
-                if (sent < 0 && errno == EINTR) continue;
-                if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
                 close_connection(connection);
                 return;
             }
@@ -443,6 +597,12 @@ private:
     void close_connection(Connection &connection) noexcept {
         if (!connection.active) return;
         (void)reactor_.remove(connection.registration);
+#if defined(DROGONX_HAS_OPENSSL)
+        connection.tls.reset();
+        connection.tls_handshake_pending = false;
+        connection.tls_read_wait_write = false;
+        connection.tls_write_wait_read = false;
+#endif
         ::close(connection.fd);
         connection.fd = -1;
         connection.active = false;
@@ -475,6 +635,9 @@ private:
     net::EpollReactor reactor_;
     std::unique_ptr<Connection[]> connections_;
     std::unique_ptr<runtime::BoundedWorkerPool<AsyncQueueCapacity>> async_pool_;
+#if defined(DROGONX_HAS_OPENSSL)
+    const net::TlsContext *tls_context_{nullptr};
+#endif
     int listener_fd_{-1};
     net::EpollReactor::Registration listener_registration_{};
     std::atomic<bool> stop_requested_{false};

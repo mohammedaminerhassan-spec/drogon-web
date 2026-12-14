@@ -1691,6 +1691,74 @@ make_test_tls_identity()
 }
 #endif
 
+
+void test_https_server_end_to_end()
+{
+#if defined(DROGONX_HAS_OPENSSL) && defined(__linux__)
+    using Server = drogonx::http::Http1Server<8, 8192, 8192, 16, 2048>;
+    auto [key, certificate] = make_test_tls_identity();
+
+    drogonx::net::TlsContext server_context{drogonx::net::TlsRole::server, false};
+    server_context.set_server_identity(certificate.get(), key.get());
+    drogonx::net::TlsContext client_context{drogonx::net::TlsRole::client, true};
+    client_context.add_trusted_certificate(certificate.get());
+
+    Server server{&echo_http_handler};
+    server.enable_tls(server_context);
+    const std::uint16_t port = server.start(0, "127.0.0.1");
+    std::thread loop([&server] { server.run(); });
+
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    require(fd >= 0, "HTTPS client socket opens");
+    timeval timeout{5, 0};
+    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+
+    sockaddr_in endpoint{};
+    endpoint.sin_family = AF_INET;
+    endpoint.sin_port = htons(port);
+    require(::inet_pton(AF_INET, "127.0.0.1", &endpoint.sin_addr) == 1,
+            "HTTPS client loopback address parses");
+    require(::connect(fd, reinterpret_cast<const sockaddr *>(&endpoint),
+                      sizeof(endpoint)) == 0,
+            "HTTPS client connects to TLS-enabled server");
+
+    bool exchange_ok = false;
+    {
+        drogonx::net::TlsSession session{client_context, fd, "localhost"};
+        const auto handshake = session.handshake();
+        if (handshake.status == drogonx::net::TlsStatus::complete &&
+            session.handshake_complete()) {
+            constexpr std::string_view request =
+                "GET /secure HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+            const auto written = session.write(std::span<const std::byte>{
+                reinterpret_cast<const std::byte *>(request.data()), request.size()});
+            if (written.status == drogonx::net::TlsStatus::complete &&
+                written.bytes == request.size()) {
+                std::array<std::byte, 1024> response{};
+                const auto read = session.read(response);
+                if (read.status == drogonx::net::TlsStatus::complete) {
+                    const std::string_view wire{
+                        reinterpret_cast<const char *>(response.data()), read.bytes};
+                    exchange_ok =
+                        wire.find("HTTP/1.1 200 OK\r\n") == 0 &&
+                        wire.find("Content-Length: 7\r\n") != std::string_view::npos &&
+                        wire.ends_with("/secure");
+                }
+            }
+        }
+    }
+
+    ::close(fd);
+    server.request_stop();
+    loop.join();
+    require(exchange_ok,
+            "HTTPS server verifies TLS handshake and serves encrypted HTTP/1 request");
+#else
+    require(true, "HTTPS server integration skipped without Linux and OpenSSL");
+#endif
+}
+
 void test_tls_local_handshake()
 {
 #if defined(DROGONX_HAS_OPENSSL) && defined(__linux__)
@@ -1867,6 +1935,7 @@ int main()
     test_sqlite_connection();
     test_postgres_connection();
     test_tls_local_handshake();
+    test_https_server_end_to_end();
     test_simdjson_adapter();
 #if defined(__linux__)
     test_epoll_reactor();

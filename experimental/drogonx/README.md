@@ -28,7 +28,8 @@ optional simdjson DOM adapter. It is not yet a complete production framework.
 - Fixed-buffer monotonic PMR resource with no heap fallback.
 
 ### HTTP/1
-- Linux non-blocking IPv4 TCP acceptor and epoll-driven HTTP/1 server.
+- Linux non-blocking IPv4 TCP acceptor and epoll-driven HTTP/1 server, with optional
+  OpenSSL TLS handshakes and encrypted HTTP/1 reads/writes when enabled on the server.
 - Fixed per-connection receive/transmit storage; capacity is selected at compile time.
 - Content-Length and chunked request framing, persistent HTTP/1.1 connections,
   pipelined requests, partial writes and explicit close policy.
@@ -60,7 +61,8 @@ optional simdjson DOM adapter. It is not yet a complete production framework.
 - Linux CI performs a local TLS handshake with a generated self-signed certificate,
   explicitly adds it to the client trust store, validates the localhost SAN, and
   exchanges encrypted application data.
-- TLS is a transport primitive; it is not yet wired into the HTTP server/client acceptor.
+- HTTPS is exercised end-to-end over a loopback TCP connection in Linux CI. The
+  synchronous HTTP client still does not implement TLS.
 
 ### Networking and routing
 - Character-trie exact method/path router; registration allocates, lookup does not.
