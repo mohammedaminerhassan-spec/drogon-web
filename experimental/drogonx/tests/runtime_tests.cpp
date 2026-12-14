@@ -668,6 +668,8 @@ void test_http_router_server_end_to_end()
             "HTTP router registers a route");
     require(!router.add("GET", "/hello", &routed_hello_handler),
             "HTTP router rejects duplicate method/path pairs");
+    require(!router.add("BAD METHOD", "/invalid", &routed_hello_handler),
+            "HTTP router rejects invalid method tokens");
     require(router.add("POST", "/hello", &routed_hello_handler),
             "HTTP router allows a second method on the same path");
     require(router.route_count() == 2, "HTTP router reports route count");

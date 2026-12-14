@@ -38,7 +38,8 @@ public:
 
     [[nodiscard]] bool add(std::string_view method, std::string_view path,
                            Handler handler, void *context = nullptr) {
-        if (handler == nullptr || !valid_path(path))
+        if (handler == nullptr || !detail::valid_token(method) ||
+            !valid_path(path))
             return false;
 
         routes_.push_back({handler, context});
