@@ -76,7 +76,8 @@ optional simdjson DOM adapter. It is not yet a complete production framework.
 ### Database and JSON
 - Generic bounded blocking connection pool with RAII leases, timeout acquisition,
   close notification and outstanding-lease lifetime safety.
-- Optional simdjson DOM adapter enabled when a compatible CMake package is found.
+- simdjson DOM adapter is built and exercised in Linux CI when the system package is
+  available; Windows retains a clean optional fallback when no package is installed.
   Parser instances are stateful and must be owned by one thread.
 - The pool is not a PostgreSQL/MySQL driver; transaction semantics and async database
   completion still need dedicated adapters.

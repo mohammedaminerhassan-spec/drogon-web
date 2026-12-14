@@ -1422,6 +1422,36 @@ void test_bounded_worker_pool()
 }
 
 
+
+void test_simdjson_adapter()
+{
+#if defined(DROGONX_HAS_SIMDJSON)
+    drogonx::json::DomParser parser;
+    constexpr std::string_view input =
+        R"({"service":"DrogonX","answer":42,"enabled":true})";
+    auto parsed = parser.parse(input);
+    simdjson::dom::element document;
+    require(parsed.get(document) == simdjson::SUCCESS,
+            "simdjson DOM adapter parses a JSON document");
+
+    std::string_view service;
+    std::uint64_t answer = 0;
+    bool enabled = false;
+    require(document["service"].get(service) == simdjson::SUCCESS,
+            "simdjson reads a string field");
+    require(document["answer"].get(answer) == simdjson::SUCCESS,
+            "simdjson reads an integer field");
+    require(document["enabled"].get(enabled) == simdjson::SUCCESS,
+            "simdjson reads a boolean field");
+    require(service == "DrogonX" && answer == 42 && enabled,
+            "simdjson values match source JSON");
+#else
+    require(!drogonx::json::simdjson_available,
+            "JSON adapter reports when simdjson is not configured");
+#endif
+}
+
+
 } // namespace
 
 int main()
@@ -1446,6 +1476,7 @@ int main()
     test_websocket_frame_parser();
     test_websocket_session_and_encoder();
     test_connection_pool();
+    test_simdjson_adapter();
 #if defined(__linux__)
     test_epoll_reactor();
     test_http_server_end_to_end();

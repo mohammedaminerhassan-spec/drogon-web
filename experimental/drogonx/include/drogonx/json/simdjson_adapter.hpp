@@ -11,7 +11,8 @@ namespace drogonx::json {
 class DomParser final {
 public:
     [[nodiscard]] auto parse(std::string_view input) {
-        return parser_.parse(input);
+        const simdjson::padded_string padded{input};
+        return parser_.parse(padded);
     }
 private:
     simdjson::dom::parser parser_;
