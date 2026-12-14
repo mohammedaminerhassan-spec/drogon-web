@@ -43,7 +43,7 @@ target_link_libraries(drogonx_server INTERFACE DrogonX::HTTP DrogonX::Net Drogon
 
 add_library(drogonx_client INTERFACE)
 add_library(DrogonX::Client ALIAS drogonx_client)
-target_link_libraries(drogonx_client INTERFACE DrogonX::HTTP DrogonX::Net)
+target_link_libraries(drogonx_client INTERFACE DrogonX::HTTP DrogonX::Net DrogonX::TLS)
 
 add_library(drogonx_websocket INTERFACE)
 add_library(DrogonX::WebSocket ALIAS drogonx_websocket)

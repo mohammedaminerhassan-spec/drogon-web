@@ -4,6 +4,7 @@
 #include <drogonx/http/request_writer.hpp>
 #include <drogonx/http/response_parser.hpp>
 #include <drogonx/http/chunked_decoder.hpp>
+#include <drogonx/net/tls.hpp>
 
 #include <algorithm>
 #include <array>
@@ -15,6 +16,7 @@
 #include <span>
 #include <limits>
 #include <poll.h>
+#include <optional>
 #include <string_view>
 #include <system_error>
 
@@ -67,6 +69,39 @@ public:
         std::span<const HeaderView> headers = {},
         std::string_view body = {},
         std::chrono::milliseconds timeout = std::chrono::milliseconds{5000}) noexcept {
+        return perform_impl(host, port, method, target, headers, body, timeout
+#if defined(DROGONX_HAS_OPENSSL)
+                            , nullptr
+#endif
+        );
+    }
+
+#if defined(DROGONX_HAS_OPENSSL)
+    [[nodiscard]] ClientStatus perform_tls(
+        const net::TlsContext &tls_context,
+        std::string_view host, std::uint16_t port,
+        std::string_view method, std::string_view target,
+        std::span<const HeaderView> headers = {},
+        std::string_view body = {},
+        std::chrono::milliseconds timeout = std::chrono::milliseconds{5000}) noexcept {
+        if (tls_context.role() != net::TlsRole::client)
+            return ClientStatus::invalid_argument;
+        return perform_impl(host, port, method, target, headers, body, timeout,
+                            &tls_context);
+    }
+#endif
+
+private:
+    [[nodiscard]] ClientStatus perform_impl(
+        std::string_view host, std::uint16_t port,
+        std::string_view method, std::string_view target,
+        std::span<const HeaderView> headers,
+        std::string_view body,
+        std::chrono::milliseconds timeout
+#if defined(DROGONX_HAS_OPENSSL)
+        , const net::TlsContext *tls_context
+#endif
+        ) noexcept {
         response_size_ = 0;
         response_ = {};
         response_available_ = false;
@@ -176,9 +211,60 @@ public:
         if (fd < 0)
             return connect_status;
 
+#if defined(DROGONX_HAS_OPENSSL)
+        std::optional<net::TlsSession> tls_session;
+        auto close_transport = [&]() noexcept {
+            tls_session.reset();
+            if (fd >= 0) {
+                ::close(fd);
+                fd = -1;
+            }
+        };
+        if (tls_context != nullptr) {
+            try {
+                tls_session.emplace(*tls_context, fd, resolver_name);
+            } catch (...) {
+                close_transport();
+                return ClientStatus::protocol_error;
+            }
+            for (;;) {
+                const auto handshake = tls_session->handshake();
+                if (handshake.status == net::TlsStatus::complete)
+                    break;
+                short readiness = 0;
+                if (handshake.status == net::TlsStatus::want_read)
+                    readiness = POLLIN;
+                else if (handshake.status == net::TlsStatus::want_write)
+                    readiness = POLLOUT;
+                else {
+                    close_transport();
+                    return ClientStatus::protocol_error;
+                }
+                if (!wait_ready(fd, readiness, deadline)) {
+                    const bool timeout_expired = timed_out(deadline);
+                    close_transport();
+                    return timeout_expired ? ClientStatus::timeout
+                                            : ClientStatus::protocol_error;
+                }
+            }
+        }
+#else
+        auto close_transport = [&]() noexcept {
+            if (fd >= 0) {
+                ::close(fd);
+                fd = -1;
+            }
+        };
+#endif
+
+#if defined(DROGONX_HAS_OPENSSL)
+        const ClientStatus sent = send_all(fd, deadline,
+            tls_session ? &*tls_session : nullptr);
+#else
         const ClientStatus sent = send_all(fd, deadline);
+#endif
         if (sent != ClientStatus::complete) {
-            ::close(fd);
+            close_transport();
             return sent;
         }
 
@@ -191,7 +277,7 @@ public:
             if (parsed.status == ResponseParseStatus::chunked_body) {
                 const std::size_t body_offset = parsed.response.consumed_bytes;
                 if (body_offset > response_size_) {
-                    ::close(fd);
+                    close_transport();
                     return ClientStatus::protocol_error;
                 }
                 auto decoded_output = std::span<std::byte>{
@@ -209,16 +295,16 @@ public:
                     response_.response.consumed_bytes =
                         body_offset + decoded.consumed_bytes;
                     response_available_ = true;
-                    ::close(fd);
+                    close_transport();
                     return ClientStatus::complete;
                 }
                 if (decoded.status == ChunkedStatus::body_too_large) {
-                    ::close(fd);
+                    close_transport();
                     return ClientStatus::response_too_large;
                 }
                 if (decoded.status == ChunkedStatus::malformed ||
                     decoded.status == ChunkedStatus::forbidden_trailer) {
-                    ::close(fd);
+                    close_transport();
                     return ClientStatus::protocol_error;
                 }
             }
@@ -227,12 +313,12 @@ public:
                 const unsigned code = parsed.response.status_code;
                 if (code >= 100 && code < 200) {
                     if (code == 101) {
-                        ::close(fd);
+                        close_transport();
                         return ClientStatus::protocol_error;
                     }
                     const std::size_t consumed = parsed.response.consumed_bytes;
                     if (consumed == 0 || consumed > response_size_) {
-                        ::close(fd);
+                        close_transport();
                         return ClientStatus::protocol_error;
                     }
                     const std::size_t remaining = response_size_ - consumed;
@@ -244,36 +330,78 @@ public:
                 }
                 response_ = parsed;
                 response_available_ = true;
-                ::close(fd);
+                close_transport();
                 return ClientStatus::complete;
             }
             if (parsed.status == ResponseParseStatus::body_too_large ||
                 parsed.status == ResponseParseStatus::header_too_large ||
                 parsed.status == ResponseParseStatus::too_many_headers) {
-                ::close(fd);
+                close_transport();
                 return ClientStatus::response_too_large;
             }
             if (parsed.status == ResponseParseStatus::malformed ||
                 parsed.status == ResponseParseStatus::unsupported_transfer_encoding) {
-                ::close(fd);
+                close_transport();
                 return ClientStatus::protocol_error;
             }
             if (eof) {
-                ::close(fd);
+                close_transport();
                 return ClientStatus::protocol_error;
             }
             if (response_size_ == response_buffer_.size()) {
-                ::close(fd);
+                close_transport();
                 return ClientStatus::response_too_large;
             }
 
-            if (!wait_ready(fd, POLLIN, deadline)) {
-                ::close(fd);
-                return timed_out(deadline) ? ClientStatus::timeout
-                                           : ClientStatus::read_failed;
+            std::ptrdiff_t received = -1;
+#if defined(DROGONX_HAS_OPENSSL)
+            if (tls_session) {
+                // SSL may already have decrypted application bytes buffered
+                // internally, so attempt the TLS read before polling the socket.
+                const auto result = tls_session->read(std::span<std::byte>{
+                    reinterpret_cast<std::byte *>(response_buffer_.data() + response_size_),
+                    response_buffer_.size() - response_size_});
+                if (result.status == net::TlsStatus::complete) {
+                    received = static_cast<std::ptrdiff_t>(result.bytes);
+                } else if (result.status == net::TlsStatus::peer_closed) {
+                    received = 0;
+                } else if (result.status == net::TlsStatus::want_read ||
+                           result.status == net::TlsStatus::want_write) {
+                    const short readiness = result.status == net::TlsStatus::want_read
+                                                ? POLLIN : POLLOUT;
+                    if (!wait_ready(fd, readiness, deadline)) {
+                        const bool timeout_expired = timed_out(deadline);
+                        close_transport();
+                        return timeout_expired ? ClientStatus::timeout
+                                                : ClientStatus::read_failed;
+                    }
+                    continue;
+                } else {
+                    close_transport();
+                    return ClientStatus::protocol_error;
+                }
+            } else
+#endif
+            {
+                if (!wait_ready(fd, POLLIN, deadline)) {
+                    close_transport();
+                    return timed_out(deadline) ? ClientStatus::timeout
+                                               : ClientStatus::read_failed;
+                }
+                const auto plain_received = ::recv(
+                    fd, response_buffer_.data() + response_size_,
+                    response_buffer_.size() - response_size_, 0);
+                if (plain_received > 0)
+                    received = static_cast<std::ptrdiff_t>(plain_received);
+                else if (plain_received == 0)
+                    received = 0;
+                else if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+                    continue;
+                else {
+                    close_transport();
+                    return ClientStatus::read_failed;
+                }
             }
-            const auto received = ::recv(fd, response_buffer_.data() + response_size_,
-                response_buffer_.size() - response_size_, 0);
             if (received > 0) {
                 response_size_ += static_cast<std::size_t>(received);
                 continue;
@@ -282,13 +410,12 @@ public:
                 eof = true;
                 continue;
             }
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
-                continue;
-            ::close(fd);
+            close_transport();
             return ClientStatus::read_failed;
         }
     }
 
+public:
     [[nodiscard]] const ParsedResponse *response() const noexcept {
         return response_available_ ? &response_ : nullptr;
     }
@@ -341,9 +468,34 @@ private:
     }
 
     [[nodiscard]] ClientStatus send_all(
-        int fd, std::chrono::steady_clock::time_point deadline) noexcept {
+        int fd, std::chrono::steady_clock::time_point deadline
+#if defined(DROGONX_HAS_OPENSSL)
+        , net::TlsSession *tls_session
+#endif
+        ) noexcept {
         std::size_t offset = 0;
         while (offset < request_size_) {
+#if defined(DROGONX_HAS_OPENSSL)
+            if (tls_session != nullptr) {
+                const auto result = tls_session->write(std::span<const std::byte>{
+                    reinterpret_cast<const std::byte *>(request_buffer_.data() + offset),
+                    request_size_ - offset});
+                if (result.status == net::TlsStatus::complete && result.bytes != 0) {
+                    offset += result.bytes;
+                    continue;
+                }
+                if (result.status == net::TlsStatus::want_read ||
+                    result.status == net::TlsStatus::want_write) {
+                    const short readiness = result.status == net::TlsStatus::want_read
+                                                ? POLLIN : POLLOUT;
+                    if (!wait_ready(fd, readiness, deadline))
+                        return timed_out(deadline) ? ClientStatus::timeout
+                                                   : ClientStatus::write_failed;
+                    continue;
+                }
+                return ClientStatus::write_failed;
+            }
+#endif
             const auto sent = ::send(fd, request_buffer_.data() + offset,
                                      request_size_ - offset, MSG_NOSIGNAL);
             if (sent > 0) {

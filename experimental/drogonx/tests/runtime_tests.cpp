@@ -1962,10 +1962,25 @@ void test_https_server_end_to_end()
     }
 
     ::close(fd);
+
+    drogonx::http::Http1Client<8192, 8192, 16, 2048> http_client;
+    const auto client_status = http_client.perform_tls(
+        client_context, "localhost", port, "GET", "/via-https",
+        std::span<const drogonx::http::HeaderView>{}, std::string_view{},
+        std::chrono::milliseconds{5000});
+    const auto *client_response = http_client.response();
+    const bool client_exchange_ok =
+        client_status == drogonx::http::ClientStatus::complete &&
+        client_response != nullptr &&
+        client_response->response.status_code == 200 &&
+        client_response->response.body == "/via-https";
+
     server.request_stop();
     loop.join();
     require(exchange_ok,
             "HTTPS server verifies TLS handshake and serves encrypted HTTP/1 request");
+    require(client_exchange_ok,
+            "HTTPS client verifies the server certificate and parses the HTTP response");
 #else
     require(true, "HTTPS server integration skipped without Linux and OpenSSL");
 #endif

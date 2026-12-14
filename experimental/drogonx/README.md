@@ -49,9 +49,10 @@ optional simdjson DOM adapter. It is not yet a complete production framework.
   loop through an eventfd wake. Queue saturation returns a bounded `503 Service Unavailable`
   response and closes that connection; it does not grow the queue. The async queue
   capacity is configurable as a server template parameter for testing and sizing.
-- Http1Client is a bounded synchronous one-request client: DNS uses the system
-  resolver and may block; it opens one connection per request and does not yet pool
-  keep-alive connections or support TLS.
+- Http1Client is a bounded synchronous one-request client with optional verified
+  TLS via `perform_tls()`, connect/read/write deadlines and chunked response decoding.
+  DNS uses the system resolver and may block; it opens one connection per request and
+  does not pool keep-alive connections.
 
 ### TLS
 - Optional OpenSSL TLS context/session with TLS 1.2 minimum, compression and
@@ -61,8 +62,9 @@ optional simdjson DOM adapter. It is not yet a complete production framework.
 - Linux CI performs a local TLS handshake with a generated self-signed certificate,
   explicitly adds it to the client trust store, validates the localhost SAN, and
   exchanges encrypted application data.
-- HTTPS is exercised end-to-end over a loopback TCP connection in Linux CI. The
-  synchronous HTTP client still does not implement TLS.
+- HTTPS is exercised end-to-end over loopback TCP in Linux CI: both the low-level TLS
+  session and Http1Client::perform_tls() verify the test certificate and localhost SAN
+  before encrypted HTTP exchange.
 
 ### Networking and routing
 - Character-trie exact method/path router; registration allocates, lookup does not.
