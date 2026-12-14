@@ -76,6 +76,9 @@ optional simdjson DOM adapter. It is not yet a complete production framework.
 ### Database and JSON
 - Generic bounded blocking connection pool with RAII leases, timeout acquisition,
   close notification and outstanding-lease lifetime safety.
+- Optional SQLite adapter with prepared statements, typed bindings, text/blob/null
+  reads, busy timeout and explicit transactions; Linux CI builds and tests it against
+  the system SQLite library.
 - simdjson DOM adapter is built and exercised in Linux CI when the system package is
   available; Windows retains a clean optional fallback when no package is installed.
   Parser instances are stateful and must be owned by one thread.

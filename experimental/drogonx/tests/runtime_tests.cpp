@@ -21,6 +21,7 @@
 #include <drogonx/ws/frame_parser.hpp>
 #include <drogonx/ws/websocket_session.hpp>
 #include <drogonx/db/connection_pool.hpp>
+#include <drogonx/db/sqlite_connection.hpp>
 #include <drogonx/json/simdjson_adapter.hpp>
 
 #include <array>
@@ -1452,6 +1453,69 @@ void test_simdjson_adapter()
 }
 
 
+
+void test_sqlite_connection()
+{
+#if defined(DROGONX_HAS_SQLITE3)
+    drogonx::db::SqliteConnection database{":memory:", SQLITE_OPEN_READWRITE |
+        SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, 1000};
+    database.exec("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL, "
+                  "amount REAL NOT NULL, payload BLOB)");
+    {
+        auto insert = database.prepare(
+            "INSERT INTO items(name, amount, payload) VALUES (?, ?, ?)");
+        constexpr std::array<std::byte, 3> payload{
+            std::byte{0x10}, std::byte{0x20}, std::byte{0x30}};
+        insert.bind(1, "DrogonX");
+        insert.bind(2, 19.75);
+        insert.bind_blob(3, payload);
+        require(insert.step() == drogonx::db::SqliteStep::done,
+                "SQLite executes a prepared INSERT statement");
+        require(database.last_insert_rowid() == 1,
+                "SQLite exposes inserted row ID");
+        require(database.changes() == 1,
+                "SQLite reports modified row count");
+    }
+
+    {
+        auto query = database.prepare(
+            "SELECT name, amount, payload FROM items WHERE id = ?");
+        query.bind(1, std::int64_t{1});
+        require(query.step() == drogonx::db::SqliteStep::row,
+                "SQLite prepared SELECT returns a row");
+        require(query.column_text(0) == "DrogonX",
+                "SQLite reads text columns");
+        require(query.column_double(1) == 19.75,
+                "SQLite reads floating-point columns");
+        const auto blob = query.column_blob(2);
+        require(blob.size() == 3 && blob[1] == std::byte{0x20},
+                "SQLite reads bounded blob data");
+        require(query.step() == drogonx::db::SqliteStep::done,
+                "SQLite SELECT reaches end of result set");
+    }
+
+    database.begin();
+    database.exec("UPDATE items SET amount = 99 WHERE id = 1");
+    require(database.changes() == 1,
+            "SQLite transaction update affects one row");
+    database.rollback();
+
+    auto verify = database.prepare("SELECT amount FROM items WHERE id = 1");
+    require(verify.step() == drogonx::db::SqliteStep::row &&
+            verify.column_double(0) == 19.75,
+            "SQLite rollback restores the original value");
+
+    auto null_and_empty = database.prepare("SELECT NULL, ''");
+    require(null_and_empty.step() == drogonx::db::SqliteStep::row &&
+            null_and_empty.column_is_null(0) &&
+            null_and_empty.column_text(1).empty(),
+            "SQLite distinguishes NULL and empty text");
+#else
+    require(true, "SQLite adapter remains optional when library is absent");
+#endif
+}
+
+
 } // namespace
 
 int main()
@@ -1476,6 +1540,7 @@ int main()
     test_websocket_frame_parser();
     test_websocket_session_and_encoder();
     test_connection_pool();
+    test_sqlite_connection();
     test_simdjson_adapter();
 #if defined(__linux__)
     test_epoll_reactor();
