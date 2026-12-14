@@ -570,7 +570,7 @@ void IdempotencyFilter::invoke(const HttpRequestPtr &req,
     (void)req;
     // Never silently pretend to deduplicate: say once, loudly, that this
     // build cannot honor idempotency at all.
-    static const std::once_flag warnOnce;
+    static std::once_flag warnOnce;
     std::call_once(warnOnce, []() {
         LOG_WARN << "IdempotencyFilter: this build has no coroutine "
                     "support, so the filter is a pass-through and does "

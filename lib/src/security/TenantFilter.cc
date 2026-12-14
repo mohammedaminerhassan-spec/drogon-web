@@ -167,7 +167,7 @@ void TenantFilter::invoke(const HttpRequestPtr &req,
         // collide across tenants. Say so once instead of failing
         // silently; applications that rely on tenancy should set
         // requireTenant=true.
-        static const std::once_flag warnOnce;
+        static std::once_flag warnOnce;
         std::call_once(warnOnce, []() {
             LOG_WARN << "TenantFilter: request without a tenant passed "
                         "because requireTenant is false; unscoped keys "
