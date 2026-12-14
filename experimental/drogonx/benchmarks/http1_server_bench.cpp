@@ -11,6 +11,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -121,6 +122,13 @@ int main(int argc, char **argv)
         }
     }
 
+    constexpr std::size_t max_total_samples = 10'000'000;
+    if (requests_per_thread > max_total_samples / thread_count) {
+        std::cerr << "Total request samples are capped at "
+                  << max_total_samples << ".\n";
+        return 2;
+    }
+
     Server server{&benchmark_handler};
     std::uint16_t port = 0;
     try {
@@ -135,6 +143,9 @@ int main(int argc, char **argv)
     std::atomic<std::uint64_t> errors{0};
     std::vector<std::thread> clients;
     clients.reserve(thread_count);
+    std::vector<std::vector<std::uint64_t>> latency_samples(thread_count);
+    for (auto &samples : latency_samples)
+        samples.reserve(requests_per_thread);
 
     constexpr std::string_view keep_alive_request =
         "GET /bench HTTP/1.1\r\nHost: 127.0.0.1\r\n"
@@ -174,16 +185,21 @@ int main(int argc, char **argv)
             }
 
             std::array<char, 4096> response{};
+            auto &samples = latency_samples[thread_index];
             std::uint64_t local_completed = 0;
             for (std::size_t i = 0; i < requests_per_thread; ++i) {
                 const auto request = i + 1 == requests_per_thread
                                          ? close_request : keep_alive_request;
+                const auto request_begin = std::chrono::steady_clock::now();
                 if (!send_all(fd, request) ||
                     !receive_one_response(fd, response)) {
                     errors.fetch_add(requests_per_thread - i,
                                      std::memory_order_relaxed);
                     break;
                 }
+                const auto latency = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - request_begin).count();
+                samples.push_back(static_cast<std::uint64_t>(latency));
                 ++local_completed;
             }
             completed.fetch_add(local_completed, std::memory_order_relaxed);
@@ -203,6 +219,19 @@ int main(int argc, char **argv)
     const std::uint64_t total = completed.load(std::memory_order_relaxed);
     const std::uint64_t failed = errors.load(std::memory_order_relaxed);
 
+    std::vector<std::uint64_t> all_latencies;
+    all_latencies.reserve(static_cast<std::size_t>(total));
+    for (const auto &samples : latency_samples)
+        all_latencies.insert(all_latencies.end(), samples.begin(), samples.end());
+    std::sort(all_latencies.begin(), all_latencies.end());
+    const auto percentile_us = [&all_latencies](double quantile) noexcept {
+        if (all_latencies.empty())
+            return 0.0;
+        const auto index = static_cast<std::size_t>(
+            quantile * static_cast<double>(all_latencies.size() - 1));
+        return static_cast<double>(all_latencies[index]) / 1000.0;
+    };
+
     std::cout << std::fixed << std::setprecision(3)
               << "DrogonX HTTP/1 Keep-Alive benchmark\n"
               << "threads: " << thread_count << '\n'
@@ -213,7 +242,11 @@ int main(int argc, char **argv)
               << std::setprecision(2)
               << "requests_per_second: "
               << (elapsed > 0.0 ? static_cast<double>(total) / elapsed : 0.0)
-              << '\n';
+              << '\n'
+              << std::setprecision(2)
+              << "latency_p50_us: " << percentile_us(0.50) << '\n'
+              << "latency_p95_us: " << percentile_us(0.95) << '\n'
+              << "latency_p99_us: " << percentile_us(0.99) << '\n';
 
     return failed == 0 ? 0 : 1;
 }

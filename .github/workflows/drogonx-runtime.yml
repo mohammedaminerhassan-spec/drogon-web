@@ -104,6 +104,7 @@ jobs:
           ./build/drogonx-fuzz/drogonx_fuzz_chunked_body -runs=1000 -max_len=16384
           ./build/drogonx-fuzz/drogonx_fuzz_websocket_frame -runs=1000 -max_len=16384
           ./build/drogonx-fuzz/drogonx_fuzz_websocket_session -runs=1000 -max_len=16384
+          ./build/drogonx-fuzz/drogonx_fuzz_websocket_session -runs=1000 -max_len=16384
 
   sanitizers:
     name: Linux ASan + UBSan
