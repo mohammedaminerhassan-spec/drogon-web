@@ -29,6 +29,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <sys/time.h>
+#include <poll.h>
 #endif
 #include <atomic>
 #include <cstdint>
@@ -799,6 +800,164 @@ void test_http_client_chunked_response()
 }
 
 
+
+struct AsyncGateContext
+{
+    std::atomic<bool> release{false};
+    std::atomic<unsigned> started{0};
+};
+
+bool gated_http_handler(
+    void *context,
+    const drogonx::http::RequestView<16, 2048, 6144> &request,
+    std::span<char> output, std::size_t &response_size,
+    bool keep_alive) noexcept
+{
+    auto &gate = *static_cast<AsyncGateContext *>(context);
+    gate.started.fetch_add(1, std::memory_order_release);
+    while (!gate.release.load(std::memory_order_acquire))
+        std::this_thread::yield();
+
+    drogonx::http::ResponseWriter writer{output};
+    if (writer.write(200, "OK", {}, request.target, keep_alive) !=
+        drogonx::http::WriteStatus::complete)
+        return false;
+    response_size = writer.size();
+    return true;
+}
+
+void test_http_server_async_overload()
+{
+    using Server = drogonx::http::Http1Server<8, 8192, 8192, 16, 2048, 2>;
+    AsyncGateContext gate;
+    Server server{&gated_http_handler, &gate};
+    server.enable_async_workers(1);
+    const std::uint16_t port = server.start(0, "127.0.0.1");
+    std::thread loop([&server] { server.run(); });
+
+    std::array<int, 4> clients{-1, -1, -1, -1};
+    std::array<std::array<char, 1024>, 4> responses{};
+    std::array<std::size_t, 4> response_sizes{};
+    bool setup_ok = true;
+
+    for (std::size_t i = 0; i < clients.size(); ++i) {
+        clients[i] = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (clients[i] < 0) { setup_ok = false; break; }
+        timeval timeout{3, 0};
+        (void)::setsockopt(clients[i], SOL_SOCKET, SO_RCVTIMEO,
+                           &timeout, sizeof(timeout));
+        sockaddr_in endpoint{};
+        endpoint.sin_family = AF_INET;
+        endpoint.sin_port = htons(port);
+        (void)::inet_pton(AF_INET, "127.0.0.1", &endpoint.sin_addr);
+        if (::connect(clients[i], reinterpret_cast<const sockaddr *>(&endpoint),
+                      sizeof(endpoint)) != 0) {
+            setup_ok = false;
+            break;
+        }
+    }
+
+    constexpr std::array<std::string_view, 4> requests{{
+        "GET /a HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        "GET /b HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        "GET /c HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        "GET /d HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"}};
+
+    if (setup_ok) {
+        const auto first = requests[0];
+        setup_ok = ::send(clients[0], first.data(), first.size(), MSG_NOSIGNAL) ==
+                   static_cast<ssize_t>(first.size());
+    }
+
+    const auto start_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds{3};
+    while (setup_ok && gate.started.load(std::memory_order_acquire) == 0 &&
+           std::chrono::steady_clock::now() < start_deadline)
+        std::this_thread::yield();
+    if (gate.started.load(std::memory_order_acquire) == 0)
+        setup_ok = false;
+
+    if (setup_ok) {
+        for (std::size_t i = 1; i < clients.size(); ++i) {
+            const auto request = requests[i];
+            const auto sent = ::send(clients[i], request.data(),
+                                     request.size(), MSG_NOSIGNAL);
+            if (sent != static_cast<ssize_t>(request.size())) {
+                setup_ok = false;
+                break;
+            }
+        }
+    }
+
+    bool saw_503 = false;
+    if (setup_ok) {
+        std::array<pollfd, 4> poll_descriptors{};
+        for (std::size_t i = 0; i < clients.size(); ++i)
+            poll_descriptors[i] = {clients[i], POLLIN, 0};
+
+        const auto overload_deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds{3};
+        while (!saw_503 && std::chrono::steady_clock::now() < overload_deadline) {
+            const int ready = ::poll(poll_descriptors.data(),
+                                     static_cast<nfds_t>(poll_descriptors.size()), 100);
+            if (ready <= 0) continue;
+            for (std::size_t i = 0; i < poll_descriptors.size(); ++i) {
+                if ((poll_descriptors[i].revents & POLLIN) == 0 ||
+                    response_sizes[i] == responses[i].size())
+                    continue;
+                const auto received = ::recv(
+                    clients[i], responses[i].data() + response_sizes[i],
+                    responses[i].size() - response_sizes[i], 0);
+                if (received > 0) {
+                    response_sizes[i] += static_cast<std::size_t>(received);
+                    const std::string_view view{
+                        responses[i].data(), response_sizes[i]};
+                    if (view.find("HTTP/1.1 503 Service Unavailable") !=
+                        std::string_view::npos)
+                        saw_503 = true;
+                }
+            }
+        }
+    }
+
+    gate.release.store(true, std::memory_order_release);
+
+    for (std::size_t i = 0; i < clients.size(); ++i) {
+        if (clients[i] < 0) continue;
+        for (;;) {
+            if (response_sizes[i] == responses[i].size()) break;
+            const auto received = ::recv(
+                clients[i], responses[i].data() + response_sizes[i],
+                responses[i].size() - response_sizes[i], 0);
+            if (received > 0) {
+                response_sizes[i] += static_cast<std::size_t>(received);
+                continue;
+            }
+            break;
+        }
+    }
+
+    for (const int fd : clients)
+        if (fd >= 0) ::close(fd);
+    server.request_stop();
+    loop.join();
+
+    require(setup_ok, "async overload fixture connects and submits requests");
+    require(saw_503, "full async worker queue returns HTTP 503");
+    unsigned successes = 0;
+    unsigned overloads = 0;
+    for (std::size_t i = 0; i < responses.size(); ++i) {
+        const std::string_view view{responses[i].data(), response_sizes[i]};
+        if (view.find("HTTP/1.1 200 OK") != std::string_view::npos)
+            ++successes;
+        if (view.find("HTTP/1.1 503 Service Unavailable") != std::string_view::npos)
+            ++overloads;
+    }
+    require(successes == 3 && overloads == 1,
+            "async server bounds queued work and serves the accepted set");
+}
+
+
 #endif
 
 
@@ -1259,6 +1418,7 @@ int main()
     test_epoll_reactor();
     test_http_server_end_to_end();
     test_http_client_chunked_response();
+    test_http_server_async_overload();
 #endif
     test_http_connection_state();
     test_timer_queue();

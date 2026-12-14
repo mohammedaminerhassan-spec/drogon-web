@@ -46,7 +46,8 @@ optional simdjson DOM adapter. It is not yet a complete production framework.
   handlers must be thread-safe. While a worker owns a request view, the server pauses
   socket reads for that connection. Completed responses are handed back to the event
   loop through an eventfd wake. Queue saturation returns a bounded `503 Service Unavailable`
-  response and closes that connection; it does not grow the queue.
+  response and closes that connection; it does not grow the queue. The async queue
+  capacity is configurable as a server template parameter for testing and sizing.
 - Http1Client is a bounded synchronous one-request client: DNS uses the system
   resolver and may block; it opens one connection per request and does not yet pool
   keep-alive connections or support TLS.

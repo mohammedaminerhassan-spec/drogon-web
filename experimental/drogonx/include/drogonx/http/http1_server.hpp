@@ -30,7 +30,8 @@ template <std::size_t MaxConnections = 128,
           std::size_t RxCapacity = 64 * 1024,
           std::size_t TxCapacity = 64 * 1024,
           std::size_t MaxHeaders = 64,
-          std::size_t MaxHeaderBytes = 16 * 1024>
+          std::size_t MaxHeaderBytes = 16 * 1024,
+          std::size_t AsyncQueueCapacity = 1024>
 class Http1Server final {
     static_assert(MaxConnections > 0, "server requires at least one connection slot");
     using ConnectionState = Http1Connection<
@@ -57,7 +58,7 @@ public:
     void enable_async_workers(std::size_t worker_count) {
         if (listener_fd_ >= 0 || stopped_ || async_pool_)
             throw std::logic_error("async workers must be enabled once before start");
-        async_pool_ = std::make_unique<runtime::BoundedWorkerPool<1024>>(worker_count);
+        async_pool_ = std::make_unique<runtime::BoundedWorkerPool<AsyncQueueCapacity>>(worker_count);
     }
 
     ~Http1Server() { stop_on_loop_thread(); }
@@ -473,7 +474,7 @@ private:
     void *handler_context_{nullptr};
     net::EpollReactor reactor_;
     std::unique_ptr<Connection[]> connections_;
-    std::unique_ptr<runtime::BoundedWorkerPool<1024>> async_pool_;
+    std::unique_ptr<runtime::BoundedWorkerPool<AsyncQueueCapacity>> async_pool_;
     int listener_fd_{-1};
     net::EpollReactor::Registration listener_registration_{};
     std::atomic<bool> stop_requested_{false};
