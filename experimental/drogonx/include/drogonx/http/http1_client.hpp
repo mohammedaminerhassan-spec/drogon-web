@@ -330,7 +330,8 @@ private:
     std::array<char, MaxResponseBytes> response_buffer_{};
     std::size_t request_size_{0};
     std::size_t response_size_{0};
-    ParsedResponse response_{};\n    bool response_available_{false};
+    ParsedResponse response_{};
+    bool response_available_{false};
 };
 } // namespace drogonx::http
 #endif // __linux__
