@@ -6,9 +6,11 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <initializer_list>
 #include <iostream>
 #include <memory_resource>
 #include <new>
+#include <span>
 #include <thread>
 
 namespace
@@ -17,7 +19,7 @@ void require(bool condition, const char *message)
 {
     if (!condition)
     {
-        std::cerr << "FAILED: " << message << '\n';
+        std::cerr << "FAILED: " << message << '\\n';
         std::exit(EXIT_FAILURE);
     }
 }
@@ -56,12 +58,13 @@ void test_queue_two_threads()
     drogonx::runtime::BoundedSpscQueue<std::uint64_t, 1024> queue;
     std::atomic<bool> failed{false};
     std::thread producer([&] {
-        for (std::uint64_t i = 0; i < count;)
+        for (std::uint64_t i = 0; i < count && !failed.load(std::memory_order_relaxed);)
             if (queue.try_push(i))
                 ++i;
     });
     std::thread consumer([&] {
-        for (std::uint64_t expected = 0; expected < count;)
+        for (std::uint64_t expected = 0;
+             expected < count && !failed.load(std::memory_order_relaxed);)
         {
             std::uint64_t value = 0;
             if (!queue.try_pop(value))
@@ -76,30 +79,37 @@ void test_queue_two_threads()
     });
     producer.join();
     consumer.join();
-    require(!failed.load(std::memory_order_relaxed), "concurrent SPSC transfer preserves values");
+    require(!failed.load(std::memory_order_relaxed),
+            "concurrent SPSC transfer preserves values");
 }
 
 void test_fixed_buffer_resource()
 {
     alignas(64) std::array<std::byte, 256> storage{};
-    drogonx::runtime::FixedBufferResource resource(storage);
+    drogonx::runtime::FixedBufferResource resource{std::span<std::byte>{storage}};
     void *first = resource.allocate(13, 32);
     require(reinterpret_cast<std::uintptr_t>(first) % 32 == 0,
             "PMR allocation must satisfy requested alignment");
     const auto used = resource.used_bytes();
-    require(used >= 13 && used <= storage.size(), "resource accounts for allocation and padding");
+    require(used >= 13 && used <= storage.size(),
+            "resource accounts for allocation and padding");
     resource.deallocate(first, 13, 32);
-    require(resource.used_bytes() == used, "deallocate does not reclaim monotonic storage");
+    require(resource.used_bytes() == used,
+            "deallocate does not reclaim monotonic storage");
+
+    void *zero_sized = resource.allocate(0, alignof(std::max_align_t));
+    require(zero_sized != first, "zero-sized allocation receives distinct storage");
     resource.reset();
     require(resource.used_bytes() == 0, "reset reclaims the entire arena");
 
     std::array<std::byte, 16> small_storage{};
-    drogonx::runtime::FixedBufferResource small(small_storage);
-    (void)small.allocate(12, alignof(std::max_align_t));
+    drogonx::runtime::FixedBufferResource small_resource{
+        std::span<std::byte>{small_storage}};
+    (void)small_resource.allocate(12, alignof(std::max_align_t));
     bool exhausted = false;
     try
     {
-        (void)small.allocate(8, alignof(std::max_align_t));
+        (void)small_resource.allocate(8, alignof(std::max_align_t));
     }
     catch (const std::bad_alloc &)
     {
@@ -126,5 +136,5 @@ int main()
     test_queue_two_threads();
     test_fixed_buffer_resource();
     test_cpu_discovery();
-    std::cout << "All DrogonX runtime foundation tests passed.\n";
+    std::cout << "All DrogonX runtime foundation tests passed.\\n";
 }
