@@ -36,8 +36,9 @@ optional simdjson DOM adapter. It is not yet a complete production framework.
   a fixed per-connection arena and consumed bytes preserve the next pipelined request.
 - Chunked trailer validation rejects framing headers such as Content-Length and Host.
 - Request writer and response parser/serializer use caller-provided bounded buffers.
-- Response parser supports Content-Length, HEAD/no-body statuses and close-delimited
-  responses at EOF. Transfer-Encoding responses remain unsupported in the client.
+- Response parser supports Content-Length, chunked bodies, HEAD/no-body statuses and
+  close-delimited responses at EOF. The client decodes chunked bodies into a fixed
+  output buffer and validates trailers; unsupported transfer codings are rejected.
 - HTTP request/response views point into caller/connection-owned buffers and expire
   when those buffers are moved, mutated or released.
 - By default, user handlers execute synchronously on the event-loop thread and must not block.

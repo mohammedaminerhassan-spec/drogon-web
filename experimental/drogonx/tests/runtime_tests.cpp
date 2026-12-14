@@ -713,6 +713,92 @@ void test_http_server_end_to_end()
     require(server.active_connections() == 0,
             "HTTP server closes active connections during graceful stop");
 }
+
+void test_http_client_chunked_response()
+{
+    const int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+    require(listener >= 0, "chunked-response fixture opens listener socket");
+    int reuse = 1;
+    (void)::setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
+    sockaddr_in endpoint{};
+    endpoint.sin_family = AF_INET;
+    endpoint.sin_port = htons(0);
+    require(::inet_pton(AF_INET, "127.0.0.1", &endpoint.sin_addr) == 1,
+            "chunked-response fixture parses loopback address");
+    require(::bind(listener, reinterpret_cast<const sockaddr *>(&endpoint),
+                   sizeof(endpoint)) == 0,
+            "chunked-response fixture binds listener");
+    require(::listen(listener, 1) == 0,
+            "chunked-response fixture starts listening");
+    socklen_t endpoint_size = sizeof(endpoint);
+    require(::getsockname(listener, reinterpret_cast<sockaddr *>(&endpoint),
+                          &endpoint_size) == 0,
+            "chunked-response fixture discovers ephemeral port");
+    const auto port = ntohs(endpoint.sin_port);
+
+    std::atomic<bool> fixture_failed{false};
+    std::thread peer([&] {
+        const int fd = ::accept(listener, nullptr, nullptr);
+        if (fd < 0) {
+            fixture_failed.store(true, std::memory_order_relaxed);
+            ::close(listener);
+            return;
+        }
+
+        std::array<char, 1024> request{};
+        std::size_t request_size = 0;
+        while (request_size < request.size()) {
+            const auto received = ::recv(fd, request.data() + request_size,
+                                         request.size() - request_size, 0);
+            if (received <= 0) break;
+            request_size += static_cast<std::size_t>(received);
+            if (std::string_view{request.data(), request_size}.find("\r\n\r\n") !=
+                std::string_view::npos)
+                break;
+        }
+
+        constexpr std::string_view response =
+            "HTTP/1.1 200 OK\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+            "4\r\nWiki\r\n"
+            "5\r\npedia\r\n"
+            "0\r\nX-Trace: yes\r\n\r\n";
+        std::size_t sent = 0;
+        while (sent < response.size()) {
+            const auto count = ::send(fd, response.data() + sent,
+                                      response.size() - sent, MSG_NOSIGNAL);
+            if (count <= 0) {
+                fixture_failed.store(true, std::memory_order_relaxed);
+                break;
+            }
+            sent += static_cast<std::size_t>(count);
+        }
+        ::close(fd);
+        ::close(listener);
+    });
+
+    drogonx::http::Http1Client<8192, 8192, 16, 2048> client;
+    const auto status = client.perform("127.0.0.1", port, "GET", "/chunked",
+        std::span<const drogonx::http::HeaderView>{}, std::string_view{},
+        std::chrono::milliseconds{3000});
+    peer.join();
+
+    require(!fixture_failed.load(std::memory_order_relaxed),
+            "chunked-response fixture exchanges bytes successfully");
+    require(status == drogonx::http::ClientStatus::complete,
+            "HTTP client accepts and decodes chunked response");
+    const auto *parsed = client.response();
+    require(parsed != nullptr && parsed->response.status_code == 200 &&
+            parsed->response.body == "Wikipedia",
+            "HTTP client returns decoded chunked response body");
+    require(parsed->response.header("transfer-encoding") == "chunked",
+            "HTTP client retains transfer-encoding response metadata");
+}
+
+
 #endif
 
 
@@ -943,9 +1029,20 @@ void test_http_response_parser()
 
     const auto transfer_encoding = drogonx::http::parse_response(
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
-    require(transfer_encoding.status ==
+    require(transfer_encoding.status == ResponseParseStatus::chunked_body,
+            "response parser exposes chunked framing for bounded decoding");
+
+    const auto unsupported_transfer = drogonx::http::parse_response(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n");
+    require(unsupported_transfer.status ==
                 ResponseParseStatus::unsupported_transfer_encoding,
-            "response parser explicitly rejects unsupported transfer coding");
+            "response parser rejects unsupported transfer coding");
+
+    const auto conflicting_response_framing = drogonx::http::parse_response(
+        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n"
+        "Transfer-Encoding: chunked\r\n\r\n");
+    require(conflicting_response_framing.status == ResponseParseStatus::malformed,
+            "response parser rejects conflicting Content-Length and Transfer-Encoding");
 
     const auto duplicate_length = drogonx::http::parse_response(
         "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx");
@@ -1161,6 +1258,7 @@ int main()
 #if defined(__linux__)
     test_epoll_reactor();
     test_http_server_end_to_end();
+    test_http_client_chunked_response();
 #endif
     test_http_connection_state();
     test_timer_queue();

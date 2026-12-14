@@ -3,6 +3,7 @@
 #if defined(__linux__)
 #include <drogonx/http/request_writer.hpp>
 #include <drogonx/http/response_parser.hpp>
+#include <drogonx/http/chunked_decoder.hpp>
 
 #include <algorithm>
 #include <array>
@@ -187,6 +188,41 @@ public:
                 MaxHeaders, MaxHeaderBytes, max_response_body>(
                     std::string_view{response_buffer_.data(), response_size_},
                     method == "HEAD", eof);
+            if (parsed.status == ResponseParseStatus::chunked_body) {
+                const std::size_t body_offset = parsed.response.consumed_bytes;
+                if (body_offset > response_size_) {
+                    ::close(fd);
+                    return ClientStatus::protocol_error;
+                }
+                auto decoded_output = std::span<std::byte>{
+                    reinterpret_cast<std::byte *>(response_body_.data()),
+                    response_body_.size()};
+                const auto decoded = decode_chunked(
+                    std::string_view{response_buffer_.data() + body_offset,
+                                     response_size_ - body_offset},
+                    decoded_output, max_response_body);
+                if (decoded.status == ChunkedStatus::complete) {
+                    response_ = parsed;
+                    response_.status = ResponseParseStatus::complete;
+                    response_.response.body = std::string_view{
+                        response_body_.data(), decoded.decoded_bytes};
+                    response_.response.consumed_bytes =
+                        body_offset + decoded.consumed_bytes;
+                    response_available_ = true;
+                    ::close(fd);
+                    return ClientStatus::complete;
+                }
+                if (decoded.status == ChunkedStatus::body_too_large) {
+                    ::close(fd);
+                    return ClientStatus::response_too_large;
+                }
+                if (decoded.status == ChunkedStatus::malformed ||
+                    decoded.status == ChunkedStatus::forbidden_trailer) {
+                    ::close(fd);
+                    return ClientStatus::protocol_error;
+                }
+            }
+
             if (parsed.status == ResponseParseStatus::complete) {
                 const unsigned code = parsed.response.status_code;
                 if (code >= 100 && code < 200) {
@@ -330,6 +366,7 @@ private:
     std::array<char, 256> resolver_host_{};
     std::array<char, MaxRequestBytes> request_buffer_{};
     std::array<char, MaxResponseBytes> response_buffer_{};
+    std::array<char, max_response_body> response_body_{};
     std::size_t request_size_{0};
     std::size_t response_size_{0};
     ParsedResponse response_{};
