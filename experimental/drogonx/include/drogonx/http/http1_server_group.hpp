@@ -167,6 +167,22 @@ public:
             worker->server->request_stop();
     }
 
+    void request_graceful_stop(
+        std::chrono::milliseconds timeout = std::chrono::milliseconds{5000}) noexcept {
+        stop_requested_.store(true, std::memory_order_release);
+        for (auto &worker : workers_)
+            worker->server->request_graceful_stop(timeout);
+    }
+
+    void stop_gracefully(
+        std::chrono::milliseconds timeout = std::chrono::milliseconds{5000}) noexcept {
+        if (workers_.empty() || stopped_.load(std::memory_order_acquire))
+            return;
+        request_graceful_stop(timeout);
+        join();
+        stopped_.store(true, std::memory_order_release);
+    }
+
     // Call from one controller thread; joins every event loop.
     void join() noexcept {
         for (auto &worker : workers_)
@@ -225,8 +241,6 @@ public:
             total.requests += value.requests;
             total.malformed_requests += value.malformed_requests;
             total.overload_responses += value.overload_responses;
-            total.async_completions += value.async_completions;
-            total.async_completion_overflows += value.async_completion_overflows;
             total.bytes_received += value.bytes_received;
             total.bytes_sent += value.bytes_sent;
             total.tls_handshakes_completed += value.tls_handshakes_completed;

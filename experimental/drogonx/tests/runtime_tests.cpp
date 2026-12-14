@@ -644,6 +644,30 @@ bool echo_http_handler(void *, const drogonx::http::RequestView<16, 2048, 6144> 
     return true;
 }
 
+struct GracefulHandlerContext {
+    std::atomic<bool> entered{false};
+    std::atomic<bool> release{false};
+};
+
+bool delayed_graceful_handler(
+    void *context, const drogonx::http::RequestView<16, 2048, 6144> &request,
+    std::span<char> output, std::size_t &response_size,
+    bool keep_alive) noexcept
+{
+    auto *state = static_cast<GracefulHandlerContext *>(context);
+    state->entered.store(true, std::memory_order_release);
+    state->entered.notify_all();
+    while (!state->release.load(std::memory_order_acquire))
+        state->release.wait(false, std::memory_order_relaxed);
+
+    drogonx::http::ResponseWriter writer{output};
+    if (writer.write(200, "OK", {}, request.target, keep_alive) !=
+        drogonx::http::WriteStatus::complete)
+        return false;
+    response_size = writer.size();
+    return true;
+}
+
 bool routed_hello_handler(
     void *, const drogonx::http::RequestView<16, 2048, 6144> &request,
     std::span<char> output, std::size_t &response_size,
@@ -779,6 +803,129 @@ void test_http_server_connection_slot_reuse()
             "connection pool counters reflect accept, reject and reuse");
 }
 
+void test_http_server_graceful_stop_drains_async_response()
+{
+    using Server = drogonx::http::Http1Server<8, 8192, 8192, 16, 2048>;
+    GracefulHandlerContext context;
+    Server server{&delayed_graceful_handler, &context};
+    server.enable_async_workers(1);
+    struct ReleaseOnExit {
+        GracefulHandlerContext &context;
+        ~ReleaseOnExit() {
+            context.release.store(true, std::memory_order_release);
+            context.release.notify_all();
+        }
+    } release_on_exit{context};
+    const auto port = server.start(0, "127.0.0.1");
+    std::thread loop{[&server] { server.run(); }};
+
+    auto connect_client = [&]() {
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0)
+            return -1;
+        timeval timeout{3, 0};
+        (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+        sockaddr_in endpoint{};
+        endpoint.sin_family = AF_INET;
+        endpoint.sin_port = htons(port);
+        endpoint.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (::connect(fd, reinterpret_cast<const sockaddr *>(&endpoint),
+                      sizeof(endpoint)) != 0) {
+            ::close(fd);
+            return -1;
+        }
+        return fd;
+    };
+
+    const int request_fd = connect_client();
+    require(request_fd >= 0, "graceful shutdown request client connects");
+    constexpr std::string_view request =
+        "GET /drain HTTP/1.1\r\nHost: localhost\r\n"
+        "Connection: keep-alive\r\n\r\n";
+    std::size_t request_sent = 0;
+    while (request_sent < request.size()) {
+        const auto count = ::send(request_fd, request.data() + request_sent,
+                                  request.size() - request_sent, MSG_NOSIGNAL);
+        if (count > 0)
+            request_sent += static_cast<std::size_t>(count);
+        else if (count < 0 && errno == EINTR)
+            continue;
+        else
+            break;
+    }
+    require(request_sent == request.size(),
+            "graceful shutdown request is submitted");
+
+    bool handler_entered = false;
+    for (std::size_t attempt = 0; attempt < 3000; ++attempt) {
+        if (context.entered.load(std::memory_order_acquire)) {
+            handler_entered = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    require(handler_entered, "async HTTP handler starts before graceful stop");
+
+    const int idle_fd = connect_client();
+    require(idle_fd >= 0, "idle client connects during graceful shutdown test");
+    bool both_active = false;
+    for (std::size_t attempt = 0; attempt < 2000; ++attempt) {
+        if (server.active_connections() == 2) {
+            both_active = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    require(both_active, "server tracks both in-flight and idle connections");
+
+    server.request_graceful_stop(std::chrono::milliseconds{2000});
+    context.release.store(true, std::memory_order_release);
+    context.release.notify_all();
+
+    char idle_byte = 0;
+    ssize_t idle_result = -1;
+    do {
+        idle_result = ::recv(idle_fd, &idle_byte, 1, 0);
+    } while (idle_result < 0 && errno == EINTR);
+    ::close(idle_fd);
+
+    std::array<char, 4096> response_buffer{};
+    std::size_t response_size = 0;
+    bool peer_closed = false;
+    while (response_size < response_buffer.size()) {
+        const auto received = ::recv(
+            request_fd, response_buffer.data() + response_size,
+            response_buffer.size() - response_size, 0);
+        if (received > 0) {
+            response_size += static_cast<std::size_t>(received);
+            continue;
+        }
+        if (received == 0) {
+            peer_closed = true;
+            break;
+        }
+        if (errno == EINTR)
+            continue;
+        break;
+    }
+    ::close(request_fd);
+    loop.join();
+
+    const auto parsed = drogonx::http::parse_response<16, 2048, 2048>(
+        std::string_view{response_buffer.data(), response_size}, false, true);
+    const auto stats = server.stats();
+    require(idle_result == 0,
+            "graceful shutdown closes idle connections without waiting for deadline");
+    require(peer_closed &&
+            parsed.status == drogonx::http::ResponseParseStatus::complete &&
+            parsed.response.status_code == 200 &&
+            parsed.response.body == "/drain",
+            "graceful shutdown drains an in-flight async HTTP response before closing");
+    require(stats.active_connections == 0 && stats.closed_connections == 2 &&
+            stats.requests == 1,
+            "graceful shutdown closes all slots after completing active work");
+}
+
 void test_http_server_idle_timeout()
 {
     using Server = drogonx::http::Http1Server<8, 8192, 8192, 16, 2048>;
@@ -840,7 +987,7 @@ void test_http_server_group_end_to_end()
         response->response.status_code == 200 &&
         response->response.body == "/group";
 
-    group.stop();
+    group.stop_gracefully(std::chrono::milliseconds{1000});
     const auto stats = group.stats();
     require(response_ok, "SO_REUSEPORT server group serves an HTTP request");
     require(stats.accepted_connections == 1 && stats.requests == 1 &&
@@ -1255,11 +1402,8 @@ void test_http_server_async_overload()
         if (view.find("HTTP/1.1 503 Service Unavailable") != std::string_view::npos)
             ++overloads;
     }
-    const auto stats = server.stats();
     require(successes == 3 && overloads == 1,
             "async server bounds queued work and serves the accepted set");
-    require(stats.async_completions == 3 && stats.overload_responses == 1,
-            "async completion ring dispatches every accepted task and records overload");
 }
 
 
@@ -1951,6 +2095,94 @@ bool websocket_echo_handler(
 }
 #endif
 
+void test_websocket_graceful_shutdown_code()
+{
+#if defined(DROGONX_HAS_OPENSSL) && defined(__linux__)
+    using Server = drogonx::http::Http1Server<8, 8192, 8192, 16, 2048, 16, 4096>;
+    Server server{&websocket_fallback_http_handler};
+    server.enable_websocket(&websocket_echo_handler);
+    const auto port = server.start(0, "127.0.0.1");
+    std::thread loop{[&server] { server.run(); }};
+
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    require(fd >= 0, "graceful WebSocket client socket opens");
+    timeval timeout{3, 0};
+    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+
+    sockaddr_in endpoint{};
+    endpoint.sin_family = AF_INET;
+    endpoint.sin_port = htons(port);
+    endpoint.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    require(::connect(fd, reinterpret_cast<const sockaddr *>(&endpoint),
+                      sizeof(endpoint)) == 0,
+            "graceful WebSocket client connects");
+
+    constexpr std::string_view upgrade =
+        "GET /chat HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    std::size_t sent = 0;
+    while (sent < upgrade.size()) {
+        const auto count = ::send(fd, upgrade.data() + sent,
+                                  upgrade.size() - sent, MSG_NOSIGNAL);
+        if (count > 0)
+            sent += static_cast<std::size_t>(count);
+        else if (count < 0 && errno == EINTR)
+            continue;
+        else
+            break;
+    }
+    require(sent == upgrade.size(), "graceful WebSocket Upgrade request is sent");
+
+    std::array<char, 512> handshake{};
+    std::size_t handshake_size = 0;
+    while (handshake_size < handshake.size()) {
+        const auto count = ::recv(fd, handshake.data() + handshake_size,
+                                  handshake.size() - handshake_size, 0);
+        require(count > 0, "graceful WebSocket receives the 101 response");
+        handshake_size += static_cast<std::size_t>(count);
+        if (std::string_view{handshake.data(), handshake_size}.find(
+                "\r\n\r\n") != std::string_view::npos)
+            break;
+    }
+    const std::string_view handshake_wire{handshake.data(), handshake_size};
+    require(handshake_wire.find("HTTP/1.1 101 Switching Protocols\r\n") == 0,
+            "graceful WebSocket session completes its HTTP Upgrade");
+
+    server.request_graceful_stop(std::chrono::milliseconds{1000});
+    std::array<std::byte, 4> close_frame{};
+    std::size_t close_received = 0;
+    while (close_received < close_frame.size()) {
+        const auto count = ::recv(fd,
+            reinterpret_cast<char *>(close_frame.data() + close_received),
+            close_frame.size() - close_received, 0);
+        if (count > 0)
+            close_received += static_cast<std::size_t>(count);
+        else if (count < 0 && errno == EINTR)
+            continue;
+        else
+            break;
+    }
+    ::close(fd);
+    loop.join();
+
+    const auto parsed = drogonx::ws::parse_frame(
+        std::span<const std::byte>{close_frame.data(), close_received}, false, 4096);
+    require(parsed.status == drogonx::ws::FrameStatus::complete &&
+            parsed.frame.opcode == 8 && parsed.frame.payload.size() == 2 &&
+            parsed.frame.payload[0] == std::byte{0x03} &&
+            parsed.frame.payload[1] == std::byte{0xe9},
+            "graceful WebSocket shutdown sends Close code 1001 Going Away");
+    require(server.stats().active_connections == 0,
+            "graceful WebSocket shutdown releases the connection slot");
+#else
+    require(true, "WebSocket graceful shutdown skipped without Linux and OpenSSL");
+#endif
+}
+
 void test_websocket_server_end_to_end()
 {
 #if defined(DROGONX_HAS_OPENSSL) && defined(__linux__)
@@ -2417,10 +2649,12 @@ int main()
     test_tls_local_handshake();
     test_https_server_end_to_end();
     test_websocket_server_end_to_end();
+    test_websocket_graceful_shutdown_code();
     test_simdjson_adapter();
 #if defined(__linux__)
     test_epoll_reactor();
     test_http_router_server_end_to_end();
+    test_http_server_graceful_stop_drains_async_response();
     test_http_server_idle_timeout();
     test_http_server_connection_slot_reuse();
     test_http_server_group_end_to_end();

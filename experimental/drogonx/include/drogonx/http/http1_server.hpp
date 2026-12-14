@@ -7,7 +7,6 @@
 #include <drogonx/ws/websocket_handshake.hpp>
 #include <drogonx/ws/websocket_session.hpp>
 #include <drogonx/runtime/bounded_worker_pool.hpp>
-#include <drogonx/runtime/bounded_mpmc_queue.hpp>
 
 #include <array>
 #include <atomic>
@@ -41,9 +40,6 @@ template <std::size_t MaxConnections = 128,
           std::size_t MaxWebSocketMessageBytes = (RxCapacity > 14 ? RxCapacity - 14 : 0)>
 class Http1Server final {
     static_assert(MaxConnections > 0, "server requires at least one connection slot");
-    static_assert(AsyncQueueCapacity >= 2 &&
-                  (AsyncQueueCapacity & (AsyncQueueCapacity - 1)) == 0,
-                  "async queue capacity must be a power of two");
     static_assert(RxCapacity > 14, "receive capacity must fit a WebSocket frame header");
     static_assert(MaxWebSocketMessageBytes > 0 &&
                   MaxWebSocketMessageBytes <= RxCapacity - 14,
@@ -70,8 +66,6 @@ public:
         std::uint64_t requests{0};
         std::uint64_t malformed_requests{0};
         std::uint64_t overload_responses{0};
-        std::uint64_t async_completions{0};
-        std::uint64_t async_completion_overflows{0};
         std::uint64_t bytes_received{0};
         std::uint64_t bytes_sent{0};
         std::uint64_t tls_handshakes_completed{0};
@@ -152,12 +146,7 @@ public:
     void enable_async_workers(std::size_t worker_count) {
         if (listener_fd_ >= 0 || stopped_ || async_pool_)
             throw std::logic_error("async workers must be enabled once before start");
-        auto completions =
-            std::make_unique<runtime::BoundedMpmcQueue<Connection *, AsyncQueueCapacity>>();
-        auto pool =
-            std::make_unique<runtime::BoundedWorkerPool<AsyncQueueCapacity>>(worker_count);
-        async_completions_ = std::move(completions);
-        async_pool_ = std::move(pool);
+        async_pool_ = std::make_unique<runtime::BoundedWorkerPool<AsyncQueueCapacity>>(worker_count);
     }
 
     ~Http1Server() { stop_on_loop_thread(); }
@@ -231,7 +220,24 @@ public:
     // Run on the thread that called start(). request_stop() may be called from
     // another thread; cleanup and descriptor ownership stay on this loop thread.
     void run() noexcept {
+        bool graceful_stopping = false;
+        std::chrono::steady_clock::time_point graceful_deadline{};
         while (!stop_requested_.load(std::memory_order_acquire)) {
+            if (!graceful_stopping &&
+                graceful_stop_requested_.exchange(false, std::memory_order_acq_rel)) {
+                graceful_stopping = true;
+                graceful_deadline = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds{
+                        graceful_timeout_ms_.load(std::memory_order_relaxed)};
+                begin_graceful_stop();
+            }
+
+            if (graceful_stopping) {
+                if (active_connection_count_.load(std::memory_order_acquire) == 0 ||
+                    std::chrono::steady_clock::now() >= graceful_deadline)
+                    break;
+            }
+
             auto wait_duration = std::chrono::milliseconds{1000};
             if (idle_timeout_.count() > 0) {
                 wait_duration = idle_timeout_ / 4;
@@ -240,6 +246,14 @@ public:
                 if (wait_duration > std::chrono::milliseconds{100})
                     wait_duration = std::chrono::milliseconds{100};
             }
+            if (graceful_stopping) {
+                const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    graceful_deadline - std::chrono::steady_clock::now());
+                if (remaining < wait_duration)
+                    wait_duration = remaining > std::chrono::milliseconds{1}
+                                        ? remaining : std::chrono::milliseconds{1};
+            }
+
             if (reactor_.run_once(wait_duration) < 0) {
                 stop_requested_.store(true, std::memory_order_release);
                 break;
@@ -252,6 +266,23 @@ public:
 
     void request_stop() noexcept {
         stop_requested_.store(true, std::memory_order_release);
+        reactor_.wake();
+    }
+
+    // Stop accepting new clients, drain in-flight HTTP/async responses and
+    // close WebSockets with 1001. At the deadline remaining sockets are closed.
+    // Worker callbacks must still return before the server can be destroyed.
+    void request_graceful_stop(std::chrono::milliseconds timeout =
+                                   std::chrono::milliseconds{5000}) noexcept {
+        const auto now = std::chrono::steady_clock::now();
+        const auto maximum = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::time_point::max() - now);
+        if (timeout.count() < 0)
+            timeout = std::chrono::milliseconds{0};
+        if (timeout > maximum)
+            timeout = maximum;
+        graceful_timeout_ms_.store(timeout.count(), std::memory_order_relaxed);
+        graceful_stop_requested_.store(true, std::memory_order_release);
         reactor_.wake();
     }
 
@@ -269,8 +300,6 @@ public:
             requests_.load(std::memory_order_relaxed),
             malformed_requests_.load(std::memory_order_relaxed),
             overload_responses_.load(std::memory_order_relaxed),
-            async_completions_processed_.load(std::memory_order_relaxed),
-            async_completion_overflows_.load(std::memory_order_relaxed),
             bytes_received_.load(std::memory_order_relaxed),
             bytes_sent_.load(std::memory_order_relaxed),
             tls_handshakes_completed_.load(std::memory_order_relaxed),
@@ -315,6 +344,7 @@ private:
         bool websocket_handshake_pending{false};
         bool websocket_close_after_write{false};
         bool websocket_read_paused_for_write{false};
+        bool websocket_shutdown_pending{false};
         std::size_t websocket_output_size{0};
         std::size_t websocket_output_offset{0};
         // Large WebSocket buffers are allocated only after a successful Upgrade.
@@ -375,6 +405,7 @@ private:
             slot->websocket_handshake_pending = false;
             slot->websocket_close_after_write = false;
             slot->websocket_read_paused_for_write = false;
+            slot->websocket_shutdown_pending = false;
             slot->websocket_output_size = 0;
             slot->websocket_output_offset = 0;
             slot->websocket_storage.reset();
@@ -664,56 +695,35 @@ private:
             handled && response_size != 0 && response_size <= TxCapacity;
         connection->async_response_size =
             connection->async_success ? response_size : 0;
-        if (server->async_completions_ == nullptr ||
-            !server->async_completions_->try_push(connection)) {
-            server->async_completion_overflow_.store(true, std::memory_order_release);
-            server->async_completion_overflows_.fetch_add(
-                1, std::memory_order_relaxed);
-        }
+        connection->async_done.store(true, std::memory_order_release);
         server->reactor_.wake();
-    }
-
-    void finish_async_completion(Connection &connection) noexcept {
-        if (!connection.async_done.exchange(false, std::memory_order_acq_rel))
-            return;
-        async_completions_processed_.fetch_add(1, std::memory_order_relaxed);
-        if (!connection.active || !connection.async_pending)
-            return;
-        connection.async_pending = false;
-        connection.last_activity = std::chrono::steady_clock::now();
-        if (connection.peer_half_closed)
-            connection.close_after_response = true;
-        if (connection.async_abort || !connection.async_success ||
-            !connection.state.begin_response(
-                std::span<const char>{connection.response_buffer.data(),
-                                      connection.async_response_size})) {
-            close_connection(connection);
-            return;
-        }
-        if (!reactor_.modify(connection.registration, EPOLLOUT | EPOLLRDHUP)) {
-            close_connection(connection);
-            return;
-        }
-        write_ready(connection);
     }
 
     void drain_async_completions() noexcept {
         if (!async_pool_)
             return;
-
-        Connection *completed = nullptr;
-        while (async_completions_ != nullptr &&
-               async_completions_->try_pop(completed)) {
-            if (completed != nullptr)
-                finish_async_completion(*completed);
-        }
-
-        // async_done remains authoritative. Scan the fixed table only if the
-        // bounded completion ring overflowed; normal draining is O(completions).
-        if (async_completion_overflow_.exchange(false, std::memory_order_acq_rel)) {
-            for (auto &connection :
-                 std::span<Connection>{connections_.get(), MaxConnections})
-                finish_async_completion(connection);
+        for (auto &connection :
+             std::span<Connection>{connections_.get(), MaxConnections}) {
+            if (!connection.async_done.exchange(false, std::memory_order_acq_rel))
+                continue;
+            if (!connection.active || !connection.async_pending)
+                continue;
+            connection.async_pending = false;
+            connection.last_activity = std::chrono::steady_clock::now();
+            if (connection.peer_half_closed)
+                connection.close_after_response = true;
+            if (connection.async_abort || !connection.async_success ||
+                !connection.state.begin_response(
+                    std::span<const char>{connection.response_buffer.data(),
+                                          connection.async_response_size})) {
+                close_connection(connection);
+                continue;
+            }
+            if (!reactor_.modify(connection.registration, EPOLLOUT | EPOLLRDHUP)) {
+                close_connection(connection);
+                continue;
+            }
+            write_ready(connection);
         }
     }
 
@@ -948,8 +958,19 @@ private:
             }
             connection.websocket = true;
             websocket_upgrades_.fetch_add(1, std::memory_order_relaxed);
+            if (connection.websocket_shutdown_pending) {
+                connection.websocket_shutdown_pending = false;
+                queue_websocket_close(connection, 1001);
+                return;
+            }
             if (!reactor_.modify(connection.registration, EPOLLIN | EPOLLRDHUP))
                 close_connection(connection);
+            return;
+        }
+
+        if (connection.websocket_shutdown_pending) {
+            connection.websocket_shutdown_pending = false;
+            queue_websocket_close(connection, 1001);
             return;
         }
 
@@ -1086,6 +1107,7 @@ private:
         connection.websocket_handshake_pending = false;
         connection.websocket_close_after_write = false;
         connection.websocket_read_paused_for_write = false;
+        connection.websocket_shutdown_pending = false;
         connection.websocket_output_size = 0;
         connection.websocket_output_offset = 0;
         connection.websocket_storage.reset();
@@ -1108,6 +1130,52 @@ private:
         connection.async_done.store(false, std::memory_order_relaxed);
     }
 
+    void close_listener() noexcept {
+        if (listener_fd_ >= 0) {
+            (void)reactor_.remove(listener_registration_);
+            ::close(listener_fd_);
+            listener_fd_ = -1;
+        }
+    }
+
+    void begin_graceful_stop() noexcept {
+        close_listener();
+        for (auto &connection :
+             std::span<Connection>{connections_.get(), MaxConnections}) {
+            if (!connection.active)
+                continue;
+            if (connection.async_pending) {
+                connection.close_after_response = true;
+                continue;
+            }
+#if defined(DROGONX_HAS_OPENSSL)
+            if (connection.websocket_handshake_pending) {
+                connection.websocket_shutdown_pending = true;
+                continue;
+            }
+            if (connection.websocket) {
+                if (connection.websocket_close_after_write)
+                    continue;
+                if (connection.websocket_output_size != 0) {
+                    connection.websocket_shutdown_pending = true;
+                } else {
+                    queue_websocket_close(connection, 1001);
+                }
+                continue;
+            }
+            if (connection.tls_handshake_pending) {
+                close_connection(connection);
+                continue;
+            }
+#endif
+            if (connection.state.response_pending()) {
+                connection.close_after_response = true;
+                continue;
+            }
+            close_connection(connection);
+        }
+    }
+
     void close_idle_connections() noexcept {
         if (idle_timeout_.count() <= 0)
             return;
@@ -1127,11 +1195,7 @@ private:
         // Join worker callbacks before reclaiming their connection contexts.
         if (async_pool_)
             async_pool_->stop();
-        if (listener_fd_ >= 0) {
-            (void)reactor_.remove(listener_registration_);
-            ::close(listener_fd_);
-            listener_fd_ = -1;
-        }
+        close_listener();
         for (auto &connection : std::span<Connection>{connections_.get(), MaxConnections})
             close_connection(connection);
     }
@@ -1143,9 +1207,6 @@ private:
     std::array<std::size_t, MaxConnections> free_slots_{};
     std::size_t free_slot_count_{MaxConnections};
     std::unique_ptr<runtime::BoundedWorkerPool<AsyncQueueCapacity>> async_pool_;
-    std::unique_ptr<runtime::BoundedMpmcQueue<
-        Connection *, AsyncQueueCapacity>> async_completions_;
-    std::atomic<bool> async_completion_overflow_{false};
 #if defined(DROGONX_HAS_OPENSSL)
     const net::TlsContext *tls_context_{nullptr};
     WebSocketHandler websocket_handler_{nullptr};
@@ -1156,6 +1217,8 @@ private:
     bool reuse_port_{false};
     net::EpollReactor::Registration listener_registration_{};
     std::atomic<bool> stop_requested_{false};
+    std::atomic<bool> graceful_stop_requested_{false};
+    std::atomic<std::int64_t> graceful_timeout_ms_{5000};
     bool stopped_{false};
 
     std::atomic<std::uint64_t> accepted_connections_{0};
@@ -1165,8 +1228,6 @@ private:
     std::atomic<std::uint64_t> requests_{0};
     std::atomic<std::uint64_t> malformed_requests_{0};
     std::atomic<std::uint64_t> overload_responses_{0};
-    std::atomic<std::uint64_t> async_completions_processed_{0};
-    std::atomic<std::uint64_t> async_completion_overflows_{0};
     std::atomic<std::uint64_t> bytes_received_{0};
     std::atomic<std::uint64_t> bytes_sent_{0};
     std::atomic<std::uint64_t> tls_handshakes_completed_{0};
