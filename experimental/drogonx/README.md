@@ -133,34 +133,24 @@ With Clang and libFuzzer installed:
     cmake -S experimental/drogonx -B build/drogonx-fuzz -DCMAKE_CXX_COMPILER=clang++ -DBUILD_TESTING=OFF -DDROGONX_BUILD_FUZZERS=ON
     cmake --build build/drogonx-fuzz --parallel
     ./build/drogonx-fuzz/drogonx_fuzz_http_request -runs=10000
+    ./build/drogonx-fuzz/drogonx_fuzz_http_response -runs=10000
     ./build/drogonx-fuzz/drogonx_fuzz_chunked_body -runs=10000
     ./build/drogonx-fuzz/drogonx_fuzz_websocket_frame -runs=10000
+    ./build/drogonx-fuzz/drogonx_fuzz_websocket_session -runs=10000
 
 Dedicated CI jobs compile the benchmark, run a small loopback smoke test and execute
-bounded libFuzzer smoke runs. They validate build/runtime safety only; they do not
-produce publishable performance claims.
+bounded libFuzzer smoke runs for HTTP request/response parsing, chunked decoding,
+WebSocket frame parsing and WebSocket session state. They validate build/runtime safety
+only; they do not produce publishable performance claims.
 
-## Build, install and consume
-
-Build and test from this repository:
+## Build and test
 
     cmake -S experimental/drogonx -B build/drogonx -DCMAKE_BUILD_TYPE=Release
     cmake --build build/drogonx --parallel
     ctest --test-dir build/drogonx --output-on-failure
-    cmake --install build/drogonx --prefix /path/to/drogonx-install
 
-In another CMake project, use the exported package:
-
-    find_package(DrogonX CONFIG REQUIRED)
-    target_link_libraries(my_application PRIVATE DrogonX::Framework)
-
-The umbrella header is `<drogonx/drogonx.hpp>`. Optional OpenSSL, SQLite, libpq and
-simdjson integrations are exported only when their development packages were found
-when DrogonX was configured; the installed package config loads the matching imported
-dependencies. Linux NUMA, epoll, HTTP server/client and io_uring primitives are Linux-only.
-
-GitHub Actions covers Linux and Windows Debug/Release, PostgreSQL integration,
-ASan/UBSan, benchmark smoke, libFuzzer smoke and an install/find_package consumer build.
+GitHub Actions builds Linux and Windows Debug/Release and runs Linux ASan + UBSan.
+Linux NUMA, epoll, HTTP server and synchronous client primitives are Linux-only.
 
 ## Important contracts
 
@@ -171,9 +161,7 @@ ASan/UBSan, benchmark smoke, libFuzzer smoke and an install/find_package consume
 - Publish router only after registration is complete; do not mutate during lookup.
 - HTTP request/response views refer to backing buffers and must not outlive them.
 - Full connection buffers reject more input rather than silently grow.
-- HTTP handlers run on the event-loop thread by default and must not block. The optional
-  bounded async worker mode moves HTTP handlers to worker threads; callbacks must be
-  thread-safe. WebSocket callbacks remain synchronous on the event-loop thread.
+- HTTP user handlers run synchronously on the event-loop thread. They must not block.
 - The synchronous client timeout covers socket connect/send/read but not blocking DNS
   resolver time.
 - WebSocket session payload spans refer to internal session buffers and may be
@@ -181,27 +169,26 @@ ASan/UBSan, benchmark smoke, libFuzzer smoke and an install/find_package consume
 - Database acquisition blocks or times out intentionally; it does not make a driver
   asynchronous.
 
-## Remaining end-to-end work
+## Remaining production milestones
 
-1. Integrate the tested io_uring ring as a live HTTP transport backend, with runtime
-   feature detection, epoll fallback, cancellation and full network correctness tests.
-2. Add persistent/non-blocking HTTP client connections, a bounded connection pool and
-   an asynchronous DNS/resolver strategy. The current client opens one connection per
-   request and system DNS resolution may block.
-3. Add audited HTTP/2 and HTTP/3 implementations and protocol negotiation.
-4. Complete WebSocket support with outbound fragmentation, subprotocol/extension
-   negotiation, async message callbacks, per-connection timers and broader close/error
-   lifecycle tests. The current server callback is synchronous and message responses
-   are single-frame.
-5. Expand the JSON layer beyond the optional simdjson DOM adapter with request/response
-   serialization, typed conversion and bounded output APIs.
-6. Integrate SQLite/PostgreSQL drivers with the generic pool, health checks, transaction
-   ownership, cancellation/timeouts and non-blocking database completion.
-7. Add TLS certificate reload, handshake/idle deadlines, graceful close-notify handling
-   and operational policy hooks.
-8. Add metrics, tracing, structured logs and overload/connection observability.
-9. Extend fuzzing beyond CI smoke runs and publish reproducible benchmark comparisons
-   against Drogon/Trantor and other relevant frameworks on controlled hardware.
+1. A persistent/non-blocking HTTP client with connection pooling, robust cancellation,
+   bounded DNS resolution and request pipelining policy.
+2. Integrate io_uring as an optional HTTP transport backend with runtime feature
+   detection, epoll fallback, cancellation and full socket-level correctness tests.
+3. HTTP/2 support, then HTTP/3/QUIC only after protocol and dependency audits.
+4. Public JSON request/response APIs with explicit ownership/lifetime rules, typed
+   serialization and simdjson-enabled tests.
+5. Production database pool wiring, migrations, transaction-scoped leases, cancellation,
+   reconnect/backoff and non-blocking PostgreSQL integration with the event loop.
+6. WebSocket subprotocol negotiation, fragmented outbound messages, bounded asynchronous
+   callbacks, graceful close deadlines and optional extension negotiation.
+7. Production configuration, structured logging, metrics/tracing hooks, graceful server
+   shutdown, signal integration, certificate reload and resource-limit controls.
+8. Broader fuzz corpora, longer-running sanitizer/fuzzer campaigns, multi-client stress,
+   slow-client/backpressure tests and fault injection.
+9. Reproducible benchmark suites for latency percentiles, throughput, CPU, allocations,
+   RSS and scaling against Drogon/Trantor, Actix Web and other comparable servers on
+   identical hardware and workload configurations.
 
 The goal is best-in-class latency and resource efficiency, not a predetermined benchmark
 claim. Targets such as 20 million requests/second depend on hardware, protocol, payload,
