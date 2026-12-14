@@ -172,10 +172,15 @@ int main(int argc, char **argv)
         "GET /bench HTTP/1.1\r\nHost: 127.0.0.1\r\n"
         "Connection: close\r\n\r\n";
 
-    const auto begin = std::chrono::steady_clock::now();
+    std::atomic<std::size_t> ready_clients{0};
+    std::atomic<bool> start_clients{false};
     for (std::size_t thread_index = 0; thread_index < thread_count; ++thread_index) {
         clients.emplace_back([&, thread_index] {
             (void)thread_index;
+            ready_clients.fetch_add(1, std::memory_order_release);
+            ready_clients.notify_one();
+            start_clients.wait(false, std::memory_order_acquire);
+
             const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
             if (fd < 0) {
                 errors.fetch_add(requests_per_thread, std::memory_order_relaxed);
@@ -224,6 +229,19 @@ int main(int argc, char **argv)
             ::close(fd);
         });
     }
+
+    // Start timing only after every client thread exists and is parked at
+    // the barrier. Thread creation/scheduling setup is excluded; connect and
+    // request/response work remain inside the measured interval.
+    for (;;) {
+        const auto ready = ready_clients.load(std::memory_order_acquire);
+        if (ready == thread_count)
+            break;
+        ready_clients.wait(ready, std::memory_order_relaxed);
+    }
+    const auto begin = std::chrono::steady_clock::now();
+    start_clients.store(true, std::memory_order_release);
+    start_clients.notify_all();
 
     for (auto &client : clients)
         client.join();
