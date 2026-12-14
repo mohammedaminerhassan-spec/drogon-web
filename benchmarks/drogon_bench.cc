@@ -1,0 +1,735 @@
+// drogon_bench - reproducible benchmark driver for drogon-web.
+//
+// Modes:
+//   server    HTTP/1.1 + WebSocket echo server used as the bench target.
+//             Endpoints: GET / -> "ok", GET /json, POST /echo (body echo),
+//             POST /upload (counts body bytes), GET /big?bytes=N,
+//             WS /echo (echoes every message back with the same type).
+//   client    Async HTTP client load generator against any HTTP server
+//             (drogon, nginx, ... on the same host): fixed total requests,
+//             bounded in-flight window, latency percentiles, errors,
+//             process peak RSS and CPU time.
+//   wsclient  Ping-pong WebSocket load generator (send next message only
+//             after the echo of the previous one, per connection).
+//   db        SQLite3 ORM throughput: sync inserts, primary-key selects
+//             and transactional batch inserts, each timed separately.
+//   redis     Redis SET/GET throughput through the sync client API.
+//
+// Every mode prints one "key=value" summary block at the end so results
+// can be captured and compared across runs and machines. Numbers are
+// only meaningful for identical hardware, compiler, payload and load;
+// see benchmarks/README.md.
+
+#include <drogon/drogon.h>
+#include <drogon/config.h>
+#include <trantor/net/EventLoopThread.h>
+#include <trantor/net/InetAddress.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <future>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#if USE_SQLITE3
+#include <drogon/orm/DbClient.h>
+#endif
+#if defined(USE_REDIS)
+#include <drogon/nosql/RedisClient.h>
+#endif
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
+
+namespace
+{
+
+using Clock = std::chrono::steady_clock;
+
+struct Options
+{
+    std::string mode{"client"};
+    std::string host{"127.0.0.1"};
+    uint16_t port{18080};
+    std::string path{"/"};
+    std::string method{"GET"};
+    std::string body;
+    size_t bodySize{0};
+    long long requests{10000};
+    long long concurrency{50};
+    long long clients{10};
+    long long messages{1000};
+    long long ops{10000};
+    double timeoutSeconds{30.0};
+    size_t threads{0};
+    std::string dbFile{"drogon_bench.db"};
+};
+
+Options parseOptions(int argc, char *argv[])
+{
+    Options opt;
+    if (argc > 1)
+        opt.mode = argv[1];
+    for (int i = 2; i < argc; ++i)
+    {
+        std::string_view arg{argv[i]};
+        const auto eq = arg.find('=');
+        if (eq == std::string_view::npos)
+            continue;
+        const std::string_view key = arg.substr(0, eq);
+        const std::string_view value = arg.substr(eq + 1);
+        auto setStr = [&value](std::string &dst) { dst.assign(value); };
+        if (key == "--host")
+            setStr(opt.host);
+        else if (key == "--port")
+            opt.port = static_cast<uint16_t>(std::stoul(std::string{value}));
+        else if (key == "--path")
+            setStr(opt.path);
+        else if (key == "--method")
+            setStr(opt.method);
+        else if (key == "--body")
+            setStr(opt.body);
+        else if (key == "--body-size")
+            opt.bodySize = std::stoull(std::string{value});
+        else if (key == "--requests")
+            opt.requests = std::stoll(std::string{value});
+        else if (key == "--request")
+            opt.requests = std::stoll(std::string{value});
+        else if (key == "--concurrency")
+            opt.concurrency = std::stoll(std::string{value});
+        else if (key == "--clients")
+            opt.clients = std::stoll(std::string{value});
+        else if (key == "--messages")
+            opt.messages = std::stoll(std::string{value});
+        else if (key == "--ops")
+            opt.ops = std::stoll(std::string{value});
+        else if (key == "--timeout")
+            opt.timeoutSeconds = std::stod(std::string{value});
+        else if (key == "--threads")
+            opt.threads = std::stoull(std::string{value});
+        else if (key == "--file" || key == "--db")
+            setStr(opt.dbFile);
+    }
+    if (opt.bodySize > 0)
+        opt.body.assign(opt.bodySize, 'x');
+    else if (!opt.body.empty())
+        opt.bodySize = opt.body.size();
+    return opt;
+}
+
+void printResourceUsage(const char *label)
+{
+#if defined(__linux__)
+    struct rusage ru {};
+    if (getrusage(RUSAGE_SELF, &ru) == 0)
+    {
+        const double cpuSeconds =
+            ru.ru_utime.tv_sec + ru.ru_utime.tv_usec / 1e6 +
+            ru.ru_stime.tv_sec + ru.ru_stime.tv_usec / 1e6;
+        std::printf("%s.peak_rss_kb=%ld\n", label, ru.ru_maxrss);
+        std::printf("%s.cpu_seconds=%.3f\n", label, cpuSeconds);
+    }
+#else
+    std::printf("%s.peak_rss_kb=n/a\n", label);
+    std::printf("%s.cpu_seconds=n/a\n", label);
+#endif
+}
+
+void printPercentiles(const char *label,
+                      const std::vector<uint64_t> &latenciesUs,
+                      double elapsedSeconds,
+                      long long total,
+                      long long errors)
+{
+    std::vector<uint64_t> sorted = latenciesUs;
+    std::sort(sorted.begin(), sorted.end());
+    auto pct = [&sorted](double p) -> uint64_t {
+        if (sorted.empty())
+            return 0;
+        size_t idx = static_cast<size_t>(p * static_cast<double>(
+                                              sorted.size() - 1));
+        return sorted[idx];
+    };
+    const double rps =
+        elapsedSeconds > 0 ? static_cast<double>(total) / elapsedSeconds : 0;
+    std::printf("%s.requests=%lld\n", label, total);
+    std::printf("%s.errors=%lld\n", label, errors);
+    std::printf("%s.elapsed_seconds=%.3f\n", label, elapsedSeconds);
+    std::printf("%s.requests_per_second=%.1f\n", label, rps);
+    std::printf("%s.latency_us.p50=%llu\n", label,
+                static_cast<unsigned long long>(pct(0.50)));
+    std::printf("%s.latency_us.p95=%llu\n", label,
+                static_cast<unsigned long long>(pct(0.95)));
+    std::printf("%s.latency_us.p99=%llu\n", label,
+                static_cast<unsigned long long>(pct(0.99)));
+    std::printf("%s.latency_us.max=%llu\n", label,
+                static_cast<unsigned long long>(
+                    sorted.empty() ? 0 : sorted.back()));
+    printResourceUsage(label);
+    std::fflush(stdout);
+}
+
+uint64_t elapsedUs(Clock::time_point start, Clock::time_point end)
+{
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(end - start)
+            .count());
+}
+
+// ---------------------------------------------------------------- server
+
+class BenchWsController : public drogon::WebSocketController<BenchWsController>
+{
+  public:
+    void handleNewMessage(const drogon::WebSocketConnectionPtr &conn,
+                          std::string &&message,
+                          const drogon::WebSocketMessageType &type) override
+    {
+        const auto echoType =
+            type == drogon::WebSocketMessageType::Binary
+                ? drogon::WebSocketMessageType::Binary
+                : drogon::WebSocketMessageType::Text;
+        conn->send(std::string_view{message}, echoType);
+    }
+    void handleNewConnection(const drogon::HttpRequestPtr &,
+                             const drogon::WebSocketConnectionPtr &) override
+    {
+    }
+    void handleConnectionClosed(
+        const drogon::WebSocketConnectionPtr &) override
+    {
+    }
+
+    WS_PATH_LIST_BEGIN
+    WS_PATH_ADD("/echo");
+    WS_PATH_LIST_END
+};
+
+int runServer(const Options &opt)
+{
+    auto &app = drogon::app();
+    const size_t threads = opt.threads == 0
+                               ? std::max<size_t>(
+                                     2,
+                                     std::thread::hardware_concurrency())
+                               : opt.threads;
+    app.setThreadNum(threads);
+    // Media-upload measurements exceed the 1 MiB default body cap.
+    app.setClientMaxBodySize(256 * 1024 * 1024);
+    app.setClientMaxMemoryBodySize(256 * 1024 * 1024);
+    app.addListener("0.0.0.0", opt.port);
+
+    app.registerHandler(
+        "/",
+        [](const drogon::HttpRequestPtr &,
+           std::function<void(const drogon::HttpResponsePtr &)> &&cb) {
+            auto resp = drogon::HttpResponse::newHttpResponse();
+            resp->setBody("ok");
+            cb(resp);
+        },
+        {drogon::Get});
+    app.registerHandler(
+        "/json",
+        [](const drogon::HttpRequestPtr &,
+           std::function<void(const drogon::HttpResponsePtr &)> &&cb) {
+            drogon::JsonValue body(drogon::JsonValue::Type::Object);
+            body["hello"] = drogon::JsonValue("world");
+            body["n"] = drogon::JsonValue(42);
+            cb(drogon::HttpResponse::newHttpJsonResponse(body));
+        },
+        {drogon::Get});
+    app.registerHandler(
+        "/echo",
+        [](const drogon::HttpRequestPtr &req,
+           std::function<void(const drogon::HttpResponsePtr &)> &&cb) {
+            auto resp = drogon::HttpResponse::newHttpResponse();
+            resp->setBody(std::string{req->getBody()});
+            cb(resp);
+        },
+        {drogon::Post, drogon::Put});
+    app.registerHandler(
+        "/upload",
+        [](const drogon::HttpRequestPtr &req,
+           std::function<void(const drogon::HttpResponsePtr &)> &&cb) {
+            auto resp = drogon::HttpResponse::newHttpResponse();
+            resp->setContentTypeString("text/plain");
+            resp->setBody(std::to_string(req->getBody().size()));
+            cb(resp);
+        },
+        {drogon::Post, drogon::Put});
+    app.registerHandler(
+        "/big",
+        [](const drogon::HttpRequestPtr &req,
+           std::function<void(const drogon::HttpResponsePtr &)> &&cb) {
+            size_t bytes = 1024;
+            try
+            {
+                const std::string text = req->getParameter("bytes");
+                if (!text.empty())
+                    bytes = std::stoull(text);
+            }
+            catch (...)
+            {
+            }
+            bytes = (std::min)(bytes, static_cast<size_t>(16 * 1024 * 1024));
+            auto resp = drogon::HttpResponse::newHttpResponse();
+            resp->setBody(std::string(bytes, 'x'));
+            cb(resp);
+        },
+        {drogon::Get});
+
+    std::printf("drogon_bench server listening port=%u threads=%zu\n",
+                static_cast<unsigned>(opt.port),
+                threads);
+    std::fflush(stdout);
+    app.run();
+    return 0;
+}
+
+// ---------------------------------------------------------------- client
+
+struct HttpClientState
+{
+    std::atomic<long long> issued{0};
+    std::atomic<long long> completed{0};
+    std::atomic<long long> errors{0};
+    std::vector<uint64_t> latenciesUs;
+    std::vector<Clock::time_point> starts;
+    long long total{0};
+    long long window{1};
+    drogon::HttpClientPtr client;
+    trantor::EventLoop *loop{nullptr};
+    std::string path;
+    drogon::HttpMethod method{drogon::Get};
+    std::string body;
+    double timeoutSeconds{30.0};
+    std::shared_ptr<std::promise<void>> done;
+};
+
+void issueMore(const std::shared_ptr<HttpClientState> &st)
+{
+    while (true)
+    {
+        const long long issued = st->issued.load(std::memory_order_relaxed);
+        const long long completed =
+            st->completed.load(std::memory_order_relaxed);
+        if (issued >= st->total || issued - completed >= st->window)
+            return;
+        const long long seq =
+            st->issued.fetch_add(1, std::memory_order_relaxed);
+        if (seq >= st->total)
+            return;
+        st->starts[static_cast<size_t>(seq)] = Clock::now();
+        auto req = drogon::HttpRequest::newHttpRequest();
+        req->setMethod(st->method);
+        req->setPath(st->path);
+        if (!st->body.empty())
+            req->setBody(st->body);
+        st->client->sendRequest(
+            req,
+            [st, seq](drogon::ReqResult result,
+                      const drogon::HttpResponsePtr &resp) {
+                const auto us = elapsedUs(
+                    st->starts[static_cast<size_t>(seq)], Clock::now());
+                st->latenciesUs[static_cast<size_t>(seq)] = us;
+                if (result != drogon::ReqResult::Ok || !resp ||
+                    resp->statusCode() != drogon::HttpStatusCode::k200OK)
+                {
+                    st->errors.fetch_add(1, std::memory_order_relaxed);
+                }
+                const long long doneNow =
+                    st->completed.fetch_add(1, std::memory_order_acq_rel) + 1;
+                if (doneNow >= st->total)
+                {
+                    st->done->set_value();
+                    st->loop->quit();
+                    return;
+                }
+                issueMore(st);
+            },
+            st->timeoutSeconds);
+    }
+}
+
+int runClient(const Options &opt)
+{
+    auto st = std::make_shared<HttpClientState>();
+    st->total = opt.requests;
+    st->window = (std::max)(1LL, opt.concurrency);
+    st->path = opt.path;
+    st->body = opt.body;
+    st->timeoutSeconds = opt.timeoutSeconds;
+    st->done = std::make_shared<std::promise<void>>();
+    st->latenciesUs.assign(static_cast<size_t>(st->total), 0);
+    st->starts.assign(static_cast<size_t>(st->total), Clock::now());
+    if (opt.method == "POST")
+        st->method = drogon::Post;
+    else if (opt.method == "PUT")
+        st->method = drogon::Put;
+    else if (opt.method == "DELETE")
+        st->method = drogon::Delete;
+    else if (opt.method == "HEAD")
+        st->method = drogon::Head;
+    else
+        st->method = drogon::Get;
+
+    trantor::EventLoopThread elt{"drogon-bench-client"};
+    elt.run();
+    st->loop = elt.getLoop();
+    st->client = drogon::HttpClient::newHttpClient(opt.host, opt.port,
+                                                   false, st->loop);
+    auto doneFuture = st->done->get_future();
+    const auto wallStart = Clock::now();
+    st->loop->queueInLoop([st]() { issueMore(st); });
+    doneFuture.get();
+    const double elapsed =
+        std::chrono::duration<double>(Clock::now() - wallStart).count();
+    printPercentiles("http.client", st->latenciesUs, elapsed, st->total,
+                     st->errors.load());
+    // elt destructor stops and joins the loop thread.
+    return st->errors.load() == 0 ? 0 : 1;
+}
+
+// ---------------------------------------------------------------- wsclient
+
+struct WsState
+{
+    long long perConnection{0};
+    long long totalClients{0};
+    std::atomic<long long> finishedConnections{0};
+    std::atomic<long long> errors{0};
+    std::atomic<bool> signalled{false};
+    // Written only on the client loop thread; read after the watchdog
+    // thread has been joined.
+    std::vector<uint64_t> latenciesUs;
+    trantor::EventLoop *loop{nullptr};
+    std::shared_ptr<std::promise<void>> done;
+};
+
+struct WsConnectionState
+{
+    // Anchors the client object for the whole connection lifetime.
+    drogon::WebSocketClientPtr client;
+    drogon::WebSocketConnectionPtr conn;
+    long long sent{0};
+    long long received{0};
+    Clock::time_point lastSend;
+    bool finished{false};
+};
+
+void wsSendNext(const std::shared_ptr<WsConnectionState> &cs,
+                const std::shared_ptr<WsState> &st)
+{
+    if (cs->finished || !cs->conn || cs->sent >= st->perConnection)
+        return;
+    cs->lastSend = Clock::now();
+    ++cs->sent;
+    static const std::string payload(64, 'x');
+    cs->conn->send(std::string_view{payload},
+                   drogon::WebSocketMessageType::Text);
+}
+
+void wsSignalDoneIfComplete(const std::shared_ptr<WsState> &st)
+{
+    if (st->finishedConnections.load(std::memory_order_acquire) >=
+            st->totalClients &&
+        !st->signalled.exchange(true, std::memory_order_acq_rel))
+    {
+        st->done->set_value();
+        st->loop->quit();
+    }
+}
+
+void wsFinishConnection(const std::shared_ptr<WsConnectionState> &cs,
+                        const std::shared_ptr<WsState> &st,
+                        bool failed)
+{
+    if (cs->finished)
+        return;
+    cs->finished = true;
+    if (failed)
+        st->errors.fetch_add(1, std::memory_order_relaxed);
+    if (cs->conn)
+        cs->conn->shutdown();
+    st->finishedConnections.fetch_add(1, std::memory_order_acq_rel);
+    wsSignalDoneIfComplete(st);
+}
+
+int runWsClient(const Options &opt)
+{
+    auto st = std::make_shared<WsState>();
+    st->perConnection = opt.messages;
+    st->totalClients = opt.clients;
+    st->done = std::make_shared<std::promise<void>>();
+    st->latenciesUs.reserve(static_cast<size_t>(opt.clients * opt.messages));
+
+    trantor::EventLoopThread elt{"drogon-bench-ws"};
+    elt.run();
+    st->loop = elt.getLoop();
+    auto doneFuture = st->done->get_future();
+    const auto wallStart = Clock::now();
+
+    for (long long i = 0; i < opt.clients; ++i)
+    {
+        auto cs = std::make_shared<WsConnectionState>();
+        auto wsClient = drogon::WebSocketClient::newWebSocketClient(
+            opt.host, opt.port, false, st->loop);
+        cs->client = wsClient;
+        wsClient->setMessageHandler(
+            [cs, st](std::string &&,
+                     const drogon::WebSocketClientPtr &,
+                     const drogon::WebSocketMessageType &) {
+                if (cs->finished)
+                    return;
+                st->latenciesUs.push_back(
+                    elapsedUs(cs->lastSend, Clock::now()));
+                ++cs->received;
+                if (cs->received >= st->perConnection)
+                {
+                    wsFinishConnection(cs, st, false);
+                    return;
+                }
+                wsSendNext(cs, st);
+            });
+        auto req = drogon::HttpRequest::newHttpRequest();
+        req->setMethod(drogon::Get);
+        req->setPath(opt.path.empty() ? "/echo" : opt.path);
+        wsClient->connectToServer(
+            req,
+            [cs, st](drogon::ReqResult result,
+                     const drogon::HttpResponsePtr &,
+                     const drogon::WebSocketClientPtr &connected) {
+                if (result != drogon::ReqResult::Ok || !connected)
+                {
+                    wsFinishConnection(cs, st, true);
+                    return;
+                }
+                cs->conn = connected->getConnection();
+                wsSendNext(cs, st);
+            });
+    }
+
+    // Completion is signalled by the last finishing connection on the
+    // loop thread. This watchdog only bounds the run: if the overall
+    // timeout expires first, it records one error and ends the run.
+    std::thread watchdog([st, opt, wallStart]() {
+        while (!st->signalled.load(std::memory_order_acquire))
+        {
+            const double elapsed =
+                std::chrono::duration<double>(Clock::now() - wallStart)
+                    .count();
+            if (elapsed > opt.timeoutSeconds)
+            {
+                st->errors.fetch_add(1, std::memory_order_relaxed);
+                if (!st->signalled.exchange(true, std::memory_order_acq_rel))
+                {
+                    st->done->set_value();
+                    st->loop->quit();
+                }
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    });
+
+    doneFuture.get();
+    watchdog.join();
+    const double elapsed =
+        std::chrono::duration<double>(Clock::now() - wallStart).count();
+    const long long total = static_cast<long long>(st->latenciesUs.size());
+    printPercentiles("websocket.client", st->latenciesUs, elapsed, total,
+                     st->errors.load());
+    return st->errors.load() == 0 ? 0 : 1;
+}
+
+// ---------------------------------------------------------------- db
+
+int runDb(const Options &opt)
+{
+#if USE_SQLITE3
+    const auto wallStart = Clock::now();
+    auto client = drogon::orm::DbClient::newSqlite3Client(opt.dbFile, 1);
+    client->execSqlSync("DROP TABLE IF EXISTS drogon_bench");
+    client->execSqlSync(
+        "CREATE TABLE drogon_bench(id INTEGER PRIMARY KEY, v TEXT NOT NULL)");
+
+    const auto t0 = Clock::now();
+    for (long long i = 0; i < opt.ops; ++i)
+    {
+        client->execSqlSync("INSERT INTO drogon_bench(id,v) VALUES(?,?)",
+                            static_cast<int64_t>(i), std::string("value"));
+    }
+    const double insertSecs =
+        std::chrono::duration<double>(Clock::now() - t0).count();
+    std::printf("db.sqlite.insert_sync.ops=%lld\n", opt.ops);
+    std::printf("db.sqlite.insert_sync.per_second=%.1f\n",
+                insertSecs > 0 ? static_cast<double>(opt.ops) / insertSecs
+                               : 0.0);
+
+    const auto t1 = Clock::now();
+    long long found = 0;
+    for (long long i = 0; i < opt.ops; ++i)
+    {
+        auto rows = client->execSqlSync(
+            "SELECT v FROM drogon_bench WHERE id=?", static_cast<int64_t>(i));
+        if (rows.size() == 1)
+            ++found;
+    }
+    const double selectSecs =
+        std::chrono::duration<double>(Clock::now() - t1).count();
+    std::printf("db.sqlite.select_by_id.ops=%lld\n", opt.ops);
+    std::printf("db.sqlite.select_by_id.found=%lld\n", found);
+    std::printf("db.sqlite.select_by_id.per_second=%.1f\n",
+                selectSecs > 0 ? static_cast<double>(opt.ops) / selectSecs
+                               : 0.0);
+
+    const auto t2 = Clock::now();
+    long long inserted = 0;
+    while (inserted < opt.ops)
+    {
+        auto trans = client->newTransaction();
+        const long long batchEnd = (std::min)(inserted + 1000, opt.ops);
+        for (long long i = inserted; i < batchEnd; ++i)
+        {
+            trans->execSqlSync(
+                "INSERT INTO drogon_bench(id,v) VALUES(?,?)",
+                static_cast<int64_t>(100000000LL + i),
+                std::string("batch"));
+        }
+        trans->commit();
+        trans.reset();
+        inserted = batchEnd;
+    }
+    const double batchSecs =
+        std::chrono::duration<double>(Clock::now() - t2).count();
+    std::printf("db.sqlite.insert_tx_batch1000.ops=%lld\n", opt.ops);
+    std::printf("db.sqlite.insert_tx_batch1000.per_second=%.1f\n",
+                batchSecs > 0 ? static_cast<double>(opt.ops) / batchSecs
+                              : 0.0);
+    const double totalSecs =
+        std::chrono::duration<double>(Clock::now() - wallStart).count();
+    std::printf("db.sqlite.elapsed_seconds=%.3f\n", totalSecs);
+    printResourceUsage("db.sqlite");
+    return found == opt.ops ? 0 : 1;
+#else
+    std::printf("db.sqlite=skipped (SQLite3 not compiled in)\n");
+    return 0;
+#endif
+}
+
+// ---------------------------------------------------------------- redis
+
+int runRedis(const Options &opt)
+{
+#if defined(USE_REDIS)
+    auto client = drogon::nosql::RedisClient::newRedisClient(
+        trantor::InetAddress(opt.host, opt.port), 4);
+    const std::string key = "drogon_bench:key";
+    const std::string value = "value";
+    auto ping = client->execCommandSync(
+        [](const drogon::nosql::RedisResult &r) { return r.asString(); },
+        "PING");
+    if (ping != "PONG")
+    {
+        std::printf("redis.ping=failed reply=%s\n", ping.c_str());
+        return 1;
+    }
+    const auto t0 = Clock::now();
+    for (long long i = 0; i < opt.ops; ++i)
+    {
+        (void)client->execCommandSync(
+            [](const drogon::nosql::RedisResult &r) { return r.asString(); },
+            "SET %b %b",
+            key.data(),
+            key.size(),
+            value.data(),
+            value.size());
+    }
+    const double setSecs =
+        std::chrono::duration<double>(Clock::now() - t0).count();
+    const auto t1 = Clock::now();
+    long long matched = 0;
+    for (long long i = 0; i < opt.ops; ++i)
+    {
+        auto got = client->execCommandSync(
+            [](const drogon::nosql::RedisResult &r) { return r.asString(); },
+            "GET %b",
+            key.data(),
+            key.size());
+        if (got == value)
+            ++matched;
+    }
+    const double getSecs =
+        std::chrono::duration<double>(Clock::now() - t1).count();
+    std::printf("redis.set.ops=%lld\n", opt.ops);
+    std::printf("redis.set.per_second=%.1f\n",
+                setSecs > 0 ? static_cast<double>(opt.ops) / setSecs : 0.0);
+    std::printf("redis.get.ops=%lld\n", opt.ops);
+    std::printf("redis.get.matched=%lld\n", matched);
+    std::printf("redis.get.per_second=%.1f\n",
+                getSecs > 0 ? static_cast<double>(opt.ops) / getSecs : 0.0);
+    printResourceUsage("redis");
+    return matched == opt.ops ? 0 : 1;
+#else
+    std::printf("redis=skipped (Redis not compiled in)\n");
+    return 0;
+#endif
+}
+
+void printUsage()
+{
+    std::printf(
+        "usage:\n"
+        "  drogon_bench server  [--port=18080] [--threads=4]\n"
+        "  drogon_bench client  [--host=127.0.0.1] [--port=18080] "
+        "[--path=/json]\n"
+        "                       [--method=GET] [--body-size=N|--body=text]\n"
+        "                       [--requests=10000] [--concurrency=50] "
+        "[--timeout=30]\n"
+        "  drogon_bench wsclient [--host=127.0.0.1] [--port=18080] "
+        "[--path=/echo]\n"
+        "                       [--clients=10] [--messages=1000]\n"
+        "  drogon_bench db      [--file=drogon_bench.db] [--ops=10000]\n"
+        "  drogon_bench redis   [--host=127.0.0.1] [--port=6379] "
+        "[--ops=10000]\n");
+}
+
+}  // namespace
+
+int main(int argc, char *argv[])
+{
+    const Options opt = parseOptions(argc, argv);
+    try
+    {
+        if (opt.mode == "server")
+            return runServer(opt);
+        if (opt.mode == "client")
+            return runClient(opt);
+        if (opt.mode == "wsclient" || opt.mode == "ws")
+            return runWsClient(opt);
+        if (opt.mode == "db")
+            return runDb(opt);
+        if (opt.mode == "redis")
+            return runRedis(opt);
+    }
+    catch (const std::exception &e)
+    {
+        std::fprintf(stderr, "drogon_bench %s failed: %s\n", opt.mode.c_str(),
+                     e.what());
+        return 1;
+    }
+    printUsage();
+    return 2;
+}

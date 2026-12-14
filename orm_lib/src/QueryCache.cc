@@ -505,7 +505,9 @@ void redisSetEntryAsync(const std::shared_ptr<QueryCache::Impl> &impl,
     const std::string ttlText = std::to_string(ttlSeconds);
     redis->execCommandAsync(
         [](const nosql::RedisResult &) {},
-        [](const nosql::RedisException &) {},
+        [](const nosql::RedisException &e) {
+    LOG_WARN << "QueryCache: Redis cache operation failed: " << e.what();
+},
         "SET %s %s EX %s",
         redisKey.c_str(),
         payload.c_str(),
@@ -516,7 +518,9 @@ void redisSetEntryAsync(const std::shared_ptr<QueryCache::Impl> &impl,
             redisTagKeyOf(impl->options.keyPrefix, tag);
         redis->execCommandAsync(
             [](const nosql::RedisResult &) {},
-            [](const nosql::RedisException &) {},
+            [](const nosql::RedisException &e) {
+    LOG_WARN << "QueryCache: Redis cache operation failed: " << e.what();
+},
             "SADD %s %s",
             tagKey.c_str(),
             redisKey.c_str());
@@ -538,12 +542,22 @@ void redisGetEntryAsync(const nosql::RedisClientPtr &redis,
             {
                 done(result.asString());
             }
+            catch (const std::exception &e)
+            {
+                LOG_ERROR << "QueryCache: failed to read Redis cache entry "
+                             "as string: "
+                          << e.what();
+                done(std::nullopt);
+            }
             catch (...)
             {
+                LOG_ERROR << "QueryCache: failed to read Redis cache entry "
+                             "as string (unknown exception)";
                 done(std::nullopt);
             }
         },
-        [done = std::move(done)](const nosql::RedisException &) mutable {
+        [done = std::move(done)](const nosql::RedisException &e) mutable {
+            LOG_ERROR << "QueryCache: Redis GET failed: " << e.what();
             done(std::nullopt);
         },
         "GET %s",
@@ -568,25 +582,39 @@ void redisInvalidateTagAsync(const std::shared_ptr<QueryCache::Impl> &impl,
                     }
                 }
             }
+            catch (const std::exception &e)
+            {
+                LOG_ERROR << "QueryCache: failed to parse Redis tag members "
+                             "for invalidation: "
+                          << e.what();
+            }
             catch (...)
             {
+                LOG_ERROR << "QueryCache: failed to parse Redis tag members "
+                             "for invalidation (unknown exception)";
             }
             for (const auto &key : keys)
             {
                 redis->execCommandAsync(
                     [](const nosql::RedisResult &) {},
-                    [](const nosql::RedisException &) {},
+                    [](const nosql::RedisException &e) {
+    LOG_WARN << "QueryCache: Redis cache operation failed: " << e.what();
+},
                     "DEL %s",
                     key.c_str());
             }
             redis->execCommandAsync(
                 [](const nosql::RedisResult &) {},
-                [](const nosql::RedisException &) {},
+                [](const nosql::RedisException &e) {
+    LOG_WARN << "QueryCache: Redis cache operation failed: " << e.what();
+},
                 "DEL %s",
                 tagKey.c_str());
             (void)impl;
         },
-        [](const nosql::RedisException &) {},
+        [](const nosql::RedisException &e) {
+    LOG_WARN << "QueryCache: Redis cache operation failed: " << e.what();
+},
         "SMEMBERS %s",
         tagKey.c_str());
 }
@@ -881,8 +909,17 @@ CachedQueryResult QueryCache::execSelectSync(
                 }
             }
         }
+        catch (const std::exception &e)
+        {
+            LOG_ERROR << "QueryCache: Redis L2 lookup failed for key "
+                      << redisKey << ": " << e.what()
+                      << " (falling back to database)";
+        }
         catch (...)
         {
+            LOG_ERROR << "QueryCache: Redis L2 lookup failed for key "
+                      << redisKey << " (unknown exception, falling back "
+                                  "to database)";
         }
     }
     impl->misses.fetch_add(1, std::memory_order_relaxed);
@@ -994,7 +1031,9 @@ void QueryCache::invalidateKey(const std::string &cacheKey)
             redisKeyOf(impl->options.keyPrefix, cacheKey);
         redis->execCommandAsync(
             [](const nosql::RedisResult &) {},
-            [](const nosql::RedisException &) {},
+            [](const nosql::RedisException &e) {
+    LOG_WARN << "QueryCache: Redis cache operation failed: " << e.what();
+},
             "DEL %s",
             redisKey.c_str());
     }

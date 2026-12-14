@@ -30,6 +30,7 @@ CMAKE_DEPENDENT_OPTION(BUILD_ORACLE "Build with Oracle support through ODBC" OFF
 CMAKE_DEPENDENT_OPTION(BUILD_MSSQL "Build with MSSQL support through ODBC" OFF "BUILD_ORM" OFF)
 CMAKE_DEPENDENT_OPTION(BUILD_REDIS "Build with redis support" ON "BUILD_ORM" OFF)
 option(USE_SPDLOG "Allow using the spdlog logging library" OFF)
+option(DROGON_BUILD_BENCHMARKS "Build the drogon_bench benchmark tool" OFF)
 option(DROGON_USE_IO_URING "Use the io_uring poller (Linux only, requires liburing)" OFF)
 option(DROGON_USE_HTTP3 "Build the HTTP/3 (QUIC) listener scaffold (Linux only, requires ngtcp2 and nghttp3)" OFF)
 option(DROGON_USE_FFMPEG "Enable optional FFmpeg transcoding hooks for the live-media engine (requires libavformat/libavcodec/libavutil)" OFF)
@@ -1521,6 +1522,11 @@ if(EXISTS ${PROJECT_SOURCE_DIR}/phase3_tests/phase3_tests.cc)
     enable_testing()
     add_test(NAME phase3_tests COMMAND phase3_tests)
     set_tests_properties(phase3_tests PROPERTIES TIMEOUT 600)
+endif()
+
+if(DROGON_BUILD_BENCHMARKS AND
+   EXISTS ${PROJECT_SOURCE_DIR}/benchmarks/CMakeLists.txt)
+    add_subdirectory(benchmarks)
 endif()
 
 if (COZ_PROFILING)

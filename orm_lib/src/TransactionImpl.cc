@@ -1,8 +1,5 @@
 #include "TransactionImpl.h"
 #include "../../lib/src/TaskTimeoutFlag.h"
-#if USE_SQLITE3
-#include "sqlite3_impl/Sqlite3Connection.h"
-#endif
 #include <optional>
 #include <string_view>
 #include <trantor/utils/Logger.h>

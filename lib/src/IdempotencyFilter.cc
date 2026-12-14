@@ -2,6 +2,8 @@
 
 #include <drogon/HttpAppFramework.h>
 #include <drogon/JsonValue.h>
+#include <drogon/plugins/JwtAuth.h>
+#include <drogon/security/TenantFilter.h>
 #include <drogon/nosql/RedisClient.h>
 #include <drogon/security/Crypto.h>
 #include <trantor/utils/crypto/blake3.h>
@@ -120,12 +122,52 @@ CompletedRecord captureRecord(const HttpResponsePtr &resp,
     return record;
 }
 
+std::string principalScope(const HttpRequestPtr &req)
+{
+    // Scope replay records to the authenticated principal and tenant when
+    // earlier filters established them. Without this, one caller's cached
+    // response body could be replayed to a different caller that guesses
+    // the same idempotency key.
+    std::string out;
+    try
+    {
+        auto attributes = req->attributes();
+        if (!attributes)
+            return out;
+        if (attributes->find(std::string(kJwtSubjectAttribute)))
+        {
+            const std::string subject =
+                attributes->get<std::string>(std::string(kJwtSubjectAttribute));
+            if (!subject.empty())
+            {
+                out.append(" sub:");
+                out.append(subject);
+            }
+        }
+        if (attributes->find(std::string(kTenantIdAttribute)))
+        {
+            const std::string tenant =
+                attributes->get<std::string>(std::string(kTenantIdAttribute));
+            if (!tenant.empty())
+            {
+                out.append(" tenant:");
+                out.append(tenant);
+            }
+        }
+    }
+    catch (...)
+    {
+    }
+    return out;
+}
+
 std::string scopedKey(const HttpRequestPtr &req, const std::string &key)
 {
     const char *method = req->methodString();
     std::string scoped = method != nullptr ? method : "";
     scoped.push_back(' ');
     scoped.append(req->path());
+    scoped.append(principalScope(req));
     scoped.push_back(' ');
     scoped.append(key);
     return scoped;
@@ -526,6 +568,15 @@ void IdempotencyFilter::invoke(const HttpRequestPtr &req,
                                MiddlewareCallback &&mcb)
 {
     (void)req;
+    // Never silently pretend to deduplicate: say once, loudly, that this
+    // build cannot honor idempotency at all.
+    static const std::once_flag warnOnce;
+    std::call_once(warnOnce, []() {
+        LOG_WARN << "IdempotencyFilter: this build has no coroutine "
+                    "support, so the filter is a pass-through and does "
+                    "NOT deduplicate requests. Rebuild with C++20 "
+                    "coroutines enabled to use idempotency.";
+    });
     nextCb(std::move(mcb));
 }
 

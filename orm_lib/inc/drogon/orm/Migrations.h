@@ -454,6 +454,17 @@ class MigrationRunner
 
         try
         {
+            if (client_->type() == ClientType::PostgreSQL)
+            {
+                // Serialize concurrent runners on this schema with a
+                // transaction-scoped advisory lock: it is held on this
+                // transaction's connection and released by commit or
+                // rollback. Without it, two runners can both pass the
+                // isApplied check and race the DDL below.
+                trans->execSqlSync(
+                    "SELECT pg_advisory_xact_lock(hashtext("
+                    "'drogon_schema_migrations'))");
+            }
             for (const auto statement : statements)
             {
                 trans->execSqlSync(
