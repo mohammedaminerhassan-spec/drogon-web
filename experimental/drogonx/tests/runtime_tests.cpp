@@ -20,6 +20,7 @@
 #include <drogonx/net/io_uring.hpp>
 #include <drogonx/ws/frame_parser.hpp>
 #include <drogonx/ws/websocket_session.hpp>
+#include <drogonx/ws/websocket_handshake.hpp>
 #include <drogonx/db/connection_pool.hpp>
 #include <drogonx/db/sqlite_connection.hpp>
 #include <drogonx/db/postgres_connection.hpp>
@@ -1762,6 +1763,82 @@ void test_tls_local_handshake()
 }
 
 
+
+void test_websocket_handshake()
+{
+#if defined(DROGONX_HAS_OPENSSL)
+    using namespace drogonx::ws;
+    constexpr std::string_view request_wire =
+        "GET /chat HTTP/1.1\r\n"
+        "Host: server.example.com\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: keep-alive, Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n"
+        "\r\n";
+    const auto parsed = drogonx::http::parse_request<16, 2048, 1024>(
+        request_wire);
+    require(parsed.status == drogonx::http::ParseStatus::complete,
+            "RFC 6455 sample upgrade request parses");
+
+    std::array<char, 256> response{};
+    const auto handshake = write_websocket_handshake(
+        parsed.request, std::span<char>{response});
+    require(handshake.status == HandshakeStatus::accepted,
+            "RFC 6455 sample handshake is accepted");
+    require(std::string_view{handshake.accept_value.data(), 28} ==
+                "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+            "WebSocket handshake computes the RFC 6455 accept value");
+    const std::string_view response_wire{
+        response.data(), handshake.response_bytes};
+    require(response_wire.find("HTTP/1.1 101 Switching Protocols\r\n") == 0 &&
+            response_wire.find("Upgrade: websocket\r\n") != std::string_view::npos &&
+            response_wire.find("Connection: Upgrade\r\n") != std::string_view::npos,
+            "WebSocket handshake writes the required 101 headers");
+
+    constexpr std::string_view missing_connection =
+        "GET /chat HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    const auto no_connection =
+        drogonx::http::parse_request<16, 2048, 1024>(missing_connection);
+    require(write_websocket_handshake(no_connection.request, response).status ==
+                HandshakeStatus::invalid_connection,
+            "WebSocket handshake requires Connection: Upgrade");
+
+    constexpr std::string_view duplicate_key =
+        "GET /chat HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    const auto duplicate =
+        drogonx::http::parse_request<16, 2048, 1024>(duplicate_key);
+    require(write_websocket_handshake(duplicate.request, response).status ==
+                HandshakeStatus::duplicate_required_header,
+            "WebSocket handshake rejects duplicate key headers");
+
+    constexpr std::string_view wrong_version =
+        "GET /chat HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 12\r\n\r\n";
+    const auto version =
+        drogonx::http::parse_request<16, 2048, 1024>(wrong_version);
+    require(write_websocket_handshake(version.request, response).status ==
+                HandshakeStatus::invalid_websocket_version,
+            "WebSocket handshake requires protocol version 13");
+
+    std::array<char, 32> too_small{};
+    require(write_websocket_handshake(parsed.request, too_small).status ==
+                HandshakeStatus::output_too_small,
+            "WebSocket handshake reports fixed output capacity exhaustion");
+#else
+    require(true, "WebSocket opening handshake skipped when OpenSSL is unavailable");
+#endif
+}
+
+
 } // namespace
 
 int main()
@@ -1785,6 +1862,7 @@ int main()
     test_radix_router();
     test_websocket_frame_parser();
     test_websocket_session_and_encoder();
+    test_websocket_handshake();
     test_connection_pool();
     test_sqlite_connection();
     test_postgres_connection();
