@@ -727,7 +727,7 @@ void jsonDepthTests()
     CHECK(bigOd.type() == JsonValue::Type::Double);
 
     // Input byte cap is enforced before parsing.
-    JsonValueParseOptions tiny;
+    drogon::JsonValueParseOptions tiny;
     tiny.maxBytes = 16;
     JsonValue capped;
     CHECK(!JsonValue::tryParse("{\"a\":123456789012345}", capped, nullptr,
