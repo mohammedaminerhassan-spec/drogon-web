@@ -127,3 +127,94 @@ jobs:
           path: build/benchmarks/drogon_bench
           if-no-files-found: error
           retention-days: 14
+
+  full-benchmark:
+    name: FULL drogon_bench run (marker-gated)
+    if: github.event_name == 'push' && startsWith(github.event.head_commit.message, '[full-benchmark]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        shell: bash
+        run: |
+          sudo apt-get update -yqq
+          sudo apt-get install -yqq --no-install-recommends \
+            ninja-build cmake g++ curl redis-server \
+            uuid-dev zlib1g-dev libc-ares-dev libssl-dev \
+            libpq-dev libmariadb-dev libsqlite3-dev libhiredis-dev \
+            libargon2-dev libmongoc-dev libnghttp2-dev \
+            libgrpc++-dev libprotobuf-dev librdkafka-dev librabbitmq-dev \
+            libbrotli-dev libzstd-dev
+      - name: Configure
+        shell: bash
+        run: |
+          cmake -S . -B build -GNinja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_STANDARD=20 \
+            -DDROGON_BUILD_BENCHMARKS=ON
+      - name: Build drogon_bench
+        shell: bash
+        run: cmake --build build --parallel --target drogon_bench
+      - name: Start Redis
+        shell: bash
+        run: redis-server --daemonize yes --save '' --appendonly no
+      - name: Full benchmark run
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "runner: $(nproc) cores"
+          free -m | head -2 || true
+          ./build/benchmarks/drogon_bench server --port=18080 --threads=4 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          for i in $(seq 1 50); do
+            if curl -fsS http://127.0.0.1:18080/ >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.2
+          done
+          curl -fsS http://127.0.0.1:18080/ >/dev/null
+          curl -fsS http://127.0.0.1:18080/json >/dev/null
+          B=./build/benchmarks/drogon_bench
+          echo "=== HTTP GET /json concurrency=50 ==="
+          "$B" client --host=127.0.0.1 --port=18080 --path=/json \
+            --requests=200000 --concurrency=50 --timeout=60
+          echo "=== HTTP GET /json concurrency=200 ==="
+          "$B" client --host=127.0.0.1 --port=18080 --path=/json \
+            --requests=200000 --concurrency=200 --timeout=60
+          echo "=== HTTP GET /json concurrency=1000 ==="
+          "$B" client --host=127.0.0.1 --port=18080 --path=/json \
+            --requests=200000 --concurrency=1000 --timeout=120
+          echo "=== HTTP GET / (smallest response) ==="
+          "$B" client --host=127.0.0.1 --port=18080 --path=/ \
+            --requests=200000 --concurrency=200 --timeout=60
+          echo "=== HTTP GET /big 64KiB ==="
+          "$B" client --host=127.0.0.1 --port=18080 --path=/big?bytes=65536 \
+            --requests=20000 --concurrency=50 --timeout=120
+          echo "=== HTTP POST /upload 1MiB ==="
+          "$B" client --host=127.0.0.1 --port=18080 --path=/upload \
+            --method=POST --body-size=1048576 \
+            --requests=2000 --concurrency=10 --timeout=120
+          echo "=== HTTP POST /upload 64KiB ==="
+          "$B" client --host=127.0.0.1 --port=18080 --path=/upload \
+            --method=POST --body-size=65536 \
+            --requests=10000 --concurrency=50 --timeout=120
+          echo "=== HTTP POST /echo 1KiB ==="
+          "$B" client --host=127.0.0.1 --port=18080 --path=/echo \
+            --method=POST --body-size=1024 \
+            --requests=100000 --concurrency=100 --timeout=120
+          echo "=== WebSocket ping-pong 20 clients x 20000 ==="
+          "$B" wsclient --host=127.0.0.1 --port=18080 --path=/echo \
+            --clients=20 --messages=20000 --timeout=300
+          echo "=== SQLite DB ops=100000 ==="
+          "$B" db --file=bench_full.db --ops=100000
+          echo "=== Redis SET/GET ops=50000 ==="
+          "$B" redis --host=127.0.0.1 --port=6379 --ops=50000
+          echo "=== server process memory/cpu after load ==="
+          grep -E "VmRSS|VmHWM" "/proc/$server_pid/status" || true
+          awk '{print "server.utime_ticks=" $14 " stime_ticks=" $15}' \
+            "/proc/$server_pid/stat" || true
+          kill "$server_pid" 2>/dev/null || true
+          wait "$server_pid" 2>/dev/null || true
+          trap - EXIT
