@@ -614,10 +614,24 @@ void test_http_server_end_to_end()
         std::chrono::milliseconds{3000});
     require(client_status == drogonx::http::ClientStatus::complete,
             "HTTP/1 client completes a loopback request");
-    require(client.response() != nullptr &&
-            client.response()->response.status_code == 200 &&
-            client.response()->response.body == "/via-client",
-            "HTTP/1 client parses the server response");
+    const auto *client_response = client.response();
+    const bool client_response_ok = client_response != nullptr &&
+        client_response->response.status_code == 200 &&
+        client_response->response.body == "/via-client";
+    if (!client_response_ok) {
+        std::cerr << "HTTP client diagnostic: bytes=" << client.response_bytes_received();
+        if (client_response != nullptr) {
+            const auto body = client_response->response.body;
+            std::cerr << " status=" << client_response->response.status_code
+                      << " reason=" << client_response->response.reason
+                      << " body_size=" << body.size()
+                      << " body=[" << body << "]";
+        } else {
+            std::cerr << " no parsed response";
+        }
+        std::cerr << '\\n';
+    }
+    require(client_response_ok, "HTTP/1 client parses the server response");
     server.request_stop();
     loop.join();
     require(server.active_connections() == 0,
