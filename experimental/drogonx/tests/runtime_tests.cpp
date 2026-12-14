@@ -160,7 +160,8 @@ void test_pinned_worker()
     require(worker.affinity_result().status != drogonx::runtime::AffinityStatus::invalid_cpu,
             "worker CPU must belong to the process affinity mask");
 }
-\n} // namespace
+
+} // namespace
 
 int main()
 {
