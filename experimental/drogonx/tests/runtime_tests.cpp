@@ -275,6 +275,12 @@ void test_http_request_parser()
     require(no_host.status == ParseStatus::malformed,
             "HTTP/1.1 requires exactly one non-empty Host header");
 
+    const auto http10_without_headers = drogonx::http::parse_request(
+        "GET /legacy HTTP/1.0\r\n\r\n");
+    require(http10_without_headers.status == ParseStatus::complete &&
+            http10_without_headers.request.target == "/legacy",
+            "HTTP/1.0 request may omit all headers");
+
     const auto too_large_header = drogonx::http::parse_request<64, 16>(
         "GET / HTTP/1.1\r\nHost: example.test\r\n\r\n");
     require(too_large_header.status == ParseStatus::header_too_large,

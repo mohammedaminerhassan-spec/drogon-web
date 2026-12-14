@@ -199,7 +199,7 @@ parse_request(std::string_view input) noexcept
 
     Request request;
     const std::size_t first_line_end = input.find("\r\n");
-    if (first_line_end == std::string_view::npos || first_line_end >= header_end)
+    if (first_line_end == std::string_view::npos || first_line_end > header_end)
     {
         result.status = ParseStatus::malformed;
         return result;

@@ -75,7 +75,7 @@ parse_response(std::string_view input, bool response_to_head = false,
     }
 
     const std::size_t line_end = input.find("\r\n");
-    if (line_end == std::string_view::npos || line_end >= header_end) {
+    if (line_end == std::string_view::npos || line_end > header_end) {
         result.status = ResponseParseStatus::malformed;
         return result;
     }
