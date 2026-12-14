@@ -72,11 +72,12 @@ optional simdjson DOM adapter. It is not yet a complete production framework.
   checked before reuse. `disconnect()` closes it explicitly. It does not pipeline or
   multiplex concurrent requests. DNS uses the system resolver and may block outside
   the I/O timeout.
-- `Http1ClientPool<N>` provides a fixed number of independent clients and exclusive
-  move-only leases. Different leases can run concurrently; each leased client can reuse
-  its own sequential HTTP/TLS Keep-Alive connection. Pool acquisition blocks or times
-  out by design; never acquire from an event-loop thread. Closing the pool wakes waiters,
-  while outstanding leases retain their state until returned.
+- `Http1ClientPool<N>` preconstructs a fixed client array and hands out exclusive
+  move-only leases from a bounded free-list. Different leases can run concurrently;
+  each client can reuse its own sequential HTTP/TLS Keep-Alive connection. Acquisition
+  uses a mutex/condition variable and blocks or times out; never acquire on an event-loop
+  thread. `close()` wakes waiters and disconnects idle clients immediately. Checked-out
+  leases remain valid and disconnect their client when returned after pool close.
 
 ### TLS
 - Optional OpenSSL TLS context/session with TLS 1.2 minimum, compression and

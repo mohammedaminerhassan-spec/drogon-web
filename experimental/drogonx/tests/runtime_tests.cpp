@@ -1145,20 +1145,20 @@ void test_http_client_pool_parallel_keep_alive()
 
     bool first_ok = false;
     bool second_ok = false;
+    bool capacity_ok = false;
+    bool reuse_ok = false;
+    bool close_semantics_ok = false;
     {
         Pool pool;
-        require(pool.capacity() == 2 && pool.available() == 2,
-                "HTTP client pool preallocates its configured bounded capacity");
+        capacity_ok = pool.capacity() == 2 && pool.available() == 2;
 
         auto first = pool.acquire_for(std::chrono::milliseconds{1000});
         auto second = pool.acquire_for(std::chrono::milliseconds{1000});
-        require(static_cast<bool>(first) && static_cast<bool>(second) &&
-                pool.available() == 0,
-                "HTTP client pool leases two exclusive clients");
+        capacity_ok = capacity_ok && static_cast<bool>(first) &&
+                      static_cast<bool>(second) && pool.available() == 0;
 
         auto exhausted = pool.acquire_for(std::chrono::milliseconds{20});
-        require(!exhausted && pool.available() == 0,
-                "HTTP client pool applies bounded acquisition timeout at capacity");
+        capacity_ok = capacity_ok && !exhausted && pool.available() == 0;
 
         std::thread first_worker(
             [lease = std::move(first), &first_ok, port]() mutable {
@@ -1180,7 +1180,6 @@ void test_http_client_pool_parallel_keep_alive()
                     br != nullptr && br->response.status_code == 200 &&
                     br->response.body == "/pool-a2" && lease->connected();
                 first_ok = a_ok && b_ok;
-                lease->disconnect();
             });
 
         std::thread second_worker(
@@ -1203,16 +1202,35 @@ void test_http_client_pool_parallel_keep_alive()
                     br != nullptr && br->response.status_code == 200 &&
                     br->response.body == "/pool-b2" && lease->connected();
                 second_ok = a_ok && b_ok;
-                lease->disconnect();
             });
 
         first_worker.join();
         second_worker.join();
-        require(pool.available() == 2,
-                "HTTP client pool returns completed leases to its bounded queue");
+
+        const bool returned = pool.available() == 2;
+        auto reused = pool.acquire_for(std::chrono::milliseconds{100});
+        bool third_ok = false;
+        if (reused) {
+            const auto status = reused->perform_keep_alive(
+                "127.0.0.1", port, "GET", "/pool-reused",
+                std::span<const drogonx::http::HeaderView>{}, {},
+                std::chrono::milliseconds{3000});
+            const auto *response = reused->response();
+            third_ok = status == drogonx::http::ClientStatus::complete &&
+                response != nullptr && response->response.status_code == 200 &&
+                response->response.body == "/pool-reused" && reused->connected();
+        }
+        reuse_ok = returned && static_cast<bool>(reused) && third_ok;
+
+        // Pool close disconnects idle clients immediately, but does not steal a
+        // checked-out session. Returning that lease after close disconnects it.
         pool.close();
-        auto closed = pool.acquire_for(std::chrono::milliseconds{10});
-        require(!closed, "closed HTTP client pool rejects new acquisitions");
+        auto rejected = pool.acquire_for(std::chrono::milliseconds{10});
+        const bool held_session_survived_close = reused && reused->connected();
+        reused.release();
+
+        close_semantics_ok = !rejected && held_session_survived_close &&
+                             pool.closed() && pool.available() == 0;
     }
 
     bool server_closed = false;
@@ -1228,10 +1246,16 @@ void test_http_client_pool_parallel_keep_alive()
     const auto stats = server.stats();
 
     require(first_ok && second_ok,
-            "HTTP client pool supports concurrent clients with sequential Keep-Alive requests");
+            "HTTP client pool serves parallel leases with sequential Keep-Alive requests");
+    require(capacity_ok,
+            "HTTP client pool has fixed capacity and timed backpressure");
+    require(reuse_ok,
+            "HTTP client pool returns and reuses persistent client sessions");
+    require(close_semantics_ok,
+            "HTTP client pool closes idle and returned sessions without stealing active leases");
     require(server_closed && stats.accepted_connections == 2 &&
-            stats.requests == 4 && stats.closed_connections == 2,
-            "HTTP client pool uses two persistent sockets for four requests");
+            stats.requests == 5 && stats.closed_connections == 2,
+            "HTTP client pool serves five requests over two persistent TCP sessions");
 }
 
 void test_http_client_chunked_response()
