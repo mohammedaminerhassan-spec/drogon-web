@@ -33,6 +33,12 @@ class BufferNode : public NonCopyable
     }
     virtual void retrieve(size_t len) = 0;
     virtual long long remainingBytes() const = 0;
+    // Retained allocation size (memory nodes only); used by the
+    // per-thread node pool to avoid pinning oversized buffers.
+    virtual size_t capacityBytes() const
+    {
+        return 0;
+    }
     virtual int getFd() const
     {
         LOG_FATAL << "Not a file buffer node";

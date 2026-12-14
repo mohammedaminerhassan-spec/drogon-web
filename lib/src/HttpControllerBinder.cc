@@ -3,6 +3,7 @@
 #include <drogon/HttpAppFramework.h>
 #include <drogon/HttpSimpleController.h>
 #include <drogon/WebSocketController.h>
+#include <stdexcept>
 
 namespace drogon
 {
@@ -25,7 +26,11 @@ void HttpSimpleControllerBinder::handleRequest(
     }
     catch (...)
     {
-        LOG_ERROR << "Exception not derived from std::exception";
+        app().getExceptionHandler()(
+            std::runtime_error(
+                "Unknown non-standard exception in simple controller"),
+            req,
+            std::move(callback));
         return;
     }
 }
@@ -73,11 +78,40 @@ void WebsocketControllerBinder::handleNewConnection(
         [ctrlPtr](std::string &&message,
                   const WebSocketConnectionImplPtr &connPtr,
                   const WebSocketMessageType &type) {
-            ctrlPtr->handleNewMessage(connPtr, std::move(message), type);
+            try
+            {
+                ctrlPtr->handleNewMessage(connPtr,
+                                          std::move(message),
+                                          type);
+            }
+            catch (const std::exception &e)
+            {
+                LOG_ERROR << "Exception in WebSocket handleNewMessage: "
+                          << e.what();
+            }
+            catch (...)
+            {
+                LOG_ERROR << "Unknown exception in WebSocket "
+                             "handleNewMessage";
+            }
         });
     wsConnPtr->setCloseCallback(
         [ctrlPtr](const WebSocketConnectionImplPtr &connPtr) {
-            ctrlPtr->handleConnectionClosed(connPtr);
+            try
+            {
+                ctrlPtr->handleConnectionClosed(connPtr);
+            }
+            catch (const std::exception &e)
+            {
+                LOG_ERROR << "Exception in WebSocket "
+                             "handleConnectionClosed: "
+                          << e.what();
+            }
+            catch (...)
+            {
+                LOG_ERROR << "Unknown exception in WebSocket "
+                             "handleConnectionClosed";
+            }
         });
     if (app().isWebSocketPermessageDeflateEnabled() &&
         req->getHeaderBy("sec-websocket-extensions").find(
@@ -85,7 +119,21 @@ void WebsocketControllerBinder::handleNewConnection(
     {
         wsConnPtr->setPermessageDeflateEnabled(true);
     }
-    ctrlPtr->handleNewConnection(req, wsConnPtr);
+    try
+    {
+        ctrlPtr->handleNewConnection(req, wsConnPtr);
+    }
+    catch (const std::exception &e)
+    {
+        LOG_ERROR << "Exception in WebSocket handleNewConnection: "
+                  << e.what();
+        wsConnPtr->shutdown();
+    }
+    catch (...)
+    {
+        LOG_ERROR << "Unknown exception in WebSocket handleNewConnection";
+        wsConnPtr->shutdown();
+    }
 }
 
 }

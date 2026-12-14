@@ -4,6 +4,7 @@
 #include "Poller.h"
 #include <trantor/utils/Utilities.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -63,7 +64,12 @@ static inline bool isEAGAIN()
 }
 namespace
 {
-constexpr size_t kMaxPooledMemBufferNodes = 4;
+// Per-thread retention bound. 64 nodes * 64KiB caps retained pool
+// memory at about 4MiB per loop thread while still covering the
+// in-flight write set of a busy loop (the previous bound of 4 made
+// the pool miss on almost every send under load).
+constexpr size_t kMaxPooledMemBufferNodes = 64;
+constexpr size_t kMaxPooledNodeBytes = 64 * 1024;
 std::vector<BufferNodePtr> &memBufferNodePool()
 {
     thread_local std::vector<BufferNodePtr> pool;
@@ -84,6 +90,10 @@ void releaseMemBufferNode(BufferNodePtr &&node)
 {
     auto &pool = memBufferNodePool();
     if (pool.size() >= kMaxPooledMemBufferNodes)
+        return;
+    // Do not retain oversized buffers in the pool: their allocation
+    // would otherwise stay resident for the thread's lifetime.
+    if (node->capacityBytes() > kMaxPooledNodeBytes)
         return;
     node->retrieve((std::numeric_limits<size_t>::max)());
     node->prepareForReuse();
@@ -555,6 +565,12 @@ void TcpConnectionImpl::writeCallback()
             {
                 shutdown();
             }
+            else if (writeCompleteCallback_)
+            {
+                // The write queue is fully drained (this callback was
+                // previously never invoked by this implementation).
+                writeCompleteCallback_(shared_from_this());
+            }
         }
     }
     else
@@ -640,6 +656,13 @@ void TcpConnectionImpl::pauseReading()
         if (thisPtr->status_ == ConnStatus::Connected &&
             !thisPtr->readPaused_)
         {
+            // The queue may already have drained before this queued
+            // pause runs (write events are handled before queued
+            // functors). Pausing now would stall the connection with
+            // an empty write queue and no further write events.
+            if (thisPtr->highWaterMarkLen_ > 0 &&
+                thisPtr->queuedMemBytes() <= thisPtr->highWaterMarkLen_)
+                return;
             thisPtr->readPaused_ = true;
             thisPtr->ioChannelPtr_->disableReading();
         }
@@ -1521,6 +1544,34 @@ void TcpConnectionImpl::setZeroCopyEnabled(bool enabled)
         zeroCopyEnabled_ = false;
         return;
     }
+#if defined(__linux__) && defined(SO_ZEROCOPY)
+    // Probe once per process: on kernels/containers without
+    // SO_ZEROCOPY, retrying the sockopt (and warning) on every
+    // connection would be pure overhead and log spam.
+    static std::atomic<bool> kernelSupportMissing{false};
+    if (kernelSupportMissing.load(std::memory_order_relaxed))
+        return;
+    if (socketPtr_->setZeroCopy(true))
+    {
+        zeroCopyEnabled_ = true;
+    }
+    else
+    {
+        const int err = errno;
+        if (err == ENOPROTOOPT || err == EINVAL || err == EOPNOTSUPP)
+        {
+            if (!kernelSupportMissing.exchange(true,
+                                                std::memory_order_relaxed))
+            {
+                LOG_WARN << "SO_ZEROCOPY unavailable in this "
+                            "kernel/container; MSG_ZEROCOPY disabled";
+            }
+            return;
+        }
+        LOG_WARN << "SO_ZEROCOPY unavailable on this socket; "
+                    "MSG_ZEROCOPY stays disabled for this connection";
+    }
+#else
     if (socketPtr_->setZeroCopy(true))
     {
         zeroCopyEnabled_ = true;
@@ -1530,6 +1581,7 @@ void TcpConnectionImpl::setZeroCopyEnabled(bool enabled)
         LOG_WARN << "SO_ZEROCOPY unavailable on this socket; "
                     "MSG_ZEROCOPY stays disabled for this connection";
     }
+#endif
 }
 
 ssize_t TcpConnectionImpl::sendZeroCopyInLoop(const char *data, size_t length)

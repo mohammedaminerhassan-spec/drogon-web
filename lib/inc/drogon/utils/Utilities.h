@@ -359,6 +359,22 @@ DROGON_EXPORT std::string brotliDecompress(const char *data,
                                            const size_t ndata);
 DROGON_EXPORT std::string zstdCompress(const char *data, const size_t ndata);
 DROGON_EXPORT std::string zstdDecompress(const char *data, const size_t ndata);
+// Bounded decompression for untrusted input. Returns false (leaving out
+// empty) when the input is invalid or decodes to more than maxOutputSize
+// bytes. Unlike the unbounded helpers above, a small compressed payload
+// cannot expand without limit (decompression bomb).
+DROGON_EXPORT bool gzipDecompressLimited(const char *data,
+                                         const size_t ndata,
+                                         const size_t maxOutputSize,
+                                         std::string &out);
+DROGON_EXPORT bool brotliDecompressLimited(const char *data,
+                                           const size_t ndata,
+                                           const size_t maxOutputSize,
+                                           std::string &out);
+DROGON_EXPORT bool zstdDecompressLimited(const char *data,
+                                         const size_t ndata,
+                                         const size_t maxOutputSize,
+                                         std::string &out);
 DROGON_EXPORT char *getHttpFullDate(
     const trantor::Date &date = trantor::Date::now());
 

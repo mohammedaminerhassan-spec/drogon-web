@@ -5,6 +5,7 @@
 #include <drogon/HttpRequest.h>
 #include <drogon/HttpResponse.h>
 #include <memory>
+#include <stdexcept>
 
 #ifdef __cpp_impl_coroutine
 #include <drogon/utils/coroutine.h>
@@ -86,7 +87,11 @@ class HttpCoroMiddleware : public DrObject<T>, public HttpMiddlewareBase
             }
             catch (...)
             {
-                LOG_ERROR << "Exception not derived from std::exception";
+                internal::handleException(
+                    std::runtime_error(
+                        "Unknown exception in coroutine middleware"),
+                    req,
+                    std::move(mcb));
                 co_return;
             }
 

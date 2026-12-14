@@ -206,6 +206,11 @@ HttpClientImpl::ConnectionPtr HttpClientImpl::createConnection(
         http2Enabled_.load(std::memory_order_relaxed) && !useSSL_ && !proxy_;
     conn->tcpClient =
         std::make_shared<TcpClient>(loop_, address, "httpClient");
+#if defined(__linux__)
+    // See HttpServer: MSG_ZEROCOPY for large plaintext sends, with
+    // per-socket probing and plain-send fallback inside Trantor.
+    conn->tcpClient->setZeroCopyEnabled(true);
+#endif
     activeConns_.push_back(conn);
     LOG_TRACE << "New TcpClient," << address.toIpPort();
 
@@ -242,6 +247,15 @@ HttpClientImpl::ConnectionPtr HttpClientImpl::createConnection(
             if (connPtr->connected())
             {
                 conn->established = true;
+                // Enable the queued-write hard cap (16MB force-close):
+                // the cap is only enforced once a high-water callback
+                // exists. Intentionally no pauseReading() here: with
+                // HTTP/2 the peer's WINDOW_UPDATE frames must keep
+                // arriving for the write queue to drain, so pausing
+                // reads on writes could deadlock flow control.
+                connPtr->setHighWaterMarkCallback(
+                    [](const TcpConnectionPtr &, size_t) {},
+                    1024 * 1024);
                 if (conn->happyEyeballsGeneration != 0 &&
                     !thisPtr->handleHappyEyeballsEstablished(conn))
                 {
@@ -2627,22 +2641,31 @@ bool HttpClientImpl::prepareClientResponse(const HttpResponseImplPtr &resp,
         if (cap > 0 && resp->getBodyLength() > cap)
             return false;
         auto &coding = resp->getHeaderBy("content-encoding");
-        if (coding == "gzip")
+        // Decompress with the body cap enforced during expansion, not
+        // after: a tiny payload must not allocate past the limit. A cap
+        // of 0 keeps the legacy unbounded behavior (explicit opt-out).
+        bool decodedOk = true;
+        if (utils::ci_equals(coding, "gzip"))
         {
-            resp->gunzip();
+            decodedOk = cap > 0 ? resp->gunzipLimited(cap)
+                                : (resp->gunzip(), true);
         }
 #ifdef USE_BROTLI
-        else if (coding == "br")
+        else if (utils::ci_equals(coding, "br"))
         {
-            resp->brDecompress();
+            decodedOk = cap > 0 ? resp->brDecompressLimited(cap)
+                                : (resp->brDecompress(), true);
         }
 #endif
 #ifdef USE_ZSTD
-        else if (coding == "zstd")
+        else if (utils::ci_equals(coding, "zstd"))
         {
-            resp->zstdDecompress();
+            decodedOk = cap > 0 ? resp->zstdDecompressLimited(cap)
+                                : (resp->zstdDecompress(), true);
         }
 #endif
+        if (!decodedOk)
+            return false;
         if (cap > 0 && resp->getBodyLength() > cap)
             return false;
     }

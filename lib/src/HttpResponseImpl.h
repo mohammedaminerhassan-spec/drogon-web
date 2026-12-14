@@ -413,6 +413,25 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
         }
     }
 
+    // Bounded variant for untrusted peers: returns false (body untouched)
+    // when the payload is invalid or decodes past maxOutputSize bytes.
+    bool gunzipLimited(std::size_t maxOutputSize)
+    {
+        if (!bodyPtr_)
+            return true;
+        std::string decoded;
+        if (!utils::gzipDecompressLimited(bodyPtr_->data(),
+                                          bodyPtr_->length(),
+                                          maxOutputSize,
+                                          decoded))
+            return false;
+        removeHeaderBy("content-encoding");
+        bodyPtr_ =
+            std::make_shared<HttpMessageStringBody>(std::move(decoded));
+        addHeader("content-length", std::to_string(bodyPtr_->length()));
+        return true;
+    }
+
     bool contentLengthIsAllowed() const
     {
         int statusCode =
@@ -433,6 +452,23 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
             addHeader("content-length", std::to_string(bodyPtr_->length()));
         }
     }
+
+    bool brDecompressLimited(std::size_t maxOutputSize)
+    {
+        if (!bodyPtr_)
+            return true;
+        std::string decoded;
+        if (!utils::brotliDecompressLimited(bodyPtr_->data(),
+                                            bodyPtr_->length(),
+                                            maxOutputSize,
+                                            decoded))
+            return false;
+        removeHeaderBy("content-encoding");
+        bodyPtr_ =
+            std::make_shared<HttpMessageStringBody>(std::move(decoded));
+        addHeader("content-length", std::to_string(bodyPtr_->length()));
+        return true;
+    }
 #endif
 #ifdef USE_ZSTD
     void zstdDecompress()
@@ -446,6 +482,23 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
                 std::move(decompressed));
             addHeader("content-length", std::to_string(bodyPtr_->length()));
         }
+    }
+
+    bool zstdDecompressLimited(std::size_t maxOutputSize)
+    {
+        if (!bodyPtr_)
+            return true;
+        std::string decoded;
+        if (!utils::zstdDecompressLimited(bodyPtr_->data(),
+                                          bodyPtr_->length(),
+                                          maxOutputSize,
+                                          decoded))
+            return false;
+        removeHeaderBy("content-encoding");
+        bodyPtr_ =
+            std::make_shared<HttpMessageStringBody>(std::move(decoded));
+        addHeader("content-length", std::to_string(bodyPtr_->length()));
+        return true;
     }
 #endif
     ~HttpResponseImpl() override;

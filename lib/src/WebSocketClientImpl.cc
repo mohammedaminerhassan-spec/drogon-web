@@ -251,22 +251,45 @@ void WebSocketClientImpl::onRecvMessage(
             resp->parseJson();
         }
         auto &coding = resp->getHeaderBy("content-encoding");
-        if (coding == "gzip")
+        // Bound expansion of the (untrusted) handshake response with the
+        // configured client body limit instead of allocating without cap.
+        const auto decodeCap =
+            HttpAppFrameworkImpl::instance().getClientMaxBodySize();
+        bool decodedOk = true;
+        if (drogon::utils::ci_equals(coding, "gzip"))
         {
-            resp->gunzip();
+            decodedOk =
+                decodeCap > 0 ? resp->gunzipLimited(decodeCap)
+                              : (resp->gunzip(), true);
         }
 #ifdef USE_BROTLI
-        else if (coding == "br")
+        else if (drogon::utils::ci_equals(coding, "br"))
         {
-            resp->brDecompress();
+            decodedOk = decodeCap > 0
+                            ? resp->brDecompressLimited(decodeCap)
+                            : (resp->brDecompress(), true);
         }
 #endif
 #ifdef USE_ZSTD
-        else if (coding == "zstd")
+        else if (drogon::utils::ci_equals(coding, "zstd"))
         {
-            resp->zstdDecompress();
+            decodedOk = decodeCap > 0
+                            ? resp->zstdDecompressLimited(decodeCap)
+                            : (resp->zstdDecompress(), true);
         }
 #endif
+        if (!decodedOk)
+        {
+            LOG_ERROR << "WebSocket handshake response decompression "
+                         "failed or exceeded size cap";
+            requestCallback_(ReqResult::BadResponse,
+                             nullptr,
+                             shared_from_this());
+            connPtr->shutdown();
+            websockConnPtr_.reset();
+            tcpClientPtr_.reset();
+            return;
+        }
         upgraded_ = true;
         reconnectAttempt_.store(0, std::memory_order_relaxed);
         websockConnPtr_ =

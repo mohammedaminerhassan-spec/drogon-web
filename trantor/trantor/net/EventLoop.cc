@@ -29,6 +29,7 @@ using ssize_t = long long;
 #include <signal.h>
 #include <fcntl.h>
 #include <exception>
+#include <stdexcept>
 
 namespace trantor
 {
@@ -39,7 +40,7 @@ int createEventfd()
     if (evtfd < 0)
     {
         LOG_FATAL << "Failed in eventfd";
-        abort();
+        throw std::runtime_error("Failed to create eventfd");
     }
 
     return evtfd;
@@ -65,7 +66,7 @@ EventLoop::EventLoop()
     if (t_loopInThisThread)
     {
         LOG_FATAL << "There is already an EventLoop in this thread";
-        exit(-1);
+        throw std::logic_error("There is already an EventLoop in this thread");
     }
     t_loopInThisThread = this;
 #ifdef __linux__
@@ -99,6 +100,11 @@ void EventLoop::resetAfterFork()
 }
 EventLoop::~EventLoop()
 {
+    // An EventLoop that never ran loop() (e.g. only used as a timer
+    // registrar) must not leave a dangling thread-local pointer to
+    // this destroyed object behind.
+    if (t_loopInThisThread == this)
+        t_loopInThisThread = nullptr;
 #ifdef _WIN32
     DWORD delay = 1;
 #else
@@ -203,12 +209,36 @@ void EventLoop::loop()
 #else
                 poller_->poll(static_cast<int>(timerQueue_->getTimeout()),
                               &activeChannels_);
-                timerQueue_->processTimers();
+                try
+                {
+                    timerQueue_->processTimers();
+                }
+                catch (const std::exception &e)
+                {
+                    LOG_ERROR << "Exception in timer callback: " << e.what();
+                }
+                catch (...)
+                {
+                    LOG_ERROR << "Unknown exception in timer callback";
+                }
 #endif
                 for (auto *channel : activeChannels_)
                 {
                     currentActiveChannel_ = channel;
-                    currentActiveChannel_->handleEvent();
+                    try
+                    {
+                        currentActiveChannel_->handleEvent();
+                    }
+                    catch (const std::exception &e)
+                    {
+                        LOG_ERROR << "Exception in channel event handler: "
+                                  << e.what();
+                    }
+                    catch (...)
+                    {
+                        LOG_ERROR << "Unknown exception in channel event "
+                                     "handler";
+                    }
                 }
             }
             doRunInLoopFuncs();
@@ -224,7 +254,18 @@ void EventLoop::loop()
     Func f;
     while (funcsOnQuit_.dequeue(f))
     {
-        f();
+        try
+        {
+            f();
+        }
+        catch (const std::exception &e)
+        {
+            LOG_ERROR << "Exception in on-quit callback: " << e.what();
+        }
+        catch (...)
+        {
+            LOG_ERROR << "Unknown exception in on-quit callback";
+        }
     }
     t_loopInThisThread = nullptr;
     if (loopException)
@@ -237,7 +278,8 @@ void EventLoop::abortNotInLoopThread()
 {
     LOG_FATAL << "It is forbidden to run loop on threads other than event-loop "
                  "thread";
-    exit(1);
+    throw std::logic_error(
+        "EventLoop API called from a thread other than its loop thread");
 }
 void EventLoop::queueInLoop(const Func &cb)
 {
@@ -308,7 +350,12 @@ TimerId EventLoop::runEvery(double interval, Func &&cb)
 }
 void EventLoop::invalidateTimer(TimerId id)
 {
-    if (isRunning() && timerQueue_)
+    // Queueing through runInLoop is safe before the loop starts (the
+    // erase runs on the first iteration) and after it stops (the
+    // queued functor is destroyed with the loop's queue, never run).
+    // Dropping the erase merely because the loop is not running yet
+    // silently keeps timers the caller already cancelled.
+    if (timerQueue_)
         timerQueue_->invalidateTimer(id);
 }
 void EventLoop::doRunInLoopFuncs()
@@ -322,7 +369,19 @@ void EventLoop::doRunInLoopFuncs()
             Func func;
             while (funcs_.dequeue(func))
             {
-                func();
+                try
+                {
+                    func();
+                }
+                catch (const std::exception &e)
+                {
+                    LOG_ERROR << "Exception in queued loop callback: "
+                              << e.what();
+                }
+                catch (...)
+                {
+                    LOG_ERROR << "Unknown exception in queued loop callback";
+                }
             }
         }
     }
@@ -368,7 +427,7 @@ void EventLoop::moveToCurrentThread()
     if (isRunning())
     {
         LOG_FATAL << "EventLoop cannot be moved when running";
-        exit(-1);
+        throw std::logic_error("EventLoop cannot be moved when running");
     }
     if (isInLoopThread())
     {
@@ -379,7 +438,8 @@ void EventLoop::moveToCurrentThread()
     {
         LOG_FATAL << "There is already an EventLoop in this thread, you cannot "
                      "move another in";
-        exit(-1);
+        throw std::logic_error(
+            "There is already an EventLoop in this thread");
     }
     *threadLocalLoopPtr_ = nullptr;
     t_loopInThisThread = this;

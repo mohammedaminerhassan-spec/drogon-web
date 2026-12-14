@@ -6,6 +6,7 @@
 #include <drogon/HttpResponse.h>
 #include <drogon/HttpMiddleware.h>
 #include <memory>
+#include <stdexcept>
 
 #ifdef __cpp_impl_coroutine
 #include <drogon/utils/coroutine.h>
@@ -76,7 +77,10 @@ class HttpCoroFilter : public DrObject<T>, public HttpFilterBase
             }
             catch (...)
             {
-                LOG_ERROR << "Exception not derived from std::exception";
+                internal::handleException(
+                    std::runtime_error("Unknown exception in coroutine filter"),
+                    req,
+                    std::move(fcb));
                 co_return;
             }
 

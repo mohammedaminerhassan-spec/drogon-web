@@ -1228,6 +1228,72 @@ std::string gzipDecompressStreaming(const char *data,
     return outstr;
 }
 
+bool gzipDecompressLimited(const char *data,
+                           const size_t ndata,
+                           const size_t maxOutputSize,
+                           std::string &out)
+{
+    out.clear();
+    if (data == nullptr)
+        return false;
+    if (ndata == 0)
+        return true;
+    z_stream strm{};
+    if (inflateInit2(&strm, (15 + 32)) != Z_OK)
+        return false;
+    std::string decoded;
+    char buffer[16384];
+    size_t inOff = 0;
+    bool streamEnd = false;
+    bool ok = true;
+    while (!streamEnd && ok)
+    {
+        const size_t remaining = ndata - inOff;
+        const size_t chunk =
+            remaining > (size_t{1} << 30) ? (size_t{1} << 30) : remaining;
+        strm.next_in =
+            reinterpret_cast<Bytef *>(const_cast<char *>(data + inOff));
+        strm.avail_in = static_cast<uInt>(chunk);
+        inOff += chunk;
+        int ret = Z_OK;
+        do
+        {
+            strm.next_out = reinterpret_cast<Bytef *>(buffer);
+            strm.avail_out = static_cast<uInt>(sizeof(buffer));
+            ret = inflate(&strm, Z_NO_FLUSH);
+            const size_t produced = sizeof(buffer) - strm.avail_out;
+            if (produced > 0)
+            {
+                if (produced > maxOutputSize - decoded.size())
+                {
+                    ok = false;
+                    break;
+                }
+                decoded.append(buffer, produced);
+            }
+            if (ret == Z_STREAM_END)
+            {
+                streamEnd = true;
+                break;
+            }
+            if (ret != Z_OK)
+            {
+                ok = false;
+                break;
+            }
+        } while (strm.avail_out == 0 || strm.avail_in > 0);
+    }
+    if (inflateEnd(&strm) != Z_OK)
+        ok = false;
+    if (!ok || !streamEnd)
+    {
+        out.clear();
+        return false;
+    }
+    out = std::move(decoded);
+    return true;
+}
+
 static int formatHttpDate(char *buf, size_t len, const trantor::Date &date)
 {
     static const char *const weekdays[] = {
@@ -1447,19 +1513,97 @@ std::string brotliDecompress(const char *data, const size_t ndata)
     BrotliDecoderDestroyInstance(s);
     return decompressed;
 }
+
+bool brotliDecompressLimited(const char *data,
+                             const size_t ndata,
+                             const size_t maxOutputSize,
+                             std::string &out)
+{
+    out.clear();
+    if (data == nullptr)
+        return false;
+    if (ndata == 0)
+        return true;
+    auto state = BrotliDecoderCreateInstance(nullptr, nullptr, nullptr);
+    if (state == nullptr)
+        return false;
+    size_t availableIn = ndata;
+    const uint8_t *nextIn = reinterpret_cast<const uint8_t *>(data);
+    std::string decoded;
+    uint8_t buffer[16384];
+    bool ok = false;
+    while (true)
+    {
+        uint8_t *nextOut = buffer;
+        size_t availableOut = sizeof(buffer);
+        const auto result = BrotliDecoderDecompressStream(state,
+                                                          &availableIn,
+                                                          &nextIn,
+                                                          &availableOut,
+                                                          &nextOut,
+                                                          nullptr);
+        const size_t produced = sizeof(buffer) - availableOut;
+        if (produced > 0)
+        {
+            if (produced > maxOutputSize - decoded.size())
+            {
+                ok = false;
+                break;
+            }
+            decoded.append(reinterpret_cast<const char *>(buffer), produced);
+        }
+        if (result == BROTLI_DECODER_RESULT_SUCCESS)
+        {
+            ok = true;
+            break;
+        }
+        if (result == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT)
+        {
+            if (availableIn == 0)
+            {
+                ok = false;
+                break;
+            }
+            continue;
+        }
+        if (result == BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT)
+        {
+            continue;
+        }
+        ok = false;
+        break;
+    }
+    BrotliDecoderDestroyInstance(state);
+    if (!ok)
+    {
+        out.clear();
+        return false;
+    }
+    out = std::move(decoded);
+    return true;
+}
 #else
 std::string brotliCompress(const char * , const size_t )
 {
     LOG_ERROR << "If you do not have the brotli package installed, you cannot "
                  "use brotliCompress()";
-    abort();
+    return std::string{};
 }
 
 std::string brotliDecompress(const char * , const size_t )
 {
     LOG_ERROR << "If you do not have the brotli package installed, you cannot "
                  "use brotliDecompress()";
-    abort();
+    return std::string{};
+}
+
+bool brotliDecompressLimited(const char *,
+                             const size_t,
+                             const size_t,
+                             std::string &out)
+{
+    out.clear();
+    return false;
 }
 #endif
 
@@ -1518,19 +1662,86 @@ std::string zstdDecompress(const char *data, const size_t ndata)
     ZSTD_freeDStream(stream);
     return decompressed;
 }
+
+bool zstdDecompressLimited(const char *data,
+                           const size_t ndata,
+                           const size_t maxOutputSize,
+                           std::string &out)
+{
+    out.clear();
+    if (data == nullptr)
+        return false;
+    if (ndata == 0)
+        return true;
+    auto stream = ZSTD_createDStream();
+    if (!stream)
+        return false;
+    ZSTD_DCtx_setParameter(stream, ZSTD_d_windowLogMax, 23);
+    std::string decoded;
+    std::string buffer(ZSTD_DStreamOutSize(), 0);
+    ZSTD_inBuffer input = {data, ndata, 0};
+    bool ok = true;
+    bool done = false;
+    while (!done)
+    {
+        ZSTD_outBuffer output = {buffer.data(), buffer.size(), 0};
+        const size_t result = ZSTD_decompressStream(stream, &output, &input);
+        if (ZSTD_isError(result))
+        {
+            ok = false;
+            break;
+        }
+        if (output.pos > 0)
+        {
+            if (output.pos > maxOutputSize - decoded.size())
+            {
+                ok = false;
+                break;
+            }
+            decoded.append(buffer.data(), output.pos);
+        }
+        if (result == 0)
+        {
+            done = true;
+            break;
+        }
+        if (input.pos >= input.size && output.pos == 0)
+        {
+            ok = false;
+            break;
+        }
+    }
+    ZSTD_freeDStream(stream);
+    if (!ok || !done)
+    {
+        out.clear();
+        return false;
+    }
+    out = std::move(decoded);
+    return true;
+}
 #else
 std::string zstdCompress(const char * , const size_t )
 {
     LOG_ERROR << "If you do not have the zstd package installed, you cannot "
                  "use zstdCompress()";
-    abort();
+    return std::string{};
 }
 
 std::string zstdDecompress(const char * , const size_t )
 {
     LOG_ERROR << "If you do not have the zstd package installed, you cannot "
                  "use zstdDecompress()";
-    abort();
+    return std::string{};
+}
+
+bool zstdDecompressLimited(const char *,
+                           const size_t,
+                           const size_t,
+                           std::string &out)
+{
+    out.clear();
+    return false;
 }
 #endif
 

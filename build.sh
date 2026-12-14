@@ -44,6 +44,14 @@ build_drogon() {
         cmake_args+=("-DCMAKE_INSTALL_PREFIX=${CMAKE_INSTALL_PREFIX}")
     fi
 
+    # io_uring poller (Linux): opt in at build time with
+    # DROGON_USE_IO_URING=1 ./build.sh. It is preferred over epoll at
+    # runtime and can be disabled per-process with
+    # TRANTOR_USE_IO_URING=0.
+    if [ "${DROGON_USE_IO_URING:-0}" = "1" ]; then
+        cmake_args+=(-DDROGON_USE_IO_URING=ON)
+    fi
+
     echo "Start building web-drogon (Linux Release) ..."
     cmake .. "${cmake_gen[@]}" "${cmake_args[@]}"
 

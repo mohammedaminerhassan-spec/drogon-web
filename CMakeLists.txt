@@ -1509,7 +1509,9 @@ if (BUILD_CTL)
 endif (BUILD_CTL)
 
 if(EXISTS ${PROJECT_SOURCE_DIR}/phase3_tests/phase3_tests.cc)
-    add_executable(phase3_tests phase3_tests/phase3_tests.cc)
+    file(GLOB _phase3_test_sources CONFIGURE_DEPENDS
+         ${PROJECT_SOURCE_DIR}/phase3_tests/*.cc)
+    add_executable(phase3_tests ${_phase3_test_sources})
     target_link_libraries(phase3_tests PRIVATE ${PROJECT_NAME})
     set_property(TARGET phase3_tests PROPERTY CXX_STANDARD ${DROGON_CXX_STANDARD})
     set_property(TARGET phase3_tests PROPERTY CXX_STANDARD_REQUIRED ON)

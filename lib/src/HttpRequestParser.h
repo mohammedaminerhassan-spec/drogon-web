@@ -26,7 +26,7 @@ class HttpRequestParser : public trantor::NonCopyable,
         kExpectBody,
         kExpectChunkLen,
         kExpectChunkBody,
-        kExpectLastEmptyChunk,
+        kExpectTrailers,
         kGotAll,
     };
 

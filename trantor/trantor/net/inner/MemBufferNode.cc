@@ -25,6 +25,10 @@ class MemBufferNode : public BufferNode
     {
         buffer_.append(data, len);
     }
+    size_t capacityBytes() const override
+    {
+        return buffer_.capacityBytes();
+    }
 
   private:
     trantor::MsgBuffer buffer_;

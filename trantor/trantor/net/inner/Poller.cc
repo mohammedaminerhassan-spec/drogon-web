@@ -16,22 +16,27 @@ using namespace trantor;
 namespace
 {
 #if defined(__linux__) && defined(TRANTOR_USE_IO_URING)
-bool ioUringRequestedByEnvironment()
+// This poller is only compiled in when DROGON_USE_IO_URING is on, so
+// building with the option is the opt-in. The environment variable is
+// an emergency opt-out (TRANTOR_USE_IO_URING=0/false/off/no), and
+// newPoller() still falls back to epoll when the ring is invalid.
+bool ioUringDisabledByEnvironment()
 {
     const char *value = std::getenv("TRANTOR_USE_IO_URING");
     if (value == nullptr)
         return false;
-    return std::strcmp(value, "1") == 0 || std::strcmp(value, "true") == 0 ||
-           std::strcmp(value, "TRUE") == 0 || std::strcmp(value, "on") == 0 ||
-           std::strcmp(value, "ON") == 0 || std::strcmp(value, "yes") == 0 ||
-           std::strcmp(value, "YES") == 0;
+    return std::strcmp(value, "0") == 0 || std::strcmp(value, "false") == 0 ||
+           std::strcmp(value, "FALSE") == 0 ||
+           std::strcmp(value, "off") == 0 ||
+           std::strcmp(value, "OFF") == 0 || std::strcmp(value, "no") == 0 ||
+           std::strcmp(value, "NO") == 0;
 }
 #endif
 }
 Poller *Poller::newPoller(EventLoop *loop)
 {
 #if defined(__linux__) && defined(TRANTOR_USE_IO_URING)
-    if (ioUringRequestedByEnvironment())
+    if (!ioUringDisabledByEnvironment())
     {
         auto *poller = new IoUringPoller(loop);
         if (poller->isValid())

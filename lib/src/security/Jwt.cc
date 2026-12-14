@@ -31,6 +31,9 @@ constexpr std::size_t kMaxTokenLength = 16384;
 constexpr std::size_t kMaxKeyMaterialLength = 1024 * 1024;
 constexpr std::size_t kMaxJwkComponentLength = 2048;
 constexpr int64_t kMaxClockSkewSeconds = 86400;
+// HS256 keys shorter than 256 bits are brute-forceable offline and are
+// rejected on both encode and verify (RFC 7518 section 3.2).
+constexpr std::size_t kMinHmacSecretBytes = 32;
 struct EvpPkeyDeleter
 {
     void operator()(EVP_PKEY *p) const noexcept
@@ -719,6 +722,11 @@ JwtEncodeResult encode(const JsonValue &claims,
                 result.error = "HS256 secret is empty";
                 return result;
             }
+            if (key.secret.size() < kMinHmacSecretBytes)
+            {
+                result.error = "HS256 secret must be at least 32 bytes";
+                return result;
+            }
             if (!key.pem.empty() || !key.der.empty())
             {
                 result.error = "HS256 key must use a symmetric secret";
@@ -895,6 +903,11 @@ JwtVerifyResult decodeAndVerifyCore(std::string_view token,
                 !key->pem.empty() || !key->der.empty())
             {
                 result.error = "key type does not match algorithm";
+                return result;
+            }
+            if (key->secret.size() < kMinHmacSecretBytes)
+            {
+                result.error = "HS256 secret must be at least 32 bytes";
                 return result;
             }
             const std::string computed =
@@ -1146,7 +1159,7 @@ std::optional<JwtKey> keyFromJwk(const JsonValue &jwk)
                 return std::nullopt;
             std::optional<std::string> secret =
                 base64UrlDecodeStrict(*encoded);
-            if (!secret || secret->empty() ||
+            if (!secret || secret->size() < kMinHmacSecretBytes ||
                 secret->size() > kMaxJwkComponentLength)
                 return std::nullopt;
             return JwtKey::symmetricSecret(*secret);

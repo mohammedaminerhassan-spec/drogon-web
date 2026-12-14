@@ -222,6 +222,13 @@ HttpServer::HttpServer(EventLoop *loop,
 #endif
         }
     });
+#if defined(__linux__)
+    // MSG_ZEROCOPY for large plaintext sends (TLS connections keep
+    // using the provider path). Per-socket probing in Trantor turns
+    // this off where the kernel or socket does not support it, and
+    // the send path falls back to plain writes on error.
+    server_.setZeroCopyEnabled(true);
+#endif
     server_.setTlsHandshakeTimeout(
         HttpAppFrameworkImpl::instance().getIdleConnectionTimeout());
     server_.setRecvMessageCallback(onMessage);

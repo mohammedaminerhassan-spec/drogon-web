@@ -2,8 +2,11 @@
 #include "HttpRequestImpl.h"
 #include "HttpAppFrameworkImpl.h"
 #include <drogon/HttpMiddleware.h>
+#include <drogon/HttpResponse.h>
 
+#include <atomic>
 #include <queue>
+#include <stdexcept>
 
 namespace drogon
 {
@@ -19,13 +22,21 @@ static void doFilterChains(
     if (index < filters.size())
     {
         auto &filter = filters[index];
-        filter->doFilter(
-            req,
-            [ callbackPtr](const HttpResponsePtr &resp) {
-                (*callbackPtr)(resp);
-            },
-            [index, req, callbackPtr, &filters]() mutable {
-                auto ioLoop = req->getLoop();
+        // Exactly-once guard: a filter that answers (or chains) and then
+        // throws must not deliver a second response from the catch path.
+        auto answered = std::make_shared<std::atomic<bool>>(false);
+        try
+        {
+            filter->doFilter(
+                req,
+                [callbackPtr, answered](const HttpResponsePtr &resp) {
+                    if (!answered->exchange(true))
+                        (*callbackPtr)(resp);
+                },
+                [index, req, callbackPtr, &filters, answered]() mutable {
+                    if (answered->exchange(true))
+                        return;
+                    auto ioLoop = req->getLoop();
                 if (ioLoop && !ioLoop->isInLoopThread())
                 {
                     ioLoop->queueInLoop(
@@ -46,7 +57,33 @@ static void doFilterChains(
                                    req,
                                    std::move(callbackPtr));
                 }
-            });
+                });
+        }
+        catch (const std::exception &e)
+        {
+            if (!answered->exchange(true))
+            {
+                internal::handleException(
+                    e,
+                    req,
+                    [callbackPtr](const HttpResponsePtr &resp) {
+                        (*callbackPtr)(resp);
+                    });
+            }
+        }
+        catch (...)
+        {
+            if (!answered->exchange(true))
+            {
+                internal::handleException(
+                    std::runtime_error(
+                        "Unknown non-standard exception in filter"),
+                    req,
+                    [callbackPtr](const HttpResponsePtr &resp) {
+                        (*callbackPtr)(resp);
+                    });
+            }
+        }
     }
     else
     {
@@ -73,8 +110,33 @@ static void passMiddlewareChains(
     if (index < middlewares.size())
     {
         auto &middleware = middlewares[index];
-        middleware->invoke(
-            req,
+        // Keep a copy of the outer callback for the exception path: the
+        // original is moved into invoke(), so a throwing middleware
+        // would otherwise leave nothing callable. The answered flag
+        // makes the outer callback exactly-once across both paths.
+        auto outerCallbackCopy = outerCallback;
+        auto answered = std::make_shared<std::atomic<bool>>(false);
+        std::function<void(const HttpResponsePtr &)> guardedOuter =
+            [outerCallbackCopy, answered](const HttpResponsePtr &resp) {
+                if (!answered->exchange(true))
+                    outerCallbackCopy(resp);
+            };
+        auto failWithException =
+            [answered, outerCallbackCopy, req](const std::exception &e) {
+                if (answered->exchange(true))
+                    return;
+                internal::handleException(
+                    e,
+                    req,
+                    [outerCopy = outerCallbackCopy](
+                        const HttpResponsePtr &resp) {
+                        outerCopy(resp);
+                    });
+            };
+        try
+        {
+            middleware->invoke(
+                req,
             [index,
              req,
              innermostHandler = std::move(innermostHandler),
@@ -106,8 +168,18 @@ static void passMiddlewareChains(
                                          std::move(userPostCb),
                                          std::move(innermostHandler));
                 }
-            },
-            std::move(outerCallback));
+                },
+                std::move(guardedOuter));
+        }
+        catch (const std::exception &e)
+        {
+            failWithException(e);
+        }
+        catch (...)
+        {
+            failWithException(std::runtime_error(
+                "Unknown non-standard exception in middleware"));
+        }
     }
     else
     {

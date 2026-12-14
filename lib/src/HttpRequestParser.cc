@@ -288,6 +288,48 @@ static bool parseChunkSizeLine(std::string_view line, size_t &out)
     return true;
 }
 
+static bool trailerFieldEquals(std::string_view field, const char *expected)
+{
+    const size_t len = std::char_traits<char>::length(expected);
+    if (field.size() != len)
+        return false;
+    for (size_t i = 0; i < len; ++i)
+    {
+        if (tolower(static_cast<unsigned char>(field[i])) !=
+            tolower(static_cast<unsigned char>(expected[i])))
+            return false;
+    }
+    return true;
+}
+
+// Trailer fields are validated but not merged into the request headers:
+// framing-affecting fields in trailers are a smuggling vector and are
+// rejected outright (mirrors the response parser, which discards
+// trailers within count/size bounds).
+static bool isValidTrailerLine(std::string_view line)
+{
+    const auto colon = line.find(':');
+    if (colon == std::string_view::npos || colon == 0)
+        return false;
+    auto field = line.substr(0, colon);
+    while (!field.empty() &&
+           (field.back() == ' ' || field.back() == '\t'))
+        field.remove_suffix(1);
+    auto value = line.substr(colon + 1);
+    while (!value.empty() && (value.front() == ' ' || value.front() == '\t'))
+        value.remove_prefix(1);
+    while (!value.empty() && (value.back() == ' ' || value.back() == '\t'))
+        value.remove_suffix(1);
+    if (!isValidHeader(field, value))
+        return false;
+    if (trailerFieldEquals(field, "content-length") ||
+        trailerFieldEquals(field, "transfer-encoding") ||
+        trailerFieldEquals(field, "host") ||
+        trailerFieldEquals(field, "trailer"))
+        return false;
+    return true;
+}
+
 HttpRequestParser::HttpRequestParser(const trantor::TcpConnectionPtr &connPtr)
     : status_(HttpRequestParseStatus::kExpectMethod),
       loop_(connPtr->getLoop()),
@@ -594,7 +636,7 @@ int HttpRequestParser::parseRequestInternal(MsgBuffer *buf)
                     {
                         status_ = HttpRequestParseStatus::kGotAll;
                     }
-                    else if (encode == "chunked")
+                    else if (drogon::utils::ci_equals(encode, "chunked"))
                     {
                         status_ = HttpRequestParseStatus::kExpectChunkLen;
                     }
@@ -731,7 +773,7 @@ int HttpRequestParser::parseRequestInternal(MsgBuffer *buf)
                 }
                 else
                 {
-                    status_ = HttpRequestParseStatus::kExpectLastEmptyChunk;
+                    status_ = HttpRequestParseStatus::kExpectTrailers;
                 }
                 buf->retrieveUntil(crlf + CRLF_LEN);
                 continue;
@@ -758,17 +800,46 @@ int HttpRequestParser::parseRequestInternal(MsgBuffer *buf)
                 status_ = HttpRequestParseStatus::kExpectChunkLen;
                 continue;
             }
-            case HttpRequestParseStatus::kExpectLastEmptyChunk:
+            case HttpRequestParseStatus::kExpectTrailers:
             {
-                if (buf->readableBytes() < CRLF_LEN)
+                const char *crlf = findCRLFInBuffer(buf);
+                if (!crlf)
                 {
+                    if (hasBareLf(buf->peek(), buf->beginWrite()))
+                        return -k400BadRequest;
+                    if (buf->readableBytes() >= 64 * 1024 ||
+                        headerSectionSize_ > maxHeaderSectionSize ||
+                        buf->readableBytes() >
+                            maxHeaderSectionSize - headerSectionSize_)
+                    {
+                        return -k400BadRequest;
+                    }
                     return 0;
                 }
-                if (*(buf->peek()) != '\r' || *(buf->peek() + 1) != '\n')
+                if (hasBareLf(buf->peek(), crlf))
+                    return -k400BadRequest;
+                const size_t lineWithCrlf =
+                    static_cast<size_t>(crlf - buf->peek()) + CRLF_LEN;
+                if (lineWithCrlf > 64 * 1024 ||
+                    headerSectionSize_ > maxHeaderSectionSize ||
+                    lineWithCrlf > maxHeaderSectionSize - headerSectionSize_)
                 {
                     return -k400BadRequest;
                 }
-                buf->retrieve(CRLF_LEN);
+                const std::string_view line(buf->peek(),
+                                            crlf - buf->peek());
+                headerSectionSize_ += lineWithCrlf;
+                buf->retrieveUntil(crlf + CRLF_LEN);
+                if (!line.empty())
+                {
+                    if (headerCount_ >= maxHeaderCount ||
+                        !isValidTrailerLine(line))
+                    {
+                        return -k400BadRequest;
+                    }
+                    ++headerCount_;
+                    continue;
+                }
 
                 if (!request_->isStreamMode())
                 {

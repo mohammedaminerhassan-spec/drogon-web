@@ -6,9 +6,11 @@
 #include <drogon/utils/FunctionTraits.h>
 #include <drogon/utils/Utilities.h>
 #include <drogon/HttpRequest.h>
+#include <atomic>
 #include <deque>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 
 namespace drogon
@@ -292,6 +294,15 @@ class HttpBinder : public HttpBinderBase
                     handleException(e, req, std::move(callback));
                     return;
                 }
+                catch (...)
+                {
+                    handleException(std::runtime_error(
+                                        "Unknown exception while parsing "
+                                        "path parameter"),
+                                    req,
+                                    std::move(callback));
+                    return;
+                }
             }
             else
             {
@@ -312,7 +323,11 @@ class HttpBinder : public HttpBinderBase
                 }
                 catch (...)
                 {
-                    LOG_ERROR << "Exception not derived from std::exception";
+                    handleException(std::runtime_error(
+                                        "Unknown exception while converting "
+                                        "request body"),
+                                    req,
+                                    std::move(callback));
                     return;
                 }
             }
@@ -327,35 +342,56 @@ class HttpBinder : public HttpBinderBase
         {
             if constexpr (!isCoroutine)
             {
+                // Guard against a handler that answers and then throws:
+                // the exception path must not deliver a second response.
+                auto answered = std::make_shared<std::atomic<bool>>(false);
+                auto guardedCallback =
+                    [callback, answered](const HttpResponsePtr &resp) {
+                        if (!answered->exchange(true))
+                            callback(resp);
+                    };
                 try
                 {
-                    auto cb = callback;
                     if constexpr (isStreamHandler)
                     {
                         callFunction(req,
                                      createRequestStream(req),
-                                     cb,
+                                     guardedCallback,
                                      std::move(values)...);
                     }
                     else
                     {
-                        callFunction(req, cb, std::move(values)...);
+                        callFunction(req,
+                                     guardedCallback,
+                                     std::move(values)...);
                     }
                 }
                 catch (const std::exception &except)
                 {
-                    handleException(except, req, std::move(callback));
+                    if (!answered->exchange(true))
+                        handleException(except, req, std::move(callback));
                 }
                 catch (...)
                 {
-                    LOG_ERROR << "Exception not derived from std::exception";
-                    return;
+                    if (!answered->exchange(true))
+                    {
+                        handleException(std::runtime_error(
+                                            "Unknown exception in handler"),
+                                        req,
+                                        std::move(callback));
+                    }
                 }
             }
 #ifdef __cpp_impl_coroutine
             else
             {
                 static_assert(!isStreamHandler);
+                auto answered = std::make_shared<std::atomic<bool>>(false);
+                std::function<void(const HttpResponsePtr &)> guardedCallback =
+                    [callback, answered](const HttpResponsePtr &resp) {
+                        if (!answered->exchange(true))
+                            callback(resp);
+                    };
                 [this](HttpRequestPtr req,
                        std::function<void(const HttpResponsePtr &)> callback,
                        Values &&...values) -> AsyncTask {
@@ -393,11 +429,13 @@ class HttpBinder : public HttpBinderBase
                     }
                     catch (...)
                     {
-                        LOG_ERROR
-                            << "Exception not derived from std::exception";
+                        handleException(std::runtime_error(
+                                            "Unknown exception in handler"),
+                                        req,
+                                        std::move(callback));
                     }
                     co_return;
-                }(req, std::move(callback), std::move(values)...);
+                }(req, std::move(guardedCallback), std::move(values)...);
             }
 #endif
         }

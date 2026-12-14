@@ -3,8 +3,36 @@
 #include "HttpResponseImpl.h"
 #include <trantor/net/TcpConnection.h>
 
+#include <atomic>
+#include <stdexcept>
+
 namespace drogon
 {
+
+static HttpResponsePtr makeAdviceErrorResponse()
+{
+    return HttpResponse::newHttpResponse(k500InternalServerError,
+                                         CT_TEXT_HTML);
+}
+
+// Observer-style advices must never break request processing: log the
+// failure and continue with the remaining advices.
+template <typename Fn>
+static void runObserver(Fn &&fn, const char *adviceName)
+{
+    try
+    {
+        fn();
+    }
+    catch (const std::exception &e)
+    {
+        LOG_ERROR << "Exception in " << adviceName << " advice: " << e.what();
+    }
+    catch (...)
+    {
+        LOG_ERROR << "Unknown exception in " << adviceName << " advice";
+    }
+}
 
 static void doAdviceChain(
     const std::vector<std::function<void(const HttpRequestPtr &,
@@ -20,7 +48,23 @@ bool AopAdvice::passNewConnectionAdvices(
 {
     for (auto &advice : newConnectionAdvices_)
     {
-        if (!advice(conn->localAddr(), conn->peerAddr()))
+        bool accepted = false;
+        try
+        {
+            accepted = advice(conn->localAddr(), conn->peerAddr());
+        }
+        catch (const std::exception &e)
+        {
+            // Fail closed: a throwing gate advice must not admit peers.
+            LOG_ERROR << "Exception in new-connection advice: " << e.what();
+            return false;
+        }
+        catch (...)
+        {
+            LOG_ERROR << "Unknown exception in new-connection advice";
+            return false;
+        }
+        if (!accepted)
         {
             return false;
         }
@@ -34,7 +78,8 @@ void AopAdvice::passResponseCreationAdvices(const HttpResponsePtr &resp) const
     {
         for (auto &advice : responseCreationAdvices_)
         {
-            advice(resp);
+            runObserver([&advice, &resp]() { advice(resp); },
+                        "response-creation");
         }
     }
 }
@@ -43,9 +88,22 @@ HttpResponsePtr AopAdvice::passSyncAdvices(const HttpRequestPtr &req) const
 {
     for (auto &advice : syncAdvices_)
     {
-        if (auto resp = advice(req))
+        try
         {
-            return resp;
+            if (auto resp = advice(req))
+            {
+                return resp;
+            }
+        }
+        catch (const std::exception &e)
+        {
+            LOG_ERROR << "Exception in sync advice: " << e.what();
+            return makeAdviceErrorResponse();
+        }
+        catch (...)
+        {
+            LOG_ERROR << "Unknown exception in sync advice";
+            return makeAdviceErrorResponse();
         }
     }
     return nullptr;
@@ -57,7 +115,8 @@ void AopAdvice::passPreRoutingObservers(const HttpRequestImplPtr &req) const
     {
         for (auto &observer : preRoutingObservers_)
         {
-            observer(req);
+            runObserver([&observer, &req]() { observer(req); },
+                        "pre-routing observer");
         }
     }
 }
@@ -83,7 +142,8 @@ void AopAdvice::passPostRoutingObservers(const HttpRequestImplPtr &req) const
     {
         for (auto &observer : postRoutingObservers_)
         {
-            observer(req);
+            runObserver([&observer, &req]() { observer(req); },
+                        "post-routing observer");
         }
     }
 }
@@ -109,7 +169,8 @@ void AopAdvice::passPreHandlingObservers(const HttpRequestImplPtr &req) const
     {
         for (auto &observer : preHandlingObservers_)
         {
-            observer(req);
+            runObserver([&observer, &req]() { observer(req); },
+                        "pre-handling observer");
         }
     }
 }
@@ -134,7 +195,8 @@ void AopAdvice::passPostHandlingAdvices(const HttpRequestImplPtr &req,
 {
     for (auto &advice : postHandlingAdvices_)
     {
-        advice(req, resp);
+        runObserver([&advice, &req, &resp]() { advice(req, resp); },
+                    "post-handling");
     }
 }
 
@@ -143,7 +205,8 @@ void AopAdvice::passPreSendingAdvices(const HttpRequestImplPtr &req,
 {
     for (auto &advice : preSendingAdvices_)
     {
-        advice(req, resp);
+        runObserver([&advice, &req, &resp]() { advice(req, resp); },
+                    "pre-sending");
     }
 }
 
@@ -159,33 +222,54 @@ static void doAdviceChain(
     if (index < adviceChain.size())
     {
         auto &advice = adviceChain[index];
-        advice(
-            req,
-            [ callbackPtr](const HttpResponsePtr &resp) {
-                (*callbackPtr)(resp);
-            },
-            [index, req, callbackPtr, &adviceChain]() mutable {
-                auto ioLoop = req->getLoop();
-                if (ioLoop && !ioLoop->isInLoopThread())
-                {
-                    ioLoop->queueInLoop([index,
-                                         req,
-                                         callbackPtr = std::move(callbackPtr),
-                                         &adviceChain]() mutable {
+        auto answered = std::make_shared<std::atomic<bool>>(false);
+        try
+        {
+            advice(
+                req,
+                [callbackPtr, answered](const HttpResponsePtr &resp) {
+                    if (!answered->exchange(true))
+                        (*callbackPtr)(resp);
+                },
+                [index, req, callbackPtr, &adviceChain, answered]() mutable {
+                    if (answered->exchange(true))
+                        return;
+                    auto ioLoop = req->getLoop();
+                    if (ioLoop && !ioLoop->isInLoopThread())
+                    {
+                        ioLoop->queueInLoop(
+                            [index,
+                             req,
+                             callbackPtr = std::move(callbackPtr),
+                             &adviceChain]() mutable {
+                                doAdviceChain(adviceChain,
+                                              index + 1,
+                                              req,
+                                              std::move(callbackPtr));
+                            });
+                    }
+                    else
+                    {
                         doAdviceChain(adviceChain,
                                       index + 1,
                                       req,
                                       std::move(callbackPtr));
-                    });
-                }
-                else
-                {
-                    doAdviceChain(adviceChain,
-                                  index + 1,
-                                  req,
-                                  std::move(callbackPtr));
-                }
-            });
+                    }
+                });
+        }
+        catch (const std::exception &e)
+        {
+            LOG_ERROR << "Exception in pre-routing chain advice: "
+                      << e.what();
+            if (!answered->exchange(true))
+                (*callbackPtr)(makeAdviceErrorResponse());
+        }
+        catch (...)
+        {
+            LOG_ERROR << "Unknown exception in pre-routing chain advice";
+            if (!answered->exchange(true))
+                (*callbackPtr)(makeAdviceErrorResponse());
+        }
     }
     else
     {

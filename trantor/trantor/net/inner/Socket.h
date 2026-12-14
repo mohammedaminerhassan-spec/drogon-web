@@ -3,6 +3,8 @@
 #include <trantor/utils/NonCopyable.h>
 #include <trantor/net/InetAddress.h>
 #include <trantor/utils/Logger.h>
+#include <cstring>
+#include <stdexcept>
 #include <string>
 #ifndef _WIN32
 #include <unistd.h>
@@ -26,8 +28,11 @@ class Socket : NonCopyable
 #endif
         if (sock < 0)
         {
-            LOG_SYSERR << "sockets::createNonblockingOrDie";
-            exit(1);
+            const int err = errno;
+            LOG_SYSERR << "sockets::createNonblockingSocketOrDie";
+            throw std::runtime_error(
+                std::string("Failed to create nonblocking socket: ") +
+                std::strerror(err));
         }
         LOG_TRACE << "sock=" << sock;
         return sock;
