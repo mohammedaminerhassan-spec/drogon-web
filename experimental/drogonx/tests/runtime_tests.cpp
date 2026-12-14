@@ -19,7 +19,7 @@ void require(bool condition, const char *message)
 {
     if (!condition)
     {
-        std::cerr << "FAILED: " << message << '\\n';
+        std::cerr << "FAILED: " << message << '\n';
         std::exit(EXIT_FAILURE);
     }
 }
@@ -136,5 +136,5 @@ int main()
     test_queue_two_threads();
     test_fixed_buffer_resource();
     test_cpu_discovery();
-    std::cout << "All DrogonX runtime foundation tests passed.\\n";
+    std::cout << "All DrogonX runtime foundation tests passed.\n";
 }
