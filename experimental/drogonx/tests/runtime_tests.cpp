@@ -257,8 +257,19 @@ void test_http_request_parser()
 
     const auto chunked = drogonx::http::parse_request(
         "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n");
-    require(chunked.status == ParseStatus::unsupported_transfer_encoding,
-            "chunked transfer coding is explicitly rejected");
+    require(chunked.status == ParseStatus::chunked_body,
+            "chunked transfer coding is handed to the bounded connection decoder");
+
+    const auto unsupported_transfer = drogonx::http::parse_request(
+        "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n");
+    require(unsupported_transfer.status == ParseStatus::unsupported_transfer_encoding,
+            "unsupported transfer codings are rejected");
+
+    const auto conflicting_framing = drogonx::http::parse_request(
+        "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n"
+        "Transfer-Encoding: chunked\r\n\r\n");
+    require(conflicting_framing.status == ParseStatus::malformed,
+            "Content-Length and Transfer-Encoding cannot be combined");
 
     const auto too_many = drogonx::http::parse_request<1>(
         "GET / HTTP/1.1\r\nHost: x\r\nX-Test: y\r\n\r\n");
@@ -467,6 +478,54 @@ void test_http_connection_state()
     require(connection.request() != nullptr &&
             connection.request()->target == "/two",
             "connection preserves second pipelined request");
+
+    Connection chunked_connection;
+    constexpr std::string_view chunked_and_pipelined =
+        "POST /upload HTTP/1.1\r\nHost: x\r\n"
+        "Transfer-Encoding: chunked\r\n\r\n"
+        "4\r\nWiki\r\n0\r\n\r\n"
+        "GET /after HTTP/1.1\r\nHost: x\r\n\r\n";
+    const auto chunked_status = chunked_connection.feed(
+        std::span<const char>{chunked_and_pipelined.data(),
+                              chunked_and_pipelined.size()});
+    require(chunked_status == drogonx::http::ConnectionStatus::request_ready,
+            "connection fully decodes a chunked request");
+    require(chunked_connection.request() != nullptr &&
+            chunked_connection.request()->target == "/upload" &&
+            chunked_connection.request()->body == "Wiki",
+            "connection exposes the decoded chunked body");
+    const std::size_t chunked_request_bytes =
+        chunked_connection.request()->consumed_bytes;
+    require(chunked_request_bytes < chunked_and_pipelined.size(),
+            "chunked request reports exact pipeline boundary");
+    require(chunked_connection.begin_response(
+                std::span<const char>{response.data(), response.size()}),
+            "connection queues response to a chunked request");
+    require(chunked_connection.consume_output(response.size()),
+            "chunked request response drains");
+    require(chunked_connection.complete_response() ==
+                drogonx::http::ConnectionStatus::request_ready,
+            "connection advances after chunked request");
+    require(chunked_connection.request() != nullptr &&
+            chunked_connection.request()->target == "/after",
+            "chunked decoder preserves following pipelined request");
+
+    Connection incremental_chunked;
+    constexpr std::string_view partial_chunked =
+        "POST /stream HTTP/1.1\r\nHost: x\r\n"
+        "Transfer-Encoding: chunked\r\n\r\n"
+        "4\r\nWi";
+    require(incremental_chunked.feed(
+                std::span<const char>{partial_chunked.data(), partial_chunked.size()}) ==
+                drogonx::http::ConnectionStatus::need_more,
+            "incomplete chunked body waits for more network input");
+    constexpr std::string_view chunked_remainder = "ki\r\n0\r\n\r\n";
+    require(incremental_chunked.feed(
+                std::span<const char>{chunked_remainder.data(), chunked_remainder.size()}) ==
+                drogonx::http::ConnectionStatus::request_ready,
+            "incremental chunked request completes after additional input");
+    require(incremental_chunked.request()->body == "Wiki",
+            "incremental chunk decoder preserves complete message body");
 }
 
 void timer_callback(void *context) noexcept

@@ -17,6 +17,7 @@ enum class ParseStatus
     header_too_large,
     too_many_headers,
     body_too_large,
+    chunked_body,
     unsupported_transfer_encoding
 };
 
@@ -169,8 +170,8 @@ namespace detail
 // Parses one complete HTTP/1.x request from a caller-owned input buffer.
 // All returned fields are string_views into that buffer: no heap allocation,
 // copying, or mutation occurs. The caller must retain the input storage while
-// using the returned RequestView. Chunked transfer coding is rejected until a
-// separately tested streaming decoder is integrated.
+// using the returned RequestView. Chunked requests are returned with status
+// chunked_body so the bounded per-connection decoder can consume their body.
 template <std::size_t MaxHeaders = 64,
           std::size_t MaxHeaderBytes = 32 * 1024,
           std::size_t MaxBodyBytes = 8 * 1024 * 1024>
@@ -232,6 +233,7 @@ parse_request(std::string_view input) noexcept
     }
 
     bool content_length_seen = false;
+    bool transfer_encoding_seen = false;
     bool host_seen = false;
     std::size_t content_length = 0;
     std::size_t cursor = first_line_end + 2;
@@ -269,7 +271,8 @@ parse_request(std::string_view input) noexcept
 
         if (detail::iequals(name, "content-length"))
         {
-            if (content_length_seen || !detail::parse_decimal(value, content_length))
+            if (content_length_seen || transfer_encoding_seen ||
+                !detail::parse_decimal(value, content_length))
             {
                 result.status = ParseStatus::malformed;
                 return result;
@@ -278,8 +281,17 @@ parse_request(std::string_view input) noexcept
         }
         else if (detail::iequals(name, "transfer-encoding"))
         {
-            result.status = ParseStatus::unsupported_transfer_encoding;
-            return result;
+            if (transfer_encoding_seen || content_length_seen)
+            {
+                result.status = ParseStatus::malformed;
+                return result;
+            }
+            if (!detail::iequals(value, "chunked"))
+            {
+                result.status = ParseStatus::unsupported_transfer_encoding;
+                return result;
+            }
+            transfer_encoding_seen = true;
         }
         else if (detail::iequals(name, "host"))
         {
@@ -298,6 +310,13 @@ parse_request(std::string_view input) noexcept
     if (request.version == "HTTP/1.1" && !host_seen)
     {
         result.status = ParseStatus::malformed;
+        return result;
+    }
+    if (transfer_encoding_seen)
+    {
+        request.consumed_bytes = header_size;
+        result.request = request;
+        result.status = ParseStatus::chunked_body;
         return result;
     }
     if (content_length > MaxBodyBytes)

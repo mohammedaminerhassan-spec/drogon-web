@@ -1,5 +1,6 @@
 #pragma once
 #include <drogonx/http/request_parser.hpp>
+#include <drogonx/http/chunked_decoder.hpp>
 
 #include <algorithm>
 #include <array>
@@ -100,6 +101,7 @@ private:
             case ParseStatus::header_too_large: return ConnectionStatus::headers_too_large;
             case ParseStatus::too_many_headers: return ConnectionStatus::too_many_headers;
             case ParseStatus::body_too_large: return ConnectionStatus::body_too_large;
+            case ParseStatus::chunked_body: return decode_chunked_body();
             case ParseStatus::malformed:
             case ParseStatus::unsupported_transfer_encoding:
                 return ConnectionStatus::malformed;
@@ -107,8 +109,36 @@ private:
         return ConnectionStatus::malformed;
     }
 
+    [[nodiscard]] ConnectionStatus decode_chunked_body() noexcept {
+        const std::size_t body_offset = parse_.request.consumed_bytes;
+        if (body_offset > rx_size_)
+            return ConnectionStatus::malformed;
+        auto output = std::span<std::byte>{
+            reinterpret_cast<std::byte *>(decoded_body_.data()), decoded_body_.size()};
+        const auto decoded = decode_chunked(
+            std::string_view{rx_.data() + body_offset, rx_size_ - body_offset},
+            output, max_body);
+        switch (decoded.status) {
+            case ChunkedStatus::complete:
+                parse_.request.body = std::string_view{
+                    decoded_body_.data(), decoded.decoded_bytes};
+                parse_.request.consumed_bytes = body_offset + decoded.consumed_bytes;
+                parse_.status = ParseStatus::complete;
+                return ConnectionStatus::request_ready;
+            case ChunkedStatus::need_more:
+                return ConnectionStatus::need_more;
+            case ChunkedStatus::body_too_large:
+                return ConnectionStatus::body_too_large;
+            case ChunkedStatus::malformed:
+            case ChunkedStatus::forbidden_trailer:
+                return ConnectionStatus::malformed;
+        }
+        return ConnectionStatus::malformed;
+    }
+
     std::array<char, RxCapacity> rx_{};
     std::array<char, TxCapacity> tx_{};
+    std::array<char, max_body> decoded_body_{};
     std::size_t rx_size_{0};
     std::size_t tx_size_{0};
     std::size_t tx_offset_{0};
