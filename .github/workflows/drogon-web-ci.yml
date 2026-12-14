@@ -1,6 +1,8 @@
 name: drogon-web framework CI
 # The full-benchmark job below runs only on pushes whose head commit
 # message starts with [full-benchmark].
+# Retrigger by pushing any commit starting with that marker that also
+# touches a path listed in the triggers above.
 
 on:
   push:
