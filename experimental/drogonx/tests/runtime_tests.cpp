@@ -128,7 +128,39 @@ void test_cpu_discovery()
     for (std::size_t i = 1; i < cpus.size(); ++i)
         require(cpus[i - 1] < cpus[i], "CPU IDs must be unique and sorted");
 }
-} // namespace
+
+void increment_task(void *context) noexcept
+{
+    static_cast<std::atomic<std::uint64_t> *>(context)->fetch_add(
+        1, std::memory_order_relaxed);
+}
+
+void test_pinned_worker()
+{
+    const auto cpus = drogonx::runtime::available_cpus();
+    require(!cpus.empty(), "worker test requires at least one available CPU");
+    constexpr std::uint64_t task_count = 10000;
+    std::atomic<std::uint64_t> completed{0};
+    drogonx::runtime::PinnedWorker<64> worker{cpus.front()};
+
+    for (std::uint64_t i = 0; i < task_count;)
+    {
+        if (worker.submit({&increment_task, &completed}))
+            ++i;
+        else
+            std::this_thread::yield();
+    }
+
+    while (completed.load(std::memory_order_acquire) != task_count)
+        std::this_thread::yield();
+
+    worker.stop();
+    require(completed.load(std::memory_order_relaxed) == task_count,
+            "pinned worker executes every accepted task");
+    require(worker.affinity_result().status != drogonx::runtime::AffinityStatus::invalid_cpu,
+            "worker CPU must belong to the process affinity mask");
+}
+\n} // namespace
 
 int main()
 {
