@@ -326,6 +326,13 @@ void test_response_writer()
                 drogonx::http::WriteStatus::invalid_header,
             "response writer rejects header injection");
 
+    const std::array<drogonx::http::ResponseHeaderView, 1> control_headers{{
+        {"X-Test", std::string_view{"bad\x01value", 9}}}};
+    require(writer.write(200, "OK", control_headers, "") ==
+                drogonx::http::WriteStatus::invalid_header,
+            "response writer rejects non-tab control bytes");
+
+
     std::array<char, 4> tiny{};
     drogonx::http::ResponseWriter short_writer{std::span<char>{tiny}};
     require(short_writer.write(200, "OK", {}, "") ==
@@ -849,6 +856,17 @@ void test_http_request_writer()
     require(writer.write("GET", "/a\r\nInjected: x", "example.test", {}, "") ==
                 drogonx::http::RequestWriteStatus::invalid_target,
             "request writer rejects request-target injection");
+
+    require(writer.write("GET", "/", "bad host", {}, "") ==
+                drogonx::http::RequestWriteStatus::invalid_host,
+            "request writer rejects whitespace in Host");
+
+    const std::array<drogonx::http::HeaderView, 1> control_headers{{
+        {"X-Test", std::string_view{"bad\x01value", 9}}}};
+    require(writer.write("GET", "/", "example.test", control_headers, "") ==
+                drogonx::http::RequestWriteStatus::invalid_header,
+            "request writer rejects non-tab control bytes");
+
 
     std::array<char, 8> too_short{};
     drogonx::http::RequestWriter short_writer{std::span<char>{too_short}};

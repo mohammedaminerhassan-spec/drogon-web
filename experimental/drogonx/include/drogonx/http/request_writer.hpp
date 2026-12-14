@@ -33,6 +33,9 @@ public:
                 return RequestWriteStatus::invalid_target;
         if (host.empty() || !safe_text(host))
             return RequestWriteStatus::invalid_host;
+        for (const unsigned char c : host)
+            if (c <= 0x20 || c == 0x7f)
+                return RequestWriteStatus::invalid_host;
 
         if (!append(method) || !append(" ") || !append(target) ||
             !append(" HTTP/1.1\r\nHost: ") || !append(host) || !append("\r\n"))
@@ -83,7 +86,7 @@ private:
     }
     [[nodiscard]] static bool safe_text(std::string_view value) noexcept {
         for (const unsigned char c : value)
-            if (c == '\r' || c == '\n' || c == 0 || c == 0x7f)
+            if ((c < 0x20 && c != '\t') || c == 0x7f)
                 return false;
         return true;
     }

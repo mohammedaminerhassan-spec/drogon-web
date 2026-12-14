@@ -75,7 +75,7 @@ private:
     }
     [[nodiscard]] static bool safe_text(std::string_view value) noexcept {
         for (const unsigned char c : value)
-            if (c == '\r' || c == '\n' || c == 0 || c == 0x7f) return false;
+            if ((c < 0x20 && c != '\t') || c == 0x7f) return false;
         return true;
     }
     [[nodiscard]] static bool iequals(std::string_view a, std::string_view b) noexcept {
