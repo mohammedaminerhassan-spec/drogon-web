@@ -139,8 +139,10 @@ Build the standalone HTTP/1 Keep-Alive benchmark:
 
 The benchmark runs persistent HTTP/1.1 loopback clients against the epoll server and
 reports completed requests, failures, elapsed time, requests/second and P50/P95/P99
-latency in microseconds. Results depend
-on CPU, kernel, compiler, power policy, thread count and loopback contention. It sets
+latency in microseconds. Use `--workers 1` for a single listener or `--workers N` for
+an `Http1ServerGroup` with N SO_REUSEPORT listeners and independent event loops. Results
+depend on CPU, kernel, compiler, power policy, client/server thread counts and loopback
+contention. It sets
 no pass/fail throughput threshold and is not a comparison against Drogon/Trantor;
 compare implementations on the same machine with the same compiler, payload,
 connection policy and client load.

@@ -820,7 +820,12 @@ void test_http_server_idle_timeout()
 void test_http_server_group_end_to_end()
 {
     using Group = drogonx::http::Http1ServerGroup<8, 8192, 8192, 16, 2048>;
-    Group group{&echo_http_handler, nullptr, 1};
+    const auto cpus = drogonx::runtime::available_cpus();
+    require(!cpus.empty(), "server group test has at least one allowed CPU");
+    const std::size_t worker_count = cpus.size() >= 2 ? 2 : 1;
+    Group group{&echo_http_handler, nullptr, worker_count};
+    require(group.worker_count() == worker_count,
+            "server group creates the requested number of per-core workers");
     const auto port = group.start(0, "127.0.0.1");
 
     drogonx::http::Http1Client<8192, 8192, 16, 2048> client;
