@@ -22,6 +22,7 @@
 #include <drogonx/ws/websocket_session.hpp>
 #include <drogonx/db/connection_pool.hpp>
 #include <drogonx/db/sqlite_connection.hpp>
+#include <drogonx/db/postgres_connection.hpp>
 #include <drogonx/json/simdjson_adapter.hpp>
 
 #include <array>
@@ -1567,6 +1568,70 @@ void test_sqlite_connection()
 }
 
 
+
+void test_postgres_connection()
+{
+#if defined(DROGONX_HAS_LIBPQ) && defined(__linux__)
+    const char *dsn = std::getenv("DROGONX_TEST_POSTGRES_DSN");
+    if (dsn == nullptr || *dsn == '\0') {
+        std::cout << "SKIPPED: PostgreSQL DSN was not configured.\n";
+        return;
+    }
+
+    drogonx::db::PostgresConnection database{dsn};
+    require(database.healthy() && database.socket() >= 0,
+            "PostgreSQL connection is established");
+
+    const std::array<drogonx::db::PostgresParam, 2> values{{
+        {"19", false}, {"23", false}}};
+    auto sum = database.exec_params(
+        "SELECT $1::INTEGER + $2::INTEGER AS total", values);
+    require(sum.status() == PGRES_TUPLES_OK && sum.row_count() == 1 &&
+            sum.value(0, 0) == "42",
+            "PostgreSQL executes a parameterized synchronous query");
+
+    database.exec("CREATE TEMP TABLE drogonx_test_items(value INTEGER NOT NULL)");
+    database.begin();
+    const std::array<drogonx::db::PostgresParam, 1> insert_value{{{"7", false}}};
+    (void)database.exec_params(
+        "INSERT INTO drogonx_test_items(value) VALUES ($1::INTEGER)",
+        insert_value);
+    database.rollback();
+    auto count = database.exec("SELECT COUNT(*)::TEXT FROM drogonx_test_items");
+    require(count.value(0, 0) == "0",
+            "PostgreSQL transaction rollback removes uncommitted rows");
+
+    database.set_nonblocking(true);
+    database.send_params_async(
+        "SELECT $1::INTEGER * $2::INTEGER AS product", values);
+    while (database.flush() == 1) {
+        pollfd writable{database.socket(), POLLOUT, 0};
+        const int ready = ::poll(&writable, 1, 3000);
+        require(ready > 0 && (writable.revents & POLLOUT) != 0,
+                "PostgreSQL async query flush becomes writable");
+    }
+
+    while (database.busy()) {
+        pollfd readable{database.socket(), POLLIN, 0};
+        const int ready = ::poll(&readable, 1, 3000);
+        require(ready > 0 && (readable.revents & POLLIN) != 0,
+                "PostgreSQL async query socket becomes readable");
+        (void)database.consume_input();
+    }
+
+    auto async_result = database.next_result();
+    require(async_result && async_result.status() == PGRES_TUPLES_OK &&
+            async_result.row_count() == 1 && async_result.value(0, 0) == "437",
+            "PostgreSQL asynchronous parameterized query returns its result");
+    auto end = database.next_result();
+    require(!end, "PostgreSQL async result stream is fully drained");
+    database.set_nonblocking(false);
+#else
+    require(true, "PostgreSQL adapter remains optional when libpq is absent");
+#endif
+}
+
+
 } // namespace
 
 int main()
@@ -1592,6 +1657,7 @@ int main()
     test_websocket_session_and_encoder();
     test_connection_pool();
     test_sqlite_connection();
+    test_postgres_connection();
     test_simdjson_adapter();
 #if defined(__linux__)
     test_epoll_reactor();

@@ -55,8 +55,7 @@ optional simdjson DOM adapter. It is not yet a complete production framework.
 ### Networking and routing
 - Character-trie exact method/path router; registration allocates, lookup does not.
 - Linux epoll + eventfd reactor.
-- Low-level single-owner io_uring ring with SQE/CQE mapping, accept/recv/send/close/
-  cancel preparation, submission, waiting and
+- Low-level single-owner io_uring ring with SQE/CQE mapping, accept/recv/send/close/cancel preparation, submission, waiting and
   completion consumption. It is independently tested with a NOP operation when the
   kernel and environment permit it; the HTTP server still uses epoll, not io_uring.
   Registration objects are caller-owned and must outlive
@@ -78,8 +77,10 @@ optional simdjson DOM adapter. It is not yet a complete production framework.
 - Generic bounded blocking connection pool with RAII leases, timeout acquisition,
   close notification and outstanding-lease lifetime safety.
 - Optional SQLite adapter with prepared statements, typed bindings, text/blob/null
-  reads, busy timeout and explicit transactions; Linux CI builds and tests it against
-  the system SQLite library.
+  reads, busy timeout and explicit transactions; Linux CI runs an in-memory SQL test.
+- Optional libpq PostgreSQL adapter with parameterized sync queries, bounded parameter
+  storage, explicit transactions and non-blocking send/flush/consume/result APIs.
+  A dedicated CI service job verifies sync queries, rollback and async completion.
 - simdjson DOM adapter is built and exercised in Linux CI when the system package is
   available; Windows retains a clean optional fallback when no package is installed.
   Parser instances are stateful and must be owned by one thread.
