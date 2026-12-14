@@ -2,6 +2,7 @@
 #include <drogonx/db/sqlite_connection.hpp>
 #include <drogonx/http/http_router.hpp>
 #include <drogonx/http/http1_server.hpp>
+#include <drogonx/http/http1_client_pool.hpp>
 #include <drogonx/http/http1_server_group.hpp>
 #include <drogonx/json/simdjson_adapter.hpp>
 #include <drogonx/runtime/bounded_spsc_queue.hpp>
@@ -14,6 +15,7 @@ namespace {
 
 using Router = drogonx::http::HttpRouter<>;
 using ServerGroup = drogonx::http::Http1ServerGroup<8, 8192, 8192, 16, 2048>;
+using ClientPool = drogonx::http::Http1ClientPool<2, 8192, 8192, 16, 2048>;
 
 bool route_handler(void *, const Router::Request &,
                    std::span<char> output, std::size_t &response_size,
@@ -30,6 +32,7 @@ bool route_handler(void *, const Router::Request &,
 
 int main() {
     static_assert(sizeof(ServerGroup) > 0);
+    static_assert(sizeof(ClientPool) > 0);
     drogonx::runtime::BoundedSpscQueue<std::uint32_t, 8> queue;
     if (!queue.try_push(42))
         return 1;

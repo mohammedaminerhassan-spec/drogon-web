@@ -9,6 +9,7 @@
 #include <drogonx/http/response_parser.hpp>
 #include <drogonx/http/request_writer.hpp>
 #include <drogonx/http/http1_client.hpp>
+#include <drogonx/http/http1_client_pool.hpp>
 #include <drogonx/http/connection_state.hpp>
 #include <drogonx/http/http1_server.hpp>
 #include <drogonx/http/http1_server_group.hpp>
@@ -1080,6 +1081,92 @@ void test_http_server_end_to_end()
     loop.join();
     require(server.active_connections() == 0,
             "HTTP server closes active connections during graceful stop");
+}
+
+void test_http_client_pool_reuses_sessions()
+{
+    using Server = drogonx::http::Http1Server<8, 8192, 8192, 16, 2048>;
+    using Pool = drogonx::http::Http1ClientPool<1, 8192, 8192, 16, 2048>;
+
+    Server server{&echo_http_handler};
+    const auto port = server.start(0, "127.0.0.1");
+    std::thread loop([&server] { server.run(); });
+
+    Pool pool;
+    auto first_lease = pool.acquire_for(std::chrono::milliseconds{100});
+    require(static_cast<bool>(first_lease) && pool.available() == 0,
+            "HTTP client pool grants its only exclusive lease");
+    auto blocked_lease = pool.acquire_for(std::chrono::milliseconds{1});
+    require(!blocked_lease,
+            "HTTP client pool applies a bounded lease acquisition timeout");
+
+    const auto first_status = first_lease->perform_keep_alive(
+        "127.0.0.1", port, "GET", "/pool-one",
+        std::span<const drogonx::http::HeaderView>{}, {},
+        std::chrono::milliseconds{3000});
+    const auto *first_response = first_lease->response();
+    const bool first_ok =
+        first_status == drogonx::http::ClientStatus::complete &&
+        first_response != nullptr &&
+        first_response->response.status_code == 200 &&
+        first_response->response.body == "/pool-one" &&
+        first_lease->connected();
+
+    const auto second_status = first_lease->perform_keep_alive(
+        "127.0.0.1", port, "GET", "/pool-two",
+        std::span<const drogonx::http::HeaderView>{}, {},
+        std::chrono::milliseconds{3000});
+    const auto *second_response = first_lease->response();
+    const bool second_ok =
+        second_status == drogonx::http::ClientStatus::complete &&
+        second_response != nullptr &&
+        second_response->response.status_code == 200 &&
+        second_response->response.body == "/pool-two" &&
+        first_lease->connected();
+
+    first_lease.release();
+    require(pool.available() == 1,
+            "HTTP client pool returns an exclusive session after lease release");
+
+    auto second_lease = pool.acquire_for(std::chrono::milliseconds{100});
+    require(static_cast<bool>(second_lease),
+            "HTTP client pool leases the returned persistent session");
+    const auto third_status = second_lease->perform_keep_alive(
+        "127.0.0.1", port, "GET", "/pool-three",
+        std::span<const drogonx::http::HeaderView>{}, {},
+        std::chrono::milliseconds{3000});
+    const auto *third_response = second_lease->response();
+    const bool third_ok =
+        third_status == drogonx::http::ClientStatus::complete &&
+        third_response != nullptr &&
+        third_response->response.status_code == 200 &&
+        third_response->response.body == "/pool-three" &&
+        second_lease->connected();
+
+    pool.close();
+    auto closed_lease = pool.acquire_for(std::chrono::milliseconds{1});
+    const bool retained_until_release = second_lease->connected();
+    second_lease.release();
+
+    bool server_closed = false;
+    for (std::size_t attempt = 0; attempt < 2000; ++attempt) {
+        if (server.active_connections() == 0) {
+            server_closed = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    server.request_stop();
+    loop.join();
+    const auto stats = server.stats();
+
+    require(first_ok && second_ok && third_ok,
+            "HTTP client pool reuses one Keep-Alive session for sequential requests");
+    require(!closed_lease && retained_until_release,
+            "closing the pool wakes acquirers without stealing a checked-out client");
+    require(server_closed && stats.accepted_connections == 1 &&
+            stats.requests == 3 && stats.closed_connections == 1,
+            "HTTP client pool serves three requests on one TCP connection and closes it");
 }
 
 void test_http_client_keep_alive_reuses_connection()
@@ -2726,6 +2813,7 @@ int main()
     test_http_server_connection_slot_reuse();
     test_http_server_group_end_to_end();
     test_http_server_end_to_end();
+    test_http_client_pool_reuses_sessions();
     test_http_client_keep_alive_reuses_connection();
     test_http_client_chunked_response();
     test_http_server_async_overload();
