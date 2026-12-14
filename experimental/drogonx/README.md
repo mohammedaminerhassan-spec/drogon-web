@@ -18,10 +18,13 @@ optional simdjson DOM adapter. It is not yet a complete production framework.
 - Linux NUMA node discovery from sysfs, intersected with process-allowed CPUs.
 - Linux mmap-backed monotonic PMR arena with optional explicit MPOL_BIND policy;
   best-effort fallback is reported, and strict binding fails if unavailable.
-- Fixed-capacity SPSC and lock-free MPMC queues; the MPMC queue is tested with
-  concurrent producers and consumers. Pinned workers and the fixed-topology scheduler
-  retain an explicit single-producer contract,
-  and fixed-capacity timer min-heap.
+- Fixed-capacity SPSC and lock-free MPMC queues; MPMC is stress-tested with four
+  concurrent producers and consumers.
+- Bounded MPMC worker pool with fixed queue capacity, no-allocation submission,
+  queue-full backpressure, drain-on-stop and wait-until-idle support.
+- Pinned workers and the fixed-topology pinned scheduler retain explicit
+  single-producer contracts.
+- Fixed-capacity timer min-heap.
 - Fixed-buffer monotonic PMR resource with no heap fallback.
 
 ### HTTP/1

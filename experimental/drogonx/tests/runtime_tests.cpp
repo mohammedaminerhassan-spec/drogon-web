@@ -1,5 +1,6 @@
 #include <drogonx/runtime/bounded_spsc_queue.hpp>
 #include <drogonx/runtime/bounded_mpmc_queue.hpp>
+#include <drogonx/runtime/bounded_worker_pool.hpp>
 #include <drogonx/runtime/cpu_topology.hpp>
 #include <drogonx/runtime/fixed_buffer_resource.hpp>
 #include <drogonx/runtime/pinned_worker.hpp>
@@ -1000,6 +1001,46 @@ void test_mpmc_queue_concurrent()
 }
 
 
+
+void test_bounded_worker_pool()
+{
+    constexpr std::size_t producer_count = 4;
+    constexpr std::uint64_t tasks_per_producer = 10000;
+    constexpr std::uint64_t total_tasks =
+        producer_count * tasks_per_producer;
+
+    std::atomic<std::uint64_t> completed{0};
+    drogonx::runtime::BoundedWorkerPool<256> pool{4};
+    require(pool.worker_count() == 4,
+            "worker pool creates the requested number of workers");
+
+    std::array<std::thread, producer_count> producers;
+    for (std::size_t producer = 0; producer < producer_count; ++producer) {
+        producers[producer] = std::thread([&] {
+            for (std::uint64_t i = 0; i < tasks_per_producer;) {
+                if (pool.submit({&increment_task, &completed}))
+                    ++i;
+                else
+                    std::this_thread::yield();
+            }
+        });
+    }
+
+    for (auto &producer : producers)
+        producer.join();
+
+    pool.wait_idle();
+    require(pool.pending() == 0,
+            "worker pool reports idle after all accepted tasks complete");
+    require(completed.load(std::memory_order_relaxed) == total_tasks,
+            "worker pool executes all tasks from concurrent producers");
+
+    pool.stop();
+    require(!pool.submit({&increment_task, &completed}),
+            "stopped worker pool rejects additional tasks");
+}
+
+
 } // namespace
 
 int main()
@@ -1008,6 +1049,7 @@ int main()
     test_queue_wraparound();
     test_queue_two_threads();
     test_mpmc_queue_concurrent();
+    test_bounded_worker_pool();
     test_fixed_buffer_resource();
     test_cpu_discovery();
     test_pinned_worker();
