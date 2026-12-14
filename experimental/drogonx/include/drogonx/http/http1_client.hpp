@@ -68,6 +68,7 @@ public:
         std::chrono::milliseconds timeout = std::chrono::milliseconds{5000}) noexcept {
         response_size_ = 0;
         response_ = {};
+        response_available_ = false;
         if (host.empty() || host.size() >= resolver_host_.size() ||
             port == 0 || timeout.count() <= 0)
             return ClientStatus::invalid_argument;
@@ -185,7 +186,26 @@ public:
                     std::string_view{response_buffer_.data(), response_size_},
                     method == "HEAD", eof);
             if (parsed.status == ResponseParseStatus::complete) {
+                const unsigned code = parsed.response.status_code;
+                if (code >= 100 && code < 200) {
+                    if (code == 101) {
+                        ::close(fd);
+                        return ClientStatus::protocol_error;
+                    }
+                    const std::size_t consumed = parsed.response.consumed_bytes;
+                    if (consumed == 0 || consumed > response_size_) {
+                        ::close(fd);
+                        return ClientStatus::protocol_error;
+                    }
+                    const std::size_t remaining = response_size_ - consumed;
+                    if (remaining != 0)
+                        std::memmove(response_buffer_.data(),
+                                     response_buffer_.data() + consumed, remaining);
+                    response_size_ = remaining;
+                    continue;
+                }
                 response_ = parsed;
+                response_available_ = true;
                 ::close(fd);
                 return ClientStatus::complete;
             }
@@ -232,7 +252,7 @@ public:
     }
 
     [[nodiscard]] const ParsedResponse *response() const noexcept {
-        return response_.status == ResponseParseStatus::complete ? &response_ : nullptr;
+        return response_available_ ? &response_ : nullptr;
     }
     [[nodiscard]] std::size_t response_bytes_received() const noexcept {
         return response_size_;
@@ -310,7 +330,7 @@ private:
     std::array<char, MaxResponseBytes> response_buffer_{};
     std::size_t request_size_{0};
     std::size_t response_size_{0};
-    ParsedResponse response_{};
+    ParsedResponse response_{};\n    bool response_available_{false};
 };
 } // namespace drogonx::http
 #endif // __linux__
