@@ -478,17 +478,24 @@ void cacheTests()
     CHECK(lru.get("a").value_or(-1) == 1);
     CHECK(lru.get("c").value_or(-1) == 3);
 
-    trantor::EventLoop loop;
-    drogon::CacheMap<std::string, int> cache(&loop);
-    int value = 42;
-    cache.insert(std::string("k"), value);
-    int fetched = 0;
-    CHECK(cache.findAndFetch("k", fetched));
-    CHECK(fetched == 42);
-    CHECK(cache.find("k"));
-    cache.erase("k");
-    CHECK(!cache.find("k"));
-    CHECK(cache.size() == 0);
+    // CacheMap needs an EventLoop. The main test thread may already own
+    // the framework main loop (earlier sections call app()), and two
+    // loops in one thread are forbidden, so run this part on a dedicated
+    // thread like trantorTests does.
+    std::thread cacheThread([]() {
+        trantor::EventLoop loop;
+        drogon::CacheMap<std::string, int> cache(&loop);
+        int value = 42;
+        cache.insert(std::string("k"), value);
+        int fetched = 0;
+        CHECK(cache.findAndFetch("k", fetched));
+        CHECK(fetched == 42);
+        CHECK(cache.find("k"));
+        cache.erase("k");
+        CHECK(!cache.find("k"));
+        CHECK(cache.size() == 0);
+    });
+    cacheThread.join();
 }
 
 void schemaTests()
@@ -525,7 +532,8 @@ void schemaTests()
 void passwordAndEncodingTests()
 {
     drogon::utils::PasswordHashOptions fast;
-    fast.memoryKiB = 2048;
+    // 8192 KiB is the minimum the options validator accepts for new hashes.
+    fast.memoryKiB = 8192;
     fast.iterations = 1;
     fast.parallelism = 1;
     const std::string hash =
@@ -720,6 +728,17 @@ void ormSqliteTests()
     }
     const auto afterAbandoned = client->execSqlSync("SELECT name FROM t");
     CHECK(afterAbandoned.size() == 1);
+
+    // Explicit commit persists the work.
+    {
+        auto committed = client->newTransaction();
+        committed->execSqlSync("INSERT INTO t(name) VALUES(?)",
+                               std::string("committed"));
+        committed->commit();
+        committed.reset();
+    }
+    const auto afterCommit = client->execSqlSync("SELECT name FROM t");
+    CHECK(afterCommit.size() == 2);
 }
 #endif
 

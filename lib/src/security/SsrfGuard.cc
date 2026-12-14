@@ -208,6 +208,29 @@ bool looksLikeEncodedIp(std::string_view ip)
     }
 }
 
+bool allowListBypasses(std::string_view ipToCheck,
+                       std::string_view configuredHost,
+                       const SsrfPolicy &policy)
+{
+    if (!isAllowListed(configuredHost, policy))
+        return false;
+    // A hostname entry bypasses any resolved address (legacy semantics:
+    // the operator explicitly trusted that name). An IP-literal entry
+    // bypasses only that exact address, so an allowlisted literal cannot
+    // be used to reach a different private address.
+    if (auto hostV4 = parseV4(configuredHost))
+    {
+        auto ipV4 = parseV4(ipToCheck);
+        return ipV4 && *ipV4 == *hostV4;
+    }
+    if (auto hostV6 = parseV6(configuredHost))
+    {
+        auto ipV6 = parseV6(ipToCheck);
+        return ipV6 && *ipV6 == *hostV6;
+    }
+    return true;
+}
+
 const char *reasonForIpString(std::string_view ip, const SsrfPolicy &policy)
 {
     if (auto v4 = parseV4(ip))
@@ -225,7 +248,7 @@ bool SsrfGuard::isBlocked(const trantor::InetAddress &address,
                           const SsrfPolicy &policy,
                           std::string_view configuredHost)
 {
-    if (isAllowListed(configuredHost, policy))
+    if (allowListBypasses(address.toIp(), configuredHost, policy))
         return false;
     return reasonForIpString(address.toIp(), policy)[0] != '\0';
 }
@@ -234,7 +257,7 @@ bool SsrfGuard::isBlockedIpString(std::string_view ip,
                                   const SsrfPolicy &policy,
                                   std::string_view configuredHost)
 {
-    if (isAllowListed(configuredHost, policy))
+    if (allowListBypasses(ip, configuredHost, policy))
         return false;
     return reasonForIpString(ip, policy)[0] != '\0';
 }

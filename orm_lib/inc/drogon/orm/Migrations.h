@@ -492,6 +492,9 @@ class MigrationRunner
             return false;
         }
 
+        // Explicit commit: destroying an uncommitted transaction rolls
+        // back, so the migration must never rely on destruction to commit.
+        trans->commit();
         trans.reset();
         if (commitFuture.wait_for(std::chrono::seconds{30}) !=
             std::future_status::ready)

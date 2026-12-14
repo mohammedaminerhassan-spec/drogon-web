@@ -332,6 +332,11 @@ using DbClientPtr = std::shared_ptr<DbClient>;
 class Transaction : public DbClient
 {
   public:
+    // Explicitly commit this transaction. Call only when no transaction
+    // commands are in flight (for example after synchronous calls have
+    // completed). Destroying a transaction without commit() rolls it
+    // back; it never commits implicitly.
+    virtual void commit() = 0;
     virtual void rollback() = 0;
     virtual void setCommitCallback(
         const std::function<void(bool)> &commitCallback) = 0;

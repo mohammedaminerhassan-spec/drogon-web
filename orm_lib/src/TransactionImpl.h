@@ -21,6 +21,7 @@ class TransactionImpl : public Transaction,
                     std::function<void()> usedUpCallback,
                     TransactionType transType = TransactionType::Deferred);
     ~TransactionImpl() override;
+    void commit() override;
     void rollback() override;
 
     void setCommitCallback(

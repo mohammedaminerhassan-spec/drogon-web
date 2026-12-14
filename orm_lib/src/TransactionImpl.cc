@@ -84,6 +84,59 @@ TransactionImpl::~TransactionImpl()
     }
 }
 
+void TransactionImpl::commit()
+{
+    if (isCommitedOrRolledback_)
+        return;
+    assert(sqlCmdBuffer_.empty());
+    // Mark first: the destructor must not roll back once commit() has been
+    // requested, even if this object is destroyed immediately afterwards.
+    // The callbacks move into the queued work below, exactly once.
+    isCommitedOrRolledback_ = true;
+    auto loop = connectionPtr_->loop();
+    loop->queueInLoop([conn = connectionPtr_,
+                       ucb = std::move(usedUpCallback_),
+                       commitCb = std::move(commitCallback_)]() {
+        conn->setIdleCallback([ucb]() {
+            if (ucb)
+                ucb();
+        });
+        conn->execSql(
+            "commit",
+            0,
+            {},
+            {},
+            {},
+            [commitCb](const Result &) {
+                LOG_TRACE << "Transaction committed!";
+                if (commitCb)
+                {
+                    commitCb(true);
+                }
+            },
+            [commitCb](const std::exception_ptr &ePtr) {
+                try
+                {
+                    std::rethrow_exception(ePtr);
+                }
+                catch (const DrogonDbException &e)
+                {
+                    LOG_ERROR << "Transaction commit failed:"
+                              << e.base().what();
+                }
+                catch (...)
+                {
+                    LOG_ERROR << "Transaction commit failed with an "
+                                 "unknown exception";
+                }
+                if (commitCb)
+                {
+                    commitCb(false);
+                }
+            });
+    });
+}
+
 void TransactionImpl::execSqlInLoop(
     std::string_view &&sql,
     size_t paraNum,
