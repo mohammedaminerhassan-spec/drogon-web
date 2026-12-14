@@ -6,6 +6,7 @@
 #include <drogonx/http/request_parser.hpp>
 #include <drogonx/http/connection_state.hpp>
 #include <drogonx/runtime/timer_queue.hpp>
+#include <drogonx/runtime/numa_topology.hpp>
 #include <drogonx/http/response_writer.hpp>
 #include <drogonx/http/chunked_decoder.hpp>
 #include <drogonx/net/radix_router.hpp>
@@ -481,6 +482,45 @@ void test_timer_queue()
 }
 
 
+
+void test_numa_topology_and_arena()
+{
+    const auto parsed = drogonx::runtime::parse_cpu_list("0-2,4,7-8");
+    require(parsed.size() == 6 && parsed[0] == 0 && parsed[1] == 1 &&
+            parsed[2] == 2 && parsed[3] == 4 && parsed[4] == 7 && parsed[5] == 8,
+            "NUMA cpulist parser expands ranges and lists");
+    require(drogonx::runtime::parse_cpu_list("0-3,").empty(),
+            "NUMA cpulist parser rejects trailing separators");
+    require(drogonx::runtime::parse_cpu_list("3-1").empty(),
+            "NUMA cpulist parser rejects inverted ranges");
+
+#if defined(__linux__)
+    const auto nodes = drogonx::runtime::discover_numa_topology();
+    for (std::size_t i = 1; i < nodes.size(); ++i)
+        require(nodes[i - 1].id < nodes[i].id, "NUMA nodes are sorted and unique");
+
+    drogonx::runtime::NumaArena arena{8192};
+    void *allocation = arena.allocate(73, 64);
+    require(reinterpret_cast<std::uintptr_t>(allocation) % 64 == 0,
+            "mmap-backed NUMA arena honors alignment");
+    require(arena.used_bytes() >= 73 && arena.used_bytes() <= arena.capacity(),
+            "NUMA arena tracks bounded usage");
+    arena.reset();
+    require(arena.used_bytes() == 0, "NUMA arena reset releases its monotonic region");
+
+    if (!nodes.empty()) {
+        drogonx::runtime::NumaArena bound_or_fallback{
+            8192, nodes.front().id, drogonx::runtime::NumaBindPolicy::best_effort};
+        require(bound_or_fallback.binding_status() ==
+                    drogonx::runtime::NumaBindingStatus::bound ||
+                bound_or_fallback.binding_status() ==
+                    drogonx::runtime::NumaBindingStatus::best_effort_fallback,
+                "NUMA binding result is explicit");
+    }
+#endif
+}
+
+
 } // namespace
 
 int main()
@@ -503,5 +543,6 @@ int main()
 #endif
     test_http_connection_state();
     test_timer_queue();
+    test_numa_topology_and_arena();
     std::cout << "All DrogonX component tests passed.\n";
 }
