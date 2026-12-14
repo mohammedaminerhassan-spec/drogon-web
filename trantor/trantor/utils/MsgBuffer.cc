@@ -12,7 +12,10 @@ using namespace trantor;
 namespace trantor
 {
 static constexpr size_t kBufferOffset{8};
-static constexpr size_t kShrinkMinBufferSize{16 * 1024};
+// Buffers up to this size are retained across retrieveAll() without a
+// shrink realloc. Matches TcpConnectionImpl's 64 KiB release band so
+// pooled read buffers stop paying alloc/free on every drain cycle.
+static constexpr size_t kShrinkMinBufferSize{64 * 1024};
 }
 
 MsgBuffer::MsgBuffer(size_t len)

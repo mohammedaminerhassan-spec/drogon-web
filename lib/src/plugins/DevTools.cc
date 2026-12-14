@@ -274,29 +274,33 @@ void DevTools::attachJobQueue(const jobs::JobQueuePtr &queue)
 
 bool DevTools::authorized(const HttpRequestPtr &req, std::string &reason) const
 {
+    AuthCallback callback;
     {
         std::lock_guard<std::mutex> lock(authMutex_);
-        if (authCallback_)
+        callback = authCallback_;
+    }
+    if (callback)
+    {
+        // Invoke outside authMutex_: a callback that (re)configures auth
+        // would otherwise deadlock on the mutex it is called under.
+        bool ok = false;
+        try
         {
-            bool ok = false;
-            try
-            {
-                ok = authCallback_(req, reason);
-            }
-            catch (const std::exception &e)
-            {
-                reason = e.what();
-                return false;
-            }
-            catch (...)
-            {
-                reason = "auth callback threw";
-                return false;
-            }
-            if (!ok && reason.empty())
-                reason = "denied by auth callback";
-            return ok;
+            ok = callback(req, reason);
         }
+        catch (const std::exception &e)
+        {
+            reason = e.what();
+            return false;
+        }
+        catch (...)
+        {
+            reason = "auth callback threw";
+            return false;
+        }
+        if (!ok && reason.empty())
+            reason = "denied by auth callback";
+        return ok;
     }
     if (!configToken_.empty())
     {

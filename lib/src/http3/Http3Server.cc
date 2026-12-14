@@ -2202,6 +2202,20 @@ std::shared_ptr<Http3Server::QuicConnection> Http3Server::createConnection(
          maxBody > (std::numeric_limits<std::size_t>::max)() / maxStreams)
             ? (std::numeric_limits<std::size_t>::max)()
             : maxBody * maxStreams;
+    {
+        // Same default ceiling rationale as HTTP/2: the derived
+        // aggregate (maxBody x maxStreams, ~100 MiB at stock defaults)
+        // per connection multiplies with connection count. Honor an
+        // explicit retained-bytes configuration when present.
+        const size_t explicitBudget =
+            HttpAppFrameworkImpl::instance().getHttp2MaxRetainedBytes();
+        const size_t ceiling =
+            explicitBudget > 0 ? explicitBudget : 16 * 1024 * 1024;
+        if (conn->aggregateCapBytes > ceiling)
+        {
+            conn->aggregateCapBytes = ceiling;
+        }
+    }
 
     ngtcp2_transport_params params{};
     ngtcp2_transport_params_default(&params);

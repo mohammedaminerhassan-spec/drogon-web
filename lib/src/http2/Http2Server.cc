@@ -1768,6 +1768,15 @@ std::shared_ptr<drogon::Http2Session> drogon::Http2Session::create(
                 impl->effectiveRetainedBudget =
                     (std::numeric_limits<size_t>::max)();
             }
+            // Default ceiling: the derived budget (aggregate + headers)
+            // reaches ~106 MiB per connection at stock defaults, which
+            // multiplies unboundedly with connection count. Cap the
+            // derived value at 16 MiB unless explicitly configured.
+            constexpr size_t kDefaultRetainedCeiling = 16 * 1024 * 1024;
+            if (impl->effectiveRetainedBudget > kDefaultRetainedCeiling)
+            {
+                impl->effectiveRetainedBudget = kDefaultRetainedCeiling;
+            }
         }
     }
     const nghttp2_settings_entry settings[] = {

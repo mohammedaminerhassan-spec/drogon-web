@@ -41,7 +41,6 @@ class EpollPoller : public Poller
     int epollfd_;
 #endif
     EventList events_;
-    std::unordered_map<int, int> registeredEvents_;
     void update(int operation, Channel *channel);
 #ifndef NDEBUG
     using ChannelMap = std::map<int, Channel *>;

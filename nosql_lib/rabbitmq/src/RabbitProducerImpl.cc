@@ -1,6 +1,7 @@
 #include "RabbitProducerImpl.h"
 
 #include <trantor/utils/Logger.h>
+#include <algorithm>
 #include <sys/time.h>
 #include <ctime>
 #include <utility>
@@ -245,6 +246,18 @@ bool RabbitProducerImpl::ioTick()
         std::lock_guard<std::mutex> lock(queueMutex_);
         closeRequested = closeRequested_;
         queueEmpty = jobQueue_.empty();
+    }
+    if (alive && queueEmpty && pending_.empty() && !closeRequested)
+    {
+        // Idle: sleep on the queue CV instead of busy-spinning ioTick.
+        // Wakes on publish(), on close(), or after the poll timeout
+        // (which also bounds confirm polling cadence when enabled).
+        std::unique_lock<std::mutex> lock(queueMutex_);
+        queueCv_.wait_for(
+            lock,
+            std::chrono::milliseconds((std::max)(1, config_.ioPollTimeoutMs)),
+            [this]() { return closeRequested_ || !jobQueue_.empty(); });
+        return alive;
     }
     if (closeRequested)
     {

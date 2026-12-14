@@ -166,14 +166,28 @@ ApiKeyAuthResult ApiKeyManager::authenticate(
             return authFailure();
         const auto parts = splitApiKeyPresented(presentedKey);
         if (!parts)
+        {
+            // Dummy digest so malformed keys cost the same work as
+            // well-formed ones (no parse-shape timing oracle).
+            (void)digestHexOfSecret(presentedKey);
             return authFailure();
+        }
+        // Compute the digest before any record-dependent early return so
+        // unknown/revoked/expired keyIds cost the same hashing work as
+        // a wrong secret (keyId existence must not leak by timing).
+        const std::string computed = digestHexOfSecret(parts->second);
         const auto record = store_->findByKeyId(parts->first);
         if (!record || record->revoked)
+        {
+            (void)constantTimeEqual(computed, std::string(64, '0'));
             return authFailure();
+        }
         const int64_t now = nowUnixSeconds();
         if (record->expiresAtUnix > 0 && now >= record->expiresAtUnix)
+        {
+            (void)constantTimeEqual(computed, std::string(64, '0'));
             return authFailure();
-        const std::string computed = digestHexOfSecret(parts->second);
+        }
         bool usedPrevious = false;
         if (constantTimeEqual(computed, record->digestHex))
         {

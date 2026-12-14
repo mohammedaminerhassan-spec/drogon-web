@@ -17,14 +17,14 @@ Channel::Channel(EventLoop *loop, int fd)
 void Channel::remove()
 {
     assert(events_ == kNoneEvent);
-    addedToLoop_ = false;
+    registeredEvents_ = -1;
     loop_->removeChannel(this);
 }
 
 void Channel::removeAfterClose()
 {
     events_ = kNoneEvent;
-    addedToLoop_ = false;
+    registeredEvents_ = -1;
     loop_->removeChannel(this, true);
 }
 

@@ -1,5 +1,7 @@
 #include <drogon/plugins/PromExporter.h>
 #include <drogon/HttpAppFramework.h>
+#include <drogon/utils/Utilities.h>
+#include <cstdlib>
 #include <drogon/utils/monitoring/Counter.h>
 #include <drogon/utils/monitoring/Gauge.h>
 #include <drogon/utils/monitoring/Histogram.h>
@@ -13,6 +15,28 @@ void PromExporter::initAndStart(const JsonValue &config)
 {
     path_ = config.get("path", path_).asString();
     LOG_TRACE << path_;
+    if (config.isMember("bearer_token_env") &&
+        config["bearer_token_env"].isString())
+    {
+        bearerConfigured_ = true;
+        const std::string envName = config["bearer_token_env"].asString();
+        const char *value = envName.empty() ? nullptr : std::getenv(envName.c_str());
+        if (value != nullptr && value[0] != '\0')
+        {
+            bearerToken_ = value;
+        }
+        else
+        {
+            LOG_ERROR << "PromExporter: bearer_token_env '" << envName
+                      << "' is not set or empty; " << path_
+                      << " will reject all scrapes";
+        }
+    }
+    else
+    {
+        LOG_WARN << "PromExporter: no bearer_token_env configured; "
+                 << path_ << " is unauthenticated";
+    }
     auto &app = drogon::app();
     std::weak_ptr<PromExporter> weakPtr = shared_from_this();
     app.registerHandler(
@@ -25,6 +49,25 @@ void PromExporter::initAndStart(const JsonValue &config)
                 auto resp = HttpResponse::newNotFoundResponse(req);
                 callback(resp);
                 return;
+            }
+            if (thisPtr->bearerConfigured_)
+            {
+                bool authorized = false;
+                if (!thisPtr->bearerToken_.empty())
+                {
+                    const std::string expected =
+                        "Bearer " + thisPtr->bearerToken_;
+                    authorized = utils::constantTimeEqual(
+                        req->getHeader("Authorization"), expected);
+                }
+                if (!authorized)
+                {
+                    auto resp = HttpResponse::newHttpResponse(
+                        k401Unauthorized, CT_TEXT_PLAIN);
+                    resp->setBody("Unauthorized");
+                    callback(resp);
+                    return;
+                }
             }
             auto resp = HttpResponse::newHttpResponse();
             resp->setBody(thisPtr->exportMetrics());
@@ -110,16 +153,32 @@ void PromExporter::initAndStart(const JsonValue &config)
     }
 }
 
+static void appendEscapedPromValue(std::string &out, std::string_view value)
+{
+    // Prometheus exposition escaping for label values and HELP text:
+    // backslash, double-quote and newline must not break the format
+    // (an unescaped quote/newline in a label value injects fake series).
+    for (const char ch : value)
+    {
+        if (ch == '\\')
+            out.append("\\\\");
+        else if (ch == '"')
+            out.append("\\\"");
+        else if (ch == '\n')
+            out.append("\\n");
+        else
+            out.push_back(ch);
+    }
+}
+
 static std::string exportCollector(
     const std::shared_ptr<CollectorBase> &collector)
 {
     auto sampleGroups = collector->collect();
     std::string res;
-    res.append("# HELP ")
-        .append(collector->name())
-        .append(" ")
-        .append(collector->help())
-        .append("\n");
+    res.append("# HELP ").append(collector->name()).append(" ");
+    appendEscapedPromValue(res, collector->help());
+    res.append("\n");
     res.append("# TYPE ")
         .append(collector->name())
         .append(" ")
@@ -137,17 +196,15 @@ static std::string exportCollector(
                 res.append("{");
                 for (auto const &label : metricPtr->labels())
                 {
-                    res.append(label.first)
-                        .append("=\"")
-                        .append(label.second)
-                        .append("\",");
+                    res.append(label.first).append("=\"");
+                    appendEscapedPromValue(res, label.second);
+                    res.append("\",");
                 }
                 for (auto const &label : sample.exLabels)
                 {
-                    res.append(label.first)
-                        .append("=\"")
-                        .append(label.second)
-                        .append("\",");
+                    res.append(label.first).append("=\"");
+                    appendEscapedPromValue(res, label.second);
+                    res.append("\",");
                 }
                 res.pop_back();
                 res.append("}");
@@ -171,11 +228,22 @@ static std::string exportCollector(
 
 std::string PromExporter::exportMetrics()
 {
-    std::lock_guard<std::mutex> guard(mutex_);
-    std::string result;
-    for (auto const &collector : collectors_)
+    // Snapshot collectors under the lock, then collect+render unlocked:
+    // holding mutex_ across user collect() calls would block
+    // registerCollector/getCollector for the whole scrape duration.
+    std::vector<std::shared_ptr<CollectorBase>> snapshot;
     {
-        result.append(exportCollector(collector.second));
+        std::lock_guard<std::mutex> guard(mutex_);
+        snapshot.reserve(collectors_.size());
+        for (auto const &collector : collectors_)
+        {
+            snapshot.push_back(collector.second);
+        }
+    }
+    std::string result;
+    for (auto const &collector : snapshot)
+    {
+        result.append(exportCollector(collector));
     }
     return result;
 }

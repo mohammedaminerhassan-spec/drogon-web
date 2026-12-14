@@ -169,7 +169,10 @@ class TRANTOR_EXPORT Channel : NonCopyable
     int events_;
     int revents_;
     int index_;
-    bool addedToLoop_{false};
+    // EpollPoller-owned (friend): last event mask successfully
+    // registered with epoll_ctl, -1 when not registered. Replaces the
+    // poller's per-fd unordered_map (hash + heap node per connection).
+    int registeredEvents_{-1};
     EventCallback readCallback_;
     EventCallback writeCallback_;
     EventCallback errorCallback_;

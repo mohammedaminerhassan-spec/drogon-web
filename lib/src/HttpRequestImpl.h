@@ -73,15 +73,15 @@ class HttpRequestImpl : public HttpRequest
         realContentLength_ = 0;
         flagForParsingParameters_ = false;
         path_.clear();
-        if (path_.capacity() > 4096)
+        if (path_.capacity() > 65536)
             std::string().swap(path_);
         originalPath_.clear();
-        if (originalPath_.capacity() > 4096)
+        if (originalPath_.capacity() > 65536)
             std::string().swap(originalPath_);
         pathEncode_ = true;
         matchedPathPattern_ = "";
         query_.clear();
-        if (query_.capacity() > 4096)
+        if (query_.capacity() > 65536)
             std::string().swap(query_);
         parameters_.clear();
         arena_.reset();
@@ -91,7 +91,11 @@ class HttpRequestImpl : public HttpRequest
         cacheFilePtr_.reset();
         expectPtr_.reset();
         content_.clear();
-        if (content_.capacity() > 8192)
+        // Retain up to 256 KiB: pooled requests reallocate on every
+        // cycle above the old 8 KiB threshold (the common 64 KiB POST
+        // paid a fresh large alloc per request). The parser pool caps
+        // retained objects per connection, bounding worst-case RSS.
+        if (content_.capacity() > 262144)
             std::string().swap(content_);
         contentType_ = CT_TEXT_PLAIN;
         flagForParsingContentType_ = false;
