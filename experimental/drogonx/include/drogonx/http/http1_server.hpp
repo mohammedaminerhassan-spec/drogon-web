@@ -95,6 +95,16 @@ public:
     }
 #endif
 
+    // Idle keep-alive/WebSocket connection timeout. Zero disables the policy.
+    // Configure before start(); async handlers are excluded while they own request views.
+    void set_idle_timeout(std::chrono::milliseconds timeout) {
+        if (listener_fd_ >= 0 || stopped_)
+            throw std::logic_error("idle timeout must be configured before start");
+        if (timeout.count() < 0)
+            throw std::invalid_argument("idle timeout cannot be negative");
+        idle_timeout_ = timeout;
+    }
+
     // Enable bounded asynchronous handler execution before start(). The same
     // Handler is then invoked on a fixed worker pool; it must be thread-safe.
     // If the task queue is full, the connection is closed as explicit overload
@@ -165,11 +175,20 @@ public:
     // another thread; cleanup and descriptor ownership stay on this loop thread.
     void run() noexcept {
         while (!stop_requested_.load(std::memory_order_acquire)) {
-            if (reactor_.run_once(std::chrono::milliseconds{1000}) < 0) {
+            auto wait_duration = std::chrono::milliseconds{1000};
+            if (idle_timeout_.count() > 0) {
+                wait_duration = idle_timeout_ / 4;
+                if (wait_duration < std::chrono::milliseconds{1})
+                    wait_duration = std::chrono::milliseconds{1};
+                if (wait_duration > std::chrono::milliseconds{100})
+                    wait_duration = std::chrono::milliseconds{100};
+            }
+            if (reactor_.run_once(wait_duration) < 0) {
                 stop_requested_.store(true, std::memory_order_release);
                 break;
             }
             drain_async_completions();
+            close_idle_connections();
         }
         stop_on_loop_thread();
     }
@@ -192,6 +211,7 @@ private:
         int fd{-1};
         bool active{false};
         bool peer_half_closed{false};
+        std::chrono::steady_clock::time_point last_activity{};
         bool close_after_response{false};
         bool async_pending{false};
         bool async_abort{false};
@@ -257,6 +277,7 @@ private:
             slot->fd = fd;
             slot->active = true;
             slot->peer_half_closed = false;
+            slot->last_activity = std::chrono::steady_clock::now();
             slot->close_after_response = false;
             slot->async_pending = false;
             slot->async_abort = false;
@@ -298,6 +319,8 @@ private:
     }
 
     void connection_event(Connection &connection, std::uint32_t events) noexcept {
+        if ((events & (EPOLLIN | EPOLLOUT)) != 0)
+            connection.last_activity = std::chrono::steady_clock::now();
 #if defined(DROGONX_HAS_OPENSSL)
         if (connection.tls_handshake_pending) {
             if ((events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) != 0) {
@@ -404,6 +427,7 @@ private:
                 }
             }
             if (received > 0) {
+                connection.last_activity = std::chrono::steady_clock::now();
                 const auto status = connection.state.feed(
                     std::span<const char>{connection.read_buffer.data(),
                                           static_cast<std::size_t>(received)});
@@ -567,6 +591,7 @@ private:
             if (!connection.active || !connection.async_pending)
                 continue;
             connection.async_pending = false;
+            connection.last_activity = std::chrono::steady_clock::now();
             if (connection.peer_half_closed)
                 connection.close_after_response = true;
             if (connection.async_abort || !connection.async_success ||
@@ -893,6 +918,7 @@ private:
                     }
                 }
                 if (sent > 0) {
+                    connection.last_activity = std::chrono::steady_clock::now();
                     (void)connection.state.consume_output(static_cast<std::size_t>(sent));
                     continue;
                 }
@@ -949,6 +975,19 @@ private:
         connection.async_done.store(false, std::memory_order_relaxed);
     }
 
+    void close_idle_connections() noexcept {
+        if (idle_timeout_.count() <= 0)
+            return;
+        const auto now = std::chrono::steady_clock::now();
+        for (auto &connection :
+             std::span<Connection>{connections_.get(), MaxConnections}) {
+            if (!connection.active || connection.async_pending)
+                continue;
+            if (now - connection.last_activity >= idle_timeout_)
+                close_connection(connection);
+        }
+    }
+
     void stop_on_loop_thread() noexcept {
         if (stopped_) return;
         stopped_ = true;
@@ -975,6 +1014,7 @@ private:
     void *websocket_context_{nullptr};
 #endif
     int listener_fd_{-1};
+    std::chrono::milliseconds idle_timeout_{0};
     net::EpollReactor::Registration listener_registration_{};
     std::atomic<bool> stop_requested_{false};
     bool stopped_{false};

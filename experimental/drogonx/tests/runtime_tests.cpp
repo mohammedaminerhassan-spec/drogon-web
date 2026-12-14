@@ -708,6 +708,42 @@ void test_http_router_server_end_to_end()
     require(not_found_ok, "HTTP router returns a bounded 404 for unknown paths");
 }
 
+void test_http_server_idle_timeout()
+{
+    using Server = drogonx::http::Http1Server<8, 8192, 8192, 16, 2048>;
+    Server server{&echo_http_handler};
+    server.set_idle_timeout(std::chrono::milliseconds{100});
+    const auto port = server.start(0, "127.0.0.1");
+    std::thread loop{[&server] { server.run(); }};
+
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    require(fd >= 0, "idle-timeout client socket opens");
+    timeval timeout{3, 0};
+    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+
+    sockaddr_in endpoint{};
+    endpoint.sin_family = AF_INET;
+    endpoint.sin_port = htons(port);
+    endpoint.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    require(::connect(fd, reinterpret_cast<const sockaddr *>(&endpoint),
+                      sizeof(endpoint)) == 0,
+            "idle-timeout client connects");
+
+    char byte = 0;
+    ssize_t received = -1;
+    do {
+        received = ::recv(fd, &byte, 1, 0);
+    } while (received < 0 && errno == EINTR);
+
+    ::close(fd);
+    server.request_stop();
+    loop.join();
+    require(received == 0,
+            "HTTP server closes connections after configured idle timeout");
+    require(server.active_connections() == 0,
+            "idle timeout releases the connection slot");
+}
+
 void test_http_server_end_to_end()
 {
     using Server = drogonx::http::Http1Server<8, 8192, 8192, 16, 2048>;
@@ -2250,6 +2286,7 @@ int main()
 #if defined(__linux__)
     test_epoll_reactor();
     test_http_router_server_end_to_end();
+    test_http_server_idle_timeout();
     test_http_server_end_to_end();
     test_http_client_chunked_response();
     test_http_server_async_overload();

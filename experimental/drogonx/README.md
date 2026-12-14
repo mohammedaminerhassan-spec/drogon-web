@@ -45,6 +45,9 @@ optional simdjson DOM adapter. It is not yet a complete production framework.
   for unknown paths. `Http1Server` can be constructed directly from the router.
 - HTTP request/response views point into caller/connection-owned buffers and expire
   when those buffers are moved, mutated or released.
+- Optional `set_idle_timeout()` closes inactive keep-alive and WebSocket connections;
+  zero disables it. Connections with an active async handler are not reclaimed while
+  worker code owns their request views.
 - By default, user handlers execute synchronously on the event-loop thread and must not block.
 - Optional `enable_async_workers(n)` executes handlers on a bounded MPMC worker pool;
   handlers must be thread-safe. While a worker owns a request view, the server pauses
