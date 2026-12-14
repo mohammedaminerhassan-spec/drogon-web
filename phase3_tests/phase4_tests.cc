@@ -719,11 +719,23 @@ void jsonDepthTests()
     // Integers outside int64/uint64 range degrade to double instead of
     // failing the whole document (both parse paths).
     JsonValue bigDom;
-    CHECK(JsonValue::tryParse("{\"id\":18446744073709551616}", bigDom));
+    std::string bigError;
+    const bool bigDomOk =
+        JsonValue::tryParse("{\"id\":18446744073709551616}", bigDom,
+                            &bigError);
+    if (!bigDomOk)
+        std::cerr << "bigint DOM parse error: " << bigError << "\n";
+    CHECK(bigDomOk);
     CHECK(bigDom["id"].type() == JsonValue::Type::Double);
     CHECK(bigDom["id"] == JsonValue(18446744073709551616.0));
     JsonValue bigOd;
-    CHECK(JsonValue::tryParseOnDemand("18446744073709551616", bigOd));
+    std::string bigOdError;
+    const bool bigOdOk =
+        JsonValue::tryParseOnDemand("18446744073709551616", bigOd,
+                                    &bigOdError);
+    if (!bigOdOk)
+        std::cerr << "bigint OnDemand parse error: " << bigOdError << "\n";
+    CHECK(bigOdOk);
     CHECK(bigOd.type() == JsonValue::Type::Double);
 
     // Input byte cap is enforced before parsing.
