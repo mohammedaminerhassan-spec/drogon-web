@@ -176,22 +176,22 @@ endif()
 
 configure_package_config_file(
     cmake/DrogonXConfig.cmake.in
-    "\${CMAKE_CURRENT_BINARY_DIR}/DrogonXConfig.cmake"
-    INSTALL_DESTINATION "\${CMAKE_INSTALL_LIBDIR}/cmake/DrogonX")
+    "${CMAKE_CURRENT_BINARY_DIR}/DrogonXConfig.cmake"
+    INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/DrogonX")
 write_basic_package_version_file(
-    "\${CMAKE_CURRENT_BINARY_DIR}/DrogonXConfigVersion.cmake"
-    VERSION "\${PROJECT_VERSION}"
+    "${CMAKE_CURRENT_BINARY_DIR}/DrogonXConfigVersion.cmake"
+    VERSION "${PROJECT_VERSION}"
     COMPATIBILITY SameMajorVersion)
 
-install(TARGETS \${DROGONX_INSTALL_TARGETS}
+install(TARGETS ${DROGONX_INSTALL_TARGETS}
     EXPORT DrogonXTargets)
 install(DIRECTORY include/
-    DESTINATION "\${CMAKE_INSTALL_INCLUDEDIR}")
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
 install(EXPORT DrogonXTargets
     FILE DrogonXTargets.cmake
     NAMESPACE DrogonX::
-    DESTINATION "\${CMAKE_INSTALL_LIBDIR}/cmake/DrogonX")
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/DrogonX")
 install(FILES
-    "\${CMAKE_CURRENT_BINARY_DIR}/DrogonXConfig.cmake"
-    "\${CMAKE_CURRENT_BINARY_DIR}/DrogonXConfigVersion.cmake"
-    DESTINATION "\${CMAKE_INSTALL_LIBDIR}/cmake/DrogonX")
+    "${CMAKE_CURRENT_BINARY_DIR}/DrogonXConfig.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/DrogonXConfigVersion.cmake"
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/DrogonX")

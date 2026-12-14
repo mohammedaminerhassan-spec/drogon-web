@@ -16,5 +16,5 @@ if(@DROGONX_WITH_SIMDJSON@)
     find_dependency(simdjson CONFIG REQUIRED)
 endif()
 
-include("\${CMAKE_CURRENT_LIST_DIR}/DrogonXTargets.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/DrogonXTargets.cmake")
 check_required_components(DrogonX)
