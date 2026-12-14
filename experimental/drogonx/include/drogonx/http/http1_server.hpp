@@ -708,6 +708,7 @@ private:
             handled && response_size != 0 && response_size <= TxCapacity;
         connection->async_response_size =
             connection->async_success ? response_size : 0;
+        connection->async_done.store(true, std::memory_order_release);
         if (server->async_completions_ == nullptr ||
             !server->async_completions_->try_push(connection)) {
             server->async_completion_overflow_.store(true, std::memory_order_release);
