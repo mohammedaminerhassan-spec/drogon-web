@@ -13,6 +13,7 @@
 #include <drogonx/net/radix_router.hpp>
 #include <drogonx/net/epoll_reactor.hpp>
 #include <drogonx/ws/frame_parser.hpp>
+#include <drogonx/ws/websocket_session.hpp>
 #include <drogonx/db/connection_pool.hpp>
 #include <drogonx/json/simdjson_adapter.hpp>
 
@@ -604,6 +605,95 @@ void test_http_server_end_to_end()
 #endif
 
 
+
+void test_websocket_session_and_encoder()
+{
+    using namespace drogonx::ws;
+    std::array<std::byte, 64> first_frame{};
+    std::array<std::byte, 64> second_frame{};
+    std::array<std::byte, 64> ping_frame{};
+    constexpr std::array<std::byte, 4> key1{
+        std::byte{0x11}, std::byte{0x22}, std::byte{0x33}, std::byte{0x44}};
+    constexpr std::array<std::byte, 4> key2{
+        std::byte{0x55}, std::byte{0x66}, std::byte{0x77}, std::byte{0x12}};
+    constexpr std::array<std::byte, 4> key3{
+        std::byte{0x21}, std::byte{0x31}, std::byte{0x41}, std::byte{0x51}};
+    constexpr std::array<std::byte, 3> part1{
+        std::byte{'h'}, std::byte{'e'}, std::byte{'l'}};
+    constexpr std::array<std::byte, 2> part2{
+        std::byte{'l'}, std::byte{'o'}};
+    constexpr std::array<std::byte, 1> ping_payload{std::byte{'!'}};
+    std::size_t first_size = 0;
+    std::size_t second_size = 0;
+    std::size_t ping_size = 0;
+    require(encode_frame(1, false, part1, true, key1, first_frame, first_size) ==
+                EncodeStatus::complete,
+            "client encoder creates masked non-final text frame");
+    require(encode_frame(9, true, ping_payload, true, key2, ping_frame, ping_size) ==
+                EncodeStatus::complete,
+            "client encoder creates masked ping frame");
+    require(encode_frame(0, true, part2, true, key3, second_frame, second_size) ==
+                EncodeStatus::complete,
+            "client encoder creates masked final continuation frame");
+
+    WebSocketSession<64, 256> session{true};
+    require(session.feed(std::span<const std::byte>{first_frame.data(), first_size}),
+            "websocket session accepts initial fragment");
+    require(session.next().status == SessionStatus::need_more,
+            "non-final fragment waits for continuation");
+
+    require(session.feed(std::span<const std::byte>{ping_frame.data(), ping_size}),
+            "websocket session accepts interleaved ping");
+    const auto ping = session.next();
+    require(ping.status == SessionStatus::ping && ping.payload.size() == 1 &&
+            ping.payload[0] == std::byte{'!'},
+            "websocket session unmasks and exposes interleaved ping");
+
+    require(session.feed(std::span<const std::byte>{second_frame.data(), second_size}),
+            "websocket session accepts continuation");
+    const auto message = session.next();
+    require(message.status == SessionStatus::message && message.opcode == 1,
+            "websocket session emits completed text message");
+    const std::string_view text{reinterpret_cast<const char *>(message.payload.data()),
+                                message.payload.size()};
+    require(text == "hello", "websocket fragments are reassembled in order");
+
+    const std::array<std::byte, 2> invalid_utf8{
+        std::byte{0xc0}, std::byte{0xaf}};
+    std::array<std::byte, 32> bad_frame{};
+    std::size_t bad_size = 0;
+    require(encode_frame(1, true, invalid_utf8, true, key1,
+                         bad_frame, bad_size) == EncodeStatus::complete,
+            "encoder builds invalid text frame for negative validation");
+    WebSocketSession<64, 128> invalid_session{true};
+    require(invalid_session.feed(
+                std::span<const std::byte>{bad_frame.data(), bad_size}),
+            "invalid utf8 test frame accepted into input buffer");
+    require(invalid_session.next().status == SessionStatus::protocol_error,
+            "invalid UTF-8 text message is rejected");
+
+    const std::array<std::byte, 2> reserved_close{
+        std::byte{0x03}, std::byte{0xed}}; // 1005: reserved
+    std::array<std::byte, 32> close_frame{};
+    std::size_t close_size = 0;
+    require(encode_frame(8, true, reserved_close, true, key2,
+                         close_frame, close_size) == EncodeStatus::complete,
+            "encoder builds close frame for status validation");
+    WebSocketSession<64, 128> close_session{true};
+    require(close_session.feed(
+                std::span<const std::byte>{close_frame.data(), close_size}),
+            "close frame accepted into bounded input");
+    require(close_session.next().status == SessionStatus::protocol_error,
+            "reserved WebSocket close code is rejected");
+
+    std::array<std::byte, 1> too_small{};
+    std::size_t not_written = 99;
+    require(encode_frame(1, true, part1, false, {}, too_small, not_written) ==
+                EncodeStatus::output_too_small && not_written == 0,
+            "frame encoder reports insufficient destination capacity");
+}
+
+
 } // namespace
 
 int main()
@@ -620,6 +710,7 @@ int main()
     test_chunked_decoder();
     test_radix_router();
     test_websocket_frame_parser();
+    test_websocket_session_and_encoder();
     test_connection_pool();
 #if defined(__linux__)
     test_epoll_reactor();
@@ -629,4 +720,31 @@ int main()
     test_timer_queue();
     test_numa_topology_and_arena();
     std::cout << "All DrogonX component tests passed.\n";
+    const std::array<std::byte, 2> tls_reserved_close{
+        std::byte{0x03}, std::byte{0xf7}}; // 1015: reserved
+    std::array<std::byte, 32> tls_close_frame{};
+    std::size_t tls_close_size = 0;
+    require(encode_frame(8, true, tls_reserved_close, true, key2,
+                         tls_close_frame, tls_close_size) == EncodeStatus::complete,
+            "encoder creates TLS-reserved close frame for validation");
+    WebSocketSession<64, 128> tls_close_session{true};
+    require(tls_close_session.feed(
+                std::span<const std::byte>{tls_close_frame.data(), tls_close_size}),
+            "TLS-reserved close frame is buffered");
+    require(tls_close_session.next().status == SessionStatus::protocol_error,
+            "TLS-reserved close code 1015 is rejected");
+
+    std::array<std::byte, 130> large_payload{};
+    large_payload.fill(std::byte{0x5a});
+    std::array<std::byte, 160> extended_frame{};
+    std::size_t extended_size = 0;
+    require(encode_frame(2, true, large_payload, false, {}, extended_frame,
+                         extended_size) == EncodeStatus::complete,
+            "encoder emits 16-bit extended payload length");
+    const auto extended = parse_frame(
+        std::span<const std::byte>{extended_frame.data(), extended_size}, false, 256);
+    require(extended.status == FrameStatus::complete &&
+            extended.frame.payload_length == large_payload.size(),
+            "parser reads canonical extended payload length");
+
 }
