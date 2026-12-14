@@ -31,10 +31,11 @@ optional simdjson DOM adapter. It is not yet a complete production framework.
 - Linux non-blocking IPv4 TCP acceptor and epoll-driven HTTP/1 server, with optional
   OpenSSL TLS and WebSocket Upgrade/message handling.
 - Fixed per-connection HTTP receive/transmit storage; capacities are selected at compile
-  time. Connection slots are drawn from a preallocated O(1) free-list; accept and slot
-  release do not scan the whole connection table. Larger WebSocket reassembly/output
-  storage is allocated once per successful Upgrade, not reserved in every ordinary
-  HTTP connection slot.
+  time. A server may receive a caller-owned `std::pmr::memory_resource` for its
+  connection table; that resource must outlive the server. Connection slots are drawn
+  from a preallocated O(1) free-list; accept and slot release do not scan the whole
+  connection table. Larger WebSocket reassembly/output storage is allocated once per
+  successful Upgrade, not reserved in every ordinary HTTP connection slot.
 - Content-Length and chunked request framing, persistent HTTP/1.1 connections,
   pipelined requests, partial writes and explicit close policy.
 - Chunked decoding occurs inside bounded connection state; decoded body is stored in
@@ -96,9 +97,12 @@ optional simdjson DOM adapter. It is not yet a complete production framework.
 - Linux epoll + eventfd reactor.
 - `Http1ServerGroup` starts independent event loops/listeners pinned across allowed CPUs.
   Its listeners share the selected port with `SO_REUSEPORT`; each worker owns its own
-  fixed connection table, reactor and atomic metrics. Application handlers/shared
-  contexts must be thread-safe; memory capacity scales with worker count. The group
-  also exposes `stop_gracefully(timeout)` to drain all worker listeners together.
+  fixed connection table, reactor and atomic metrics. When sysfs exposes the CPU's NUMA
+  node, the connection table is allocated from a per-worker `NumaArena` with explicit
+  `MPOL_BIND` best-effort status; `worker_affinity()` reports the CPU, NUMA node and
+  binding result. Unavailable binding is reported, not hidden. Application handlers
+  and shared contexts must be thread-safe; memory capacity scales with worker count.
+  The group also exposes `stop_gracefully(timeout)` to drain all worker listeners together.
 - Low-level single-owner io_uring ring with SQE/CQE mapping, accept/recv/send/close/cancel preparation, submission, waiting and
   completion consumption. It is independently tested with a NOP operation when the
   kernel and environment permit it; the HTTP server still uses epoll, not io_uring.

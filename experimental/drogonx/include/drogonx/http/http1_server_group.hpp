@@ -4,12 +4,15 @@
 
 #include <drogonx/http/http1_server.hpp>
 #include <drogonx/runtime/cpu_topology.hpp>
+#include <drogonx/runtime/numa_topology.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -52,6 +55,10 @@ public:
         runtime::CpuId cpu{0};
         runtime::AffinityStatus status{runtime::AffinityStatus::unsupported};
         int native_error{0};
+        std::optional<std::uint32_t> numa_node;
+        runtime::NumaBindingStatus memory_binding_status{
+            runtime::NumaBindingStatus::not_requested};
+        int memory_binding_error{0};
     };
 
     using StatsSnapshot = typename Server::StatsSnapshot;
@@ -69,11 +76,32 @@ public:
             throw std::invalid_argument(
                 "worker_count exceeds the CPUs allowed to this process");
 
+        const auto numa_nodes = runtime::discover_numa_topology();
         workers_.reserve(worker_count);
         for (std::size_t i = 0; i < worker_count; ++i) {
             auto worker = std::make_unique<Worker>();
             worker->cpu = cpus_[i];
-            worker->server = std::make_unique<Server>(handler, context);
+
+            const auto node = std::find_if(
+                numa_nodes.begin(), numa_nodes.end(),
+                [cpu = worker->cpu](const runtime::NumaNodeInfo &candidate) {
+                    return std::find(candidate.cpus.begin(), candidate.cpus.end(),
+                                     cpu) != candidate.cpus.end();
+                });
+            if (node != numa_nodes.end()) {
+                worker->numa_node = node->id;
+                worker->connection_arena = std::make_unique<runtime::NumaArena>(
+                    Server::connection_memory_requirement(), node->id,
+                    runtime::NumaBindPolicy::best_effort);
+                worker->memory_binding_status =
+                    worker->connection_arena->binding_status();
+                worker->memory_binding_error =
+                    worker->connection_arena->binding_error();
+                worker->server = std::make_unique<Server>(
+                    handler, context, worker->connection_arena.get());
+            } else {
+                worker->server = std::make_unique<Server>(handler, context);
+            }
             worker->server->set_reuse_port(true);
             workers_.push_back(std::move(worker));
         }
@@ -226,7 +254,10 @@ public:
         return {
             worker.cpu,
             worker.affinity_status.load(std::memory_order_acquire),
-            worker.affinity_error.load(std::memory_order_relaxed)
+            worker.affinity_error.load(std::memory_order_relaxed),
+            worker.numa_node,
+            worker.memory_binding_status,
+            worker.memory_binding_error
         };
     }
 
@@ -256,8 +287,14 @@ public:
 
 private:
     struct Worker {
+        // Declared before server so it outlives the server's PMR connection table.
+        std::unique_ptr<runtime::NumaArena> connection_arena;
         std::unique_ptr<Server> server;
         runtime::CpuId cpu{0};
+        std::optional<std::uint32_t> numa_node;
+        runtime::NumaBindingStatus memory_binding_status{
+            runtime::NumaBindingStatus::not_requested};
+        int memory_binding_error{0};
         std::thread thread;
         std::atomic<runtime::AffinityStatus> affinity_status{
             runtime::AffinityStatus::unsupported};

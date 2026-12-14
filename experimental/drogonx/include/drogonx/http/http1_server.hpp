@@ -17,6 +17,9 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <new>
+#include <memory_resource>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
@@ -82,9 +85,12 @@ public:
     };
 
 
-    explicit Http1Server(Handler handler, void *context = nullptr)
+    explicit Http1Server(
+        Handler handler, void *context = nullptr,
+        std::pmr::memory_resource *connection_resource =
+            std::pmr::get_default_resource())
         : handler_(handler), handler_context_(context),
-          connections_(std::make_unique<Connection[]>(MaxConnections)) {
+          connections_(allocate_connections(connection_resource)) {
         if (handler_ == nullptr)
             throw std::invalid_argument("Http1Server requires a request handler");
         for (std::size_t i = 0; i < MaxConnections; ++i) {
@@ -365,6 +371,62 @@ private:
 #endif
     };
 
+    struct ConnectionDeleter {
+        std::pmr::memory_resource *resource{nullptr};
+        std::size_t count{0};
+
+        void operator()(Connection *connections) const noexcept {
+            if (connections == nullptr)
+                return;
+            for (std::size_t i = count; i > 0; --i)
+                std::destroy_at(connections + (i - 1));
+            resource->deallocate(connections, sizeof(Connection) * count,
+                                 alignof(Connection));
+        }
+    };
+
+    using ConnectionTable = std::unique_ptr<Connection[], ConnectionDeleter>;
+
+    [[nodiscard]] static ConnectionTable allocate_connections(
+        std::pmr::memory_resource *resource) {
+        if (resource == nullptr)
+            throw std::invalid_argument("connection memory resource cannot be null");
+        if (MaxConnections >
+            static_cast<std::size_t>(-1) / sizeof(Connection))
+            throw std::bad_array_new_length();
+
+        constexpr std::size_t bytes = sizeof(Connection) * MaxConnections;
+        auto *connections = static_cast<Connection *>(
+            resource->allocate(bytes, alignof(Connection)));
+        std::size_t constructed = 0;
+        try {
+            for (; constructed < MaxConnections; ++constructed)
+                std::construct_at(connections + constructed);
+        } catch (...) {
+            for (std::size_t i = constructed; i > 0; --i)
+                std::destroy_at(connections + (i - 1));
+            resource->deallocate(connections, bytes, alignof(Connection));
+            throw;
+        }
+        return ConnectionTable{
+            connections, ConnectionDeleter{resource, MaxConnections}};
+    }
+
+public:
+    [[nodiscard]] static constexpr std::size_t
+    connection_memory_requirement() noexcept {
+        static_assert(MaxConnections <=
+                      std::numeric_limits<std::size_t>::max() / sizeof(Connection),
+                      "connection table memory requirement overflows size_t");
+        return sizeof(Connection) * MaxConnections;
+    }
+
+    [[nodiscard]] static constexpr std::size_t
+    connection_memory_alignment() noexcept {
+        return alignof(Connection);
+    }
+
+private:
     static void listener_ready(void *context, int, std::uint32_t events) noexcept {
         auto *server = static_cast<Http1Server *>(context);
         if ((events & EPOLLIN) != 0) server->accept_ready();
@@ -1238,7 +1300,7 @@ private:
     Handler handler_{nullptr};
     void *handler_context_{nullptr};
     net::EpollReactor reactor_;
-    std::unique_ptr<Connection[]> connections_;
+    ConnectionTable connections_;
     std::array<std::size_t, MaxConnections> free_slots_{};
     std::size_t free_slot_count_{MaxConnections};
     std::unique_ptr<runtime::BoundedWorkerPool<AsyncQueueCapacity>> async_pool_;

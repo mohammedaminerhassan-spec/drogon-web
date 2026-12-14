@@ -988,12 +988,25 @@ void test_http_server_group_end_to_end()
         response->response.status_code == 200 &&
         response->response.body == "/group";
 
+    bool memory_policy_consistent = true;
+    for (std::size_t i = 0; i < worker_count; ++i) {
+        const auto affinity = group.worker_affinity(i);
+        memory_policy_consistent = memory_policy_consistent &&
+            (affinity.numa_node.has_value()
+                ? affinity.memory_binding_status !=
+                      drogonx::runtime::NumaBindingStatus::not_requested
+                : affinity.memory_binding_status ==
+                      drogonx::runtime::NumaBindingStatus::not_requested);
+    }
+
     group.stop_gracefully(std::chrono::milliseconds{1000});
     const auto stats = group.stats();
     require(response_ok, "SO_REUSEPORT server group serves an HTTP request");
     require(stats.accepted_connections == 1 && stats.requests == 1 &&
             stats.active_connections == 0,
             "server group aggregates per-worker connection and request metrics");
+    require(memory_policy_consistent,
+            "each worker reports coherent NUMA node and memory binding status");
 }
 
 void test_http_server_end_to_end()
