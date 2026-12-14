@@ -1,22 +1,41 @@
-# DrogonX Runtime Foundation (experimental)
+# DrogonX — experimental high-performance framework
 
-This directory is an isolated experimental foundation for a future high-performance
-runtime alongside the existing Drogon/Trantor implementation.
+DrogonX is being developed as an isolated C++20 runtime and networking framework
+alongside the existing Drogon/Trantor code. The existing production implementation,
+root CMake project, and `main` branch are not replaced or modified by this work.
 
-**It is not wired into the production Drogon target and makes no performance claim.**
-The root CMakeLists.txt, main branch, and existing Drogon behavior remain unchanged.
+**Status: runtime and HTTP parsing foundations only. This is not yet a complete
+HTTP server, client, database layer, WebSocket stack, or production-ready framework.
+No throughput or memory-efficiency superiority is claimed.**
 
-## First milestone
+## Implemented components
 
-- Discover CPUs allowed to the current process (Linux affinity mask; Windows process
-  affinity mask; portable hardware-concurrency fallback elsewhere).
-- Pin the calling worker thread to an explicitly selected CPU. CPU assignment policy
-  remains with the caller; this avoids hidden global state shared by thread pools.
-- Provide a fixed-capacity SPSC queue with no runtime allocation, bounded memory,
-  cache-line-separated producer/consumer counters, and acquire/release publication.
-- Provide a fixed-buffer PMR resource that never grows or falls back to the heap.\n- Provide a pinned worker with a bounded SPSC task queue, no task-queue allocation, C++20 atomic wait/notify, and drain-on-stop semantics.
-- Test queue semantics, wraparound, concurrent transfer, bounded allocation,
-  alignment, reset behavior, and CPU discovery.
+### Runtime
+
+- Process-allowed CPU discovery (Linux affinity mask, Windows process mask, portable
+  hardware-concurrency fallback).
+- Explicit current-thread CPU affinity.
+- Fixed-capacity SPSC queue with cache-line-separated counters and acquire/release
+  publication.
+- Fixed-buffer monotonic PMR resource that never grows or falls back to the heap.
+- `PinnedWorker`: one pinned worker, bounded task queue, C++20 atomic wait/notify,
+  and drain-on-stop behavior.
+- `PinnedScheduler`: fixed worker topology, round-robin queue selection, bounded
+  submission, and no allocation on the submission path.
+
+### HTTP foundation
+
+- Zero-copy HTTP/1.x request-head and Content-Length body views.
+- Bounded header count, header bytes, and body bytes.
+- Strict request-line and header-token validation.
+- Duplicate Host and Content-Length rejection; HTTP/1.1 Host requirement.
+- Explicit rejection of Transfer-Encoding until a separately tested streaming
+  decoder is implemented.
+- Reports the exact consumed byte count, allowing a connection layer to retain
+  pipelined bytes for the next parse.
+
+The parser returns views into the caller's input buffer. The caller must keep that
+buffer alive and unchanged while using the request view.
 
 ## Build and test
 
@@ -26,35 +45,37 @@ From this directory:
     cmake --build build --parallel
     ctest --test-dir build --output-on-failure
 
-Linux affinity support uses the process's actual sched affinity mask and dynamically
-sized CPU sets. Windows support uses the process affinity mask and current processor
-group; multi-group placement needs a later group-aware implementation. Other platforms
-report affinity as unsupported rather than pretending pinning succeeded.
+The dedicated GitHub Actions workflow builds Linux and Windows Debug/Release
+configurations and runs Linux ASan + UBSan.
 
 ## Contracts and limitations
 
-- BoundedSpscQueue<T, N> is strictly single-producer/single-consumer. Calling try_push
-  from multiple producers or try_pop from multiple consumers is invalid.
-- T must be trivially copyable; capacity must be a power of two.
-- A full queue returns false; it never silently allocates or grows.
-- FixedBufferResource is monotonic: deallocate is a no-op. Call reset only after every
-  object allocated from it has been destroyed and no pointer is retained.
-- pin_current_thread() pins only the calling thread. It does not choose CPUs, reserve
-  cores, or alter other thread pools.
-- Affinity is not automatically faster. Pinning can hurt when it ignores NUMA, SMT
-  siblings, container quotas, or the workload's I/O behavior.
+- `BoundedSpscQueue<T, N>` is strictly single-producer/single-consumer. Multiple
+  producers or consumers are invalid.
+- `PinnedWorker::submit` and `PinnedScheduler::submit` each have one-producer
+  contracts. Stop only after the producer has stopped submitting.
+- Task context lifetime remains the caller's responsibility until task execution.
+- Full queues reject work; they do not allocate, grow, or silently drop accepted work.
+- `FixedBufferResource` is monotonic. Destroy all allocated objects and release all
+  pointers before calling `reset()`.
+- CPU pinning is explicit and not automatically faster. NUMA locality, SMT siblings,
+  cpusets, quotas, interrupts, and I/O behavior must inform the final placement policy.
+- The HTTP parser currently supports Content-Length framing only. It does not yet
+  implement chunked decoding, connection management, TLS, HTTP/2, or HTTP/3.
 
 ## Roadmap
 
-1. Validate this foundation with Linux/Windows CI and sanitizers.
-2. Add a worker topology planner (NUMA nodes, physical cores, SMT siblings, reserved
-   CPUs, and cpuset/cgroup constraints).
-3. Add bounded MPSC/MPMC submission only where measurements justify it.
-4. Integrate an opt-in runtime adapter with Trantor through explicit ownership and
-   backpressure boundaries; do not run two schedulers on the same cores by default.
-5. Build reproducible HTTP, HTTP-client, JSON, database, WebSocket, and memory
-   benchmarks against Drogon, Actix Web, and other baselines.
+1. NUMA-aware topology discovery and per-node memory arenas.
+2. Scheduler lifecycle, cancellation, timers, work stealing, and justified MPSC
+   submission paths, each with concurrency and sanitizer tests.
+3. Incremental HTTP connection state machine, safe pipelining, chunked decoding,
+   response writer, backpressure, and socket transport.
+4. HTTP server and client with Linux io_uring/epoll paths and a portable fallback.
+5. simdjson integration behind a stable JSON API, with allocation and throughput tests.
+6. WebSocket, TLS/kTLS where supported, database pools, and bounded async I/O.
+7. Reproducible benchmarks against Drogon/Trantor, Actix Web, and other baselines.
 
-The goal is best-in-class latency, throughput, and resource efficiency. Numbers such
-as 20 million HTTP requests/second are workload- and hardware-dependent targets, not
-guarantees. No throughput claim is made until reproducible benchmarks exist.
+The ambition is best-in-class latency, throughput, and resource efficiency. Targets
+such as 20 million HTTP requests/second depend on hardware, protocol, payload,
+connections, and benchmark methodology; they are not guarantees. Publish numbers
+only with reproducible workloads, raw results, and correctness checks.
