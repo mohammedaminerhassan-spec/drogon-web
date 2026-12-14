@@ -1,4 +1,5 @@
 #include <drogonx/runtime/bounded_spsc_queue.hpp>
+#include <drogonx/runtime/bounded_mpmc_queue.hpp>
 #include <drogonx/runtime/cpu_topology.hpp>
 #include <drogonx/runtime/fixed_buffer_resource.hpp>
 #include <drogonx/runtime/pinned_worker.hpp>
@@ -926,6 +927,79 @@ void test_http_response_parser()
 }
 
 
+
+void test_mpmc_queue_concurrent()
+{
+    constexpr std::size_t producer_count = 4;
+    constexpr std::size_t consumer_count = 4;
+    constexpr std::uint32_t items_per_producer = 20000;
+    constexpr std::uint32_t total_items =
+        static_cast<std::uint32_t>(producer_count) * items_per_producer;
+
+    drogonx::runtime::BoundedMpmcQueue<std::uint32_t, 1024> queue;
+    std::array<std::atomic<unsigned>, total_items> seen{};
+    for (auto &entry : seen)
+        entry.store(0, std::memory_order_relaxed);
+
+    std::atomic<std::uint32_t> consumed{0};
+    std::atomic<unsigned> producers_finished{0};
+    std::atomic<bool> failed{false};
+
+    std::array<std::thread, producer_count> producers;
+    std::array<std::thread, consumer_count> consumers;
+
+    for (std::size_t producer = 0; producer < producer_count; ++producer) {
+        producers[producer] = std::thread([&, producer] {
+            const auto first = static_cast<std::uint32_t>(producer) * items_per_producer;
+            for (std::uint32_t i = 0; i < items_per_producer; ++i) {
+                const std::uint32_t value = first + i;
+                while (!queue.try_push(value)) {
+                    if (failed.load(std::memory_order_relaxed))
+                        break;
+                    std::this_thread::yield();
+                }
+            }
+            producers_finished.fetch_add(1, std::memory_order_release);
+        });
+    }
+
+    for (std::size_t consumer = 0; consumer < consumer_count; ++consumer) {
+        consumers[consumer] = std::thread([&] {
+            for (;;) {
+                std::uint32_t value = 0;
+                if (queue.try_pop(value)) {
+                    if (value >= total_items ||
+                        seen[value].fetch_add(1, std::memory_order_relaxed) != 0) {
+                        failed.store(true, std::memory_order_relaxed);
+                    }
+                    consumed.fetch_add(1, std::memory_order_release);
+                    continue;
+                }
+
+                if (producers_finished.load(std::memory_order_acquire) ==
+                        producer_count &&
+                    consumed.load(std::memory_order_acquire) >= total_items)
+                    return;
+                std::this_thread::yield();
+            }
+        });
+    }
+
+    for (auto &producer : producers)
+        producer.join();
+    for (auto &consumer : consumers)
+        consumer.join();
+
+    require(!failed.load(std::memory_order_relaxed),
+            "MPMC queue must not duplicate or corrupt values");
+    require(consumed.load(std::memory_order_relaxed) == total_items,
+            "MPMC queue transfers every value from all producers");
+    for (const auto &entry : seen)
+        require(entry.load(std::memory_order_relaxed) == 1,
+                "MPMC queue transfers each item exactly once");
+}
+
+
 } // namespace
 
 int main()
@@ -933,6 +1007,7 @@ int main()
     test_queue_empty_full_and_order();
     test_queue_wraparound();
     test_queue_two_threads();
+    test_mpmc_queue_concurrent();
     test_fixed_buffer_resource();
     test_cpu_discovery();
     test_pinned_worker();
