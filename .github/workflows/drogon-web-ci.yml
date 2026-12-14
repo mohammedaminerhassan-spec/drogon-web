@@ -1,4 +1,6 @@
 name: drogon-web framework CI
+# The full-benchmark job below runs only on pushes whose head commit
+# message starts with [full-benchmark].
 
 on:
   push:
