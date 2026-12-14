@@ -140,6 +140,9 @@ public:
                 worker->server = std::make_unique<Server>(
                     handler, context, worker->connection_arena.get());
             } else {
+                if (memory_policy == runtime::NumaBindPolicy::require_bound)
+                    throw std::runtime_error(
+                        "strict NUMA binding requested but a worker CPU has no NUMA node mapping");
                 worker->memory_binding_status =
                     runtime::NumaBindingStatus::best_effort_fallback;
                 worker->memory_binding_error = ENODEV;
