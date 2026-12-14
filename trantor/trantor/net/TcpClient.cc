@@ -63,8 +63,10 @@ TcpClient::~TcpClient()
         return;
     }
     assert(loop_ == connection_->getLoop());
-    auto conn =
-        std::atomic_load_explicit(&connection_, std::memory_order_relaxed);
+    // mutex_ is held for the whole destructor, so a plain copy under the
+    // lock is equivalent to the old atomic_load_explicit (deprecated in
+    // C++20 and rejected by -Werror=deprecated-declarations).
+    auto conn = connection_;
     loop_->runInLoop([conn = std::move(conn)]() {
         conn->setCloseCallback([](const TcpConnectionPtr &connPtr) mutable {
             connPtr->getLoop()->queueInLoop(
