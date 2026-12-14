@@ -14,7 +14,9 @@ The root CMakeLists.txt, main branch, and existing Drogon behavior remain unchan
   remains with the caller; this avoids hidden global state shared by thread pools.
 - Provide a fixed-capacity SPSC queue with no runtime allocation, bounded memory,
   cache-line-separated producer/consumer counters, and acquire/release publication.
-- Test FIFO behavior, full/empty behavior, wraparound, concurrent transfer, and CPU discovery.
+- Provide a fixed-buffer PMR resource that never grows or falls back to the heap.
+- Test queue semantics, wraparound, concurrent transfer, bounded allocation,
+  alignment, reset behavior, and CPU discovery.
 
 ## Build and test
 
@@ -35,6 +37,8 @@ report affinity as unsupported rather than pretending pinning succeeded.
   from multiple producers or try_pop from multiple consumers is invalid.
 - T must be trivially copyable; capacity must be a power of two.
 - A full queue returns false; it never silently allocates or grows.
+- FixedBufferResource is monotonic: deallocate is a no-op. Call reset only after every
+  object allocated from it has been destroyed and no pointer is retained.
 - pin_current_thread() pins only the calling thread. It does not choose CPUs, reserve
   cores, or alter other thread pools.
 - Affinity is not automatically faster. Pinning can hurt when it ignores NUMA, SMT

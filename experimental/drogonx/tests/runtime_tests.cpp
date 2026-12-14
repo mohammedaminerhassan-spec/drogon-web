@@ -1,10 +1,14 @@
 #include <drogonx/runtime/bounded_spsc_queue.hpp>
 #include <drogonx/runtime/cpu_topology.hpp>
+#include <drogonx/runtime/fixed_buffer_resource.hpp>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <memory_resource>
+#include <new>
 #include <thread>
 
 namespace
@@ -75,6 +79,35 @@ void test_queue_two_threads()
     require(!failed.load(std::memory_order_relaxed), "concurrent SPSC transfer preserves values");
 }
 
+void test_fixed_buffer_resource()
+{
+    alignas(64) std::array<std::byte, 256> storage{};
+    drogonx::runtime::FixedBufferResource resource(storage);
+    void *first = resource.allocate(13, 32);
+    require(reinterpret_cast<std::uintptr_t>(first) % 32 == 0,
+            "PMR allocation must satisfy requested alignment");
+    const auto used = resource.used_bytes();
+    require(used >= 13 && used <= storage.size(), "resource accounts for allocation and padding");
+    resource.deallocate(first, 13, 32);
+    require(resource.used_bytes() == used, "deallocate does not reclaim monotonic storage");
+    resource.reset();
+    require(resource.used_bytes() == 0, "reset reclaims the entire arena");
+
+    std::array<std::byte, 16> small_storage{};
+    drogonx::runtime::FixedBufferResource small(small_storage);
+    (void)small.allocate(12, alignof(std::max_align_t));
+    bool exhausted = false;
+    try
+    {
+        (void)small.allocate(8, alignof(std::max_align_t));
+    }
+    catch (const std::bad_alloc &)
+    {
+        exhausted = true;
+    }
+    require(exhausted, "bounded resource must fail instead of growing");
+}
+
 void test_cpu_discovery()
 {
     const auto cpus = drogonx::runtime::available_cpus();
@@ -91,6 +124,7 @@ int main()
     test_queue_empty_full_and_order();
     test_queue_wraparound();
     test_queue_two_threads();
+    test_fixed_buffer_resource();
     test_cpu_discovery();
     std::cout << "All DrogonX runtime foundation tests passed.\n";
 }
