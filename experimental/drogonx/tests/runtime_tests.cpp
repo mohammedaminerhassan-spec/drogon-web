@@ -11,6 +11,7 @@
 #include <drogonx/http/http1_client.hpp>
 #include <drogonx/http/connection_state.hpp>
 #include <drogonx/http/http1_server.hpp>
+#include <drogonx/http/http1_server_group.hpp>
 #include <drogonx/http/http_router.hpp>
 #include <drogonx/runtime/timer_queue.hpp>
 #include <drogonx/runtime/numa_topology.hpp>
@@ -814,6 +815,32 @@ void test_http_server_idle_timeout()
     require(server.active_connections() == 0 && stats.active_connections == 0 &&
             stats.accepted_connections == 1 && stats.closed_connections == 1,
             "idle timeout releases its slot and updates connection metrics");
+}
+
+void test_http_server_group_end_to_end()
+{
+    using Group = drogonx::http::Http1ServerGroup<8, 8192, 8192, 16, 2048>;
+    Group group{&echo_http_handler, nullptr, 1};
+    const auto port = group.start(0, "127.0.0.1");
+
+    drogonx::http::Http1Client<8192, 8192, 16, 2048> client;
+    const auto status = client.perform(
+        "127.0.0.1", port, "GET", "/group",
+        std::span<const drogonx::http::HeaderView>{}, {},
+        std::chrono::milliseconds{3000});
+    const auto *response = client.response();
+    const bool response_ok =
+        status == drogonx::http::ClientStatus::complete &&
+        response != nullptr &&
+        response->response.status_code == 200 &&
+        response->response.body == "/group";
+
+    group.stop();
+    const auto stats = group.stats();
+    require(response_ok, "SO_REUSEPORT server group serves an HTTP request");
+    require(stats.accepted_connections == 1 && stats.requests == 1 &&
+            stats.active_connections == 0,
+            "server group aggregates per-worker connection and request metrics");
 }
 
 void test_http_server_end_to_end()
@@ -2388,6 +2415,7 @@ int main()
     test_http_router_server_end_to_end();
     test_http_server_idle_timeout();
     test_http_server_connection_slot_reuse();
+    test_http_server_group_end_to_end();
     test_http_server_end_to_end();
     test_http_client_chunked_response();
     test_http_server_async_overload();

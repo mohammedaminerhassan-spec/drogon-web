@@ -83,6 +83,10 @@ optional simdjson DOM adapter. It is not yet a complete production framework.
 ### Networking and routing
 - Character-trie exact method/path router; registration allocates, lookup does not.
 - Linux epoll + eventfd reactor.
+- `Http1ServerGroup` starts independent event loops/listeners pinned across allowed CPUs.
+  Its listeners share the selected port with `SO_REUSEPORT`; each worker owns its own
+  fixed connection table, reactor and atomic metrics. Application handlers/shared
+  contexts must be thread-safe; memory capacity scales with worker count.
 - Low-level single-owner io_uring ring with SQE/CQE mapping, accept/recv/send/close/cancel preparation, submission, waiting and
   completion consumption. It is independently tested with a NOP operation when the
   kernel and environment permit it; the HTTP server still uses epoll, not io_uring.

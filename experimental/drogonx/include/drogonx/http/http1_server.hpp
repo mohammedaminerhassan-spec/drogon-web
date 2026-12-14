@@ -115,6 +115,20 @@ public:
     }
 #endif
 
+    // Reuse the listener address/port across independent server instances.
+    // Required for Http1ServerGroup; configure before start().
+    void set_reuse_port(bool enabled) {
+        if (listener_fd_ >= 0 || stopped_)
+            throw std::logic_error("SO_REUSEPORT must be configured before start");
+#if defined(SO_REUSEPORT)
+        reuse_port_ = enabled;
+#else
+        if (enabled)
+            throw std::runtime_error("SO_REUSEPORT is not available on this platform");
+        reuse_port_ = false;
+#endif
+    }
+
     // Idle keep-alive/WebSocket connection timeout. Zero disables the policy.
     // Configure before start(); async handlers are excluded while they own request views.
     void set_idle_timeout(std::chrono::milliseconds timeout) {
@@ -155,6 +169,18 @@ public:
             const int error = errno;
             ::close(fd);
             throw std::system_error(error, std::generic_category(), "setsockopt");
+        }
+        if (reuse_port_) {
+#if defined(SO_REUSEPORT)
+            if (::setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &reuse, sizeof(reuse)) != 0) {
+                const int error = errno;
+                ::close(fd);
+                throw std::system_error(error, std::generic_category(), "SO_REUSEPORT");
+            }
+#else
+            ::close(fd);
+            throw std::runtime_error("SO_REUSEPORT is not available on this platform");
+#endif
         }
 
         sockaddr_in endpoint{};
@@ -1090,6 +1116,7 @@ private:
 #endif
     int listener_fd_{-1};
     std::chrono::milliseconds idle_timeout_{0};
+    bool reuse_port_{false};
     net::EpollReactor::Registration listener_registration_{};
     std::atomic<bool> stop_requested_{false};
     bool stopped_{false};
