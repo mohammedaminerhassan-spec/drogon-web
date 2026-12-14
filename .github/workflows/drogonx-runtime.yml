@@ -65,6 +65,44 @@ jobs:
           DROGONX_TEST_POSTGRES_DSN: "host=127.0.0.1 port=5432 dbname=drogonx user=drogonx password=drogonx connect_timeout=3"
         run: ctest --test-dir build/drogonx-postgres --output-on-failure
 
+
+  benchmark-smoke:
+    name: HTTP benchmark build and smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure benchmark
+        run: >-
+          cmake -S experimental/drogonx -B build/drogonx-bench
+          -DCMAKE_BUILD_TYPE=Release
+          -DBUILD_TESTING=OFF
+          -DDROGONX_BUILD_BENCHMARKS=ON
+      - name: Build benchmark
+        run: cmake --build build/drogonx-bench --parallel
+      - name: Run loopback benchmark smoke
+        run: ./build/drogonx-bench/drogonx_http1_bench --threads 2 --requests 1000
+
+  fuzz-smoke:
+    name: Clang libFuzzer smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Clang and sanitizer runtime
+        run: sudo apt-get update && sudo apt-get install -y clang libclang-rt-dev
+      - name: Configure fuzzers
+        run: >-
+          cmake -S experimental/drogonx -B build/drogonx-fuzz
+          -DCMAKE_CXX_COMPILER=clang++
+          -DBUILD_TESTING=OFF
+          -DDROGONX_BUILD_FUZZERS=ON
+      - name: Build fuzzers
+        run: cmake --build build/drogonx-fuzz --parallel
+      - name: Run bounded fuzz smoke
+        run: |
+          ./build/drogonx-fuzz/drogonx_fuzz_http_request -runs=1000 -max_len=16384
+          ./build/drogonx-fuzz/drogonx_fuzz_chunked_body -runs=1000 -max_len=16384
+          ./build/drogonx-fuzz/drogonx_fuzz_websocket_frame -runs=1000 -max_len=16384
+
   sanitizers:
     name: Linux ASan + UBSan
     runs-on: ubuntu-latest

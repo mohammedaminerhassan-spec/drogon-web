@@ -111,6 +111,35 @@ optional simdjson DOM adapter. It is not yet a complete production framework.
   credentials, migrations, connection-pool wiring and operational policies remain
   application responsibilities.
 
+## Benchmarks
+
+Build the standalone HTTP/1 Keep-Alive benchmark:
+
+    cmake -S experimental/drogonx -B build/drogonx-bench -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DDROGONX_BUILD_BENCHMARKS=ON
+    cmake --build build/drogonx-bench --parallel
+    ./build/drogonx-bench/drogonx_http1_bench --threads 8 --requests 50000
+
+The benchmark runs persistent HTTP/1.1 loopback clients against the epoll server and
+reports completed requests, failures, elapsed time and requests/second. Results depend
+on CPU, kernel, compiler, power policy, thread count and loopback contention. It sets
+no pass/fail throughput threshold and is not a comparison against Drogon/Trantor;
+compare implementations on the same machine with the same compiler, payload,
+connection policy and client load.
+
+## Fuzzing
+
+With Clang and libFuzzer installed:
+
+    cmake -S experimental/drogonx -B build/drogonx-fuzz -DCMAKE_CXX_COMPILER=clang++ -DBUILD_TESTING=OFF -DDROGONX_BUILD_FUZZERS=ON
+    cmake --build build/drogonx-fuzz --parallel
+    ./build/drogonx-fuzz/drogonx_fuzz_http_request -runs=10000
+    ./build/drogonx-fuzz/drogonx_fuzz_chunked_body -runs=10000
+    ./build/drogonx-fuzz/drogonx_fuzz_websocket_frame -runs=10000
+
+Dedicated CI jobs compile the benchmark, run a small loopback smoke test and execute
+bounded libFuzzer smoke runs. They validate build/runtime safety only; they do not
+produce publishable performance claims.
+
 ## Build and test
 
     cmake -S experimental/drogonx -B build/drogonx -DCMAKE_BUILD_TYPE=Release

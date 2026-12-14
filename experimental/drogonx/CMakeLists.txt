@@ -101,3 +101,33 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME drogonx_runtime_tests COMMAND drogonx_runtime_tests)
 endif()
+
+
+option(DROGONX_BUILD_BENCHMARKS "Build standalone DrogonX benchmarks" OFF)
+option(DROGONX_BUILD_FUZZERS "Build libFuzzer targets (Clang only)" OFF)
+
+if(DROGONX_BUILD_BENCHMARKS)
+    add_executable(drogonx_http1_bench benchmarks/http1_server_bench.cpp)
+    target_link_libraries(drogonx_http1_bench PRIVATE
+        DrogonX::Runtime DrogonX::HTTP DrogonX::Net
+        DrogonX::Server DrogonX::Client Threads::Threads)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(drogonx_http1_bench PRIVATE -O3 -DNDEBUG -Wall -Wextra -Wpedantic)
+    endif()
+endif()
+
+if(DROGONX_BUILD_FUZZERS)
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR "DROGONX_BUILD_FUZZERS requires Clang with libFuzzer")
+    endif()
+
+    foreach(fuzzer IN ITEMS http_request chunked_body websocket_frame)
+        add_executable(drogonx_fuzz_${fuzzer} fuzz/${fuzzer}_fuzz.cpp)
+        target_link_libraries(drogonx_fuzz_${fuzzer} PRIVATE DrogonX::Runtime)
+        target_compile_options(drogonx_fuzz_${fuzzer} PRIVATE
+            -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer
+            -Wall -Wextra -Wpedantic)
+        target_link_options(drogonx_fuzz_${fuzzer} PRIVATE
+            -fsanitize=fuzzer,address,undefined)
+    endforeach()
+endif()
