@@ -1255,8 +1255,11 @@ void test_http_server_async_overload()
         if (view.find("HTTP/1.1 503 Service Unavailable") != std::string_view::npos)
             ++overloads;
     }
+    const auto stats = server.stats();
     require(successes == 3 && overloads == 1,
             "async server bounds queued work and serves the accepted set");
+    require(stats.async_completions == 3 && stats.overload_responses == 1,
+            "async completion ring dispatches every accepted task and records overload");
 }
 
 

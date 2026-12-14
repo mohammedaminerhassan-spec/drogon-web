@@ -59,10 +59,12 @@ optional simdjson DOM adapter. It is not yet a complete production framework.
 - By default, user handlers execute synchronously on the event-loop thread and must not block.
 - Optional `enable_async_workers(n)` executes handlers on a bounded MPMC worker pool;
   handlers must be thread-safe. While a worker owns a request view, the server pauses
-  socket reads for that connection. Completed responses are handed back to the event
-  loop through an eventfd wake. Queue saturation returns a bounded `503 Service Unavailable`
-  response and closes that connection; it does not grow the queue. The async queue
-  capacity is configurable as a server template parameter for testing and sizing.
+  socket reads for that connection. Completed responses enter a preallocated MPMC
+  completion ring and wake the event loop; normal completion processing is proportional
+  to completions rather than the full connection table. If the ring fills, an atomic
+  overflow flag triggers a bounded recovery scan using per-connection completion state.
+  Task-queue saturation returns a bounded `503 Service Unavailable` response and closes
+  that connection; queues never grow. Task/completion capacity is fixed at compile time.
 - Http1Client is a bounded synchronous one-request client with optional verified
   TLS via `perform_tls()`, connect/read/write deadlines and chunked response decoding.
   DNS uses the system resolver and may block; it opens one connection per request and

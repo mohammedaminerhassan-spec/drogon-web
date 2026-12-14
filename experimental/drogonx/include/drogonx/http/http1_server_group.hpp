@@ -225,6 +225,8 @@ public:
             total.requests += value.requests;
             total.malformed_requests += value.malformed_requests;
             total.overload_responses += value.overload_responses;
+            total.async_completions += value.async_completions;
+            total.async_completion_overflows += value.async_completion_overflows;
             total.bytes_received += value.bytes_received;
             total.bytes_sent += value.bytes_sent;
             total.tls_handshakes_completed += value.tls_handshakes_completed;
