@@ -1,21 +1,21 @@
 #include <drogonx/db/postgres_connection.hpp>
 #include <drogonx/db/sqlite_connection.hpp>
 #include <drogonx/http/http_router.hpp>
-#include <drogonx/http/http1_server.hpp>
 #include <drogonx/http/http1_client_pool.hpp>
+#include <drogonx/http/http1_server.hpp>
 #include <drogonx/http/http1_server_group.hpp>
 #include <drogonx/json/simdjson_adapter.hpp>
 #include <drogonx/runtime/bounded_spsc_queue.hpp>
 
 #include <cstddef>
 #include <cstdint>
+#include <chrono>
 #include <span>
 
 namespace {
 
 using Router = drogonx::http::HttpRouter<>;
 using ServerGroup = drogonx::http::Http1ServerGroup<8, 8192, 8192, 16, 2048>;
-using ClientPool = drogonx::http::Http1ClientPool<2, 8192, 8192, 16, 2048>;
 
 bool route_handler(void *, const Router::Request &,
                    std::span<char> output, std::size_t &response_size,
@@ -32,7 +32,6 @@ bool route_handler(void *, const Router::Request &,
 
 int main() {
     static_assert(sizeof(ServerGroup) > 0);
-    static_assert(sizeof(ClientPool) > 0);
     drogonx::runtime::BoundedSpscQueue<std::uint32_t, 8> queue;
     if (!queue.try_push(42))
         return 1;
@@ -44,6 +43,11 @@ int main() {
     if (!router.add("GET", "/package", &route_handler) ||
         router.route_count() != 1)
         return 3;
+
+    drogonx::http::Http1ClientPool<2, 8192, 8192, 16, 2048> clients;
+    auto client_lease = clients.acquire_for(std::chrono::milliseconds{10});
+    if (!client_lease || clients.capacity() != 2 || clients.available() != 1)
+        return 7;
 
 #if defined(DROGONX_HAS_SIMDJSON)
     drogonx::json::DomParser parser;

@@ -67,13 +67,16 @@ optional simdjson DOM adapter. It is not yet a complete production framework.
   that connection; queues never grow. Task/completion capacity is fixed at compile time.
 - Http1Client is a bounded synchronous client with one-shot `perform()` /
   `perform_tls()` methods and sequential persistent `perform_keep_alive()` /
-  `perform_tls_keep_alive()` methods. `Http1ClientPool<N>` provides N independent,
-  exclusively leased sessions with blocking or timed acquisition and explicit close.
-  Each client reuses one socket only for the same host, port and TLS context; response
-  framing and Connection headers are checked before reuse. Response views must be
-  consumed before releasing the lease. Neither client nor pool pipelines or multiplexes
-  concurrent requests on one connection. DNS uses the system resolver and may block
-  outside the I/O timeout.
+  `perform_tls_keep_alive()` methods. Keep-Alive reuses one exclusive socket only for
+  the same host, port and TLS context; response framing and Connection headers are
+  checked before reuse. `disconnect()` closes it explicitly. It does not pipeline or
+  multiplex concurrent requests. DNS uses the system resolver and may block outside
+  the I/O timeout.
+- `Http1ClientPool<N>` provides a fixed number of independent clients and exclusive
+  move-only leases. Different leases can run concurrently; each leased client can reuse
+  its own sequential HTTP/TLS Keep-Alive connection. Pool acquisition blocks or times
+  out by design; never acquire from an event-loop thread. Closing the pool wakes waiters,
+  while outstanding leases retain their state until returned.
 
 ### TLS
 - Optional OpenSSL TLS context/session with TLS 1.2 minimum, compression and
