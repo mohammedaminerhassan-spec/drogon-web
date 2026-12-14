@@ -85,10 +85,42 @@ public:
             throw std::runtime_error(
                 "strict NUMA binding requested but no allowed NUMA node is available");
 
+        // Interleave CPUs by NUMA node so a small worker group spans
+        // sockets/nodes before consuming additional cores from one node.
+        std::vector<runtime::CpuId> worker_cpus;
+        worker_cpus.reserve(cpus_.size());
+        for (std::size_t offset = 0;
+             worker_cpus.size() < cpus_.size(); ++offset) {
+            bool advanced = false;
+            for (const auto &node : numa_nodes) {
+                if (offset >= node.cpus.size())
+                    continue;
+                const runtime::CpuId cpu = node.cpus[offset];
+                if (std::find(worker_cpus.begin(), worker_cpus.end(), cpu) ==
+                    worker_cpus.end()) {
+                    worker_cpus.push_back(cpu);
+                    advanced = true;
+                    if (worker_cpus.size() == cpus_.size())
+                        break;
+                }
+            }
+            if (!advanced)
+                break;
+        }
+        for (const runtime::CpuId cpu : cpus_) {
+            if (worker_cpus.size() == cpus_.size())
+                break;
+            if (std::find(worker_cpus.begin(), worker_cpus.end(), cpu) ==
+                worker_cpus.end())
+                worker_cpus.push_back(cpu);
+        }
+        if (worker_cpus.size() != cpus_.size())
+            throw std::runtime_error("could not order all process-allowed CPUs");
+
         workers_.reserve(worker_count);
         for (std::size_t i = 0; i < worker_count; ++i) {
             auto worker = std::make_unique<Worker>();
-            worker->cpu = cpus_[i];
+            worker->cpu = worker_cpus[i];
 
             const auto node = std::find_if(
                 numa_nodes.begin(), numa_nodes.end(),

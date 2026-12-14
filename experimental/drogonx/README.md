@@ -96,10 +96,11 @@ optional simdjson DOM adapter. It is not yet a complete production framework.
 - Character-trie exact method/path router; registration allocates, lookup does not.
 - Linux epoll + eventfd reactor.
 - `Http1ServerGroup` starts independent event loops/listeners pinned across allowed CPUs.
-  Its listeners share the selected port with `SO_REUSEPORT`; each worker owns its own
-  fixed connection table, reactor and atomic metrics. When sysfs exposes the CPU's NUMA
-  node, the connection table is allocated from a per-worker `NumaArena`. The
-  constructor accepts `NumaBindPolicy::best_effort` (default) or
+  Its listeners share the selected port with `SO_REUSEPORT`; initial Workers are selected
+  round-robin across available NUMA nodes before additional CPUs are taken from a node.
+  Each worker owns its own fixed connection table, reactor and atomic metrics. When sysfs
+  exposes the CPU's NUMA node, the connection table is allocated from a per-worker
+  `NumaArena`. The constructor accepts `NumaBindPolicy::best_effort` (default) or
   `NumaBindPolicy::require_bound`; strict mode rejects missing node mappings or denied
   `mbind` rather than silently falling back. `worker_affinity()` reports the CPU, NUMA
   node, binding status and native error. Application handlers and shared contexts must

@@ -975,6 +975,21 @@ void test_http_server_group_end_to_end()
     Group group{&echo_http_handler, nullptr, worker_count};
     require(group.worker_count() == worker_count,
             "server group creates the requested number of per-core workers");
+    const auto topology = drogonx::runtime::discover_numa_topology();
+    if (!topology.empty()) {
+        std::vector<std::uint32_t> selected_nodes;
+        for (std::size_t i = 0; i < worker_count; ++i) {
+            const auto affinity = group.worker_affinity(i);
+            if (affinity.numa_node &&
+                std::find(selected_nodes.begin(), selected_nodes.end(),
+                          *affinity.numa_node) == selected_nodes.end())
+                selected_nodes.push_back(*affinity.numa_node);
+        }
+        const std::size_t expected_nodes =
+            std::min(worker_count, topology.size());
+        require(selected_nodes.size() == expected_nodes,
+                "server group distributes initial workers across NUMA nodes");
+    }
     const auto port = group.start(0, "127.0.0.1");
 
     drogonx::http::Http1Client<8192, 8192, 16, 2048> client;
