@@ -39,9 +39,9 @@ class WebSocketSession final {
 public:
     explicit WebSocketSession(bool expect_masked_frames,
                               std::size_t max_message_bytes = MaxMessageBytes) noexcept
-        : expect_masked_(expect_masked_frames),
-          max_message_bytes_(max_message_bytes <= MaxMessageBytes
-                                 ? max_message_bytes : MaxMessageBytes) {}
+        : max_message_bytes_(max_message_bytes <= MaxMessageBytes
+                                 ? max_message_bytes : MaxMessageBytes),
+          expect_masked_(expect_masked_frames) {}
 
     [[nodiscard]] bool feed(std::span<const std::byte> bytes) noexcept {
         if (bytes.size() > InputCapacity - input_size_)

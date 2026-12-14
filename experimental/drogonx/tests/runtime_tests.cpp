@@ -4,6 +4,9 @@
 #include <drogonx/runtime/pinned_worker.hpp>
 #include <drogonx/runtime/pinned_scheduler.hpp>
 #include <drogonx/http/request_parser.hpp>
+#include <drogonx/http/response_parser.hpp>
+#include <drogonx/http/request_writer.hpp>
+#include <drogonx/http/http1_client.hpp>
 #include <drogonx/http/connection_state.hpp>
 #include <drogonx/http/http1_server.hpp>
 #include <drogonx/runtime/timer_queue.hpp>
@@ -597,6 +600,18 @@ void test_http_server_end_to_end()
             "HTTP/1.1 persistent connections are advertised");
 
     ::close(fd);
+
+    drogonx::http::Http1Client<8192, 8192, 16, 2048> client;
+    const auto client_status = client.perform(
+        "127.0.0.1", port, "GET", "/via-client",
+        std::span<const drogonx::http::HeaderView>{}, std::string_view{},
+        std::chrono::milliseconds{3000});
+    require(client_status == drogonx::http::ClientStatus::complete,
+            "HTTP/1 client completes a loopback request");
+    require(client.response() != nullptr &&
+            client.response()->response.status_code == 200 &&
+            client.response()->response.body == "/via-client",
+            "HTTP/1 client parses the server response");
     server.request_stop();
     loop.join();
     require(server.active_connections() == 0,
@@ -691,6 +706,144 @@ void test_websocket_session_and_encoder()
     require(encode_frame(1, true, part1, false, {}, too_small, not_written) ==
                 EncodeStatus::output_too_small && not_written == 0,
             "frame encoder reports insufficient destination capacity");
+
+        const std::array<std::byte, 2> tls_reserved_close{
+            std::byte{0x03}, std::byte{0xf7}}; // 1015: reserved
+        std::array<std::byte, 32> tls_close_frame{};
+        std::size_t tls_close_size = 0;
+        require(encode_frame(8, true, tls_reserved_close, true, key2,
+                             tls_close_frame, tls_close_size) == EncodeStatus::complete,
+                "encoder creates TLS-reserved close frame for validation");
+        WebSocketSession<64, 128> tls_close_session{true};
+        require(tls_close_session.feed(
+                    std::span<const std::byte>{tls_close_frame.data(), tls_close_size}),
+                "TLS-reserved close frame is buffered");
+        require(tls_close_session.next().status == SessionStatus::protocol_error,
+                "TLS-reserved close code 1015 is rejected");
+    
+        std::array<std::byte, 130> large_payload{};
+        large_payload.fill(std::byte{0x5a});
+        std::array<std::byte, 160> extended_frame{};
+        std::size_t extended_size = 0;
+        require(encode_frame(2, true, large_payload, false, {}, extended_frame,
+                             extended_size) == EncodeStatus::complete,
+                "encoder emits 16-bit extended payload length");
+        const auto extended = parse_frame(
+            std::span<const std::byte>{extended_frame.data(), extended_size}, false, 256);
+        require(extended.status == FrameStatus::complete &&
+                extended.frame.payload_length == large_payload.size(),
+                "parser reads canonical extended payload length");
+}
+
+
+
+void test_http_request_writer()
+{
+    std::array<char, 512> output{};
+    drogonx::http::RequestWriter writer{std::span<char>{output}};
+    const std::array<drogonx::http::HeaderView, 1> headers{{
+        {"Content-Type", "application/json"}}};
+    require(writer.write("POST", "/api/items", "example.test", headers,
+                         "{\"x\":1}") ==
+                drogonx::http::RequestWriteStatus::complete,
+            "request writer creates valid HTTP/1.1 request");
+    const std::string_view wire{writer.bytes().data(), writer.size()};
+    require(wire.starts_with("POST /api/items HTTP/1.1\r\nHost: example.test\r\n"),
+            "request writer emits request line and host");
+    require(wire.find("Content-Length: 7\r\n") != std::string_view::npos,
+            "request writer derives body length");
+    require(wire.ends_with("{\"x\":1}"),
+            "request writer appends body after header terminator");
+
+    const std::array<drogonx::http::HeaderView, 1> forbidden{{
+        {"Content-Length", "999"}}};
+    require(writer.write("GET", "/", "example.test", forbidden, "") ==
+                drogonx::http::RequestWriteStatus::unsupported_framing,
+            "request writer blocks caller-controlled framing");
+
+    require(writer.write("G ET", "/", "example.test", {}, "") ==
+                drogonx::http::RequestWriteStatus::invalid_method,
+            "request writer rejects invalid method tokens");
+    require(writer.write("GET", "/a\r\nInjected: x", "example.test", {}, "") ==
+                drogonx::http::RequestWriteStatus::invalid_target,
+            "request writer rejects request-target injection");
+
+    std::array<char, 8> too_short{};
+    drogonx::http::RequestWriter short_writer{std::span<char>{too_short}};
+    require(short_writer.write("GET", "/", "x", {}, "") ==
+                drogonx::http::RequestWriteStatus::output_too_small,
+            "request writer reports bounded output exhaustion");
+}
+
+void test_http_response_parser()
+{
+    using drogonx::http::ResponseParseStatus;
+    constexpr std::string_view wire =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/plain\r\n"
+        "Content-Length: 5\r\n"
+        "\r\n"
+        "helloNEXT";
+    const auto parsed = drogonx::http::parse_response(wire);
+    require(parsed.status == ResponseParseStatus::complete,
+            "valid Content-Length response parses");
+    require(parsed.response.status_code == 200 &&
+            parsed.response.reason == "OK",
+            "response status code and reason are exposed");
+    require(parsed.response.header("content-type") == "text/plain",
+            "response header lookup is case-insensitive");
+    require(parsed.response.body == "hello" &&
+            parsed.response.consumed_bytes == wire.size() - 4,
+            "response parser preserves pipelined bytes");
+
+    const auto partial = drogonx::http::parse_response(
+        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nxy");
+    require(partial.status == ResponseParseStatus::need_more,
+            "partial response body asks for more bytes");
+    const auto truncated = drogonx::http::parse_response(
+        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nxy", false, true);
+    require(truncated.status == ResponseParseStatus::malformed,
+            "EOF before Content-Length body completion is rejected");
+
+    const auto head = drogonx::http::parse_response(
+        "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\n", true);
+    require(head.status == ResponseParseStatus::complete &&
+            head.response.body.empty(),
+            "HEAD response has no body even with representation length");
+
+    const auto not_modified = drogonx::http::parse_response(
+        "HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n");
+    require(not_modified.status == ResponseParseStatus::complete &&
+            not_modified.response.body.empty(),
+            "304 response has no message body");
+
+    const auto interim = drogonx::http::parse_response(
+        "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n");
+    require(interim.status == ResponseParseStatus::complete &&
+            interim.response.status_code == 100 &&
+            interim.response.consumed_bytes == 25,
+            "informational response boundary is exposed for next parse");
+
+    const auto close_delimited = drogonx::http::parse_response(
+        "HTTP/1.0 200 OK\r\nConnection: close\r\n\r\nbody");
+    require(close_delimited.status == ResponseParseStatus::need_more,
+            "close-delimited response waits for EOF");
+    const auto at_eof = drogonx::http::parse_response(
+        "HTTP/1.0 200 OK\r\nConnection: close\r\n\r\nbody", false, true);
+    require(at_eof.status == ResponseParseStatus::complete &&
+            at_eof.response.body == "body",
+            "close-delimited response completes at EOF");
+
+    const auto transfer_encoding = drogonx::http::parse_response(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+    require(transfer_encoding.status ==
+                ResponseParseStatus::unsupported_transfer_encoding,
+            "response parser explicitly rejects unsupported transfer coding");
+
+    const auto duplicate_length = drogonx::http::parse_response(
+        "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx");
+    require(duplicate_length.status == ResponseParseStatus::malformed,
+            "duplicate response Content-Length is rejected");
 }
 
 
@@ -706,6 +859,8 @@ int main()
     test_pinned_worker();
     test_pinned_scheduler();
     test_http_request_parser();
+    test_http_request_writer();
+    test_http_response_parser();
     test_response_writer();
     test_chunked_decoder();
     test_radix_router();
@@ -720,31 +875,6 @@ int main()
     test_timer_queue();
     test_numa_topology_and_arena();
     std::cout << "All DrogonX component tests passed.\n";
-    const std::array<std::byte, 2> tls_reserved_close{
-        std::byte{0x03}, std::byte{0xf7}}; // 1015: reserved
-    std::array<std::byte, 32> tls_close_frame{};
-    std::size_t tls_close_size = 0;
-    require(encode_frame(8, true, tls_reserved_close, true, key2,
-                         tls_close_frame, tls_close_size) == EncodeStatus::complete,
-            "encoder creates TLS-reserved close frame for validation");
-    WebSocketSession<64, 128> tls_close_session{true};
-    require(tls_close_session.feed(
-                std::span<const std::byte>{tls_close_frame.data(), tls_close_size}),
-            "TLS-reserved close frame is buffered");
-    require(tls_close_session.next().status == SessionStatus::protocol_error,
-            "TLS-reserved close code 1015 is rejected");
 
-    std::array<std::byte, 130> large_payload{};
-    large_payload.fill(std::byte{0x5a});
-    std::array<std::byte, 160> extended_frame{};
-    std::size_t extended_size = 0;
-    require(encode_frame(2, true, large_payload, false, {}, extended_frame,
-                         extended_size) == EncodeStatus::complete,
-            "encoder emits 16-bit extended payload length");
-    const auto extended = parse_frame(
-        std::span<const std::byte>{extended_frame.data(), extended_size}, false, 256);
-    require(extended.status == FrameStatus::complete &&
-            extended.frame.payload_length == large_payload.size(),
-            "parser reads canonical extended payload length");
 
 }
