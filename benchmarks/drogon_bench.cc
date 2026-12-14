@@ -21,6 +21,9 @@
 // see benchmarks/README.md.
 
 #include <drogon/drogon.h>
+#include <drogon/WebSocketClient.h>
+#include <drogon/WebSocketConnection.h>
+#include <drogon/WebSocketController.h>
 #include <drogon/config.h>
 #include <trantor/net/EventLoopThread.h>
 #include <trantor/net/InetAddress.h>
