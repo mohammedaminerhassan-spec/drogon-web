@@ -14,7 +14,7 @@ The root CMakeLists.txt, main branch, and existing Drogon behavior remain unchan
   remains with the caller; this avoids hidden global state shared by thread pools.
 - Provide a fixed-capacity SPSC queue with no runtime allocation, bounded memory,
   cache-line-separated producer/consumer counters, and acquire/release publication.
-- Provide a fixed-buffer PMR resource that never grows or falls back to the heap.
+- Provide a fixed-buffer PMR resource that never grows or falls back to the heap.\n- Provide a pinned worker with a bounded SPSC task queue, no task-queue allocation, C++20 atomic wait/notify, and drain-on-stop semantics.
 - Test queue semantics, wraparound, concurrent transfer, bounded allocation,
   alignment, reset behavior, and CPU discovery.
 
