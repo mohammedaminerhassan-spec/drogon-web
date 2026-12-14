@@ -324,7 +324,7 @@ private:
             }
             if (!async_pool_->submit({&Http1Server::run_async_handler, &connection})) {
                 connection.async_pending = false;
-                close_connection(connection);
+                reject_overloaded(connection);
             }
             return;
         }
@@ -340,6 +340,21 @@ private:
         }
         if (!reactor_.modify(connection.registration, EPOLLOUT | EPOLLRDHUP))
             close_connection(connection);
+    }
+
+    void reject_overloaded(Connection &connection) noexcept {
+        static constexpr char response[] =
+            "HTTP/1.1 503 Service Unavailable\r\n"
+            "Content-Length: 0\r\n"
+            "Connection: close\r\n\r\n";
+        connection.close_after_response = true;
+        if (!connection.state.begin_response(
+                std::span<const char>{response, sizeof(response) - 1}) ||
+            !reactor_.modify(connection.registration, EPOLLOUT | EPOLLRDHUP)) {
+            close_connection(connection);
+            return;
+        }
+        write_ready(connection);
     }
 
     static void run_async_handler(void *context) noexcept {

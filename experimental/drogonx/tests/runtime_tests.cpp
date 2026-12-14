@@ -241,6 +241,13 @@ void test_http_request_parser()
     require(parsed.request.consumed_bytes == wire.size() - 4,
             "parser reports exact first-request boundary for pipelined bytes");
 
+    constexpr char bad_target_wire[] =
+        "GET /bad\x01path HTTP/1.1\r\nHost: x\r\n\r\n";
+    const auto bad_target = drogonx::http::parse_request(
+        std::string_view{bad_target_wire, sizeof(bad_target_wire) - 1});
+    require(bad_target.status == ParseStatus::malformed,
+            "request parser rejects non-whitespace control characters in target");
+
     const auto partial_head = drogonx::http::parse_request(
         "GET / HTTP/1.1\r\nHost: example.test\r\n");
     require(partial_head.status == ParseStatus::need_more,
@@ -1021,6 +1028,73 @@ void test_mpmc_queue_concurrent()
 
 
 
+
+void test_mpmc_queue_full()
+{
+    drogonx::runtime::BoundedMpmcQueue<std::uint32_t, 2> queue;
+    require(queue.try_push(11), "MPMC queue accepts its first slot");
+    require(queue.try_push(22), "MPMC queue accepts its second slot");
+    require(!queue.try_push(33), "MPMC queue applies fixed-capacity backpressure");
+    std::uint32_t value = 0;
+    require(queue.try_pop(value) && value == 11,
+            "MPMC queue preserves FIFO order after full state");
+    require(queue.try_push(33), "MPMC queue reuses a released slot");
+    require(queue.try_pop(value) && value == 22,
+            "MPMC queue returns the next reserved value");
+    require(queue.try_pop(value) && value == 33,
+            "MPMC queue returns the newly published value");
+    require(!queue.try_pop(value), "MPMC queue reports empty after draining");
+}
+
+
+struct WorkerPoolGate
+{
+    std::atomic<bool> started{false};
+    std::atomic<bool> release{false};
+    std::atomic<std::uint64_t> completed{0};
+};
+
+void blocking_task(void *context) noexcept
+{
+    auto &gate = *static_cast<WorkerPoolGate *>(context);
+    gate.started.store(true, std::memory_order_release);
+    while (!gate.release.load(std::memory_order_acquire))
+        std::this_thread::yield();
+    gate.completed.fetch_add(1, std::memory_order_relaxed);
+}
+
+void gated_increment_task(void *context) noexcept
+{
+    static_cast<std::atomic<std::uint64_t> *>(context)->fetch_add(
+        1, std::memory_order_relaxed);
+}
+
+void test_worker_pool_backpressure()
+{
+    WorkerPoolGate gate;
+    std::atomic<std::uint64_t> queued_completed{0};
+    drogonx::runtime::BoundedWorkerPool<2> pool{1};
+
+    require(pool.submit({&blocking_task, &gate}),
+            "worker pool accepts a task before saturation");
+    while (!gate.started.load(std::memory_order_acquire))
+        std::this_thread::yield();
+
+    require(pool.submit({&gated_increment_task, &queued_completed}),
+            "worker pool accepts first queued task");
+    require(pool.submit({&gated_increment_task, &queued_completed}),
+            "worker pool accepts second queued task");
+    require(!pool.submit({&gated_increment_task, &queued_completed}),
+            "worker pool rejects work when its bounded queue is full");
+
+    gate.release.store(true, std::memory_order_release);
+    pool.wait_idle();
+    require(gate.completed.load(std::memory_order_relaxed) == 1 &&
+            queued_completed.load(std::memory_order_relaxed) == 2,
+            "worker pool drains in-flight and queued tasks");
+    pool.stop();
+}
+
 void test_bounded_worker_pool()
 {
     constexpr std::size_t producer_count = 4;
@@ -1068,7 +1142,9 @@ int main()
     test_queue_wraparound();
     test_queue_two_threads();
     test_mpmc_queue_concurrent();
+    test_mpmc_queue_full();
     test_bounded_worker_pool();
+    test_worker_pool_backpressure();
     test_fixed_buffer_resource();
     test_cpu_discovery();
     test_pinned_worker();

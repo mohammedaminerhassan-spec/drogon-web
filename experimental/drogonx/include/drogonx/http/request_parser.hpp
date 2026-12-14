@@ -223,9 +223,11 @@ parse_request(std::string_view input) noexcept
     request.method = request_line.substr(0, first_space);
     request.target = request_line.substr(first_space + 1, second_space - first_space - 1);
     request.version = request_line.substr(second_space + 1);
-    if (!detail::valid_token(request.method) ||
-        request.target.find_first_of(" \t\r\n") != std::string_view::npos ||
-        request.target.empty() ||
+    bool target_valid = !request.target.empty();
+    for (const unsigned char c : request.target)
+        if (c <= 0x20 || c == 0x7f)
+            target_valid = false;
+    if (!detail::valid_token(request.method) || !target_valid ||
         (request.version != "HTTP/1.0" && request.version != "HTTP/1.1"))
     {
         result.status = ParseStatus::malformed;
