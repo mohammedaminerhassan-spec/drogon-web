@@ -160,8 +160,10 @@ public:
                     int error = 0;
                     socklen_t error_size = sizeof(error);
                     if (::getsockopt(fd, SOL_SOCKET, SO_ERROR,
-                                     &error, &error_size) == 0 && error == 0)
+                                     &error, &error_size) == 0 && error == 0) {
                         connect_status = ClientStatus::complete;
+                        break; // Keep the successfully connected socket open.
+                    }
                 }
             }
             ::close(fd);
