@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <chrono>
@@ -63,8 +64,10 @@ public:
 
     using StatsSnapshot = typename Server::StatsSnapshot;
 
-    explicit Http1ServerGroup(Handler handler, void *context,
-                              std::size_t worker_count)
+    explicit Http1ServerGroup(
+        Handler handler, void *context, std::size_t worker_count,
+        runtime::NumaBindPolicy memory_policy =
+            runtime::NumaBindPolicy::best_effort)
         : cpus_(runtime::available_cpus()) {
         if (handler == nullptr)
             throw std::invalid_argument("Http1ServerGroup requires a request handler");
@@ -77,6 +80,11 @@ public:
                 "worker_count exceeds the CPUs allowed to this process");
 
         const auto numa_nodes = runtime::discover_numa_topology();
+        if (memory_policy == runtime::NumaBindPolicy::require_bound &&
+            numa_nodes.empty())
+            throw std::runtime_error(
+                "strict NUMA binding requested but no allowed NUMA node is available");
+
         workers_.reserve(worker_count);
         for (std::size_t i = 0; i < worker_count; ++i) {
             auto worker = std::make_unique<Worker>();
@@ -92,7 +100,7 @@ public:
                 worker->numa_node = node->id;
                 worker->connection_arena = std::make_unique<runtime::NumaArena>(
                     Server::connection_memory_requirement(), node->id,
-                    runtime::NumaBindPolicy::best_effort);
+                    memory_policy);
                 worker->memory_binding_status =
                     worker->connection_arena->binding_status();
                 worker->memory_binding_error =
@@ -100,6 +108,9 @@ public:
                 worker->server = std::make_unique<Server>(
                     handler, context, worker->connection_arena.get());
             } else {
+                worker->memory_binding_status =
+                    runtime::NumaBindingStatus::best_effort_fallback;
+                worker->memory_binding_error = ENODEV;
                 worker->server = std::make_unique<Server>(handler, context);
             }
             worker->server->set_reuse_port(true);
@@ -107,8 +118,12 @@ public:
         }
     }
 
-    explicit Http1ServerGroup(Router &router, std::size_t worker_count)
-        : Http1ServerGroup(&Router::dispatch, &router, worker_count) {}
+    explicit Http1ServerGroup(
+        Router &router, std::size_t worker_count,
+        runtime::NumaBindPolicy memory_policy =
+            runtime::NumaBindPolicy::best_effort)
+        : Http1ServerGroup(&Router::dispatch, &router, worker_count,
+                           memory_policy) {}
 
     ~Http1ServerGroup() { stop(); }
 
