@@ -7,7 +7,6 @@
 #include <drogonx/ws/websocket_handshake.hpp>
 #include <drogonx/ws/websocket_session.hpp>
 #include <drogonx/runtime/bounded_worker_pool.hpp>
-#include <drogonx/runtime/cpu_topology.hpp>
 
 #include <array>
 #include <atomic>
@@ -82,24 +81,14 @@ public:
           connections_(std::make_unique<Connection[]>(MaxConnections)) {
         if (handler_ == nullptr)
             throw std::invalid_argument("Http1Server requires a request handler");
-        for (auto &connection : std::span<Connection>{connections_.get(), MaxConnections})
-            connection.owner = this;
+        for (std::size_t i = 0; i < MaxConnections; ++i) {
+            connections_[i].owner = this;
+            free_slots_[i] = MaxConnections - i - 1;
+        }
     }
 
     explicit Http1Server(Router &router)
         : Http1Server(&Router::dispatch, &router) {}
-
-    void set_reuse_port(bool enabled = true) {
-        if (listener_fd_ >= 0 || stopped_)
-            throw std::logic_error("SO_REUSEPORT must be configured before start");
-#if defined(SO_REUSEPORT)
-        reuse_port_ = enabled;
-#else
-        if (enabled)
-            throw std::system_error(ENOTSUP, std::generic_category(),
-                                    "SO_REUSEPORT is unavailable");
-#endif
-    }
 
     // Enable TLS for every accepted connection. The caller owns the context
     // and must keep it alive until the server has stopped.
@@ -165,16 +154,8 @@ public:
         if (::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) != 0) {
             const int error = errno;
             ::close(fd);
-            throw std::system_error(error, std::generic_category(), "setsockopt SO_REUSEADDR");
+            throw std::system_error(error, std::generic_category(), "setsockopt");
         }
-#if defined(SO_REUSEPORT)
-        if (reuse_port_ &&
-            ::setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &reuse, sizeof(reuse)) != 0) {
-            const int error = errno;
-            ::close(fd);
-            throw std::system_error(error, std::generic_category(), "setsockopt SO_REUSEPORT");
-        }
-#endif
 
         sockaddr_in endpoint{};
         endpoint.sin_family = AF_INET;
@@ -326,15 +307,12 @@ private:
             }
 
             accepted_connections_.fetch_add(1, std::memory_order_relaxed);
-            Connection *slot = nullptr;
-            for (auto &candidate : std::span<Connection>{connections_.get(), MaxConnections}) {
-                if (!candidate.active) { slot = &candidate; break; }
-            }
-            if (slot == nullptr) {
+            if (free_slot_count_ == 0) {
                 rejected_connections_.fetch_add(1, std::memory_order_relaxed);
                 ::close(fd);
                 continue;
             }
+            Connection *slot = &connections_[free_slots_[--free_slot_count_]];
 
             slot->state = ConnectionState{};
             slot->fd = fd;
@@ -1055,6 +1033,10 @@ private:
         ::close(connection.fd);
         connection.fd = -1;
         connection.active = false;
+        const auto slot_index = static_cast<std::size_t>(
+            &connection - connections_.get());
+        if (slot_index < MaxConnections && free_slot_count_ < MaxConnections)
+            free_slots_[free_slot_count_++] = slot_index;
         active_connection_count_.fetch_sub(1, std::memory_order_relaxed);
         closed_connections_.fetch_add(1, std::memory_order_relaxed);
         connection.state = ConnectionState{};
@@ -1098,6 +1080,8 @@ private:
     void *handler_context_{nullptr};
     net::EpollReactor reactor_;
     std::unique_ptr<Connection[]> connections_;
+    std::array<std::size_t, MaxConnections> free_slots_{};
+    std::size_t free_slot_count_{MaxConnections};
     std::unique_ptr<runtime::BoundedWorkerPool<AsyncQueueCapacity>> async_pool_;
 #if defined(DROGONX_HAS_OPENSSL)
     const net::TlsContext *tls_context_{nullptr};
@@ -1105,7 +1089,6 @@ private:
     void *websocket_context_{nullptr};
 #endif
     int listener_fd_{-1};
-    bool reuse_port_{false};
     std::chrono::milliseconds idle_timeout_{0};
     net::EpollReactor::Registration listener_registration_{};
     std::atomic<bool> stop_requested_{false};

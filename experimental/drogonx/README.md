@@ -31,8 +31,10 @@ optional simdjson DOM adapter. It is not yet a complete production framework.
 - Linux non-blocking IPv4 TCP acceptor and epoll-driven HTTP/1 server, with optional
   OpenSSL TLS and WebSocket Upgrade/message handling.
 - Fixed per-connection HTTP receive/transmit storage; capacities are selected at compile
-  time. Larger WebSocket reassembly/output storage is allocated once per successful
-  Upgrade, not reserved in every ordinary HTTP connection slot.
+  time. Connection slots are drawn from a preallocated O(1) free-list; accept and slot
+  release do not scan the whole connection table. Larger WebSocket reassembly/output
+  storage is allocated once per successful Upgrade, not reserved in every ordinary
+  HTTP connection slot.
 - Content-Length and chunked request framing, persistent HTTP/1.1 connections,
   pipelined requests, partial writes and explicit close policy.
 - Chunked decoding occurs inside bounded connection state; decoded body is stored in
@@ -129,10 +131,9 @@ Build the standalone HTTP/1 Keep-Alive benchmark:
 
     cmake -S experimental/drogonx -B build/drogonx-bench -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DDROGONX_BUILD_BENCHMARKS=ON
     cmake --build build/drogonx-bench --parallel
-    ./build/drogonx-bench/drogonx_http1_bench --threads 8 --workers 1 --requests 50000
-    ./build/drogonx-bench/drogonx_http1_bench --threads 8 --workers 4 --requests 50000
+    ./build/drogonx-bench/drogonx_http1_bench --threads 8 --requests 50000
 
-The benchmark runs persistent HTTP/1.1 loopback clients against either a single epoll server or an SO_REUSEPORT multi-worker server, selected with `--workers`, and
+The benchmark runs persistent HTTP/1.1 loopback clients against the epoll server and
 reports completed requests, failures, elapsed time, requests/second and P50/P95/P99
 latency in microseconds. Results depend
 on CPU, kernel, compiler, power policy, thread count and loopback contention. It sets
