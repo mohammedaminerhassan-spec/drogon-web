@@ -120,3 +120,10 @@ jobs:
           kill "$server_pid" 2>/dev/null || true
           wait "$server_pid" 2>/dev/null || true
           trap - EXIT
+      - name: Upload drogon_bench binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: drogon_bench-linux-x64
+          path: build/benchmarks/drogon_bench
+          if-no-files-found: error
+          retention-days: 14
