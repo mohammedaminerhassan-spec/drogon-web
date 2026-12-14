@@ -244,6 +244,19 @@ const char *reasonForIpString(std::string_view ip, const SsrfPolicy &policy)
 
 }
 
+SsrfPolicy SsrfGuard::tieredDefaultPolicy()
+{
+    SsrfPolicy policy;
+    policy.blockPrivate = false;
+    policy.blockLoopback = false;
+    policy.blockLinkLocal = true;
+    policy.blockMetadata = true;
+    policy.blockUnspecified = true;
+    policy.blockMulticastReserved = true;
+    policy.blockCgnat = false;
+    return policy;
+}
+
 bool SsrfGuard::isBlocked(const trantor::InetAddress &address,
                           const SsrfPolicy &policy,
                           std::string_view configuredHost)

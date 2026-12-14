@@ -62,6 +62,12 @@ void WebSocketClientImpl::createTcpClient()
                 return;
             if (connPtr->connected())
             {
+                // Enable the queued-write hard cap (16 MiB force-close):
+                // it is only enforced once a high-water callback exists,
+                // and the client previously installed none, so sends to
+                // a slow server grew memory without bound.
+                connPtr->setHighWaterMarkCallback(
+                    [](const TcpConnectionPtr &, size_t) {}, 1024 * 1024);
                 auto parser = std::make_shared<HttpResponseParser>(connPtr);
                 parser->setForHeadMethod();
                 parser->setMaxHeaderSize(64 * 1024);
@@ -115,7 +121,25 @@ void WebSocketClientImpl::connectToServerInLoop()
     upgradeRequest_->addHeader("Sec-WebSocket-Version", "13");
     upgradeRequest_->addHeader("Sec-WebSocket-Extensions",
                                "permessage-deflate");
-    auto randStr = utils::genRandomString(16);
+    std::string randStr;
+    try
+    {
+        randStr = utils::genRandomString(16);
+    }
+    catch (const std::exception &e)
+    {
+        // genRandomString throws on entropy failure; never let it unwind
+        // through the loop thread as a terminate.
+        LOG_ERROR << "WebSocketClient: failed to generate handshake key: "
+                  << e.what();
+        if (requestCallback_)
+        {
+            requestCallback_(ReqResult::NetworkFailure, nullptr,
+                             shared_from_this());
+        }
+        scheduleReconnect();
+        return;
+    }
     wsKey_ = utils::base64Encode((const unsigned char *)randStr.data(),
                                  (unsigned int)randStr.length());
 

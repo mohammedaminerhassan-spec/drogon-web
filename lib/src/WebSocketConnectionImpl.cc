@@ -5,11 +5,16 @@
 #include <zlib.h>
 #include <simdjson.h>
 #include <cstring>
+#include <optional>
 #include <thread>
 #include <limits>
-#if defined(__AVX2__) && \
-    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
-     defined(_M_IX86))
+// Compile the AVX2 body whenever the compiler can emit it via a target
+// attribute (GCC/Clang) or was explicitly told to (MSVC + /arch:AVX2).
+// Runtime CPUID dispatch inside decides whether it actually runs, so a
+// portable build no longer compiles the detector but never uses it.
+#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
+     defined(_M_IX86)) && \
+    (defined(__GNUC__) || defined(__clang__) || defined(__AVX2__))
 #define DROGON_WS_AVX2_BODY 1
 #include <immintrin.h>
 #if defined(_MSC_VER) && !defined(__GNUC__) && !defined(__clang__)
@@ -278,7 +283,7 @@ void WebSocketConnectionImpl::sendWsData(const char *msg,
     const size_t total =
         headerLen + (masked ? 4 : 0) + static_cast<size_t>(payloadLen);
 
-    const auto nextMask = [this]() -> uint32_t {
+    const auto nextMask = [this]() -> std::optional<uint32_t> {
         uint32_t random = 0;
         if (!usingMask_.exchange(true, std::memory_order_acq_rel))
         {
@@ -292,7 +297,9 @@ void WebSocketConnectionImpl::sendWsData(const char *msg,
                 {
                     LOG_ERROR << "Failed to generate random numbers for "
                                  "WebSocket mask";
-                    abort();
+                    masks_.clear();
+                    usingMask_.store(false, std::memory_order_release);
+                    return std::nullopt;
                 }
             }
             random = masks_.back();
@@ -306,7 +313,7 @@ void WebSocketConnectionImpl::sendWsData(const char *msg,
             {
                 LOG_ERROR
                     << "Failed to generate random numbers for WebSocket mask";
-                abort();
+                return std::nullopt;
             }
         }
         return random;
@@ -336,7 +343,17 @@ void WebSocketConnectionImpl::sendWsData(const char *msg,
     uint32_t maskWord = 0;
     if (masked)
     {
-        maskWord = nextMask();
+        const auto maskOpt = nextMask();
+        if (!maskOpt)
+        {
+            // Entropy failure now sacrifices this connection, never the
+            // whole process (the previous abort() killed the server).
+            LOG_ERROR << "WebSocket: closing connection, cannot generate "
+                         "masking key";
+            forceClose();
+            return;
+        }
+        maskWord = *maskOpt;
         std::memcpy(prefix + prefixLen, &maskWord, sizeof(maskWord));
         prefixLen += sizeof(maskWord);
     }

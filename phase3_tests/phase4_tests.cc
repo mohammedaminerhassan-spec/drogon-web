@@ -20,8 +20,10 @@
 #include <drogon/RateLimiter.h>
 #include <drogon/config.h>
 #include <drogon/plugins/CsrfFilter.h>
+#include <drogon/plugins/GlobalFilters.h>
 #include <drogon/plugins/JwtAuth.h>
 #include <drogon/plugins/RbacFilter.h>
+#include <drogon/security/Abac.h>
 #include <drogon/security/Jwt.h>
 #include <drogon/security/SsrfGuard.h>
 #include <drogon/security/TenantFilter.h>
@@ -38,6 +40,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -210,6 +213,17 @@ void ssrfTests()
                                        allowLocal,
                                        "127.0.0.1"));
 
+    // Tiered default policy (HttpClient default): credential-theft
+    // ranges blocked, loopback/private still allowed for local clients.
+    const SsrfPolicy tiered = SsrfGuard::tieredDefaultPolicy();
+    CHECK(SsrfGuard::isBlockedIpString("169.254.169.254", tiered));
+    CHECK(SsrfGuard::isBlockedIpString("169.254.1.1", tiered));
+    CHECK(SsrfGuard::isBlockedIpString("0.0.0.0", tiered));
+    CHECK(SsrfGuard::isBlockedIpString("224.0.0.1", tiered));
+    CHECK(!SsrfGuard::isBlockedIpString("127.0.0.1", tiered));
+    CHECK(!SsrfGuard::isBlockedIpString("192.168.1.1", tiered));
+    CHECK(!SsrfGuard::isBlockedIpString("8.8.8.8", tiered));
+
     // Encoded IPv4 forms that inet_aton/getaddrinfo accept must not slip
     // past the literal check: single-integer, short, octal and hex forms.
     CHECK(SsrfGuard::isBlockedIpString("2130706433", policy));
@@ -344,6 +358,53 @@ void filterFailClosedTests()
         CHECK(!sneaky.passed);
         CHECK(sneaky.status == 401);
     }
+
+    // GlobalFilters: an unknown filter name must fail startup loudly
+    // instead of silently running without that security filter.
+    {
+        auto plugin = std::make_shared<drogon::plugin::GlobalFilters>();
+        JsonValue config(JsonValue::Type::Object);
+        JsonValue filters(JsonValue::Type::Array);
+        filters.append(JsonValue("NoSuchFilterXYZ"));
+        config["filters"] = std::move(filters);
+        bool threw = false;
+        try
+        {
+            plugin->initAndStart(config);
+        }
+        catch (const std::exception &)
+        {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+}
+
+void abacValidationTests()
+{
+    using namespace drogon::security;
+    std::string error;
+
+    // Permit with zero conditions matches everyone: invalid policy, and
+    // the evaluator itself must never permit on it.
+    AbacPolicy emptyPermit;
+    AbacRule permitAll;
+    permitAll.id = "permit-all";
+    permitAll.effect = AbacEffect::Permit;
+    emptyPermit.rules = {permitAll};
+    CHECK(!validateAbacPolicy(emptyPermit, error));
+    AbacRequest req;
+    req.subject = JsonValue(JsonValue::Type::Object);
+    CHECK(!evaluateAbacPolicy(emptyPermit, req).permitted());
+
+    // Unconditional Deny stays valid as a kill-switch and denies.
+    AbacPolicy denyAll;
+    AbacRule denyRule;
+    denyRule.id = "deny-all";
+    denyRule.effect = AbacEffect::Deny;
+    denyAll.rules = {denyRule};
+    CHECK(validateAbacPolicy(denyAll, error));
+    CHECK(!evaluateAbacPolicy(denyAll, req).permitted());
 }
 
 void jwtPolicyTests()
@@ -376,6 +437,24 @@ void jwtPolicyTests()
     const auto enc = encode(claims, key);
     CHECK(enc.ok);
     CHECK(decodeAndVerify(enc.token, key, expected).ok);
+
+    // Clock-skew tolerance is clamped to 300s: a token expired 4000s ago
+    // stays expired even with a generous configured skew, while one
+    // expired 120s ago remains inside tolerance.
+    JwtExpected generousSkew = expected;
+    generousSkew.clockSkewSeconds = 3600;
+    JsonValue staleClaims(JsonValue::Type::Object);
+    staleClaims["sub"] = JsonValue("user1");
+    staleClaims["exp"] = JsonValue(now - 4000);
+    const auto encStale = encode(staleClaims, key);
+    CHECK(encStale.ok);
+    CHECK(!decodeAndVerify(encStale.token, key, generousSkew).ok);
+    JsonValue recentClaims(JsonValue::Type::Object);
+    recentClaims["sub"] = JsonValue("user1");
+    recentClaims["exp"] = JsonValue(now - 120);
+    const auto encRecent = encode(recentClaims, key);
+    CHECK(encRecent.ok);
+    CHECK(decodeAndVerify(encRecent.token, key, generousSkew).ok);
 }
 
 void headerAndCookieTests()
@@ -739,6 +818,18 @@ void ormSqliteTests()
     }
     const auto afterCommit = client->execSqlSync("SELECT name FROM t");
     CHECK(afterCommit.size() == 2);
+
+    // REAL columns round-trip at full double precision (the old %f
+    // conversion truncated to 6 decimals).
+    client->execSqlSync("CREATE TABLE tf(v REAL)");
+    client->execSqlSync("INSERT INTO tf(v) VALUES(?)", 1.123456789);
+    const auto floatRows = client->execSqlSync("SELECT v FROM tf");
+    CHECK(floatRows.size() == 1);
+    if (floatRows.size() == 1)
+    {
+        const double roundTrip = floatRows[0]["v"].as<double>();
+        CHECK(std::abs(roundTrip - 1.123456789) < 1e-12);
+    }
 }
 #endif
 
@@ -749,6 +840,7 @@ std::pair<int, int> runPhase4Tests()
     runSection("decompressLimited", decompressLimitedTests);
     runSection("ssrf", ssrfTests);
     runSection("filterFailClosed", filterFailClosedTests);
+    runSection("abacValidation", abacValidationTests);
     runSection("jwtPolicy", jwtPolicyTests);
     runSection("headerAndCookie", headerAndCookieTests);
     runSection("range", rangeTests);

@@ -72,6 +72,7 @@ struct Options
     size_t bodySize{0};
     long long requests{10000};
     long long concurrency{50};
+    long long loops{4};
     long long clients{10};
     long long messages{1000};
     long long ops{10000};
@@ -112,6 +113,8 @@ Options parseOptions(int argc, char *argv[])
             opt.requests = std::stoll(std::string{value});
         else if (key == "--concurrency")
             opt.concurrency = std::stoll(std::string{value});
+        else if (key == "--loops")
+            opt.loops = std::stoll(std::string{value});
         else if (key == "--clients")
             opt.clients = std::stoll(std::string{value});
         else if (key == "--messages")
@@ -393,43 +396,102 @@ void issueMore(const std::shared_ptr<HttpClientState> &st)
     }
 }
 
+drogon::HttpMethod benchMethod(const std::string &method)
+{
+    if (method == "POST")
+        return drogon::Post;
+    if (method == "PUT")
+        return drogon::Put;
+    if (method == "DELETE")
+        return drogon::Delete;
+    if (method == "HEAD")
+        return drogon::Head;
+    return drogon::Get;
+}
+
 int runClient(const Options &opt)
 {
-    auto st = std::make_shared<HttpClientState>();
-    st->total = opt.requests;
-    st->window = (std::max)(1LL, opt.concurrency);
-    st->path = opt.path;
-    st->body = opt.body;
-    st->timeoutSeconds = opt.timeoutSeconds;
-    st->done = std::make_shared<std::promise<void>>();
-    st->latenciesUs.assign(static_cast<size_t>(st->total), 0);
-    st->starts.assign(static_cast<size_t>(st->total), Clock::now());
-    if (opt.method == "POST")
-        st->method = drogon::Post;
-    else if (opt.method == "PUT")
-        st->method = drogon::Put;
-    else if (opt.method == "DELETE")
-        st->method = drogon::Delete;
-    else if (opt.method == "HEAD")
-        st->method = drogon::Head;
-    else
-        st->method = drogon::Get;
+    // One worker = one loop thread + one HttpClient (this mirrors
+    // drogon_ctl/press.cc). A single client object is capped by its
+    // connection pool (8 by default) and one loop thread, which would
+    // make the bench measure the client instead of the server.
+    const long long loopCount = (std::max)(1LL, opt.loops);
+    struct WorkerOutcome
+    {
+        std::vector<uint64_t> latenciesUs;
+        long long errors{0};
+    };
+    std::vector<long long> quotas;
+    for (long long i = 0; i < loopCount; ++i)
+    {
+        const long long quota =
+            opt.requests / loopCount + (i < opt.requests % loopCount ? 1 : 0);
+        if (quota > 0)
+            quotas.push_back(quota);
+    }
+    if (quotas.empty())
+        quotas.push_back(0);
+    const long long workers = static_cast<long long>(quotas.size());
+    const long long windowPerWorker =
+        (std::max)(1LL, (opt.concurrency + workers - 1) / workers);
 
-    trantor::EventLoopThread elt{"drogon-bench-client"};
-    elt.run();
-    st->loop = elt.getLoop();
-    st->client = drogon::HttpClient::newHttpClient(opt.host, opt.port,
-                                                   false, st->loop);
-    auto doneFuture = st->done->get_future();
+    std::vector<WorkerOutcome> outcomes(quotas.size());
+    std::vector<std::thread> threads;
     const auto wallStart = Clock::now();
-    st->loop->queueInLoop([st]() { issueMore(st); });
-    doneFuture.get();
+    for (size_t w = 0; w < quotas.size(); ++w)
+    {
+        threads.emplace_back([&opt, &outcomes, w, windowPerWorker, quotas]() {
+            auto st = std::make_shared<HttpClientState>();
+            st->total = quotas[w];
+            st->window = windowPerWorker;
+            st->path = opt.path;
+            st->body = opt.body;
+            st->timeoutSeconds = opt.timeoutSeconds;
+            st->method = benchMethod(opt.method);
+            st->done = std::make_shared<std::promise<void>>();
+            st->latenciesUs.assign(static_cast<size_t>(st->total), 0);
+            st->starts.assign(static_cast<size_t>(st->total), Clock::now());
+            if (st->total == 0)
+            {
+                outcomes[w].errors = 0;
+                return;
+            }
+            trantor::EventLoopThread elt{"drogon-bench-client"};
+            elt.run();
+            st->loop = elt.getLoop();
+            st->client = drogon::HttpClient::newHttpClient(opt.host, opt.port,
+                                                           false, st->loop);
+            const auto pooled = static_cast<size_t>(
+                (std::max)(8LL, windowPerWorker + 4));
+            st->client->setMaxPooledConnections(pooled);
+            st->client->setMaxIdleConnections((std::max)(size_t{4},
+                                                         pooled / 2));
+            auto doneFuture = st->done->get_future();
+            st->loop->queueInLoop([st]() { issueMore(st); });
+            doneFuture.get();
+            outcomes[w].latenciesUs = std::move(st->latenciesUs);
+            outcomes[w].errors = st->errors.load();
+            // elt destructor stops and joins the loop thread.
+        });
+    }
+    for (auto &thread : threads)
+        thread.join();
     const double elapsed =
         std::chrono::duration<double>(Clock::now() - wallStart).count();
-    printPercentiles("http.client", st->latenciesUs, elapsed, st->total,
-                     st->errors.load());
-    // elt destructor stops and joins the loop thread.
-    return st->errors.load() == 0 ? 0 : 1;
+
+    std::vector<uint64_t> allLatencies;
+    allLatencies.reserve(static_cast<size_t>(opt.requests));
+    long long errors = 0;
+    for (auto &outcome : outcomes)
+    {
+        errors += outcome.errors;
+        allLatencies.insert(allLatencies.end(),
+                            outcome.latenciesUs.begin(),
+                            outcome.latenciesUs.end());
+    }
+    printPercentiles("http.client", allLatencies, elapsed, opt.requests,
+                     errors);
+    return errors == 0 ? 0 : 1;
 }
 
 // ---------------------------------------------------------------- wsclient
@@ -727,7 +789,7 @@ void printUsage()
         "[--path=/json]\n"
         "                       [--method=GET] [--body-size=N|--body=text]\n"
         "                       [--requests=10000] [--concurrency=50] "
-        "[--timeout=30]\n"
+        "[--loops=4] [--timeout=30]\n"
         "  drogon_bench wsclient [--host=127.0.0.1] [--port=18080] "
         "[--path=/echo]\n"
         "                       [--clients=10] [--messages=1000]\n"

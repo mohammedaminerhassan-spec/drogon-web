@@ -489,8 +489,10 @@ int Sqlite3Connection::stmtStep(
                 {
                     char buffer[64];
                     const double value = sqlite3_column_double(stmt, i);
+                    // %.17g round-trips doubles (e.g. 1.123456789);
+                    // %f truncated to 6 decimals and corrupted values.
                     const int len =
-                        std::snprintf(buffer, sizeof(buffer), "%f", value);
+                        std::snprintf(buffer, sizeof(buffer), "%.17g", value);
                     if (len < 0 || static_cast<size_t>(len) >= sizeof(buffer))
                     {
                         const std::string text = std::to_string(value);

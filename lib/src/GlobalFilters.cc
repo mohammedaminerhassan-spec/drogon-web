@@ -1,4 +1,5 @@
 #include <drogon/plugins/GlobalFilters.h>
+#include <stdexcept>
 #include <drogon/DrClassMap.h>
 #include <drogon/HttpAppFramework.h>
 #include "MiddlewaresFunction.h"
@@ -25,8 +26,14 @@ void GlobalFilters::initAndStart(const JsonValue &config)
                 }
                 else
                 {
-                    LOG_ERROR << "Filter " << filter.asString()
-                              << " not found!";
+                    // Fail startup loudly: silently skipping a named
+                    // security filter (for example a typo in
+                    // "JwtAuthFilter") would run the app unprotected.
+                    // Plugin initialization does not catch exceptions,
+                    // so this aborts startup with a clear message.
+                    throw std::runtime_error(
+                        "GlobalFilters: filter '" + filter.asString() +
+                        "' not found; check the filter class name");
                 }
             }
         }

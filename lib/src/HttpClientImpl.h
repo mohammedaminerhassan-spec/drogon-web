@@ -415,7 +415,14 @@ class HttpClientImpl final : public HttpClient,
     std::atomic<bool> retryNonIdempotent_{false};
     std::atomic<size_t> dnsCacheTimeout_{600};
     mutable std::mutex ssrfPolicyMutex_;
-    std::shared_ptr<const security::SsrfPolicy> ssrfPolicy_;
+    // Secure by default: the tiered baseline policy (blocks cloud
+    // metadata/link-local/unspecified/multicast, allows loopback and
+    // private) is installed from construction. setSsrfPolicy() replaces
+    // it with a strict policy; disableSsrfGuard() is the explicit
+    // opt-out and the only way back to no protection.
+    std::shared_ptr<const security::SsrfPolicy> ssrfPolicy_{
+        std::make_shared<const security::SsrfPolicy>(
+            security::SsrfGuard::tieredDefaultPolicy())};
     std::atomic<size_t> maxInFlightRequests_{0};
     std::atomic<size_t> maxPooledBytes_{4 * 1024 * 1024};
     std::atomic<size_t> maxResponseBodySize_{64 * 1024 * 1024};

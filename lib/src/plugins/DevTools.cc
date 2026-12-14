@@ -310,6 +310,14 @@ bool DevTools::authorized(const HttpRequestPtr &req, std::string &reason) const
     }
     if (!configUsername_.empty() || !configPassword_.empty())
     {
+        // Partial Basic configuration must never authenticate: with only
+        // one field set, the other would compare against empty and any
+        // credentials with an empty password (or username) would pass.
+        if (configUsername_.empty() || configPassword_.empty())
+        {
+            reason = "incomplete basic auth configuration";
+            return false;
+        }
         const std::string &header = req->getHeader("authorization");
         if (header.compare(0, 6, "Basic ") != 0)
         {

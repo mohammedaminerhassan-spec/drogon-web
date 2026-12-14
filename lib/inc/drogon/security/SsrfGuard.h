@@ -30,6 +30,15 @@ struct SsrfPolicy
 class DROGON_EXPORT SsrfGuard
 {
   public:
+    // Baseline policy applied by HttpClient when the application has not
+    // configured one: blocks the credential-theft vectors (cloud
+    // metadata, link-local, unspecified, multicast/reserved) while still
+    // allowing loopback and private destinations, so local and internal
+    // clients keep working. Opt into the strict SsrfPolicy{} defaults to
+    // block private ranges too, or call HttpClient::disableSsrfGuard()
+    // to turn protection off entirely.
+    static SsrfPolicy tieredDefaultPolicy();
+
     static bool isBlocked(const trantor::InetAddress &address,
                           const SsrfPolicy &policy,
                           std::string_view configuredHost = {});

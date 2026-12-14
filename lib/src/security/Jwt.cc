@@ -30,7 +30,9 @@ namespace
 constexpr std::size_t kMaxTokenLength = 16384;
 constexpr std::size_t kMaxKeyMaterialLength = 1024 * 1024;
 constexpr std::size_t kMaxJwkComponentLength = 2048;
-constexpr int64_t kMaxClockSkewSeconds = 86400;
+// A one-day tolerance turns any expired token into a valid one; 5 minutes
+// covers realistic clock drift without opening that window.
+constexpr int64_t kMaxClockSkewSeconds = 300;
 // HS256 keys shorter than 256 bits are brute-forceable offline and are
 // rejected on both encode and verify (RFC 7518 section 3.2).
 constexpr std::size_t kMinHmacSecretBytes = 32;
@@ -188,7 +190,9 @@ bool evpKeyMatchesAlgorithm(const EVP_PKEY *pkey, JwtAlgorithm algorithm)
     switch (algorithm)
     {
         case JwtAlgorithm::RS256:
-            return baseId == EVP_PKEY_RSA;
+            // Reject toy RSA keys (512/1024-bit are factorable); 2048-bit
+            // is the floor everywhere else in this codebase.
+            return baseId == EVP_PKEY_RSA && EVP_PKEY_bits(pkey) >= 2048;
         case JwtAlgorithm::EdDSA:
             return baseId == EVP_PKEY_ED25519;
         case JwtAlgorithm::ES256:

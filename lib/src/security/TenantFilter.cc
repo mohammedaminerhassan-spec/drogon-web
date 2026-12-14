@@ -3,6 +3,7 @@
 #include <drogon/plugins/JwtAuth.h>
 #include <drogon/security/MultiTenancy.h>
 #include <drogon/security/TenantFilter.h>
+#include <trantor/utils/Logger.h>
 #include <any>
 #include <mutex>
 #include <utility>
@@ -159,6 +160,19 @@ void TenantFilter::invoke(const HttpRequestPtr &req,
     {
         mcb(makeTextResponse(k403Forbidden, "Forbidden"));
         return;
+    }
+    if (!tenantPresent && !effective.requireTenant)
+    {
+        // Tenantless requests pass, and downstream unscoped keys then
+        // collide across tenants. Say so once instead of failing
+        // silently; applications that rely on tenancy should set
+        // requireTenant=true.
+        static const std::once_flag warnOnce;
+        std::call_once(warnOnce, []() {
+            LOG_WARN << "TenantFilter: request without a tenant passed "
+                        "because requireTenant is false; unscoped keys "
+                        "may collide across tenants";
+        });
     }
     if (tenantPresent)
     {

@@ -286,6 +286,13 @@ bool evaluateCondition(const AbacRequest &request,
 
 bool ruleMatches(const AbacRequest &request, const AbacRule &rule) noexcept
 {
+    if (rule.conditions.empty())
+    {
+        // Only an unconditional Deny (kill-switch) may match without
+        // conditions. An unconditional Permit never matches, even if a
+        // caller evaluates a policy that bypassed validateAbacPolicy.
+        return rule.effect == AbacEffect::Deny;
+    }
     for (const AbacCondition &condition : rule.conditions)
     {
         if (!evaluateCondition(request, condition))
@@ -505,6 +512,17 @@ bool validateAbacPolicy(const AbacPolicy &policy,
             if (rule.conditions.size() > kMaxConditionsPerRule)
             {
                 errorOut = "rule has too many conditions";
+                return false;
+            }
+            // A Permit rule with no conditions matches every request
+            // (vacuous truth), which is almost certainly a policy typo
+            // rather than intent. Deny rules may stay unconditional as
+            // kill-switches. Evaluator additionally treats empty Permit
+            // rules as non-matching, defense in depth.
+            if (rule.effect == AbacEffect::Permit && rule.conditions.empty())
+            {
+                errorOut =
+                    "permit rule must have at least one condition";
                 return false;
             }
             for (const AbacCondition &condition : rule.conditions)
