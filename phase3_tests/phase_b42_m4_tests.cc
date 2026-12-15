@@ -66,10 +66,10 @@ TrackedCall sendTracked(const HttpClientPtr &client,
     client->sendRequest(
         req,
         [state](ReqResult result, const HttpResponsePtr &resp) {
-            const int previous = state->calls->fetch_add(1);
+            const int previous = state->calls.fetch_add(1);
             if (previous == 0)
             {
-                state->resultCode->store(static_cast<int>(result));
+                state->resultCode.store(static_cast<int>(result));
                 state->body = resp ? std::string(resp->getBody())
                                    : std::string();
                 state->done.set_value();
@@ -103,11 +103,11 @@ GetOutcome doGet(const HttpClientPtr &client,
     outcome.elapsed = std::chrono::duration<double>(
                           std::chrono::steady_clock::now() - start)
                           .count();
-    outcome.calls = tracked.state->calls->load();
+    outcome.calls = tracked.state->calls.load();
     if (outcome.completed)
     {
         outcome.result =
-            static_cast<ReqResult>(tracked.state->resultCode->load());
+            static_cast<ReqResult>(tracked.state->resultCode.load());
         outcome.body = tracked.state->body;
     }
     return outcome;
@@ -249,9 +249,9 @@ void networkTests()
         CHECK(firstDone);
         if (firstDone)
         {
-            CHECK(first.state->resultCode->load() ==
+            CHECK(first.state->resultCode.load() ==
                   static_cast<int>(ReqResult::Ok));
-            CHECK(first.state->calls->load() == 1);
+            CHECK(first.state->calls.load() == 1);
         }
         sleepMs(200);
         CHECK(client->outstandingRequests() == 0);

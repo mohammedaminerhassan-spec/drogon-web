@@ -319,7 +319,7 @@ void responseHeaderLineTests()
     auto resp = HttpResponse::newHttpResponse();
     auto *impl = static_cast<HttpResponseImpl *>(resp.get());
     CHECK(impl->addHeader("X-Back42-Header: some-response-value"));
-    CHECK(resp->getHeaderBy("x-back42-header") ==
+    CHECK(resp->getHeader("X-Back42-Header") ==
           "some-response-value");
     CHECK(!impl->addHeader("NoColonHere"));
 }

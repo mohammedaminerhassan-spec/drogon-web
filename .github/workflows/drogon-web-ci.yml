@@ -81,10 +81,15 @@ jobs:
             libbrotli-dev libzstd-dev
       - name: Configure ASan/UBSan
         shell: bash
+        # -Wno-error=array-bounds: GCC 15 false positive in libstdc++
+        # shared_ptr_base.h under ASan+UBSan -O3 (hits trantor
+        # TimingWheel.cc, which uses no shared_ptr directly). Scoped
+        # to this job only; the Release job stays full -Werror.
         run: |
           cmake -S . -B build -GNinja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_STANDARD=20 \
+            -DCMAKE_CXX_FLAGS=-Wno-error=array-bounds \
             -DDROGON_SANITIZE_ASAN=ON \
             -DDROGON_SANITIZE_UBSAN=ON
       - name: Build
