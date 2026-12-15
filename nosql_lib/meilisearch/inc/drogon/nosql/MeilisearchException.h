@@ -18,7 +18,8 @@ enum class MeilisearchErrorCode
     kTimeout,
     kServerError,
     kConversionError,
-    kInternalError
+    kInternalError,
+    kOverloaded
 };
 class MeilisearchException final : public std::exception
 {

@@ -2,6 +2,7 @@
 #include <drogon/utils/Utilities.h>
 #include <trantor/utils/Logger.h>
 #include <any>
+#include <atomic>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
@@ -15,6 +16,15 @@ namespace drogon
 namespace
 {
 
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+std::atomic<std::shared_ptr<const JwtAuthFilter::Config>>
+    &jwtAuthConfigSlot()
+{
+    static std::atomic<std::shared_ptr<const JwtAuthFilter::Config>> slot;
+    return slot;
+}
+#else
 std::mutex &jwtAuthConfigMutex()
 {
     static std::mutex mutex;
@@ -26,6 +36,7 @@ std::shared_ptr<const JwtAuthFilter::Config> &jwtAuthConfigSlot()
     static std::shared_ptr<const JwtAuthFilter::Config> slot;
     return slot;
 }
+#endif
 
 HttpResponsePtr makeTextResponse(HttpStatusCode code, const char *body)
 {
@@ -200,9 +211,15 @@ security::JwtKeyResolver resolverForEntries(std::vector<KeyEntry> entries)
 }
 void JwtAuthFilter::setConfig(Config config)
 {
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+    jwtAuthConfigSlot().store(
+        std::make_shared<const Config>(std::move(config)));
+#else
     std::lock_guard<std::mutex> lock(jwtAuthConfigMutex());
     jwtAuthConfigSlot() =
         std::make_shared<const Config>(std::move(config));
+#endif
 }
 
 JwtAuthFilter::Config JwtAuthFilter::config()
@@ -216,8 +233,13 @@ JwtAuthFilter::Config JwtAuthFilter::config()
 std::shared_ptr<const JwtAuthFilter::Config>
 JwtAuthFilter::configSnapshot()
 {
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+    return jwtAuthConfigSlot().load();
+#else
     std::lock_guard<std::mutex> lock(jwtAuthConfigMutex());
     return jwtAuthConfigSlot();
+#endif
 }
 
 void JwtAuthFilter::doFilter(const HttpRequestPtr &req,
@@ -240,9 +262,6 @@ void JwtAuthFilter::doFilter(const HttpRequestPtr &req,
         {
             continue;
         }
-        // Raw prefix match is not enough: exempting "/public" must not
-        // exempt "/public-admin". Require an exact match, a prefix that
-        // itself ends at a path boundary, or a '/' right after the prefix.
         const bool boundary =
             path.size() == prefix.size() || prefix.empty() ||
             prefix.back() == '/' || path[prefix.size()] == '/';
@@ -388,6 +407,11 @@ void JwtAuth::initAndStart(const JsonValue &config)
     }
     filterConfig.keyResolver = resolverForEntries(std::move(entries));
     JwtAuthFilter::setConfig(std::move(filterConfig));
+    // Reload boundary: drop parsed key material from the previous
+    // configuration so revoked keys are released promptly. New
+    // material is content-addressed in the cache and could not hit
+    // a stale entry even without this clear.
+    security::clearJwtEvpKeyCache();
     LOG_TRACE << "JwtAuth plugin configured";
 }
 

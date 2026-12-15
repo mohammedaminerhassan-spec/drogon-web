@@ -18,7 +18,9 @@ enum class RedisErrorCode
     kInternalError,
     kTransactionCancelled,
     kBadType,
-    kTimeout
+    kTimeout,
+    kQueueFull,
+    kTooLarge
 };
 
 class RedisException final : public std::exception

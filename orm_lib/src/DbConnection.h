@@ -66,6 +66,27 @@ struct SqlCmd
     }
 };
 
+inline constexpr size_t kDefaultMaxQueuedBytes = 128 * 1024 * 1024;
+
+inline size_t sqlCmdApproxBytes(std::string_view sql,
+                                const std::vector<int> &lengths) noexcept
+{
+    size_t bytes = sql.size() + 256;
+    for (const int len : lengths)
+    {
+        if (len > 0)
+        {
+            bytes += static_cast<size_t>(len);
+        }
+    }
+    return bytes;
+}
+
+inline size_t sqlCmdApproxBytes(const SqlCmd &cmd) noexcept
+{
+    return sqlCmdApproxBytes(cmd.sql_, cmd.lengths_);
+}
+
 class DbConnection;
 using DbConnectionPtr = std::shared_ptr<DbConnection>;
 
@@ -128,6 +149,10 @@ class DbConnection : public trantor::NonCopyable
     virtual ~DbConnection()
     {
         LOG_TRACE << "Destruct DbConn " << this;
+    }
+
+    virtual void setMaxQueuedBytes(size_t)
+    {
     }
 
     ConnectStatus status() const

@@ -207,8 +207,6 @@ HttpClientImpl::ConnectionPtr HttpClientImpl::createConnection(
     conn->tcpClient =
         std::make_shared<TcpClient>(loop_, address, "httpClient");
 #if defined(__linux__)
-    // See HttpServer: MSG_ZEROCOPY for large plaintext sends, with
-    // per-socket probing and plain-send fallback inside Trantor.
     conn->tcpClient->setZeroCopyEnabled(true);
 #endif
     conn->tcpClient->setConnectTimeout(
@@ -249,12 +247,6 @@ HttpClientImpl::ConnectionPtr HttpClientImpl::createConnection(
             if (connPtr->connected())
             {
                 conn->established = true;
-                // Enable the queued-write hard cap (16MB force-close):
-                // the cap is only enforced once a high-water callback
-                // exists. Intentionally no pauseReading() here: with
-                // HTTP/2 the peer's WINDOW_UPDATE frames must keep
-                // arriving for the write queue to drain, so pausing
-                // reads on writes could deadlock flow control.
                 connPtr->setHighWaterMarkCallback(
                     [](const TcpConnectionPtr &, size_t) {},
                     1024 * 1024);
@@ -642,13 +634,6 @@ HttpClientImpl::HttpClientImpl(trantor::EventLoop *loop,
 HttpClientImpl::~HttpClientImpl()
 {
     LOG_TRACE << "Deconstruction HttpClient";
-    // Only queue onto a loop that is still running. If the loop thread
-    // already exited (loop quit and its EventLoop is being destroyed),
-    // queueInLoop would write into freed memory; destroying the
-    // resolver on this thread is the lesser evil. This narrows but
-    // cannot fully close the race with a raw loop pointer - callers
-    // must destroy clients before stopping their loop (the loop
-    // outlives the client), which drogon_bench now does explicitly.
     if (resolverPtr_ && loop_ && loop_->isRunning() &&
         !(loop_->isInLoopThread()))
     {
@@ -775,13 +760,10 @@ std::shared_ptr<const std::vector<InetAddress>> dnsCacheLookup(
     return it->second.addresses;
 }
 
-void dnsCacheStore(const std::string &host,
-                   const std::vector<InetAddress> &addresses,
-                   size_t ttlSeconds)
+void dnsCacheInsert(const std::string &host,
+                    std::shared_ptr<const std::vector<InetAddress>> stored,
+                    std::chrono::steady_clock::time_point expiresAt)
 {
-    if (ttlSeconds == 0 || host.empty() || addresses.empty())
-        return;
-    auto stored = std::make_shared<const std::vector<InetAddress>>(addresses);
     std::lock_guard<std::mutex> lock(dnsCacheMutex());
     auto &cache = dnsCacheMap();
     constexpr size_t kMaxDnsCacheEntries = 1024;
@@ -799,10 +781,38 @@ void dnsCacheStore(const std::string &host,
         if (cache.size() >= kMaxDnsCacheEntries)
             cache.erase(cache.begin());
     }
-    cache[host] = DnsCacheEntry{
-        std::move(stored),
-        std::chrono::steady_clock::now() +
-            std::chrono::seconds(static_cast<long long>(ttlSeconds))};
+    cache[host] = DnsCacheEntry{std::move(stored), expiresAt};
+}
+
+void dnsCacheStore(const std::string &host,
+                   const std::vector<InetAddress> &addresses,
+                   size_t ttlSeconds)
+{
+    if (ttlSeconds == 0 || host.empty() || addresses.empty())
+        return;
+    auto stored = std::make_shared<const std::vector<InetAddress>>(addresses);
+    dnsCacheInsert(host,
+                   std::move(stored),
+                   std::chrono::steady_clock::now() +
+                       std::chrono::seconds(
+                           static_cast<long long>(ttlSeconds)));
+}
+
+void dnsNegativeCacheStore(const std::string &host, size_t ttlSeconds)
+{
+    if (ttlSeconds == 0 || host.empty())
+        return;
+    constexpr size_t kMaxNegativeDnsCacheTtlSeconds = 30;
+    const size_t negativeTtl =
+        (std::min)(ttlSeconds, kMaxNegativeDnsCacheTtlSeconds);
+    if (negativeTtl == 0)
+        return;
+    auto stored = std::make_shared<const std::vector<InetAddress>>();
+    dnsCacheInsert(host,
+                   std::move(stored),
+                   std::chrono::steady_clock::now() +
+                       std::chrono::seconds(
+                           static_cast<long long>(negativeTtl)));
 }
 
 void injectTraceHeaders(const HttpRequestPtr &req)
@@ -890,18 +900,6 @@ void HttpClientImpl::sendRequest(const drogon::HttpRequestPtr &req,
         });
 }
 
-struct RequestCallbackParams
-{
-    RequestCallbackParams(HttpReqCallback &&cb, HttpClientImplPtr client)
-        : callback(std::move(cb)), clientPtr(std::move(client))
-    {
-    }
-
-    drogon::HttpReqCallback callback;
-    HttpClientImplPtr clientPtr;
-    bool timeoutFlag{false};
-};
-
 struct TimedRequestCallback
 {
     std::shared_ptr<RequestCallbackParams> params;
@@ -938,6 +936,126 @@ static bool isValidIpAddr(const trantor::InetAddress &addr)
     return false;
 }
 
+void HttpClientImpl::armRequestDeadlineTimer()
+{
+    loop_->assertInLoopThread();
+    if (requestDeadlines_.empty())
+        return;
+    const auto earliest = requestDeadlines_.top().deadline;
+    if (requestDeadlineTimerArmed_ &&
+        requestDeadlineTimerId_ != trantor::InvalidTimerId &&
+        requestDeadlineTimerAt_ == earliest)
+    {
+        return;
+    }
+    if (requestDeadlineTimerId_ != trantor::InvalidTimerId)
+        loop_->invalidateTimer(requestDeadlineTimerId_);
+    double delay = std::chrono::duration<double>(
+                       earliest - std::chrono::steady_clock::now())
+                       .count();
+    if (delay < 0)
+        delay = 0;
+    requestDeadlineTimerAt_ = earliest;
+    requestDeadlineTimerArmed_ = true;
+    requestDeadlineTimerId_ = loop_->runAfter(
+        delay, [weakPtr = weak_from_this()]() {
+            auto self = weakPtr.lock();
+            if (!self)
+                return;
+            self->requestDeadlineTimerId_ = trantor::InvalidTimerId;
+            self->requestDeadlineTimerArmed_ = false;
+            self->drainRequestDeadlines();
+        });
+}
+
+void HttpClientImpl::drainRequestDeadlines()
+{
+    loop_->assertInLoopThread();
+    const auto now = std::chrono::steady_clock::now();
+    while (!requestDeadlines_.empty() &&
+           requestDeadlines_.top().deadline <= now)
+    {
+        const auto entry = requestDeadlines_.top();
+        requestDeadlines_.pop();
+        auto params = entry.params.lock();
+        if (!params || params->timeoutFlag)
+            continue;
+        fireRequestDeadline(params);
+    }
+    armRequestDeadlineTimer();
+}
+
+void HttpClientImpl::fireRequestDeadline(
+    const std::shared_ptr<RequestCallbackParams> &callbackParamsPtr)
+{
+    loop_->assertInLoopThread();
+    if (callbackParamsPtr->timeoutFlag)
+        return;
+    callbackParamsPtr->timeoutFlag = true;
+    auto thisPtr = std::move(callbackParamsPtr->clientPtr);
+    auto callback = std::exchange(callbackParamsPtr->callback, {});
+
+    HttpRequestPtr timedOutReq;
+    for (auto iter = thisPtr->requestsBuffer_.begin();
+         iter != thisPtr->requestsBuffer_.end();
+         ++iter)
+    {
+        const auto *queued = iter->callback.target<TimedRequestCallback>();
+        if (queued && queued->params == callbackParamsPtr)
+        {
+            timedOutReq = iter->req;
+            thisPtr->eraseRequest(iter);
+            thisPtr->outstandingRequests_.fetch_sub(
+                1, std::memory_order_relaxed);
+            break;
+        }
+    }
+    bool cancelledInFlight = false;
+    if (!timedOutReq)
+    {
+        ConnectionPtr matchedConn;
+        for (auto &conn : thisPtr->activeConns_)
+        {
+            bool found = false;
+            if (!conn->inflight.empty())
+            {
+                const auto *timed =
+                    conn->inflight.front().callback.target<
+                        TimedRequestCallback>();
+                found = timed && timed->params == callbackParamsPtr;
+            }
+            if (!found)
+            {
+                for (auto &kv : conn->http2Inflight)
+                {
+                    const auto *timed = kv.second.callback.target<
+                        TimedRequestCallback>();
+                    if (timed && timed->params == callbackParamsPtr)
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if (found)
+            {
+                matchedConn = conn;
+                break;
+            }
+        }
+        if (matchedConn)
+        {
+            cancelledInFlight = true;
+            thisPtr->failConnection(matchedConn, ReqResult::Timeout);
+        }
+    }
+    if (!cancelledInFlight)
+    {
+        finishClientSpanForRequest(timedOutReq, 0);
+    }
+    callback(ReqResult::Timeout, nullptr);
+}
+
 void HttpClientImpl::sendRequestInLoop(const drogon::HttpRequestPtr &req,
                                        drogon::HttpReqCallback &&callback,
                                        double timeout)
@@ -947,96 +1065,17 @@ void HttpClientImpl::sendRequestInLoop(const drogon::HttpRequestPtr &req,
     {
         auto callbackParamsPtr = std::make_shared<RequestCallbackParams>(
             std::move(callback), shared_from_this());
-        loop_->runAfter(
-            timeout,
-            [weakCallbackBackPtr =
-                 std::weak_ptr<RequestCallbackParams>(callbackParamsPtr)] {
-                auto callbackParamsPtr = weakCallbackBackPtr.lock();
-                if (callbackParamsPtr != nullptr)
-                {
-                    if (callbackParamsPtr->timeoutFlag)
-                    {
-                        return;
-                    }
-
-                    callbackParamsPtr->timeoutFlag = true;
-                    auto thisPtr = std::move(callbackParamsPtr->clientPtr);
-                    auto callback =
-                        std::exchange(callbackParamsPtr->callback, {});
-
-                    HttpRequestPtr timedOutReq;
-                    for (auto iter = thisPtr->requestsBuffer_.begin();
-                         iter != thisPtr->requestsBuffer_.end();
-                         ++iter)
-                    {
-                        const auto *queued =
-                            iter->callback.target<TimedRequestCallback>();
-                        if (queued && queued->params == callbackParamsPtr)
-                        {
-                            timedOutReq = iter->req;
-                            thisPtr->eraseRequest(iter);
-                            thisPtr->outstandingRequests_.fetch_sub(
-                                1, std::memory_order_relaxed);
-                            break;
-                        }
-                    }
-                    bool cancelledInFlight = false;
-                    if (!timedOutReq)
-                    {
-                        // Dispatched already: cancel by closing its
-                        // connection instead of letting the unwanted
-                        // response drain on it. failConnection invokes
-                        // the drained entry callbacks with Timeout;
-                        // ours is suppressed by timeoutFlag above, and
-                        // outstanding-count/span bookkeeping happens
-                        // there, so both are skipped below.
-                        ConnectionPtr matchedConn;
-                        for (auto &conn : thisPtr->activeConns_)
-                        {
-                            bool found = false;
-                            if (!conn->inflight.empty())
-                            {
-                                const auto *timed = conn->inflight.front()
-                                                        .callback.target<
-                                                            TimedRequestCallback>();
-                                found = timed &&
-                                        timed->params == callbackParamsPtr;
-                            }
-                            if (!found)
-                            {
-                                for (auto &kv : conn->http2Inflight)
-                                {
-                                    const auto *timed = kv.second.callback
-                                                            .target<
-                                                                TimedRequestCallback>();
-                                    if (timed &&
-                                        timed->params == callbackParamsPtr)
-                                    {
-                                        found = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            if (found)
-                            {
-                                matchedConn = conn;
-                                break;
-                            }
-                        }
-                        if (matchedConn)
-                        {
-                            cancelledInFlight = true;
-                            thisPtr->failConnection(matchedConn,
-                                                    ReqResult::Timeout);
-                        }
-                    }
-                    if (!cancelledInFlight)
-                    {
-                        finishClientSpanForRequest(timedOutReq, 0);
-                    }
-                    callback(ReqResult::Timeout, nullptr);
-                }
-            });
+        // Clamp absurd timeouts so the microsecond cast stays in range.
+        const double cappedTimeout = (std::min)(timeout, 31557600.0);
+        const auto deadline =
+            std::chrono::steady_clock::now() +
+            std::chrono::microseconds(static_cast<int64_t>(
+                cappedTimeout * 1000000.0));
+        requestDeadlines_.push(DeadlineEntry{
+            deadline,
+            ++requestDeadlineSequence_,
+            std::weak_ptr<RequestCallbackParams>(callbackParamsPtr)});
+        armRequestDeadlineTimer();
         callback = TimedRequestCallback{std::move(callbackParamsPtr)};
     }
     const auto inFlightLimit = maxInFlightRequests_.load(
@@ -1269,7 +1308,22 @@ void HttpClientImpl::connectToEndpoint()
                 thisPtr->loop_->runInLoop(
                     [thisPtr, resolveHost, dnsTtl, addresses]() {
                         thisPtr->dns_ = false;
-                        dnsCacheStore(resolveHost, addresses, dnsTtl);
+                        bool hasValidAddress = false;
+                        const auto portNetEndian =
+                            thisPtr->connectAddress().portNetEndian();
+                        for (auto candidate : addresses)
+                        {
+                            candidate.setPortNetEndian(portNetEndian);
+                            if (isValidIpAddr(candidate))
+                            {
+                                hasValidAddress = true;
+                                break;
+                            }
+                        }
+                        if (hasValidAddress)
+                            dnsCacheStore(resolveHost, addresses, dnsTtl);
+                        else
+                            dnsNegativeCacheStore(resolveHost, dnsTtl);
                         thisPtr->handleResolvedAddresses(addresses);
                     });
             });
@@ -1279,39 +1333,22 @@ void HttpClientImpl::connectToEndpoint()
         LOG_TRACE << "HttpClient multi-address resolve failed; "
                      "falling back to single-address resolve";
         resolverPtr_->resolve(
-            resolveHost, [thisPtr](const InetAddress &addr) {
-                thisPtr->loop_->runInLoop([thisPtr, addr]() {
-                    thisPtr->dns_ = false;
-                    if (thisPtr->requestsBuffer_.empty())
-                        return;
-                    const std::string &resolvedHost =
-                        thisPtr->proxy_ ? thisPtr->proxy_->host
-                                        : thisPtr->domain_;
-                    auto address = addr;
-                    address.setPortNetEndian(
-                        thisPtr->connectAddress().portNetEndian());
-                    if (!thisPtr->proxy_)
-                    {
-                        thisPtr->serverAddr_ = address;
-                        thisPtr->keyCacheValid_ = false;
-                        thisPtr->refreshHostCache();
-                    }
-                    if (isValidIpAddr(address))
-                    {
-                        if (ssrfBlocksDestination(thisPtr->ssrfPolicyMutex_,
-                                                   thisPtr->ssrfPolicy_,
-                                                   address,
-                                                   resolvedHost))
-                        {
-                            thisPtr->failPendingRequests(
-                                ReqResult::BadServerAddress, false);
-                            return;
-                        }
-                        thisPtr->createConnection(address);
-                        return;
-                    }
-                    thisPtr->failPendingRequests(ReqResult::BadServerAddress);
-                });
+            resolveHost,
+            [thisPtr, resolveHost, dnsTtl](const InetAddress &addr) {
+                thisPtr->loop_->runInLoop(
+                    [thisPtr, resolveHost, dnsTtl, addr]() {
+                        thisPtr->dns_ = false;
+                        auto address = addr;
+                        address.setPortNetEndian(
+                            thisPtr->connectAddress().portNetEndian());
+                        std::vector<InetAddress> addresses{addr};
+                        if (isValidIpAddr(address))
+                            dnsCacheStore(resolveHost, addresses, dnsTtl);
+                        else
+                            dnsNegativeCacheStore(resolveHost, dnsTtl);
+                        thisPtr->handleResolvedAddresses(
+                            std::move(addresses));
+                    });
             });
     }
 }
@@ -2393,6 +2430,83 @@ HttpClientPtr HttpClient::newHttpClientWithProxy(const std::string &hostString,
         proxyUrl,
         validateCert);
 }
+namespace
+{
+constexpr size_t kMaxStoredCookies = 512;
+constexpr size_t kMaxStoredCookieBytes = 64 * 1024;
+constexpr size_t kCookieStoredOverheadBytes = 64;
+
+size_t cookieStoredBytes(const Cookie &cookie)
+{
+    size_t total = kCookieStoredOverheadBytes;
+    total += cookie.key().size();
+    if (total > kMaxStoredCookieBytes)
+        return total;
+    total += cookie.value().size();
+    if (total > kMaxStoredCookieBytes)
+        return total;
+    total += cookie.domain().size();
+    if (total > kMaxStoredCookieBytes)
+        return total;
+    total += cookie.path().size();
+    return total;
+}
+}  // namespace
+
+void HttpClientImpl::pruneExpiredCookies()
+{
+    const auto now = trantor::Date::now();
+    size_t expiredBytes = 0;
+    for (const auto &cookie : validCookies_)
+    {
+        const auto expires = cookie.expiresDate().microSecondsSinceEpoch();
+        if (expires != 0 && cookie.expiresDate() <= now)
+            expiredBytes += cookieStoredBytes(cookie);
+    }
+    if (expiredBytes == 0)
+        return;
+    validCookies_.erase(
+        std::remove_if(validCookies_.begin(),
+                       validCookies_.end(),
+                       [now](const Cookie &cookie) {
+                           const auto expires =
+                               cookie.expiresDate().microSecondsSinceEpoch();
+                           return expires != 0 && cookie.expiresDate() <= now;
+                       }),
+        validCookies_.end());
+    validCookiesBytes_ = expiredBytes >= validCookiesBytes_
+                             ? 0
+                             : validCookiesBytes_ - expiredBytes;
+}
+
+void HttpClientImpl::storeCookie(Cookie &&cookie)
+{
+    const size_t bytes = cookieStoredBytes(cookie);
+    if (bytes > kMaxStoredCookieBytes)
+    {
+        if (!cookieOversizeWarned_)
+        {
+            cookieOversizeWarned_ = true;
+            LOG_WARN << "HttpClient cookie dropped: stored size exceeds "
+                        "the cookie jar byte cap";
+        }
+        return;
+    }
+    pruneExpiredCookies();
+    while (!validCookies_.empty() &&
+           (validCookies_.size() >= kMaxStoredCookies ||
+            validCookiesBytes_ + bytes > kMaxStoredCookieBytes))
+    {
+        const size_t frontBytes = cookieStoredBytes(validCookies_.front());
+        validCookiesBytes_ = frontBytes >= validCookiesBytes_
+                                 ? 0
+                                 : validCookiesBytes_ - frontBytes;
+        validCookies_.erase(validCookies_.begin());
+    }
+    validCookiesBytes_ += bytes;
+    validCookies_.push_back(std::move(cookie));
+}
+
 void HttpClientImpl::handleCookies(const HttpResponseImplPtr &resp)
 {
     loop_->assertInLoopThread();
@@ -2407,17 +2521,11 @@ void HttpClientImpl::handleCookies(const HttpResponseImplPtr &resp)
         {
             continue;
         }
-        if (cookie.isSecure())
+        if (cookie.isSecure() && !useSSL_)
         {
-            if (useSSL_)
-            {
-                validCookies_.emplace_back(cookie);
-            }
+            continue;
         }
-        else
-        {
-            validCookies_.emplace_back(cookie);
-        }
+        storeCookie(Cookie(cookie));
     }
 }
 
@@ -2704,9 +2812,6 @@ bool HttpClientImpl::prepareClientResponse(const HttpResponseImplPtr &resp,
         if (cap > 0 && resp->getBodyLength() > cap)
             return false;
         auto &coding = resp->getHeaderBy("content-encoding");
-        // Decompress with the body cap enforced during expansion, not
-        // after: a tiny payload must not allocate past the limit. A cap
-        // of 0 keeps the legacy unbounded behavior (explicit opt-out).
         bool decodedOk = true;
         if (utils::ci_equals(coding, "gzip"))
         {
@@ -3539,13 +3644,13 @@ void HttpClientImpl::addCookie(const std::string &key,
 {
     if (!loop_ || loop_->isInLoopThread())
     {
-        validCookies_.emplace_back(Cookie(key, value));
+        storeCookie(Cookie(key, value));
         return;
     }
     loop_->queueInLoop(
         [weakPtr = weak_from_this(), key, value]() mutable {
             if (auto self = weakPtr.lock())
-                self->validCookies_.emplace_back(Cookie(key, value));
+                self->storeCookie(Cookie(key, value));
         });
 }
 
@@ -3553,13 +3658,13 @@ void HttpClientImpl::addCookie(const Cookie &cookie)
 {
     if (!loop_ || loop_->isInLoopThread())
     {
-        validCookies_.emplace_back(cookie);
+        storeCookie(Cookie(cookie));
         return;
     }
     loop_->queueInLoop(
         [weakPtr = weak_from_this(), cookie]() mutable {
             if (auto self = weakPtr.lock())
-                self->validCookies_.emplace_back(cookie);
+                self->storeCookie(Cookie(cookie));
         });
 }
 

@@ -64,10 +64,6 @@ static inline bool isEAGAIN()
 }
 namespace
 {
-// Per-thread retention bound. 64 nodes * 64KiB caps retained pool
-// memory at about 4MiB per loop thread while still covering the
-// in-flight write set of a busy loop (the previous bound of 4 made
-// the pool miss on almost every send under load).
 constexpr size_t kMaxPooledMemBufferNodes = 64;
 constexpr size_t kMaxPooledNodeBytes = 64 * 1024;
 std::vector<BufferNodePtr> &memBufferNodePool()
@@ -91,8 +87,6 @@ void releaseMemBufferNode(BufferNodePtr &&node)
     auto &pool = memBufferNodePool();
     if (pool.size() >= kMaxPooledMemBufferNodes)
         return;
-    // Do not retain oversized buffers in the pool: their allocation
-    // would otherwise stay resident for the thread's lifetime.
     if (node->capacityBytes() > kMaxPooledNodeBytes)
         return;
     node->retrieve((std::numeric_limits<size_t>::max)());
@@ -142,9 +136,6 @@ TcpConnectionImpl::TcpConnectionImpl(EventLoop *loop,
     ioChannelPtr_->setCloseCallback([this]() { handleClose(); });
     ioChannelPtr_->setErrorCallback([this]() { handleError(); });
     socketPtr_->setKeepAlive(true);
-    // Latency-sensitive by default: Nagle + delayed-ACK stalls split
-    // header/body writes by up to 40ms. Callers doing large streaming
-    // writes can opt back out via setTcpNoDelay(false).
     socketPtr_->setTcpNoDelay(true);
     if (policy != nullptr)
     {
@@ -406,11 +397,6 @@ void TcpConnectionImpl::readCallback()
 }
 void TcpConnectionImpl::releaseReadBufferIfOversized()
 {
-    // Retain capacity for the next read cycle instead of freeing on
-    // every drain (the common keep-alive pattern paid alloc+free plus
-    // regrowth copies per request). Buffers grown past 64 KiB are
-    // released so one huge request cannot pin memory on this
-    // connection for its lifetime.
     if (readBuffer_.capacityBytes() > 64 * 1024)
     {
         readBuffer_.releaseAll();
@@ -425,9 +411,6 @@ void TcpConnectionImpl::extendLife()
 {
     if (idleTimeout_ > 0)
     {
-        // Loop-cached clock: one gettimeofday per loop turn, shared by
-        // every extendLife() call in that turn (was one per call, and
-        // extendLife runs on every read/write chunk).
         auto now = loop_->now();
         if (now < lastTimingWheelUpdateTime_.after(1.0))
             return;
@@ -493,6 +476,8 @@ void TcpConnectionImpl::writeCallback()
                         if (!isMemBufferNode(candidate))
                             break;
                         if (zcInFlightCount(candidate.get()) != 0)
+                            break;
+                        if (uringSendInFlight(candidate.get()))
                             break;
                         const char *data = nullptr;
                         size_t len = 0;
@@ -591,8 +576,6 @@ void TcpConnectionImpl::writeCallback()
             }
             else if (writeCompleteCallback_)
             {
-                // The write queue is fully drained (this callback was
-                // previously never invoked by this implementation).
                 writeCompleteCallback_(shared_from_this());
             }
         }
@@ -680,10 +663,6 @@ void TcpConnectionImpl::pauseReading()
         if (thisPtr->status_ == ConnStatus::Connected &&
             !thisPtr->readPaused_)
         {
-            // The queue may already have drained before this queued
-            // pause runs (write events are handled before queued
-            // functors). Pausing now would stall the connection with
-            // an empty write queue and no further write events.
             if (thisPtr->highWaterMarkLen_ > 0 &&
                 thisPtr->queuedMemBytes() <= thisPtr->highWaterMarkLen_)
                 return;
@@ -849,6 +828,15 @@ void TcpConnectionImpl::zcInFlightDec(BufferNode *node)
         }
     }
 }
+bool TcpConnectionImpl::uringSendInFlight(BufferNode *node) const
+{
+    for (const auto &pending : uringSendPending_)
+    {
+        if (pending.node.get() == node)
+            return true;
+    }
+    return false;
+}
 bool TcpConnectionImpl::checkQueuedWriteHardCap()
 {
     if (!highWaterMarkCallback_)
@@ -907,7 +895,8 @@ void TcpConnectionImpl::sendInLoop(const char *buffer, size_t length)
     {
         if (writeBufferList_.empty() || writeBufferList_.back()->isFile() ||
             writeBufferList_.back()->isStream() ||
-            zcInFlightCount(writeBufferList_.back().get()) != 0)
+            zcInFlightCount(writeBufferList_.back().get()) != 0 ||
+            uringSendInFlight(writeBufferList_.back().get()))
         {
             writeBufferList_.push_back(acquireMemBufferNode());
         }
@@ -1075,7 +1064,8 @@ void TcpConnectionImpl::queueSlicesInLoop(const IoSlice *slices,
                 writeBufferList_.back()->isFile() ||
                 writeBufferList_.back()->isStream() ||
                 writeBufferList_.back()->isAsync() ||
-                zcInFlightCount(writeBufferList_.back().get()) != 0)
+                zcInFlightCount(writeBufferList_.back().get()) != 0 ||
+                uringSendInFlight(writeBufferList_.back().get()))
             {
                 writeBufferList_.push_back(acquireMemBufferNode());
             }
@@ -1374,12 +1364,45 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr)
             LOG_ERROR << "0 or negative bytes to send";
             return -1;
         }
-        auto bytesSent =
-            sendfile(socketPtr_->fd(),
-                     nodePtr->getFd(),
-                     nullptr,
-                     static_cast<size_t>(
-                         toSend < kMaxSendBytes ? toSend : kMaxSendBytes));
+        const auto sendCount = static_cast<size_t>(
+            toSend < kMaxSendBytes ? toSend : kMaxSendBytes);
+        // Pass the file offset explicitly instead of relying on the
+        // implicit file position. The offset variable is seeded from
+        // the current position (set at node creation and advanced by
+        // the read() and TLS file paths sharing this fd) and the
+        // kernel advances it by the bytes actually sent.
+        const off_t currentPos = ::lseek(nodePtr->getFd(), 0, SEEK_CUR);
+        ssize_t bytesSent;
+        if (currentPos != static_cast<off_t>(-1))
+        {
+            loff_t explicitOffset = static_cast<loff_t>(currentPos);
+            bytesSent = sendfile(socketPtr_->fd(),
+                                 nodePtr->getFd(),
+                                 &explicitOffset,
+                                 sendCount);
+            if (bytesSent > 0)
+            {
+                // An explicit-offset sendfile does not move the file
+                // position. Move it to the kernel-advanced offset so
+                // a partial-send retry, and the read()/TLS paths
+                // sharing this fd, observe exactly the position the
+                // implicit-offset form maintained.
+                if (::lseek(nodePtr->getFd(),
+                            static_cast<off_t>(explicitOffset),
+                            SEEK_SET) == static_cast<off_t>(-1))
+                {
+                    LOG_ERROR << "sendfile offset sync failed: "
+                              << std::strerror(errno);
+                }
+            }
+        }
+        else
+        {
+            bytesSent = sendfile(socketPtr_->fd(),
+                                 nodePtr->getFd(),
+                                 nullptr,
+                                 sendCount);
+        }
         if (bytesSent > 0)
         {
             nodePtr->retrieve(bytesSent);
@@ -1436,6 +1459,17 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr)
         }
         ssize_t nWritten;
         bool sentViaZeroCopy = false;
+        if (uringSendInFlight(nodePtr.get()))
+        {
+            // An io_uring send for this node is still outstanding and
+            // the kernel may still be reading its buffer. Neither
+            // resubmit the same buffer nor fall back to a synchronous
+            // send of it here; the completion callback re-enters
+            // writeCallback() once the CQE arrives.
+            if (!ioChannelPtr_->isWriting())
+                ioChannelPtr_->enableWriting();
+            break;
+        }
         if (!tlsProviderPtr_ && len >= kZeroCopyMinBytes &&
             isMemBufferNode(nodePtr) && !uringSendFailed_)
         {
@@ -1473,9 +1507,14 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr)
                 }
             }
         }
+        // At most one MSG_ZEROCOPY send per connection may be
+        // outstanding: while zcPending_ is non-empty the previous
+        // completion ERR has not been drained yet, so further chunks
+        // and nodes take the plain send path below instead of
+        // queueing more zerocopy sends behind it.
         if (zeroCopyEnabled_ && !zeroCopyFailed_ && !tlsProviderPtr_ &&
-            len >= kZeroCopyMinBytes && !nodePtr->isStream() &&
-            !nodePtr->isAsync())
+            zcPending_.empty() && len >= kZeroCopyMinBytes &&
+            !nodePtr->isStream() && !nodePtr->isAsync())
         {
             nWritten = sendZeroCopyInLoop(data, len);
             if (nWritten >= 0)
@@ -1569,9 +1608,6 @@ void TcpConnectionImpl::setZeroCopyEnabled(bool enabled)
         return;
     }
 #if defined(__linux__) && defined(SO_ZEROCOPY)
-    // Probe once per process: on kernels/containers without
-    // SO_ZEROCOPY, retrying the sockopt (and warning) on every
-    // connection would be pure overhead and log spam.
     static std::atomic<bool> kernelSupportMissing{false};
     if (kernelSupportMissing.load(std::memory_order_relaxed))
         return;

@@ -412,9 +412,6 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
             addHeader("content-length", std::to_string(bodyPtr_->length()));
         }
     }
-
-    // Bounded variant for untrusted peers: returns false (body untouched)
-    // when the payload is invalid or decodes past maxOutputSize bytes.
     bool gunzipLimited(std::size_t maxOutputSize)
     {
         if (!bodyPtr_)
@@ -505,6 +502,7 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
 
   protected:
     void makeHeaderString(trantor::MsgBuffer &headerString);
+    void appendCookiesToBuffer(trantor::MsgBuffer &buffer);
 
     void parseContentTypeAndString() const
     {

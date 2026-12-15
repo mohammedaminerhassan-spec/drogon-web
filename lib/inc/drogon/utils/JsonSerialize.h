@@ -126,10 +126,79 @@ inline bool hasByteEqual(std::uint64_t w, std::uint64_t b) noexcept
     const std::uint64_t x = w ^ (kOnes * b);
     return ((x - kOnes) & ~x & kHighs) != 0;
 }
-inline bool needsEscapeWord(std::uint64_t w) noexcept
+inline bool needsEscapeWord(std::uint64_t w, bool emitUTF8) noexcept
 {
-    return hasByteLessThan(w, 0x20) || hasByteEqual(w, '"') ||
-           hasByteEqual(w, '\\');
+    if (hasByteLessThan(w, 0x20) || hasByteEqual(w, '"') ||
+        hasByteEqual(w, '\\'))
+    {
+        return true;
+    }
+    return !emitUTF8 && (w & kHighs) != 0;
+}
+inline unsigned decodeUtf8Codepoint(const char *&s, const char *e) noexcept
+{
+    const unsigned replacement = 0xFFFD;
+    const unsigned firstByte = static_cast<unsigned char>(*s);
+    if (firstByte < 0x80)
+    {
+        return firstByte;
+    }
+    if (firstByte < 0xE0)
+    {
+        if (e - s < 2)
+        {
+            return replacement;
+        }
+        const unsigned cp =
+            ((firstByte & 0x1F) << 6) |
+            (static_cast<unsigned char>(s[1]) & 0x3F);
+        s += 1;
+        return cp < 0x80 ? replacement : cp;
+    }
+    if (firstByte < 0xF0)
+    {
+        if (e - s < 3)
+        {
+            return replacement;
+        }
+        const unsigned cp =
+            ((firstByte & 0x0F) << 12) |
+            ((static_cast<unsigned char>(s[1]) & 0x3F) << 6) |
+            (static_cast<unsigned char>(s[2]) & 0x3F);
+        s += 2;
+        if (cp >= 0xD800 && cp <= 0xDFFF)
+        {
+            return replacement;
+        }
+        return cp < 0x800 ? replacement : cp;
+    }
+    if (firstByte < 0xF8)
+    {
+        if (e - s < 4)
+        {
+            return replacement;
+        }
+        const unsigned cp =
+            ((firstByte & 0x07) << 18) |
+            ((static_cast<unsigned char>(s[1]) & 0x3F) << 12) |
+            ((static_cast<unsigned char>(s[2]) & 0x3F) << 6) |
+            (static_cast<unsigned char>(s[3]) & 0x3F);
+        s += 3;
+        return cp < 0x10000 ? replacement : cp;
+    }
+    return replacement;
+}
+template <JsonSink Sink>
+inline void appendUnicodeEscape(Sink &sink, unsigned cp)
+{
+    constexpr char hex[] = "0123456789abcdef";
+    const char esc[6] = {'\\',
+                         'u',
+                         hex[(cp >> 12) & 0xf],
+                         hex[(cp >> 8) & 0xf],
+                         hex[(cp >> 4) & 0xf],
+                         hex[cp & 0xf]};
+    sink.append(esc, sizeof(esc));
 }
 
 template <JsonSink Sink>
@@ -158,64 +227,280 @@ inline void appendEscapedByte(Sink &sink, unsigned char c)
         case '\t':
             sink.append("\\t", 2);
             break;
-        default: {
-            constexpr char hex[] = "0123456789abcdef";
-            const char esc[6] = {'\\',
-                                 'u',
-                                 '0',
-                                 '0',
-                                 hex[(c >> 4) & 0xf],
-                                 hex[c & 0xf]};
-            sink.append(esc, sizeof(esc));
+        default:
+            appendUnicodeEscape(sink, c);
             break;
-        }
     }
 }
 }
 template <JsonSink Sink>
-inline void appendJsonString(Sink &sink, std::string_view text)
+inline void appendJsonString(Sink &sink,
+                             std::string_view text,
+                             bool emitUTF8 = true)
 {
     appendJsonChar(sink, '"');
     const char *p = text.data();
     const std::size_t n = text.size();
-    std::size_t i = 0;
+    const char *const end = p + n;
     std::size_t chunkStart = 0;
-    const auto flush = [&](std::size_t end) {
-        if (end > chunkStart)
-            sink.append(p + chunkStart, end - chunkStart);
+    const auto flush = [&](std::size_t chunkEnd) {
+        if (chunkEnd > chunkStart)
+            sink.append(p + chunkStart, chunkEnd - chunkStart);
     };
     using namespace json_escape_detail;
+    const auto escapeAt = [&](std::size_t pos, std::size_t &advance) {
+        const auto c = static_cast<unsigned char>(p[pos]);
+        advance = 1;
+        if (c < 0x80)
+        {
+            flush(pos);
+            appendEscapedByte(sink, c);
+            chunkStart = pos + 1;
+            return;
+        }
+        if (!emitUTF8)
+        {
+            flush(pos);
+            const char *cursor = p + pos;
+            unsigned cp = decodeUtf8Codepoint(cursor, end);
+            advance = static_cast<std::size_t>(cursor - (p + pos)) + 1;
+            if (cp < 0x20)
+            {
+                appendUnicodeEscape(sink, cp);
+            }
+            else if (cp < 0x80)
+            {
+                appendJsonChar(sink, static_cast<char>(cp));
+            }
+            else if (cp < 0x10000)
+            {
+                appendUnicodeEscape(sink, cp);
+            }
+            else
+            {
+                cp -= 0x10000;
+                appendUnicodeEscape(sink, 0xD800 + ((cp >> 10) & 0x3FF));
+                appendUnicodeEscape(sink, 0xDC00 + (cp & 0x3FF));
+            }
+            chunkStart = pos + advance;
+        }
+    };
+    const auto needsEscapeByte = [&](unsigned char c) {
+        return c < 0x20 || c == '"' || c == '\\' ||
+               (!emitUTF8 && c >= 0x80);
+    };
+    std::size_t i = 0;
     while (i + 8 <= n)
     {
         std::uint64_t word = 0;
         std::memcpy(&word, p + i, sizeof(word));
-        if (!needsEscapeWord(word))
+        if (!needsEscapeWord(word, emitUTF8))
         {
             i += 8;
             continue;
         }
-        for (std::size_t k = 0; k < 8; ++k)
+        std::size_t k = 0;
+        while (k < 8)
         {
-            const unsigned char c = static_cast<unsigned char>(p[i + k]);
-            if (c >= 0x20 && c != '"' && c != '\\')
-                continue;
-            flush(i + k);
-            appendEscapedByte(sink, c);
-            chunkStart = i + k + 1;
+            std::size_t advance = 1;
+            const auto c = static_cast<unsigned char>(p[i + k]);
+            if (needsEscapeByte(c))
+            {
+                escapeAt(i + k, advance);
+            }
+            k += advance;
         }
         i += 8;
+        if (chunkStart > i)
+        {
+            i = chunkStart;
+        }
     }
-    for (; i < n; ++i)
+    while (i < n)
     {
-        const unsigned char c = static_cast<unsigned char>(p[i]);
-        if (c >= 0x20 && c != '"' && c != '\\')
-            continue;
-        flush(i);
-        appendEscapedByte(sink, c);
-        chunkStart = i + 1;
+        std::size_t advance = 1;
+        const auto c = static_cast<unsigned char>(p[i]);
+        if (needsEscapeByte(c))
+        {
+            escapeAt(i, advance);
+        }
+        i += advance;
     }
     flush(n);
     appendJsonChar(sink, '"');
+}
+inline void stripTrailingDecimalZerosInBuffer(char *buffer,
+                                              std::size_t &len,
+                                              unsigned precision) noexcept
+{
+    std::size_t end = len;
+    while (end > 0 && buffer[end - 1] == '0')
+    {
+        if (end >= 2 && end - 2 > 0 && buffer[end - 2] == '.')
+        {
+            if (precision > 0)
+            {
+                break;
+            }
+            end -= 2;
+            break;
+        }
+        --end;
+    }
+    len = end;
+}
+template <JsonSink Sink, typename T>
+inline void appendJsonInteger(Sink &sink, T value)
+{
+    static_assert(std::is_integral_v<T> && !std::is_same_v<T, bool>,
+                  "appendJsonInteger requires a non-bool integral type");
+    char buffer[48];
+    const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value);
+    sink.append(buffer, static_cast<std::size_t>(result.ptr - buffer));
+}
+template <JsonSink Sink, typename Float>
+inline void appendJsonNumber(Sink &sink,
+                             Float value,
+                             unsigned precision,
+                             bool decimalPlaces)
+{
+    if (!std::isfinite(value))
+    {
+        sink.append("null", 4);
+        return;
+    }
+    if constexpr (kJsonHasFloatingToChars<Float>)
+    {
+        if (precision <= 1000)
+        {
+            char buffer[64];
+            std::to_chars_result result;
+            if (decimalPlaces)
+            {
+                result = std::to_chars(buffer,
+                                       buffer + sizeof(buffer),
+                                       value,
+                                       std::chars_format::fixed,
+                                       static_cast<int>(precision));
+            }
+            else if (precision == 17)
+            {
+                result =
+                    std::to_chars(buffer, buffer + sizeof(buffer), value);
+            }
+            else
+            {
+                result = std::to_chars(buffer,
+                                       buffer + sizeof(buffer),
+                                       value,
+                                       std::chars_format::general,
+                                       static_cast<int>(precision));
+            }
+            if (result.ec == std::errc{})
+            {
+                std::size_t len =
+                    static_cast<std::size_t>(result.ptr - buffer);
+                bool hasDotOrExp = false;
+                for (std::size_t i = 0; i < len; ++i)
+                {
+                    if (buffer[i] == '.' || buffer[i] == 'e' ||
+                        buffer[i] == 'E')
+                    {
+                        hasDotOrExp = true;
+                        break;
+                    }
+                }
+                if (decimalPlaces)
+                {
+                    stripTrailingDecimalZerosInBuffer(buffer, len, precision);
+                }
+                sink.append(buffer, len);
+                if (!decimalPlaces && !hasDotOrExp)
+                {
+                    sink.append(".0", 2);
+                }
+                return;
+            }
+        }
+    }
+    char stackBuffer[512];
+    const int stackLen =
+        std::snprintf(stackBuffer,
+                      sizeof(stackBuffer),
+                      decimalPlaces ? "%.*f" : "%.*g",
+                      static_cast<int>(precision),
+                      static_cast<double>(value));
+    if (stackLen >= 0 &&
+        static_cast<std::size_t>(stackLen) + 2 <= sizeof(stackBuffer))
+    {
+        std::size_t outLen = static_cast<std::size_t>(stackLen);
+        bool hasDotOrExp = false;
+        for (std::size_t i = 0; i < outLen; ++i)
+        {
+            char &ch = stackBuffer[i];
+            if (ch == ',')
+            {
+                ch = '.';
+            }
+            if (ch == '.' || ch == 'e')
+            {
+                hasDotOrExp = true;
+            }
+        }
+        if (!hasDotOrExp)
+        {
+            stackBuffer[outLen] = '.';
+            stackBuffer[outLen + 1] = '0';
+            outLen += 2;
+        }
+        if (decimalPlaces)
+        {
+            stripTrailingDecimalZerosInBuffer(stackBuffer, outLen, precision);
+        }
+        sink.append(stackBuffer, outLen);
+        return;
+    }
+    std::string buffer(64, '\0');
+    for (;;)
+    {
+        const int len =
+            std::snprintf(buffer.data(),
+                          buffer.size(),
+                          decimalPlaces ? "%.*f" : "%.*g",
+                          static_cast<int>(precision),
+                          static_cast<double>(value));
+        if (len < 0)
+        {
+            return;
+        }
+        if (static_cast<std::size_t>(len) < buffer.size())
+        {
+            buffer.resize(static_cast<std::size_t>(len));
+            break;
+        }
+        buffer.resize(static_cast<std::size_t>(len) + 1);
+    }
+    for (char &ch : buffer)
+    {
+        if (ch == ',')
+        {
+            ch = '.';
+        }
+    }
+    const bool hasDotOrExp =
+        buffer.find('.') != std::string::npos ||
+        buffer.find('e') != std::string::npos;
+    if (!hasDotOrExp)
+    {
+        buffer.append(".0");
+    }
+    if (decimalPlaces)
+    {
+        std::size_t bufferLen = buffer.size();
+        stripTrailingDecimalZerosInBuffer(buffer.data(), bufferLen, precision);
+        buffer.resize(bufferLen);
+    }
+    sink.append(std::string_view(buffer));
 }
 template <typename T>
 struct JsonSerializeTraits;
@@ -324,83 +609,15 @@ void writeJsonValue(Sink &sink, const T &value)
     }
     else if constexpr (std::is_same_v<U, char>)
     {
-        // Checked before integral: char is integral, so placing this
-        // after the integral branch made it unreachable and serialized
-        // characters as integer codepoints.
         appendJsonString(sink, std::string_view(&value, 1));
     }
     else if constexpr (std::integral<U>)
     {
-        char buf[48];
-        const auto result = std::to_chars(buf, buf + sizeof(buf), value);
-        sink.append(buf, static_cast<std::size_t>(result.ptr - buf));
+        appendJsonInteger(sink, value);
     }
     else if constexpr (std::floating_point<U>)
     {
-        if (!std::isfinite(static_cast<double>(value)))
-        {
-            sink.append("null", 4);
-        }
-        else if constexpr (kJsonHasFloatingToChars<U>)
-        {
-            char buf[64];
-            const auto result =
-                std::to_chars(buf, buf + sizeof(buf), value);
-            if (result.ec == std::errc{})
-            {
-                const std::size_t written =
-                    static_cast<std::size_t>(result.ptr - buf);
-                sink.append(buf, written);
-                // Type preservation: "1" would re-parse as an integer.
-                bool hasDotOrExp = false;
-                for (std::size_t i = 0; i < written; ++i)
-                {
-                    if (buf[i] == '.' || buf[i] == 'e' || buf[i] == 'E')
-                    {
-                        hasDotOrExp = true;
-                        break;
-                    }
-                }
-                if (!hasDotOrExp)
-                    sink.append(".0", 2);
-            }
-            else
-                sink.append("null", 4);
-        }
-        else
-        {
-            char buf[64];
-            const int len = std::snprintf(buf,
-                                          sizeof(buf),
-                                          "%.*g",
-                                          17,
-                                          static_cast<double>(value));
-            if (len <= 0)
-            {
-                sink.append("null", 4);
-            }
-            else
-            {
-                const std::size_t maxWritten = sizeof(buf) - 1;
-                const std::size_t written =
-                    static_cast<std::size_t>(len) > maxWritten
-                        ? maxWritten
-                        : static_cast<std::size_t>(len);
-                sink.append(buf, written);
-                bool hasDotOrExp = false;
-                for (std::size_t i = 0; i < written; ++i)
-                {
-                    if (buf[i] == '.' || buf[i] == 'e' || buf[i] == 'E' ||
-                        buf[i] == ',')
-                    {
-                        hasDotOrExp = true;
-                        break;
-                    }
-                }
-                if (!hasDotOrExp)
-                    sink.append(".0", 2);
-            }
-        }
+        appendJsonNumber(sink, value, 17, false);
     }
     else if constexpr (JsonStringLike<U>)
     {

@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <future>
@@ -17,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -30,6 +32,8 @@ class RedisSentinelClient
     : public std::enable_shared_from_this<RedisSentinelClient>
 {
   public:
+    static constexpr size_t kMaxPendingCommands = 100000;
+
     struct Options
     {
         Options();
@@ -40,6 +44,10 @@ class RedisSentinelClient
         std::string sentinelUsername;
         double discoveryTimeoutSeconds;
         double commandTimeoutSeconds;
+        // Periodic master re-discovery period in seconds; <= 0 disables
+        // the background refresher (failover-shaped command errors and
+        // on-demand refresh still trigger discovery).
+        double rediscoveryPeriodSeconds;
     };
     using RefreshCallback =
         std::function<void(bool ok, const std::string &errorMessage)>;
@@ -65,6 +73,7 @@ class RedisSentinelClient
 
     ~RedisSentinelClient()
     {
+        stopPeriodicRediscovery();
         try
         {
             closeAll();
@@ -86,6 +95,7 @@ class RedisSentinelClient
             std::move(masterName),
             std::move(options));
         client->refreshAsync([](bool, const std::string &) {});
+        client->startPeriodicRediscovery();
         return client;
     }
     static std::shared_ptr<RedisSentinelClient> newSentinelClient(
@@ -378,6 +388,11 @@ class RedisSentinelClient
     bool discoveryInFlight_{false};
     std::string discoveryLastError_;
 
+    std::thread refreshThread_;
+    std::mutex refreshThreadMutex_;
+    std::condition_variable refreshThreadCv_;
+    bool refreshThreadStop_{false};
+
     static bool parsePort(std::string_view text, uint16_t &port) noexcept
     {
         if (text.empty())
@@ -475,14 +490,29 @@ class RedisSentinelClient
             }
         };
         bool kick = false;
+        bool rejected = false;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
-            pending_.push_back(std::move(item));
-            if (!discoveryInFlight_)
+            if (pending_.size() >= kMaxPendingCommands)
             {
-                discoveryInFlight_ = true;
-                kick = true;
+                rejected = true;
             }
+            else
+            {
+                pending_.push_back(std::move(item));
+                if (!discoveryInFlight_)
+                {
+                    discoveryInFlight_ = true;
+                    kick = true;
+                }
+            }
+        }
+        if (rejected)
+        {
+            deliverError(state,
+                         RedisErrorCode::kQueueFull,
+                         "redis sentinel pending queue is full");
+            return;
         }
         if (kick)
         {
@@ -529,21 +559,104 @@ class RedisSentinelClient
     void handleMasterError(const std::shared_ptr<CommandState<Args...>> &state,
                            const RedisException &error)
     {
-        if (!state->refreshKicked)
+        const char *what = error.what();
+        const bool readonly =
+            what != nullptr && isReadonlyError(std::string_view{what});
+        if (!state->refreshKicked && readonly)
         {
-            const char *what = error.what();
-            const bool failoverShaped =
-                error.code() == RedisErrorCode::kConnectionBroken ||
-                (what != nullptr && isReadonlyError(std::string_view{what}));
-            if (failoverShaped)
-            {
-                state->refreshKicked = true;
-                refreshAsync([](bool, const std::string &) {});
-            }
+            // READONLY means the demoted master definitely did not apply
+            // the command, so retrying once against the rediscovered
+            // master is safe (no duplicate-application risk).
+            state->refreshKicked = true;
+            refreshAsync([state, error](bool ok, const std::string &) {
+                if (ok)
+                {
+                    state->self->template routeState<Args...>(state);
+                }
+                else if (state->exceptionCallback)
+                {
+                    state->exceptionCallback(error);
+                }
+            });
+            return;
+        }
+        if (!state->refreshKicked &&
+            error.code() == RedisErrorCode::kConnectionBroken)
+        {
+            state->refreshKicked = true;
+            refreshAsync([](bool, const std::string &) {});
         }
         if (state->exceptionCallback)
         {
             state->exceptionCallback(error);
+        }
+    }
+
+    void startPeriodicRediscovery()
+    {
+        if (options_.rediscoveryPeriodSeconds <= 0.0 ||
+            refreshThread_.joinable())
+        {
+            return;
+        }
+        const double periodSeconds = options_.rediscoveryPeriodSeconds;
+        std::weak_ptr<RedisSentinelClient> weakSelf = weak_from_this();
+        try
+        {
+            refreshThread_ = std::thread([this, weakSelf, periodSeconds]() {
+                while (true)
+                {
+                    {
+                        std::unique_lock<std::mutex> lock(
+                            refreshThreadMutex_);
+                        if (refreshThreadStop_)
+                        {
+                            return;
+                        }
+                        refreshThreadCv_.wait_for(
+                            lock,
+                            std::chrono::duration<double>(periodSeconds),
+                            [this]() { return refreshThreadStop_; });
+                        if (refreshThreadStop_)
+                        {
+                            return;
+                        }
+                    }
+                    auto self = weakSelf.lock();
+                    if (!self)
+                    {
+                        return;
+                    }
+                    self->refreshAsync(
+                        [](bool ok, const std::string &error) {
+                            if (!ok)
+                            {
+                                LOG_WARN
+                                    << "RedisSentinelClient: periodic "
+                                       "master rediscovery failed: "
+                                    << error;
+                            }
+                        });
+                }
+            });
+        }
+        catch (...)
+        {
+            LOG_ERROR << "RedisSentinelClient: failed to start periodic "
+                         "rediscovery thread";
+        }
+    }
+
+    void stopPeriodicRediscovery()
+    {
+        {
+            std::lock_guard<std::mutex> lock(refreshThreadMutex_);
+            refreshThreadStop_ = true;
+        }
+        refreshThreadCv_.notify_all();
+        if (refreshThread_.joinable())
+        {
+            refreshThread_.join();
         }
     }
 
@@ -761,7 +874,8 @@ class RedisSentinelClient
 inline RedisSentinelClient::Options::Options()
     : connectionsPerMaster(1),
       discoveryTimeoutSeconds(5.0),
-      commandTimeoutSeconds(-1.0)
+      commandTimeoutSeconds(-1.0),
+      rediscoveryPeriodSeconds(30.0)
 {
 }
 

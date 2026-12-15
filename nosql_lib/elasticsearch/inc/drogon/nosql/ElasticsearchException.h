@@ -18,7 +18,8 @@ enum class ElasticsearchErrorCode
     kTimeout,
     kServerError,
     kConversionError,
-    kInternalError
+    kInternalError,
+    kOverloaded
 };
 class ElasticsearchException final : public std::exception
 {

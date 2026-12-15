@@ -69,6 +69,10 @@ struct WebAuthnX5cContext
     std::vector<std::string> certificateChainDer;
     CosePublicKey credentialPublicKey;
 };
+// The callback receives the signed attestation data and the x5c
+// certificate chain. Validating that chain to a trusted attestation
+// root is the responsibility of the callback. When x5c data is
+// present and no callback is configured, registration fails closed.
 using WebAuthnX5cVerifier =
     std::function<bool(const WebAuthnX5cContext &)>;
 

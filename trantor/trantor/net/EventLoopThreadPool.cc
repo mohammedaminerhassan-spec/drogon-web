@@ -1,6 +1,46 @@
 #include <trantor/net/EventLoopThreadPool.h>
 #include <trantor/utils/ThreadAffinity.h>
 using namespace trantor;
+
+namespace
+{
+// Deterministically assign thread i to cpus[i % cpus.size()], where
+// cpus is the configured mask (or all online cpus when no mask was
+// set). Called from setCpuAffinity/setCpuAffinityMask, which run
+// before start() releases the loop threads through their run()
+// barrier, so each assignment is visible to its loop thread.
+void assignCpusByIndex(
+    const std::vector<std::shared_ptr<EventLoopThread>> &threads,
+    const std::shared_ptr<const std::vector<int>> &mask)
+{
+    std::vector<int> cpus;
+    if (mask && !mask->empty())
+        cpus = *mask;
+    else
+        cpus = onlineCpuIds();
+    std::vector<int> valid;
+    for (size_t i = 0; i < cpus.size(); ++i)
+    {
+        if (cpus[i] >= 0)
+            valid.push_back(cpus[i]);
+    }
+    for (size_t i = 0; i < threads.size(); ++i)
+    {
+        if (valid.empty())
+            threads[i]->setAssignedCpu(-1);
+        else
+            threads[i]->setAssignedCpu(valid[i % valid.size()]);
+    }
+}
+void clearAssignedCpus(
+    const std::vector<std::shared_ptr<EventLoopThread>> &threads)
+{
+    for (size_t i = 0; i < threads.size(); ++i)
+    {
+        threads[i]->setAssignedCpu(-1);
+    }
+}
+} // namespace
 EventLoopThreadPool::EventLoopThreadPool(size_t threadNum,
                                          const std::string &name)
     : loopIndex_(0)
@@ -58,6 +98,10 @@ void EventLoopThreadPool::setCpuAffinity(bool enable)
         mask = cpuAffinityMask_;
     }
     setEventLoopThreadAffinityConfig(enable, mask);
+    if (enable)
+        assignCpusByIndex(loopThreadVector_, mask);
+    else
+        clearAssignedCpus(loopThreadVector_);
 }
 
 void EventLoopThreadPool::setCpuAffinityMask(std::vector<int> cpus)
@@ -69,7 +113,9 @@ void EventLoopThreadPool::setCpuAffinityMask(std::vector<int> cpus)
         cpuAffinityMask_ = mask;
     }
     setEventLoopThreadAffinityConfig(
-        cpuAffinityEnabled_.load(std::memory_order_relaxed), std::move(mask));
+        cpuAffinityEnabled_.load(std::memory_order_relaxed), mask);
+    if (cpuAffinityEnabled_.load(std::memory_order_relaxed))
+        assignCpusByIndex(loopThreadVector_, mask);
 }
 
 std::vector<EventLoop *> EventLoopThreadPool::getLoops() const

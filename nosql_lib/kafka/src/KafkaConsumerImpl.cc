@@ -178,7 +178,17 @@ void KafkaConsumerImpl::start(KafkaMessageCallback &&callback)
                     {
                         break;
                     }
-                    self->pollOnce();
+                    bool hadMessage = self->pollOnce(self->pollTimeoutMs_);
+                    int burst = 128;
+                    while (hadMessage && burst-- > 0 && !stopFlag->load())
+                    {
+                        self = weak.lock();
+                        if (!self)
+                        {
+                            break;
+                        }
+                        hadMessage = self->pollOnce(0);
+                    }
                 }
             });
     }
@@ -277,19 +287,10 @@ void KafkaConsumerImpl::handleRebalance(
     }
     if (event != KafkaRebalanceEvent::kAssigned)
     {
-        // Prune stored offsets for partitions this consumer no longer
-        // owns, so a later commit() cannot submit offsets for them.
-        // Done before the user callback so commits made inside it do
-        // not resurrect revoked partitions.
         std::lock_guard<std::mutex> lock(mutex_);
         for (const auto &tp : tps)
         {
-            auto topicIt = storedOffsets_.find(tp.topic);
-            if (topicIt == storedOffsets_.end())
-                continue;
-            topicIt->second.erase(tp.partition);
-            if (topicIt->second.empty())
-                storedOffsets_.erase(topicIt);
+            offsets_.eraseTopicPartition(tp.topic, tp.partition);
         }
     }
     KafkaRebalanceCallback callback;
@@ -315,18 +316,18 @@ void KafkaConsumerImpl::handleRebalance(
     }
 }
 
-void KafkaConsumerImpl::pollOnce()
+bool KafkaConsumerImpl::pollOnce(int timeoutMs)
 {
     rd_kafka_message_t *message =
-        rd_kafka_consumer_poll(rk_.get(), pollTimeoutMs_);
+        rd_kafka_consumer_poll(rk_.get(), timeoutMs);
     if (!message)
     {
-        return;
+        return false;
     }
     if (message->err == RD_KAFKA_RESP_ERR__PARTITION_EOF)
     {
         rd_kafka_message_destroy(message);
-        return;
+        return true;
     }
     if (message->err != RD_KAFKA_RESP_ERR_NO_ERROR)
     {
@@ -335,7 +336,7 @@ void KafkaConsumerImpl::pollOnce()
         LOG_ERROR << error.what();
         rd_kafka_message_destroy(message);
         reportError(error);
-        return;
+        return true;
     }
 
     KafkaMessage out;
@@ -402,26 +403,16 @@ void KafkaConsumerImpl::pollOnce()
     bool delivered = callback != nullptr;
     if (callback && loop_)
     {
-        // Store the offset only after the handler completes successfully
-        // on the loop thread. Storing it here (before delivery) made
-        // commit() acknowledge messages that were still queued, had
-        // thrown, or were lost with a crashed handler: at-most-once
-        // loss. The weak_ptr keeps the offset bookkeeping safe if the
-        // consumer is destroyed while the delivery is still queued.
-        // Known limitation: if a handler throws for offset N and a later
-        // message N+1 on the same partition succeeds, committing the
-        // later offset still skips N. That gap is inherent without a
-        // contiguous-watermark API on the handler side.
         std::weak_ptr<KafkaConsumerImpl> weakSelf = weak_from_this();
         const std::string topic = out.topic;
         const int32_t partition = message->partition;
-        const int64_t nextOffset = message->offset + 1;
+        const int64_t offset = message->offset;
         loop_->queueInLoop([weakSelf,
                             callback = std::move(callback),
                             msg = std::move(out),
                             topic,
                             partition,
-                            nextOffset]() mutable {
+                            offset]() mutable {
             bool handled = false;
             try
             {
@@ -442,7 +433,7 @@ void KafkaConsumerImpl::pollOnce()
                 if (auto self = weakSelf.lock())
                 {
                     std::lock_guard<std::mutex> lock(self->mutex_);
-                    self->storedOffsets_[topic][partition] = nextOffset;
+                    self->offsets_.recordHandled(topic, partition, offset);
                 }
             }
         });
@@ -466,23 +457,26 @@ void KafkaConsumerImpl::pollOnce()
         if (delivered)
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            storedOffsets_[out.topic][message->partition] =
-                message->offset + 1;
+            offsets_.recordHandled(out.topic,
+                                   message->partition,
+                                   message->offset);
         }
     }
     rd_kafka_message_destroy(message);
+    return true;
 }
 
 kafka_internal::TopicPartitionListPtr
 KafkaConsumerImpl::buildStoredOffsetList()
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (storedOffsets_.empty())
+    const auto &committed = offsets_.committed();
+    if (committed.empty())
     {
         return nullptr;
     }
     size_t totalPartitions = 0;
-    for (const auto &[topic, partitions] : storedOffsets_)
+    for (const auto &[topic, partitions] : committed)
     {
         (void)topic;
         totalPartitions += partitions.size();
@@ -494,7 +488,7 @@ KafkaConsumerImpl::buildStoredOffsetList()
         throw KafkaException(KafkaErrorCode::kInternalError,
                              "rd_kafka_topic_partition_list_new failed");
     }
-    for (const auto &[topic, partitions] : storedOffsets_)
+    for (const auto &[topic, partitions] : committed)
     {
         for (const auto &[partition, nextOffset] : partitions)
         {
@@ -604,6 +598,13 @@ void KafkaConsumerImpl::seek(const std::string &topic,
     {
         throw makeKafkaException(list->elems[0].err, "seek",
                                  KafkaErrorCode::kSeekError);
+    }
+    {
+        // The pre-seek watermark no longer describes this partition's
+        // stream position; drop it so a later commit cannot resurrect
+        // offsets from before the seek.
+        std::lock_guard<std::mutex> lock(mutex_);
+        offsets_.eraseTopicPartition(topic, partition);
     }
 }
 

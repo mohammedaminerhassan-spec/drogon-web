@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdint>
 #include <functional>
@@ -20,6 +21,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
@@ -36,6 +38,7 @@ class RedisClusterClient
   public:
     static constexpr size_t kSlotCount = 16384;
     static constexpr size_t kDefaultMaxRedirects = 5;
+    static constexpr size_t kMaxPendingCommands = 100000;
 
     struct Options
     {
@@ -46,6 +49,10 @@ class RedisClusterClient
         double commandTimeoutSeconds;
         size_t maxRedirects;
         double slotsRefreshTimeoutSeconds;
+        // Periodic CLUSTER SLOTS refresh period in seconds; <= 0 disables
+        // the background refresher (MOVED redirects and on-demand refresh
+        // still update the slot table).
+        double slotsRefreshPeriodSeconds;
     };
     using RefreshCallback =
         std::function<void(bool ok, const std::string &errorMessage)>;
@@ -143,6 +150,7 @@ class RedisClusterClient
 
     ~RedisClusterClient()
     {
+        stopPeriodicRefresh();
         try
         {
             closeAll();
@@ -161,6 +169,7 @@ class RedisClusterClient
             std::move(seedNodes), std::move(options));
         client->refreshSlotsAsync(
             [](bool, const std::string &) {});
+        client->startPeriodicRefresh();
         return client;
     }
     static std::shared_ptr<RedisClusterClient> newClusterClient(
@@ -579,6 +588,11 @@ class RedisClusterClient
     bool refreshInFlight_{false};
     std::string refreshLastError_;
 
+    std::thread refreshThread_;
+    std::mutex refreshThreadMutex_;
+    std::condition_variable refreshThreadCv_;
+    bool refreshThreadStop_{false};
+
     static void replyError(RedisExceptionCallback &callback,
                            RedisErrorCode code,
                            const std::string &message)
@@ -844,14 +858,29 @@ class RedisClusterClient
             }
         };
         bool kick = false;
+        bool rejected = false;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
-            pending_.push_back(std::move(item));
-            if (!refreshInFlight_)
+            if (pending_.size() >= kMaxPendingCommands)
             {
-                refreshInFlight_ = true;
-                kick = true;
+                rejected = true;
             }
+            else
+            {
+                pending_.push_back(std::move(item));
+                if (!refreshInFlight_)
+                {
+                    refreshInFlight_ = true;
+                    kick = true;
+                }
+            }
+        }
+        if (rejected)
+        {
+            deliverError(state,
+                         RedisErrorCode::kQueueFull,
+                         "redis cluster pending queue is full");
+            return;
         }
         if (kick)
         {
@@ -966,6 +995,74 @@ class RedisClusterClient
         {
             updateSlot(redirect.slot, target);
             sendToNode(state, std::move(target), false);
+        }
+    }
+
+    void startPeriodicRefresh()
+    {
+        if (options_.slotsRefreshPeriodSeconds <= 0.0 ||
+            refreshThread_.joinable())
+        {
+            return;
+        }
+        const double periodSeconds = options_.slotsRefreshPeriodSeconds;
+        std::weak_ptr<RedisClusterClient> weakSelf = weak_from_this();
+        try
+        {
+            refreshThread_ = std::thread([this, weakSelf, periodSeconds]() {
+                while (true)
+                {
+                    {
+                        std::unique_lock<std::mutex> lock(
+                            refreshThreadMutex_);
+                        if (refreshThreadStop_)
+                        {
+                            return;
+                        }
+                        refreshThreadCv_.wait_for(
+                            lock,
+                            std::chrono::duration<double>(periodSeconds),
+                            [this]() { return refreshThreadStop_; });
+                        if (refreshThreadStop_)
+                        {
+                            return;
+                        }
+                    }
+                    auto self = weakSelf.lock();
+                    if (!self)
+                    {
+                        return;
+                    }
+                    self->refreshSlotsAsync(
+                        [](bool ok, const std::string &error) {
+                            if (!ok)
+                            {
+                                LOG_WARN
+                                    << "RedisClusterClient: periodic "
+                                       "CLUSTER SLOTS refresh failed: "
+                                    << error;
+                            }
+                        });
+                }
+            });
+        }
+        catch (...)
+        {
+            LOG_ERROR << "RedisClusterClient: failed to start periodic "
+                         "slots refresh thread";
+        }
+    }
+
+    void stopPeriodicRefresh()
+    {
+        {
+            std::lock_guard<std::mutex> lock(refreshThreadMutex_);
+            refreshThreadStop_ = true;
+        }
+        refreshThreadCv_.notify_all();
+        if (refreshThread_.joinable())
+        {
+            refreshThread_.join();
         }
     }
 
@@ -1185,7 +1282,8 @@ inline RedisClusterClient::Options::Options()
     : connectionsPerNode(1),
       commandTimeoutSeconds(-1.0),
       maxRedirects(5),
-      slotsRefreshTimeoutSeconds(10.0)
+      slotsRefreshTimeoutSeconds(10.0),
+      slotsRefreshPeriodSeconds(30.0)
 {
 }
 

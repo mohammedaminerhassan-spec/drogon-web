@@ -33,6 +33,13 @@ option(USE_SPDLOG "Allow using the spdlog logging library" OFF)
 option(DROGON_BUILD_BENCHMARKS "Build the drogon_bench benchmark tool" OFF)
 option(DROGON_USE_IO_URING "Use the io_uring poller (Linux only, requires liburing)" OFF)
 option(DROGON_USE_HTTP3 "Build the HTTP/3 (QUIC) listener scaffold (Linux only, requires ngtcp2 and nghttp3)" OFF)
+option(DROGON_BUILD_MCP "Build the MCP client/server extension" ON)
+CMAKE_DEPENDENT_OPTION(DROGON_BUILD_AI "Build the AI LLM gateway extension (requires DROGON_BUILD_MCP)" ON "DROGON_BUILD_MCP" OFF)
+option(DROGON_BUILD_GRAPHQL "Build the GraphQL schema/executor extension" ON)
+option(DROGON_BUILD_MEDIA "Build the live-media engine extension (HLS/DASH/ingest/handler)" ON)
+option(DROGON_BUILD_S3 "Build the S3/GCS/Azure blob storage client extensions" ON)
+option(DROGON_BUILD_GRPC "Build the gRPC client/server extension (skipped shim when OFF or libgrpc++ absent)" ON)
+option(DROGON_BUILD_HTTP_NOSQL "Build the HTTP NoSQL client extensions (ClickHouse/Elasticsearch/Meilisearch/Qdrant/Milvus)" ON)
 option(DROGON_USE_FFMPEG "Enable optional FFmpeg transcoding hooks for the live-media engine (requires libavformat/libavcodec/libavutil)" OFF)
 option(DROGON_USE_SRT "Enable optional SRT ingest hooks for the live-media engine (requires libsrt)" OFF)
 option(DROGON_USE_WASMTIME "Use the Wasmtime wasm runtime (requires libwasmtime and wasmtime.h)" OFF)
@@ -379,7 +386,7 @@ if(DROGON_USE_HTTP3)
         endif()
     endif()
 endif()
-if(DROGON_USE_FFMPEG)
+if(DROGON_USE_FFMPEG AND DROGON_BUILD_MEDIA)
     find_path(DROGON_AVFORMAT_INCLUDE_DIR NAMES libavformat/avformat.h)
     find_library(DROGON_AVFORMAT_LIBRARY NAMES avformat)
     find_library(DROGON_AVCODEC_LIBRARY NAMES avcodec)
@@ -399,7 +406,7 @@ if(DROGON_USE_FFMPEG)
     endif()
 endif()
 
-if(DROGON_USE_SRT)
+if(DROGON_USE_SRT AND DROGON_BUILD_MEDIA)
     find_path(DROGON_SRT_INCLUDE_DIR NAMES srt/srt.h)
     find_library(DROGON_SRT_LIBRARY NAMES srt)
     if(DROGON_SRT_INCLUDE_DIR AND DROGON_SRT_LIBRARY)
@@ -978,23 +985,10 @@ set(DROGON_SOURCES
     lib/src/JsonValue.cc
     lib/src/Arena.cc
     lib/src/DistLock.cc
-    nosql_lib/clickhouse/src/ClickHouseClientImpl.cc
-    nosql_lib/elasticsearch/src/ElasticsearchClientImpl.cc
-    nosql_lib/meilisearch/src/MeilisearchClientImpl.cc
-    nosql_lib/qdrant/src/QdrantClientImpl.cc
-    nosql_lib/milvus/src/MilvusClientImpl.cc
-    lib/src/ai/LlmGateway.cc
-    lib/src/mcp/McpClient.cc
-    lib/src/mcp/McpServer.cc
     lib/src/SimdJsonBridge.cc)
 set(private_headers
     lib/src/AOPAdvice.h
     lib/src/CacheFile.h
-    nosql_lib/clickhouse/src/ClickHouseClientImpl.h
-    nosql_lib/elasticsearch/src/ElasticsearchClientImpl.h
-    nosql_lib/meilisearch/src/MeilisearchClientImpl.h
-    nosql_lib/qdrant/src/QdrantClientImpl.h
-    nosql_lib/milvus/src/MilvusClientImpl.h
     lib/src/ConfigLoader.h
     lib/src/ControllerBinderBase.h
     lib/src/MiddlewaresFunction.h
@@ -1035,10 +1029,32 @@ set(DROGON_SOURCES
 set(private_headers
     ${private_headers}
     lib/src/SharedLibManager.h)
+if(DROGON_BUILD_HTTP_NOSQL)
+    set(DROGON_SOURCES ${DROGON_SOURCES}
+        nosql_lib/clickhouse/src/ClickHouseClientImpl.cc
+        nosql_lib/elasticsearch/src/ElasticsearchClientImpl.cc
+        nosql_lib/meilisearch/src/MeilisearchClientImpl.cc
+        nosql_lib/qdrant/src/QdrantClientImpl.cc
+        nosql_lib/milvus/src/MilvusClientImpl.cc)
+    set(private_headers ${private_headers}
+        nosql_lib/clickhouse/src/ClickHouseClientImpl.h
+        nosql_lib/elasticsearch/src/ElasticsearchClientImpl.h
+        nosql_lib/meilisearch/src/MeilisearchClientImpl.h
+        nosql_lib/qdrant/src/QdrantClientImpl.h
+        nosql_lib/milvus/src/MilvusClientImpl.h)
+endif()
+if(DROGON_BUILD_MCP)
+    set(DROGON_SOURCES ${DROGON_SOURCES}
+        lib/src/mcp/McpClient.cc
+        lib/src/mcp/McpServer.cc)
+endif()
+if(DROGON_BUILD_AI)
+    set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/ai/LlmGateway.cc)
+endif()
 if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/Sse.cc)
     set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/Sse.cc)
 endif()
-if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/s3/S3Client.cc)
+if(DROGON_BUILD_S3 AND EXISTS ${PROJECT_SOURCE_DIR}/lib/src/s3/S3Client.cc)
     set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/s3/S3Client.cc)
 endif()
 file(GLOB _drogon_security_sources CONFIGURE_DEPENDS
@@ -1068,28 +1084,28 @@ endif()
 if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/jobs/JobQueue.cc)
     set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/jobs/JobQueue.cc)
 endif()
-if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/graphql/GraphQL.cc)
+if(DROGON_BUILD_GRAPHQL AND EXISTS ${PROJECT_SOURCE_DIR}/lib/src/graphql/GraphQL.cc)
     set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/graphql/GraphQL.cc)
 endif()
-if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/media/LiveStreamEngine.cc)
+if(DROGON_BUILD_MEDIA AND EXISTS ${PROJECT_SOURCE_DIR}/lib/src/media/LiveStreamEngine.cc)
     set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/media/LiveStreamEngine.cc)
 endif()
-if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/media/HlsSegmenter.cc)
+if(DROGON_BUILD_MEDIA AND EXISTS ${PROJECT_SOURCE_DIR}/lib/src/media/HlsSegmenter.cc)
     set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/media/HlsSegmenter.cc)
 endif()
-if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/media/DashManifest.cc)
+if(DROGON_BUILD_MEDIA AND EXISTS ${PROJECT_SOURCE_DIR}/lib/src/media/DashManifest.cc)
     set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/media/DashManifest.cc)
 endif()
-if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/media/MediaIngest.cc)
+if(DROGON_BUILD_MEDIA AND EXISTS ${PROJECT_SOURCE_DIR}/lib/src/media/MediaIngest.cc)
     set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/media/MediaIngest.cc)
 endif()
-if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/media/MediaHttpHandler.cc)
+if(DROGON_BUILD_MEDIA AND EXISTS ${PROJECT_SOURCE_DIR}/lib/src/media/MediaHttpHandler.cc)
     set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/media/MediaHttpHandler.cc)
 endif()
-if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/s3/GcsClient.cc)
+if(DROGON_BUILD_S3 AND EXISTS ${PROJECT_SOURCE_DIR}/lib/src/s3/GcsClient.cc)
     set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/s3/GcsClient.cc)
 endif()
-if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/s3/AzureBlobClient.cc)
+if(DROGON_BUILD_S3 AND EXISTS ${PROJECT_SOURCE_DIR}/lib/src/s3/AzureBlobClient.cc)
     set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/s3/AzureBlobClient.cc)
 endif()
 if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/plugins/DevTools.cc)
@@ -1363,7 +1379,7 @@ if (PkgConfig_FOUND)
     pkg_check_modules(GRPCPP IMPORTED_TARGET grpc++)
     pkg_check_modules(PROTOBUF IMPORTED_TARGET protobuf)
 endif ()
-if (GRPCPP_FOUND AND PROTOBUF_FOUND)
+if (DROGON_BUILD_GRPC AND GRPCPP_FOUND AND PROTOBUF_FOUND)
     add_definitions(-DUSE_GRPC)
     target_include_directories(
         ${PROJECT_NAME}
@@ -1374,7 +1390,7 @@ if (GRPCPP_FOUND AND PROTOBUF_FOUND)
     set(DROGON_SOURCES ${DROGON_SOURCES} grpc_lib/src/GrpcServer.cc)
     set(private_headers ${private_headers} grpc_lib/src/GrpcClientImpl.h)
 else ()
-    message(STATUS "libgrpc++ not found, gRPC client/server support disabled (skipped shim)")
+    message(STATUS "gRPC support disabled (DROGON_BUILD_GRPC=OFF or libgrpc++/protobuf not found; skipped shim)")
     set(DROGON_SOURCES ${DROGON_SOURCES} grpc_lib/src/GrpcClientSkipped.cc)
     set(DROGON_SOURCES ${DROGON_SOURCES} grpc_lib/src/GrpcServerSkipped.cc)
 endif ()
@@ -1509,9 +1525,15 @@ if (BUILD_CTL)
     set_property(TARGET ${ctl_targets} PROPERTY CXX_EXTENSIONS OFF)
 endif (BUILD_CTL)
 
-if(EXISTS ${PROJECT_SOURCE_DIR}/phase3_tests/phase3_tests.cc)
+if(EXISTS ${PROJECT_SOURCE_DIR}/phase3_tests/phase3_tests.cc AND
+   DROGON_BUILD_GRAPHQL AND DROGON_BUILD_MEDIA AND DROGON_BUILD_MCP)
     file(GLOB _phase3_test_sources CONFIGURE_DEPENDS
          ${PROJECT_SOURCE_DIR}/phase3_tests/*.cc)
+    foreach(_phase3_test_source IN LISTS _phase3_test_sources)
+        if(_phase3_test_source MATCHES "phase_b42_m[^/]*_tests\\.cc$")
+            list(REMOVE_ITEM _phase3_test_sources ${_phase3_test_source})
+        endif()
+    endforeach()
     add_executable(phase3_tests ${_phase3_test_sources})
     target_link_libraries(phase3_tests PRIVATE ${PROJECT_NAME})
     set_property(TARGET phase3_tests PROPERTY CXX_STANDARD ${DROGON_CXX_STANDARD})
@@ -1523,6 +1545,24 @@ if(EXISTS ${PROJECT_SOURCE_DIR}/phase3_tests/phase3_tests.cc)
     add_test(NAME phase3_tests COMMAND phase3_tests)
     set_tests_properties(phase3_tests PROPERTIES TIMEOUT 600)
 endif()
+
+file(GLOB _phase_b42_test_sources CONFIGURE_DEPENDS
+     ${PROJECT_SOURCE_DIR}/phase3_tests/phase_b42_m*_tests.cc)
+foreach(_phase_b42_test_source IN LISTS _phase_b42_test_sources)
+    get_filename_component(_phase_b42_test_name ${_phase_b42_test_source} NAME_WE)
+    add_executable(${_phase_b42_test_name} ${_phase_b42_test_source})
+    if(_phase_b42_test_name STREQUAL "phase_b42_m2_tests")
+        target_compile_definitions(${_phase_b42_test_name}
+                                   PRIVATE PHASE_B42_M2_STANDALONE_MAIN)
+    endif()
+    target_link_libraries(${_phase_b42_test_name} PRIVATE ${PROJECT_NAME})
+    set_property(TARGET ${_phase_b42_test_name} PROPERTY CXX_STANDARD ${DROGON_CXX_STANDARD})
+    set_property(TARGET ${_phase_b42_test_name} PROPERTY CXX_STANDARD_REQUIRED ON)
+    set_property(TARGET ${_phase_b42_test_name} PROPERTY CXX_EXTENSIONS OFF)
+    enable_testing()
+    add_test(NAME ${_phase_b42_test_name} COMMAND ${_phase_b42_test_name})
+    set_tests_properties(${_phase_b42_test_name} PROPERTIES TIMEOUT 600)
+endforeach()
 
 if(DROGON_BUILD_BENCHMARKS AND
    EXISTS ${PROJECT_SOURCE_DIR}/benchmarks/CMakeLists.txt)
@@ -1676,7 +1716,7 @@ endforeach()
 unset(_drogon_extra_header)
 file(GLOB _drogon_s3_headers CONFIGURE_DEPENDS
      ${PROJECT_SOURCE_DIR}/lib/inc/drogon/s3/*.h)
-if(_drogon_s3_headers)
+if(DROGON_BUILD_S3 AND _drogon_s3_headers)
     install(FILES ${_drogon_s3_headers}
             DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/s3)
 endif()
@@ -1700,7 +1740,7 @@ if(_drogon_jobs_headers)
 endif()
 file(GLOB _drogon_graphql_headers CONFIGURE_DEPENDS
      ${PROJECT_SOURCE_DIR}/lib/inc/drogon/graphql/*.h)
-if(_drogon_graphql_headers)
+if(DROGON_BUILD_GRAPHQL AND _drogon_graphql_headers)
     install(FILES ${_drogon_graphql_headers}
             DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/graphql)
 endif()
@@ -1843,7 +1883,7 @@ install(FILES ${DROGON_PLUGIN_HEADERS}
     DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/plugins)
 file(GLOB _drogon_media_headers CONFIGURE_DEPENDS
      ${PROJECT_SOURCE_DIR}/lib/inc/drogon/media/*.h)
-if(_drogon_media_headers)
+if(DROGON_BUILD_MEDIA AND _drogon_media_headers)
     install(FILES ${_drogon_media_headers}
             DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/media)
 endif()
@@ -1861,15 +1901,15 @@ if(EXISTS ${PROJECT_SOURCE_DIR}/lib/inc/drogon/wasm/WasmRuntime.h)
     install(FILES ${PROJECT_SOURCE_DIR}/lib/inc/drogon/wasm/WasmRuntime.h
             DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/wasm)
 endif()
-if(EXISTS ${PROJECT_SOURCE_DIR}/lib/inc/drogon/ai/LlmGateway.h)
+if(DROGON_BUILD_AI AND EXISTS ${PROJECT_SOURCE_DIR}/lib/inc/drogon/ai/LlmGateway.h)
     install(FILES ${PROJECT_SOURCE_DIR}/lib/inc/drogon/ai/LlmGateway.h
             DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/ai)
 endif()
-if(EXISTS ${PROJECT_SOURCE_DIR}/lib/inc/drogon/mcp/McpClient.h)
+if(DROGON_BUILD_MCP AND EXISTS ${PROJECT_SOURCE_DIR}/lib/inc/drogon/mcp/McpClient.h)
     install(FILES ${PROJECT_SOURCE_DIR}/lib/inc/drogon/mcp/McpClient.h
             DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/mcp)
 endif()
-if(EXISTS ${PROJECT_SOURCE_DIR}/lib/inc/drogon/mcp/McpServer.h)
+if(DROGON_BUILD_MCP AND EXISTS ${PROJECT_SOURCE_DIR}/lib/inc/drogon/mcp/McpServer.h)
     install(FILES ${PROJECT_SOURCE_DIR}/lib/inc/drogon/mcp/McpServer.h
             DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/mcp)
 endif()

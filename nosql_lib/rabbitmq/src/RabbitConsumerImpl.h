@@ -5,6 +5,7 @@
 #include <trantor/net/EventLoop.h>
 #include <trantor/utils/NonCopyable.h>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <future>
@@ -98,6 +99,10 @@ class RabbitConsumerImpl final
     };
     using ControlJobPtr = std::shared_ptr<ControlJob>;
     bool pollTick();
+    bool reconnectTick();
+    bool tryReconnectConsume();
+    void markConnectionLost(const RabbitException &error);
+    void setupConsumeOnConnection();
     void drainAckQueue();
     void drainControlQueue();
     bool enqueueControl(const ControlJobPtr &job);
@@ -151,6 +156,10 @@ class RabbitConsumerImpl final
     std::thread::id pollThreadId_{};
     std::shared_ptr<std::atomic<bool>> stopFlag_{
         std::make_shared<std::atomic<bool>>(false)};
+    std::atomic<bool> reconnecting_{false};
+    // Reconnect scheduling state, touched only by the poll thread.
+    std::chrono::steady_clock::time_point nextRetryAt_{};
+    int64_t reconnectBackoffMs_{100};
     std::atomic<bool> consuming_{false};
     std::atomic<bool> cancelRequested_{false};
     std::atomic<bool> connClosed_{false};

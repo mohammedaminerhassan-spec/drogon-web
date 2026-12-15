@@ -26,6 +26,16 @@ class Timer : public NonCopyable
     }
     void run() const;
     void restart(const TimePoint &now);
+    // Reinitialize an expired timer object for reuse by TimerQueue's
+    // free list. A fresh id is issued; the previous id must already
+    // have been erased from TimerQueue's id set by the caller.
+    void resetForReuse(const TimerCallback &cb,
+                       const TimePoint &when,
+                       const TimeInterval &interval);
+    void resetForReuse(TimerCallback &&cb,
+                       const TimePoint &when,
+                       const TimeInterval &interval);
+    void clearCallback();
     bool operator<(const Timer &t) const;
     bool operator>(const Timer &t) const;
     const TimePoint &when() const
@@ -44,9 +54,9 @@ class Timer : public NonCopyable
   private:
     TimerCallback callback_;
     TimePoint when_;
-    const TimeInterval interval_;
-    const bool repeat_;
-    const TimerId id_;
+    TimeInterval interval_;
+    bool repeat_;
+    TimerId id_;
     static std::atomic<TimerId> timersCreated_;
 };
 

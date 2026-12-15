@@ -53,7 +53,8 @@ class KafkaConsumerImpl final
     void setErrorCallback(KafkaExceptionCallback callback) override;
 
   private:
-    void pollOnce();
+    // Returns true when a message (data, EOF, or error) was consumed.
+    bool pollOnce(int timeoutMs);
     kafka_internal::TopicPartitionListPtr buildStoredOffsetList();
     void reportError(const KafkaException &error);
     void closeConsumer();
@@ -65,7 +66,7 @@ class KafkaConsumerImpl final
     int pollTimeoutMs_{100};
 
     std::mutex mutex_;
-    std::map<std::string, std::map<int32_t, int64_t>> storedOffsets_;
+    kafka_internal::OffsetWatermark offsets_;
     KafkaMessageCallback messageCallback_;
     KafkaRebalanceCallback rebalanceCallback_;
     KafkaExceptionCallback errorCallback_;

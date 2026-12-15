@@ -3,7 +3,9 @@
 #include "DbConnection.h"
 #include <drogon/orm/DbClient.h>
 #include <trantor/net/EventLoopThreadPool.h>
+#include <algorithm>
 #include <chrono>
+#include <optional>
 #include <deque>
 #include <functional>
 #include <list>
@@ -49,6 +51,12 @@ class DbClientImpl : public DbClient,
         const std::function<void(const std::shared_ptr<Transaction> &)>
             &callback,
         TransactionType transType = TransactionType::Deferred) override;
+    void newTransactionAsync(
+        Deadline deadline,
+        const std::function<void(const std::shared_ptr<Transaction> &)>
+            &callback,
+        TransactionType transType = TransactionType::Deferred) override;
+    void setMaxQueuedBytes(size_t bytes) override;
     bool hasAvailableConnections() const noexcept override;
 
     void setTimeout(double timeout) override
@@ -95,6 +103,28 @@ class DbClientImpl : public DbClient,
     std::deque<TransCallbackEntry> transCallbacks_;
 
     std::deque<std::shared_ptr<SqlCmd>> sqlCmdBuffer_;
+    size_t queuedCmdBytes_{0};
+    void addQueuedBytes(const SqlCmd &cmd)
+    {
+        queuedCmdBytes_ += sqlCmdApproxBytes(cmd);
+    }
+    void subQueuedBytes(const SqlCmd &cmd)
+    {
+        const size_t cost = sqlCmdApproxBytes(cmd);
+        queuedCmdBytes_ =
+            cost >= queuedCmdBytes_ ? 0 : queuedCmdBytes_ - cost;
+    }
+    bool queuedBytesExceeded(size_t cost) const noexcept
+    {
+        return maxQueuedBytes_ > 0 &&
+               cost > maxQueuedBytes_ -
+                          (std::min)(queuedCmdBytes_, maxQueuedBytes_);
+    }
+    void newTransactionAsyncImpl(
+        const std::function<void(const std::shared_ptr<Transaction> &)>
+            &callback,
+        TransactionType transType,
+        std::optional<std::chrono::duration<double>> waitTimeout);
 
     void handleNewTask(const DbConnectionPtr &connPtr);
     void execSqlWithTimeout(

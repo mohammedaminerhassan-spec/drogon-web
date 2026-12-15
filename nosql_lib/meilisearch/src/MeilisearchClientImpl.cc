@@ -1,4 +1,5 @@
 #include "MeilisearchClientImpl.h"
+#include "../../BoundedExecutor.h"
 
 #include <drogon/utils/Utilities.h>
 #include <trantor/utils/Logger.h>
@@ -234,35 +235,21 @@ void MeilisearchClientImpl::launch(
     Operation operation)
 {
     auto self = shared_from_this();
-    try
+    auto onRejected = exceptionCallback;
+    const bool submitted = sharedBoundedExecutor().trySubmit(
+        [self,
+         resultCallback = std::move(resultCallback),
+         exceptionCallback = std::move(exceptionCallback),
+         operation = std::move(operation)]() mutable {
+            self->runOp(std::move(resultCallback),
+                        std::move(exceptionCallback), operation);
+        });
+    if (!submitted && onRejected)
     {
-        std::thread(
-            [self,
-             resultCallback = std::move(resultCallback),
-             exceptionCallback = std::move(exceptionCallback),
-             operation = std::move(operation)]() mutable {
-                self->runOp(std::move(resultCallback),
-                            std::move(exceptionCallback), operation);
-            }).detach();
-    }
-    catch (const std::exception &e)
-    {
-        if (exceptionCallback)
-        {
-            exceptionCallback(MeilisearchException(
-                MeilisearchErrorCode::kInternalError,
-                std::string("failed to start Meilisearch worker thread: ") +
-                    e.what()));
-        }
-    }
-    catch (...)
-    {
-        if (exceptionCallback)
-        {
-            exceptionCallback(MeilisearchException(
-                MeilisearchErrorCode::kInternalError,
-                "failed to start Meilisearch worker thread"));
-        }
+        onRejected(MeilisearchException(
+            MeilisearchErrorCode::kOverloaded,
+            "Meilisearch operation rejected: shared worker pool is "
+            "overloaded"));
     }
 }
 

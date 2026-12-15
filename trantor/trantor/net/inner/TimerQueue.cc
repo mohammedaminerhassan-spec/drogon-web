@@ -172,6 +172,14 @@ TimerId TimerQueue::addTimer(const TimerCallback &cb,
                              const TimePoint &when,
                              const TimeInterval &interval)
 {
+    if (loop_->isInLoopThread())
+    {
+        // Same-thread insertion (runInLoop would also run inline),
+        // but sourced from the husk free list when possible.
+        TimerPtr timerPtr = acquireTimer(cb, when, interval);
+        addTimerInLoop(timerPtr);
+        return timerPtr->id();
+    }
     std::shared_ptr<Timer> timerPtr =
         std::make_shared<Timer>(cb, when, interval);
 
@@ -182,11 +190,54 @@ TimerId TimerQueue::addTimer(TimerCallback &&cb,
                              const TimePoint &when,
                              const TimeInterval &interval)
 {
+    if (loop_->isInLoopThread())
+    {
+        TimerPtr timerPtr = acquireTimer(std::move(cb), when, interval);
+        addTimerInLoop(timerPtr);
+        return timerPtr->id();
+    }
     std::shared_ptr<Timer> timerPtr =
         std::make_shared<Timer>(std::move(cb), when, interval);
 
     loop_->runInLoop([this, timerPtr]() { addTimerInLoop(timerPtr); });
     return timerPtr->id();
+}
+TimerPtr TimerQueue::acquireTimer(const TimerCallback &cb,
+                                  const TimePoint &when,
+                                  const TimeInterval &interval)
+{
+    loop_->assertInLoopThread();
+    if (!freeTimers_.empty())
+    {
+        TimerPtr timerPtr = freeTimers_.back();
+        freeTimers_.pop_back();
+        timerPtr->resetForReuse(cb, when, interval);
+        return timerPtr;
+    }
+    return std::make_shared<Timer>(cb, when, interval);
+}
+TimerPtr TimerQueue::acquireTimer(TimerCallback &&cb,
+                                  const TimePoint &when,
+                                  const TimeInterval &interval)
+{
+    loop_->assertInLoopThread();
+    if (!freeTimers_.empty())
+    {
+        TimerPtr timerPtr = freeTimers_.back();
+        freeTimers_.pop_back();
+        timerPtr->resetForReuse(std::move(cb), when, interval);
+        return timerPtr;
+    }
+    return std::make_shared<Timer>(std::move(cb), when, interval);
+}
+void TimerQueue::recycleTimer(const TimerPtr &timer)
+{
+    loop_->assertInLoopThread();
+    if (freeTimers_.size() < static_cast<size_t>(kMaxFreeTimers))
+    {
+        timer->clearCallback();
+        freeTimers_.push_back(timer);
+    }
 }
 void TimerQueue::addTimerInLoop(const TimerPtr &timer)
 {
@@ -263,7 +314,14 @@ void TimerQueue::reset(const std::vector<TimerPtr> &expired,
             else
             {
                 timerIdErase(timerPtr->id());
+                recycleTimer(timerPtr);
             }
+        }
+        else
+        {
+            // Invalidated before expiry: its id is already erased,
+            // so the husk can be recycled like a fired one-shot.
+            recycleTimer(timerPtr);
         }
     }
 #ifdef __linux__

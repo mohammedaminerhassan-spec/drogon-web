@@ -25,6 +25,21 @@
 
 namespace drogon
 {
+class HttpClientImpl;
+
+struct RequestCallbackParams
+{
+    RequestCallbackParams(HttpReqCallback &&cb,
+                          std::shared_ptr<HttpClientImpl> client)
+        : callback(std::move(cb)), clientPtr(std::move(client))
+    {
+    }
+
+    HttpReqCallback callback;
+    std::shared_ptr<HttpClientImpl> clientPtr;
+    bool timeoutFlag{false};
+};
+
 class HttpClientImpl final : public HttpClient,
                              public std::enable_shared_from_this<HttpClientImpl>
 {
@@ -355,6 +370,12 @@ class HttpClientImpl final : public HttpClient,
                                bool isHttp2,
                                int32_t http2StreamId,
                                bool idlePhase);
+    void armRequestDeadlineTimer();
+    void drainRequestDeadlines();
+    void fireRequestDeadline(
+        const std::shared_ptr<RequestCallbackParams> &params);
+    void storeCookie(Cookie &&cookie);
+    void pruneExpiredCookies();
     void completeHttp3Attempt(const HttpRequestPtr &req,
                               HttpReqCallback &&callback,
                               const HttpResponsePtr &resp,
@@ -418,11 +439,6 @@ class HttpClientImpl final : public HttpClient,
     std::atomic<bool> retryNonIdempotent_{false};
     std::atomic<size_t> dnsCacheTimeout_{600};
     mutable std::mutex ssrfPolicyMutex_;
-    // Secure by default: the tiered baseline policy (blocks cloud
-    // metadata/link-local/unspecified/multicast, allows loopback and
-    // private) is installed from construction. setSsrfPolicy() replaces
-    // it with a strict policy; disableSsrfGuard() is the explicit
-    // opt-out and the only way back to no protection.
     std::shared_ptr<const security::SsrfPolicy> ssrfPolicy_{
         std::make_shared<const security::SsrfPolicy>(
             security::SsrfGuard::tieredDefaultPolicy())};
@@ -441,6 +457,32 @@ class HttpClientImpl final : public HttpClient,
     std::shared_ptr<HappyEyeballsRace> happyEyeballsRace_;
     uint64_t happyEyeballsGenerationCounter_{0};
     uint64_t streamSequence_{0};
+    struct DeadlineEntry
+    {
+        std::chrono::steady_clock::time_point deadline{};
+        uint64_t sequence{0};
+        std::weak_ptr<RequestCallbackParams> params;
+    };
+    struct DeadlineEntryLater
+    {
+        bool operator()(const DeadlineEntry &lhs,
+                        const DeadlineEntry &rhs) const
+        {
+            if (lhs.deadline != rhs.deadline)
+                return lhs.deadline > rhs.deadline;
+            return lhs.sequence > rhs.sequence;
+        }
+    };
+    std::priority_queue<DeadlineEntry,
+                        std::vector<DeadlineEntry>,
+                        DeadlineEntryLater>
+        requestDeadlines_;
+    trantor::TimerId requestDeadlineTimerId_{trantor::InvalidTimerId};
+    std::chrono::steady_clock::time_point requestDeadlineTimerAt_{};
+    bool requestDeadlineTimerArmed_{false};
+    uint64_t requestDeadlineSequence_{0};
+    size_t validCookiesBytes_{0};
+    bool cookieOversizeWarned_{false};
 };
 
 using HttpClientImplPtr = std::shared_ptr<HttpClientImpl>;

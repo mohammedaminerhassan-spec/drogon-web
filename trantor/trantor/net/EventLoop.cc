@@ -48,6 +48,12 @@ int createEventfd()
 const int kPollTimeMs = 10000;
 #endif
 thread_local EventLoop *t_loopInThisThread = nullptr;
+// Fairness budget for doRunInLoopFuncs: at most this many queued
+// functors (and at most ~2 ms, checked every 256 functors) run per
+// loop iteration. Leftover work is deferred to the next iteration,
+// which is reached promptly because an exhausted budget re-wakes
+// the loop (see doRunInLoopFuncs).
+const std::size_t kMaxFuncsPerTurn = 1024;
 
 EventLoop::EventLoop()
     : looping_(false),
@@ -100,9 +106,6 @@ void EventLoop::resetAfterFork()
 }
 EventLoop::~EventLoop()
 {
-    // An EventLoop that never ran loop() (e.g. only used as a timer
-    // registrar) must not leave a dangling thread-local pointer to
-    // this destroyed object behind.
     if (t_loopInThisThread == this)
         t_loopInThisThread = nullptr;
 #ifdef _WIN32
@@ -283,9 +286,77 @@ void EventLoop::abortNotInLoopThread()
     throw std::logic_error(
         "EventLoop API called from a thread other than its loop thread");
 }
+bool EventLoop::enqueueToRing(const Func &cb, std::uint64_t &ticket)
+{
+    if (funcs_.tryEnqueue(cb, &ticket))
+        return true;
+    // Ring full: a concurrent consumer may free a cell at any moment.
+    // A short bounded retry covers that transient; the loop thread
+    // itself cannot free cells while it is producing, so it spills
+    // immediately instead of spinning. Each retry consumes a fresh
+    // ticket; the ticket handed to the spill path is the last one,
+    // which keeps this producer's tickets strictly increasing.
+    if (isInLoopThread())
+        return false;
+    for (int attempt = 0; attempt < 32; ++attempt)
+    {
+        if (funcs_.tryEnqueue(cb, &ticket))
+            return true;
+    }
+    return false;
+}
+bool EventLoop::enqueueToRing(Func &&cb, std::uint64_t &ticket)
+{
+    if (funcs_.tryEnqueue(std::move(cb), &ticket))
+        return true;
+    if (isInLoopThread())
+        return false;
+    for (int attempt = 0; attempt < 32; ++attempt)
+    {
+        if (funcs_.tryEnqueue(std::move(cb), &ticket))
+            return true;
+    }
+    return false;
+}
+void EventLoop::spillFunc(std::uint64_t ticket, Func &&cb)
+{
+    std::lock_guard<std::mutex> lock(overflowMutex_);
+    overflowFuncs_.push_back(
+        std::make_pair(ticket, std::move(cb)));
+    overflowPending_.store(true, std::memory_order_relaxed);
+}
+bool EventLoop::peekOverflowTicket(std::uint64_t &ticket)
+{
+    std::lock_guard<std::mutex> lock(overflowMutex_);
+    if (overflowFuncs_.empty())
+    {
+        overflowPending_.store(false, std::memory_order_relaxed);
+        return false;
+    }
+    ticket = overflowFuncs_.front().first;
+    return true;
+}
+bool EventLoop::dequeueOverflow(Func &output)
+{
+    std::lock_guard<std::mutex> lock(overflowMutex_);
+    if (overflowFuncs_.empty())
+    {
+        overflowPending_.store(false, std::memory_order_relaxed);
+        return false;
+    }
+    output = std::move(overflowFuncs_.front().second);
+    overflowFuncs_.pop_front();
+    if (overflowFuncs_.empty())
+        overflowPending_.store(false, std::memory_order_relaxed);
+    return true;
+}
 void EventLoop::queueInLoop(const Func &cb)
 {
-    funcs_.enqueue(cb);
+    std::uint64_t ticket = 0;
+    if (!enqueueToRing(cb, ticket))
+    {
+        spillFunc(ticket, Func(cb));
+    }
     if (!isInLoopThread() || !looping_.load(std::memory_order_acquire))
     {
         wakeup();
@@ -293,7 +364,11 @@ void EventLoop::queueInLoop(const Func &cb)
 }
 void EventLoop::queueInLoop(Func &&cb)
 {
-    funcs_.enqueue(std::move(cb));
+    std::uint64_t ticket = 0;
+    if (!enqueueToRing(std::move(cb), ticket))
+    {
+        spillFunc(ticket, std::move(cb));
+    }
     if (!isInLoopThread() || !looping_.load(std::memory_order_acquire))
     {
         wakeup();
@@ -352,11 +427,6 @@ TimerId EventLoop::runEvery(double interval, Func &&cb)
 }
 void EventLoop::invalidateTimer(TimerId id)
 {
-    // Queueing through runInLoop is safe before the loop starts (the
-    // erase runs on the first iteration) and after it stops (the
-    // queued functor is destroyed with the loop's queue, never run).
-    // Dropping the erase merely because the loop is not running yet
-    // silently keeps timers the caller already cancelled.
     if (timerQueue_)
         timerQueue_->invalidateTimer(id);
 }
@@ -366,25 +436,67 @@ void EventLoop::doRunInLoopFuncs()
     {
         auto callingFlagCleaner =
             makeScopeExit([this]() { callingFuncs_ = false; });
-        while (!funcs_.empty())
+        const auto turnDeadline = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(2);
+        std::size_t done = 0;
+        bool budgetExhausted = false;
+        while (done < kMaxFuncsPerTurn)
         {
             Func func;
-            while (funcs_.dequeue(func))
+            bool gotFunc = false;
+            // Merge ring and spill by enqueue ticket so a producer's
+            // tasks keep FIFO order across the two tiers (including
+            // tasks queued before loop() started, where the ring
+            // holds the oldest tickets and the spill the rest).
+            std::uint64_t ringTicket = 0;
+            const bool ringReady = funcs_.peekHeadTicket(ringTicket);
+            if (overflowPending_.load(std::memory_order_relaxed))
             {
-                try
+                std::uint64_t spillTicket = 0;
+                if (peekOverflowTicket(spillTicket) &&
+                    (!ringReady || spillTicket < ringTicket))
                 {
-                    func();
-                }
-                catch (const std::exception &e)
-                {
-                    LOG_ERROR << "Exception in queued loop callback: "
-                              << e.what();
-                }
-                catch (...)
-                {
-                    LOG_ERROR << "Unknown exception in queued loop callback";
+                    gotFunc = dequeueOverflow(func);
                 }
             }
+            if (!gotFunc && !funcs_.tryDequeue(func))
+            {
+                break;
+            }
+            try
+            {
+                func();
+            }
+            catch (const std::exception &e)
+            {
+                LOG_ERROR << "Exception in queued loop callback: "
+                          << e.what();
+            }
+            catch (...)
+            {
+                LOG_ERROR << "Unknown exception in queued loop callback";
+            }
+            ++done;
+            if ((done & 0xFF) == 0 &&
+                std::chrono::steady_clock::now() > turnDeadline)
+            {
+                budgetExhausted = true;
+                break;
+            }
+        }
+        if (done == kMaxFuncsPerTurn)
+        {
+            budgetExhausted = true;
+        }
+        if (budgetExhausted)
+        {
+            // Remaining work stays queued for the next iteration.
+            // Wake the loop so the next poll returns promptly even
+            // when the leftover tasks were queued from this thread
+            // (which never writes the wakeup fd itself). If a
+            // cross-thread producer already wrote the eventfd,
+            // wakeup() sees the pending flag and does nothing.
+            wakeup();
         }
     }
 }

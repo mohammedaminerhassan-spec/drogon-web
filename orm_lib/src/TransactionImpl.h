@@ -2,6 +2,7 @@
 
 #include "DbConnection.h"
 #include <drogon/orm/DbClient.h>
+#include <algorithm>
 #include <chrono>
 #include <deque>
 #include <functional>
@@ -128,14 +129,27 @@ class TransactionImpl : public Transaction,
         callback(shared_from_this());
     }
 
+    void newTransactionAsync(
+        Deadline,
+        const std::function<void(const std::shared_ptr<Transaction> &)>
+            &callback,
+        TransactionType) override
+    {
+        callback(shared_from_this());
+    }
+
+    void setMaxQueuedBytes(size_t bytes) override
+    {
+        maxQueuedBytes_ = bytes;
+        if (connectionPtr_)
+        {
+            connectionPtr_->setMaxQueuedBytes(bytes);
+        }
+    }
+
     std::function<void()> usedUpCallback_;
     bool isCommitedOrRolledback_{false};
     bool isWorking_{false};
-    // Set on the loop thread: commit/rollback requested while commands
-    // are still queued or in flight. The drain in execNewTask performs
-    // the commit once the queue empties; the destructor stays out of
-    // the way (the queued operation holds shared_from_this captures
-    // until it completes and releases the connection itself).
     bool commitRequested_{false};
     bool rollbackRequested_{false};
     void doCommitExec();
@@ -159,6 +173,24 @@ class TransactionImpl : public Transaction,
 
     using SqlCmdPtr = std::shared_ptr<SqlCmd>;
     std::deque<SqlCmdPtr> sqlCmdBuffer_;
+    size_t queuedCmdBytes_{0};
+    void addQueuedBytes(const SqlCmd &cmd)
+    {
+        queuedCmdBytes_ += sqlCmdApproxBytes(cmd.sql_, cmd.lengths_);
+    }
+    void subQueuedBytes(const SqlCmd &cmd)
+    {
+        const size_t cost = sqlCmdApproxBytes(cmd.sql_, cmd.lengths_);
+        queuedCmdBytes_ = cost >= queuedCmdBytes_
+                              ? 0
+                              : queuedCmdBytes_ - cost;
+    }
+    bool queuedBytesExceeded(size_t cost) const noexcept
+    {
+        return maxQueuedBytes_ > 0 &&
+               cost > maxQueuedBytes_ - (std::min)(queuedCmdBytes_,
+                                                    maxQueuedBytes_);
+    }
     friend class DbClientImpl;
     friend class DbClientLockFree;
     void doBegin();

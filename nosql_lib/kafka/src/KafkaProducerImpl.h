@@ -42,7 +42,8 @@ class KafkaProducerImpl final
     };
 
     rd_kafka_topic_t *topicFor(const std::string &topic);
-    void pollOnce();
+    // Returns true when an event was handled.
+    bool pollOnce(int timeoutMs);
     void handleEvent(rd_kafka_event_t *event);
     void handleDelivery(const rd_kafka_message_t *message);
 

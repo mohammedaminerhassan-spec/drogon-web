@@ -111,19 +111,59 @@ void EventLoopThread::wait()
     thread_.join();
 }
 
+void EventLoopThread::setAssignedCpu(int cpu)
+{
+    assignedCpu_.store(cpu, std::memory_order_relaxed);
+}
+#ifdef __linux__
+void EventLoopThread::applyAssignedAffinity()
+{
+    const int cpu = assignedCpu_.load(std::memory_order_relaxed);
+    if (cpu < 0)
+        return;
+    static thread_local bool assignedPinned = false;
+    if (assignedPinned)
+        return;
+    if (pinCurrentThreadToCpu(cpu))
+    {
+        assignedPinned = true;
+    }
+    else if (!gAffinityErrorLogged.exchange(true, std::memory_order_relaxed))
+    {
+        LOG_ERROR << "pinCurrentThreadToCpu(cpu=" << cpu
+                  << ") failed (continuing without affinity)";
+    }
+}
+#else
+void EventLoopThread::applyAssignedAffinity()
+{
+}
+#endif
+void EventLoopThread::applyAffinity()
+{
+    if (assignedCpu_.load(std::memory_order_relaxed) >= 0)
+    {
+        applyAssignedAffinity();
+    }
+    else
+    {
+        applyCpuAffinityIfEnabled();
+    }
+}
+
 void EventLoopThread::loopFuncs()
 {
 #ifdef __linux__
     ::prctl(PR_SET_NAME, loopThreadName_.c_str());
 #endif
-    applyCpuAffinityIfEnabled();
+    applyAffinity();
     thread_local static std::shared_ptr<EventLoop> loop =
         std::make_shared<EventLoop>();
     loop->queueInLoop([this]() { promiseForLoop_.set_value(1); });
     promiseForLoopPointer_.set_value(loop);
     auto f = promiseForRun_.get_future();
     (void)f.get();
-    applyCpuAffinityIfEnabled();
+    applyAffinity();
     loop->loop();
 }
 

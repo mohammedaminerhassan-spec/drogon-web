@@ -75,6 +75,8 @@ IoUringPoller::~IoUringPoller()
         registeredBuffers_ = false;
     }
     pendingSends_.clear();
+    sendKeyById_.clear();
+    pendingSendKeys_.clear();
 }
 
 bool IoUringPoller::initRing()
@@ -325,16 +327,30 @@ bool IoUringPoller::prepareIoUringSend(int fd,
     {
         return false;
     }
+    // Ownership guard: the same (fd, buffer, length) must not be
+    // submitted twice while the first SQE is still outstanding. The
+    // kernel reads the buffer asynchronously until the completion
+    // CQE (for SEND_ZC, until the non-notification CQE), so a second
+    // submission would double-own the buffer. Checked before getSqe()
+    // so a rejected duplicate does not consume an SQE slot.
+    const PendingSendKey key{fd, data, len};
+    if (pendingSendKeys_.count(key) != 0)
+        return false;
+    const std::uint64_t id = nextSendId_;
+    if (pendingSends_.count(id) != 0)
+        return false;
     struct io_uring_sqe *sqe = getSqe();
     if (sqe == nullptr)
         return false;
-    const std::uint64_t id = nextSendId_++;
+    ++nextSendId_;
     if (zeroCopy)
         io_uring_prep_send_zc(sqe, fd, data, len, 0, 0);
     else
         io_uring_prep_send(sqe, fd, data, len, 0);
     sqe->user_data = (id << 3) | kTagSend;
     pendingSends_.emplace(id, std::move(completion));
+    sendKeyById_.emplace(id, key);
+    pendingSendKeys_.insert(key);
     return true;
 }
 
@@ -453,6 +469,8 @@ void IoUringPoller::resetAfterFork()
     supportsSendZc_ = false;
     supportsRecv_ = false;
     pendingSends_.clear();
+    sendKeyById_.clear();
+    pendingSendKeys_.clear();
     stagedByChannel_.clear();
     multishotArmed_.clear();
     multishotCancelAwaiting_.clear();
@@ -804,6 +822,17 @@ void IoUringPoller::poll(int timeoutMs, ChannelList *activeChannels)
             {
                 SendCompletion completion = std::move(sendIt->second);
                 pendingSends_.erase(sendIt);
+                // Release the buffer key before invoking the
+                // completion so a resubmission from inside the
+                // callback is not rejected as a duplicate. The
+                // notification CQE of a SEND_ZC send was skipped
+                // above, so the kernel is done with the buffer here.
+                auto keyIt = sendKeyById_.find(sendId);
+                if (keyIt != sendKeyById_.end())
+                {
+                    pendingSendKeys_.erase(keyIt->second);
+                    sendKeyById_.erase(keyIt);
+                }
                 if (completion)
                     completion(static_cast<std::int64_t>(res));
             }

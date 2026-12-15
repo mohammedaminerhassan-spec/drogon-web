@@ -16,6 +16,7 @@
 #include <trantor/utils/NonCopyable.h>
 #include <trantor/net/TcpConnection.h>
 #include <algorithm>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -68,6 +69,8 @@ class HttpRequestImpl : public HttpRequest
         version_ = Version::kUnknown;
         flagForParsingJson_ = false;
         headers_.clear();
+        headerViews_.clear();
+        headersMaterialized_ = false;
         cookies_.clear();
         contentLengthHeaderValue_.reset();
         realContentLength_ = 0;
@@ -91,10 +94,6 @@ class HttpRequestImpl : public HttpRequest
         cacheFilePtr_.reset();
         expectPtr_.reset();
         content_.clear();
-        // Retain up to 256 KiB: pooled requests reallocate on every
-        // cycle above the old 8 KiB threshold (the common 64 KiB POST
-        // paid a fresh large alloc per request). The parser pool caps
-        // retained objects per connection, bounding worst-case RSS.
         if (content_.capacity() > 262144)
             std::string().swap(content_);
         contentType_ = CT_TEXT_PLAIN;
@@ -360,12 +359,15 @@ class HttpRequestImpl : public HttpRequest
 
     void removeHeaderBy(const std::string &lowerKey)
     {
+        materializeHeaders();
         headers_.erase(lowerKey);
     }
 
     void clearHeaders() override
     {
         headers_.clear();
+        headerViews_.clear();
+        headersMaterialized_ = true;
     }
 
     const std::string &getHeader(std::string field) const override
@@ -376,6 +378,7 @@ class HttpRequestImpl : public HttpRequest
 
     const std::string &getHeaderBy(const std::string &lowerField) const
     {
+        materializeHeaders();
         static const std::string defaultVal;
         auto it = headers_.find(lowerField);
         if (it != headers_.end())
@@ -384,6 +387,13 @@ class HttpRequestImpl : public HttpRequest
         }
         return defaultVal;
     }
+
+    // Zero-copy header lookup for framework hot paths: searches the
+    // arena-backed views (or the materialized map) without building
+    // the map. Key matching is case-insensitive. Returns an empty
+    // view when the header is absent or present with an empty value,
+    // mirroring getHeaderBy.
+    std::string_view findHeaderView(std::string_view lowerField) const;
 
     const std::string &getCookie(const std::string &field) const override
     {
@@ -398,6 +408,7 @@ class HttpRequestImpl : public HttpRequest
 
     const SafeStringMap<std::string> &headers() const override
     {
+        materializeHeaders();
         return headers_;
     }
 
@@ -469,6 +480,7 @@ class HttpRequestImpl : public HttpRequest
     {
         if (!isValidHeader(field, value))
             return;
+        materializeHeaders();
         internal::lowercaseAsciiInPlace(field);
         headers_[std::move(field)] = value;
     }
@@ -477,6 +489,7 @@ class HttpRequestImpl : public HttpRequest
     {
         if (!isValidHeader(field, value))
             return;
+        materializeHeaders();
         internal::lowercaseAsciiInPlace(field);
         headers_[std::move(field)] = std::move(value);
     }
@@ -680,8 +693,8 @@ class HttpRequestImpl : public HttpRequest
         if (!flagForParsingContentType_)
         {
             flagForParsingContentType_ = true;
-            auto &contentTypeString = getHeaderBy("content-type");
-            if (contentTypeString == "")
+            auto contentTypeString = findHeaderView("content-type");
+            if (contentTypeString.empty())
             {
                 contentType_ = CT_NONE;
             }
@@ -692,12 +705,15 @@ class HttpRequestImpl : public HttpRequest
 
                 if (contentType_ == CT_NONE)
                     contentType_ = CT_CUSTOM;
-                contentTypeString_ = contentTypeString;
+                contentTypeString_ = std::string(contentTypeString);
             }
         }
     }
 
   private:
+    void materializeHeaders() const;
+    bool addHeaderViewLine(std::string_view line);
+    void parseCookieHeader(std::string_view value);
     void parseParameters() const;
 
     void parseParametersOnce() const
@@ -731,7 +747,18 @@ class HttpRequestImpl : public HttpRequest
     bool pathEncode_{true};
     std::string_view matchedPathPattern_{""};
     std::string query_;
-    SafeStringMap<std::string> headers_;
+    struct HeaderView
+    {
+        std::string_view name;
+        std::string_view value;
+        uint32_t hash{0};
+    };
+    // Parsed headers live in arena-backed views (name lowercased at
+    // parse time) until materializeHeaders() builds headers_ from
+    // them. headersMaterialized_ is true once headers_ is authoritative.
+    mutable SafeStringMap<std::string> headers_;
+    mutable std::vector<HeaderView> headerViews_;
+    mutable bool headersMaterialized_{false};
     SafeStringMap<std::string> cookies_;
     std::optional<size_t> contentLengthHeaderValue_;
     size_t realContentLength_{0};

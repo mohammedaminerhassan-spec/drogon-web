@@ -564,8 +564,10 @@ class DROGON_EXPORT SqlBinder : public trantor::NonCopyable
             return operator<<((double)f);
         }
         char buffer[64];
-        const int len =
-            std::snprintf(buffer, sizeof(buffer), "%f", static_cast<double>(f));
+        const int len = std::snprintf(buffer,
+                                      sizeof(buffer),
+                                      "%.9g",
+                                      static_cast<double>(f));
         if (len < 0 || static_cast<size_t>(len) >= sizeof(buffer))
         {
             return operator<<(std::to_string(f));

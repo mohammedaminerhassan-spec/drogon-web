@@ -288,9 +288,6 @@ bool ruleMatches(const AbacRequest &request, const AbacRule &rule) noexcept
 {
     if (rule.conditions.empty())
     {
-        // Only an unconditional Deny (kill-switch) may match without
-        // conditions. An unconditional Permit never matches, even if a
-        // caller evaluates a policy that bypassed validateAbacPolicy.
         return rule.effect == AbacEffect::Deny;
     }
     for (const AbacCondition &condition : rule.conditions)
@@ -514,11 +511,6 @@ bool validateAbacPolicy(const AbacPolicy &policy,
                 errorOut = "rule has too many conditions";
                 return false;
             }
-            // A Permit rule with no conditions matches every request
-            // (vacuous truth), which is almost certainly a policy typo
-            // rather than intent. Deny rules may stay unconditional as
-            // kill-switches. Evaluator additionally treats empty Permit
-            // rules as non-matching, defense in depth.
             if (rule.effect == AbacEffect::Permit && rule.conditions.empty())
             {
                 errorOut =
@@ -686,14 +678,27 @@ AbacPolicyStore::AbacPolicyStore(AbacPolicy initialPolicy)
 {
     std::string error;
     if (validateAbacPolicy(initialPolicy, error))
+    {
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+        policy_.store(std::make_shared<const AbacPolicy>(
+            std::move(initialPolicy)));
+#else
         policy_ = std::make_shared<const AbacPolicy>(
             std::move(initialPolicy));
+#endif
+    }
 }
 
 std::shared_ptr<const AbacPolicy> AbacPolicyStore::snapshot() const
 {
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+    return policy_.load();
+#else
     std::lock_guard<std::mutex> lock(mutex_);
     return policy_;
+#endif
 }
 
 bool AbacPolicyStore::reload(AbacPolicy policy,
@@ -706,8 +711,13 @@ bool AbacPolicyStore::reload(AbacPolicy policy,
             return false;
         auto next = std::make_shared<const AbacPolicy>(
             std::move(policy));
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+        policy_.store(std::move(next));
+#else
         std::lock_guard<std::mutex> lock(mutex_);
         policy_ = std::move(next);
+#endif
         return true;
     }
     catch (...)

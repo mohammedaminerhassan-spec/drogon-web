@@ -27,18 +27,10 @@ TransactionImpl::~TransactionImpl()
     assert(sqlCmdBuffer_.empty());
     if (commitRequested_ || rollbackRequested_)
     {
-        // A queued commit/rollback owns connection release; the queued
-        // work holds shared_from_this captures, so reaching here with
-        // either flag set means that work already claimed the cleanup
-        // callbacks. Never queue a second, competing rollback.
         return;
     }
     if (!isCommitedOrRolledback_)
     {
-        // Destroying a transaction that was neither committed nor rolled
-        // back must discard its work. Committing here (the previous
-        // behavior) silently persisted partial operations whenever a
-        // transaction object simply went out of scope.
         LOG_WARN << "Transaction destroyed without commit or rollback; "
                     "rolling back";
         auto loop = connectionPtr_->loop();
@@ -96,10 +88,6 @@ void TransactionImpl::commit()
         if (thisPtr->isCommitedOrRolledback_ || thisPtr->commitRequested_)
             return;
         thisPtr->commitRequested_ = true;
-        // Route through the transaction queue: if commands are queued
-        // or in flight, execNewTask() performs the commit once the
-        // queue drains. Executing "commit" directly on the connection
-        // here would interleave with (or precede) those commands.
         if (!thisPtr->isWorking_ && thisPtr->sqlCmdBuffer_.empty())
         {
             thisPtr->doCommitExec();
@@ -109,10 +97,6 @@ void TransactionImpl::commit()
 
 void TransactionImpl::doCommitExec()
 {
-    // Loop thread only, queue drained: safe to exec on the connection.
-    // Mark first: the destructor must not roll back once commit starts,
-    // even if this object is destroyed immediately afterwards. The
-    // callbacks move into the exec callbacks below, exactly once.
     isCommitedOrRolledback_ = true;
     auto conn = connectionPtr_;
     auto ucb = std::move(usedUpCallback_);
@@ -219,6 +203,14 @@ void TransactionImpl::execSqlInLoop(
         }
         else
         {
+            const size_t cost = sqlCmdApproxBytes(sql, length);
+            if (queuedBytesExceeded(cost))
+            {
+                exceptCallback(std::make_exception_ptr(Failure(
+                    "Too many queries in buffer (queued bytes limit "
+                    "exceeded)")));
+                return;
+            }
             auto cmdPtr = std::make_shared<SqlCmd>();
             cmdPtr->sql_ = std::move(sql);
             cmdPtr->parametersNumber_ = paraNum;
@@ -229,6 +221,7 @@ void TransactionImpl::execSqlInLoop(
             cmdPtr->exceptionCallback_ = std::move(exceptCallback);
             cmdPtr->deadline_ = deadline;
             cmdPtr->thisPtr_ = thisPtr;
+            addQueuedBytes(*cmdPtr);
             thisPtr->sqlCmdBuffer_.push_back(std::move(cmdPtr));
         }
     }
@@ -262,6 +255,7 @@ void TransactionImpl::rollback()
                 LOG_ERROR << "Transaction roll back error";
             };
             cmdPtr->isRollbackCmd_ = true;
+            thisPtr->addQueuedBytes(*cmdPtr);
             thisPtr->sqlCmdBuffer_.push_front(std::move(cmdPtr));
             return;
         }
@@ -298,6 +292,7 @@ void TransactionImpl::execNewTask()
         {
             auto cmd = std::move(sqlCmdBuffer_.front());
             sqlCmdBuffer_.pop_front();
+            subQueuedBytes(*cmd);
             if (!cmd->isRollbackCmd_ &&
                 drogon::internal::deadlineExpired(cmd->deadline_))
             {
@@ -367,6 +362,7 @@ void TransactionImpl::failBufferedCommands(const std::exception_ptr &ePtr)
 {
     std::deque<SqlCmdPtr> pendingCmds;
     pendingCmds.swap(sqlCmdBuffer_);
+    queuedCmdBytes_ = 0;
     for (auto &cmd : pendingCmds)
     {
         cmd->thisPtr_.reset();
@@ -446,6 +442,12 @@ void TransactionImpl::execSqlInLoopWithTimeout(
     std::chrono::duration<double> timeoutDuration,
     Deadline deadline)
 {
+    if (isWorking_ && queuedBytesExceeded(sqlCmdApproxBytes(sql, length)))
+    {
+        ecb(std::make_exception_ptr(Failure(
+            "Too many queries in buffer (queued bytes limit exceeded)")));
+        return;
+    }
     auto thisPtr = shared_from_this();
     std::weak_ptr<TransactionImpl> weakPtr = thisPtr;
     auto commandPtr = std::make_shared<std::weak_ptr<SqlCmd>>();
@@ -468,6 +470,7 @@ void TransactionImpl::execSqlInLoopWithTimeout(
                 {
                     if (cmdPtr == *iter)
                     {
+                        thisPtr->subQueuedBytes(**iter);
                         thisPtr->sqlCmdBuffer_.erase(iter);
                         break;
                     }
@@ -529,6 +532,7 @@ void TransactionImpl::execSqlInLoopWithTimeout(
 
         cmdPtr->deadline_ = deadline;
         cmdPtr->thisPtr_ = thisPtr;
+        thisPtr->addQueuedBytes(*cmdPtr);
         thisPtr->sqlCmdBuffer_.push_back(cmdPtr);
         *commandPtr = cmdPtr;
     }

@@ -35,7 +35,6 @@ class TRANTOR_EXPORT SerialTaskQueue : public TaskQueue
                    ? loopThread_.getLoop()->isCallingFunctions()
                    : false;
     }
-    size_t getTaskCount();
     void stop();
 
   protected:

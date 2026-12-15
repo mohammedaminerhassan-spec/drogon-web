@@ -7,11 +7,15 @@
 #include <drogon/utils/Utilities.h>
 #include <drogon/HttpRequest.h>
 #include <atomic>
+#include <charconv>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <vector>
 
 namespace drogon
 {
@@ -138,6 +142,153 @@ inline long double getHandlerArgumentValue<long double>(std::string &&p)
     return std::stold(p);
 }
 
+// Cursor-path conversion helpers. These replicate the std::stoi-family
+// contract used by the specializations above (leading whitespace is
+// skipped, a trailing suffix is ignored, invalid_argument when no
+// digits are present, out_of_range on overflow) without allocating a
+// std::string or throwing across the common case.
+inline const char *skipBinderSpace(const char *begin, const char *end)
+{
+    while (begin < end &&
+           (*begin == ' ' || *begin == '\t' || *begin == '\n' ||
+            *begin == '\v' || *begin == '\f' || *begin == '\r'))
+    {
+        ++begin;
+    }
+    return begin;
+}
+
+template <typename T>
+inline const char *binderStoName()
+{
+    if constexpr (std::is_same_v<T, int>)
+        return "stoi";
+    else if constexpr (std::is_same_v<T, long>)
+        return "stol";
+    else if constexpr (std::is_same_v<T, long long>)
+        return "stoll";
+    else if constexpr (std::is_same_v<T, unsigned long>)
+        return "stoul";
+    else if constexpr (std::is_same_v<T, unsigned long long>)
+        return "stoull";
+    else if constexpr (std::is_same_v<T, float>)
+        return "stof";
+    else if constexpr (std::is_same_v<T, double>)
+        return "stod";
+    else
+        return "stold";
+}
+
+template <typename T>
+inline T parseBinderIntegral(const std::string &p)
+{
+    const char *begin = skipBinderSpace(p.data(), p.data() + p.size());
+    const char *const end = p.data() + p.size();
+    bool negative = false;
+    if (begin < end && (*begin == '+' || *begin == '-'))
+    {
+        negative = *begin == '-';
+        ++begin;
+    }
+    if (begin >= end || *begin < '0' || *begin > '9')
+        throw std::invalid_argument(binderStoName<T>());
+    unsigned long long magnitude = 0;
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+    const auto parsed = std::from_chars(begin, end, magnitude);
+    if (parsed.ec == std::errc::result_out_of_range)
+        throw std::out_of_range(binderStoName<T>());
+#else
+    for (const char *digit = begin; digit < end && *digit >= '0' &&
+                                       *digit <= '9';
+         ++digit)
+    {
+        const unsigned int value = static_cast<unsigned int>(*digit - '0');
+        if (magnitude >
+            ((std::numeric_limits<unsigned long long>::max)() - value) / 10)
+            throw std::out_of_range(binderStoName<T>());
+        magnitude = magnitude * 10 + value;
+    }
+#endif
+    if constexpr (std::is_signed_v<T>)
+    {
+        const unsigned long long limit =
+            static_cast<unsigned long long>(
+                (std::numeric_limits<T>::max)()) +
+            (negative ? 1ULL : 0ULL);
+        if (magnitude > limit)
+            throw std::out_of_range(binderStoName<T>());
+        if (!negative)
+            return static_cast<T>(magnitude);
+        if (magnitude == limit)
+            return (std::numeric_limits<T>::min)();
+        return static_cast<T>(-static_cast<long long>(magnitude));
+    }
+    else
+    {
+        if (magnitude >
+            static_cast<unsigned long long>((std::numeric_limits<T>::max)()))
+            throw std::out_of_range(binderStoName<T>());
+        return negative ? static_cast<T>(0ULL - magnitude)
+                        : static_cast<T>(magnitude);
+    }
+}
+
+template <typename T>
+inline T parseBinderFloating(const std::string &p)
+{
+    const char *begin = skipBinderSpace(p.data(), p.data() + p.size());
+    const char *const end = p.data() + p.size();
+    const char *valueBegin = begin;
+    if (valueBegin < end &&
+        (*valueBegin == '+' || *valueBegin == '-'))
+    {
+        if (*valueBegin == '+')
+            ++valueBegin;
+    }
+    // std::stof also accepts hex floats and inf/nan spellings, which
+    // std::from_chars does not; keep those on the legacy path.
+    if (valueBegin >= end ||
+        (*valueBegin >= 'a' && *valueBegin <= 'z') ||
+        (*valueBegin >= 'A' && *valueBegin <= 'Z'))
+    {
+        return getHandlerArgumentValue<T>(std::string(p));
+    }
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L && \
+    !defined(_LIBCPP_VERSION)
+    T value{};
+    const auto parsed = std::from_chars(valueBegin, end, value);
+    if (parsed.ptr == valueBegin)
+        throw std::invalid_argument(binderStoName<T>());
+    if (parsed.ec == std::errc::result_out_of_range)
+        throw std::out_of_range(binderStoName<T>());
+    return value;
+#else
+    return getHandlerArgumentValue<T>(std::string(p));
+#endif
+}
+
+template <typename T>
+inline T convertPathParameter(const std::string &p)
+{
+    if constexpr (std::is_same_v<T, int> || std::is_same_v<T, long> ||
+                  std::is_same_v<T, long long> ||
+                  std::is_same_v<T, unsigned long> ||
+                  std::is_same_v<T, unsigned long long>)
+    {
+        return parseBinderIntegral<T>(p);
+    }
+    else if constexpr (std::is_same_v<T, float> ||
+                       std::is_same_v<T, double> ||
+                       std::is_same_v<T, long double>)
+    {
+        return parseBinderFloating<T>(p);
+    }
+    else
+    {
+        return getHandlerArgumentValue<T>(std::string(p));
+    }
+}
+
 class HttpBinderBase
 {
   public:
@@ -145,6 +296,19 @@ class HttpBinderBase
         std::deque<std::string> &pathArguments,
         const HttpRequestPtr &req,
         std::function<void(const HttpResponsePtr &)> &&callback) = 0;
+    // Cursor-based entry point: implementations consume arguments by
+    // index from the request's routing parameter vector without
+    // copying it into a deque. The default implementation preserves
+    // compatibility for binders that only override handleHttpRequest.
+    virtual void handleHttpRequestCursor(
+        const std::vector<std::string> &pathArguments,
+        const HttpRequestPtr &req,
+        std::function<void(const HttpResponsePtr &)> &&callback)
+    {
+        std::deque<std::string> dequeArguments(pathArguments.begin(),
+                                               pathArguments.end());
+        handleHttpRequest(dequeArguments, req, std::move(callback));
+    }
     virtual size_t paramCount() = 0;
     virtual const std::string &handlerName() const = 0;
     virtual bool isStreamHandler() = 0;
@@ -184,7 +348,24 @@ class HttpBinder : public HttpBinderBase
         const HttpRequestPtr &req,
         std::function<void(const HttpResponsePtr &)> &&callback) override
     {
-        run(pathArguments, req, std::move(callback));
+        std::vector<std::string> arguments;
+        arguments.reserve(pathArguments.size());
+        while (!pathArguments.empty())
+        {
+            arguments.push_back(std::move(pathArguments.front()));
+            pathArguments.pop_front();
+        }
+        size_t argumentIndex = 0;
+        run(arguments, argumentIndex, req, std::move(callback));
+    }
+
+    void handleHttpRequestCursor(
+        const std::vector<std::string> &pathArguments,
+        const HttpRequestPtr &req,
+        std::function<void(const HttpResponsePtr &)> &&callback) override
+    {
+        size_t argumentIndex = 0;
+        run(pathArguments, argumentIndex, req, std::move(callback));
     }
 
     size_t paramCount() override
@@ -202,12 +383,6 @@ class HttpBinder : public HttpBinderBase
         static_assert(traits::isHTTPFunction,
                       "Your API handler function interface is wrong!");
         handlerName_ = DrClassMap::demangle(typeid(FUNCTION).name());
-    }
-
-    void test()
-    {
-        std::cout << "argument_count=" << argument_count << " "
-                  << traits::isHTTPFunction << std::endl;
     }
 
     const std::string &handlerName() const override
@@ -247,7 +422,8 @@ class HttpBinder : public HttpBinderBase
               std::size_t Boundary = argument_count,
               bool isStreamHandler = traits::isStreamHandler,
               bool isCoroutine = traits::isCoroutine>
-    void run(std::deque<std::string> &pathArguments,
+    void run(const std::vector<std::string> &pathArguments,
+             size_t &argumentIndex,
              const HttpRequestPtr &req,
              std::function<void(const HttpResponsePtr &)> &&callback,
              Values &&...values)
@@ -261,17 +437,16 @@ class HttpBinder : public HttpBinderBase
                 "reference type or right reference type");
             using ValueType = std::remove_cv_t<
                 std::remove_reference_t<nth_argument_type<sizeof...(Values)>>>;
-            if (!pathArguments.empty())
+            if (argumentIndex < pathArguments.size())
             {
-                std::string v{std::move(pathArguments.front())};
-                pathArguments.pop_front();
+                const std::string &v = pathArguments[argumentIndex++];
                 try
                 {
                     if (!v.empty())
                     {
-                        auto value =
-                            getHandlerArgumentValue<ValueType>(std::move(v));
+                        auto value = convertPathParameter<ValueType>(v);
                         run(pathArguments,
+                            argumentIndex,
                             req,
                             std::move(callback),
                             std::forward<Values>(values)...,
@@ -310,6 +485,7 @@ class HttpBinder : public HttpBinderBase
                 {
                     auto value = req->as<ValueType>();
                     run(pathArguments,
+                        argumentIndex,
                         req,
                         std::move(callback),
                         std::forward<Values>(values)...,
@@ -333,6 +509,7 @@ class HttpBinder : public HttpBinderBase
             }
 
             run(pathArguments,
+                argumentIndex,
                 req,
                 std::move(callback),
                 std::forward<Values>(values)...,
@@ -342,8 +519,6 @@ class HttpBinder : public HttpBinderBase
         {
             if constexpr (!isCoroutine)
             {
-                // Guard against a handler that answers and then throws:
-                // the exception path must not deliver a second response.
                 auto answered = std::make_shared<std::atomic<bool>>(false);
                 auto guardedCallback =
                     [callback, answered](const HttpResponsePtr &resp) {

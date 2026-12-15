@@ -2,6 +2,7 @@
 #include <drogon/plugins/RbacFilter.h>
 #include <trantor/utils/Logger.h>
 #include <any>
+#include <atomic>
 #include <mutex>
 #include <utility>
 
@@ -10,6 +11,14 @@ namespace drogon
 namespace
 {
 
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+std::atomic<std::shared_ptr<const RbacFilter::Config>> &rbacConfigSlot()
+{
+    static std::atomic<std::shared_ptr<const RbacFilter::Config>> slot;
+    return slot;
+}
+#else
 std::mutex &rbacConfigMutex()
 {
     static std::mutex mutex;
@@ -21,6 +30,7 @@ std::shared_ptr<const RbacFilter::Config> &rbacConfigSlot()
     static std::shared_ptr<const RbacFilter::Config> slot;
     return slot;
 }
+#endif
 
 HttpResponsePtr makeTextResponse(HttpStatusCode code, const char *body)
 {
@@ -32,8 +42,14 @@ HttpResponsePtr makeTextResponse(HttpStatusCode code, const char *body)
 }
 void RbacFilter::setConfig(Config config)
 {
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+    rbacConfigSlot().store(
+        std::make_shared<const Config>(std::move(config)));
+#else
     std::lock_guard<std::mutex> lock(rbacConfigMutex());
     rbacConfigSlot() = std::make_shared<const Config>(std::move(config));
+#endif
 }
 
 RbacFilter::Config RbacFilter::config()
@@ -46,8 +62,13 @@ RbacFilter::Config RbacFilter::config()
 
 std::shared_ptr<const RbacFilter::Config> RbacFilter::configSnapshot()
 {
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+    return rbacConfigSlot().load();
+#else
     std::lock_guard<std::mutex> lock(rbacConfigMutex());
     return rbacConfigSlot();
+#endif
 }
 
 void RbacFilter::doFilter(const HttpRequestPtr &req,
@@ -71,8 +92,6 @@ void RbacFilter::doFilter(const HttpRequestPtr &req,
     auto cfg = configSnapshot();
     static const Config kDefaultConfig;
     const Config &effective = cfg ? *cfg : kDefaultConfig;
-    // Fail closed: an empty role set means the route was never configured
-    // with an authorization policy, so authenticated alone is not enough.
     if (effective.requiredRoles.empty())
     {
         LOG_ERROR << "RbacFilter: no required roles configured, rejecting "

@@ -39,6 +39,103 @@ size_t radixCommonPrefix(std::string_view a, std::string_view b)
         ++i;
     return i;
 }
+// Extracts the mandatory literal prefix of an ECMAScript regex: the
+// leading literal run that every matching string must start with.
+// Conservative by construction: a top-level alternation invalidates
+// the prefix entirely, a '*'/'?' quantifier drops the preceding
+// character (it may occur zero times), '{0' likewise, and scanning
+// stops at the first construct that is not a plain literal (call,
+// character class, dot, anchors other than a leading '^'). An empty
+// result means "no usable prefix" and callers must not skip matching.
+std::string regexLiteralPrefix(std::string_view pattern)
+{
+    std::string prefix;
+    size_t i = 0;
+    if (i < pattern.size() && pattern[i] == '^')
+        ++i;
+    for (; i < pattern.size(); ++i)
+    {
+        const char c = pattern[i];
+        switch (c)
+        {
+            case '|':
+                return std::string{};
+            case '.':
+            case '[':
+            case '(':
+            case '$':
+            case '^':
+                return prefix;
+            case '*':
+            case '?':
+                if (!prefix.empty())
+                    prefix.pop_back();
+                return prefix;
+            case '+':
+                return prefix;
+            case '{':
+            {
+                size_t j = i + 1;
+                unsigned long minimum = 0;
+                bool anyDigit = false;
+                while (j < pattern.size() && pattern[j] >= '0' &&
+                       pattern[j] <= '9')
+                {
+                    anyDigit = true;
+                    if (minimum <= 1)
+                        minimum = minimum * 10 +
+                                  static_cast<unsigned long>(pattern[j] - '0');
+                    ++j;
+                }
+                if (anyDigit && j < pattern.size() &&
+                    (pattern[j] == ',' || pattern[j] == '}') && minimum == 0 &&
+                    !prefix.empty())
+                {
+                    prefix.pop_back();
+                }
+                return prefix;
+            }
+            case '\\':
+            {
+                if (i + 1 >= pattern.size())
+                    return prefix;
+                const char next = pattern[i + 1];
+                if (next == '.' || next == '/' || next == '\\' ||
+                    next == '-' || next == '_')
+                {
+                    prefix.push_back(next);
+                    ++i;
+                }
+                else
+                {
+                    return prefix;
+                }
+                break;
+            }
+            default:
+                prefix.push_back(c);
+                break;
+        }
+    }
+    return prefix;
+}
+
+bool literalPrefixMatches(const std::string &prefix,
+                          std::string_view path,
+                          bool ignoreCase)
+{
+    if (prefix.size() > path.size())
+        return false;
+    if (!ignoreCase)
+        return path.substr(0, prefix.size()) == prefix;
+    for (size_t i = 0; i < prefix.size(); ++i)
+    {
+        if (asciiLowerByte(prefix[i]) != asciiLowerByte(path[i]))
+            return false;
+    }
+    return true;
+}
+
 bool radixIsRegexMeta(char c)
 {
     switch (c)
@@ -123,6 +220,9 @@ void HttpControllersRouter::init(
     {
         router.regex_ = std::regex(router.pathParameterPattern_,
                                    std::regex_constants::icase);
+        router.literalPrefix_ =
+            regexLiteralPrefix(router.pathParameterPattern_);
+        router.literalPrefixReady_ = true;
         initMiddlewaresAndCorsMethods(router);
     }
 
@@ -417,6 +517,8 @@ void HttpControllersRouter::registerWebSocketControllerRegex(
     struct RegExWebSocketControllerRouterItem router;
     router.pathPattern_ = regExp;
     router.regex_ = regExp;
+    router.literalPrefix_ = regexLiteralPrefix(regExp);
+    router.literalPrefixReady_ = true;
     addCtrlBinderToRouterItem(binder, router, result.validMethods);
     wsCtrlVector_.push_back(std::move(router));
 }
@@ -1048,8 +1150,11 @@ bool HttpControllersRouter::radixLookup(std::string_view path,
     };
     Frame stack[256];
     size_t stackSize = 0;
+    // Open-address visited set (1024 slots): duplicate detection is
+    // O(1) amortized instead of a linear scan, with the same capacity
+    // and overflow (fall back to the regex scan) behavior as before.
     uint64_t visited[1024];
-    size_t visitedCount = 0;
+    bool visitedUsed[1024] = {};
     int32_t candidates[64];
     size_t candidateCount = 0;
     bool overflow = false;
@@ -1057,16 +1162,24 @@ bool HttpControllersRouter::radixLookup(std::string_view path,
         const uint64_t code =
             (static_cast<uint64_t>(static_cast<uint32_t>(node)) << 32) |
             static_cast<uint32_t>(pos);
-        for (size_t i = 0; i < visitedCount; ++i)
+        size_t slot =
+            static_cast<size_t>((code * 0x9E3779B97F4A7C15ULL) >> 54);
+        for (size_t probe = 0; probe < 1024; ++probe)
         {
-            if (visited[i] == code)
+            if (!visitedUsed[slot])
+            {
+                if (stackSize >= 256)
+                    return false;
+                visitedUsed[slot] = true;
+                visited[slot] = code;
+                stack[stackSize++] = Frame{node, static_cast<uint32_t>(pos)};
                 return true;
+            }
+            if (visited[slot] == code)
+                return true;
+            slot = (slot + 1) & 1023;
         }
-        if (visitedCount >= 1024 || stackSize >= 256)
-            return false;
-        visited[visitedCount++] = code;
-        stack[stackSize++] = Frame{node, static_cast<uint32_t>(pos)};
-        return true;
+        return false;
     };
     if (!pushFrame(0, 0))
         return true;
@@ -1163,7 +1276,7 @@ RouteResult HttpControllersRouter::route(const HttpRequestImplPtr &req)
         }
         return true;
     };
-    if (checkSimpleMap(path))
+    if (!simpleCtrlMap_.empty() && checkSimpleMap(path))
         return routeResult;
     HttpControllerRouterItem *routerItemPtr = nullptr;
     std::smatch result;
@@ -1183,7 +1296,7 @@ RouteResult HttpControllersRouter::route(const HttpRequestImplPtr &req)
                            path.end(),
                            loweredPath.begin(),
                            [](unsigned char c) { return tolower(c); });
-            if (checkSimpleMap(loweredPath))
+            if (!simpleCtrlMap_.empty() && checkSimpleMap(loweredPath))
                 return routeResult;
             if (auto *staticItem = findStaticCtrl(loweredPath))
                 routerItemPtr = staticItem;
@@ -1202,6 +1315,9 @@ RouteResult HttpControllersRouter::route(const HttpRequestImplPtr &req)
         {
             auto &item = ctrlVector_[i];
             if (!radixOverflow && item.inRadix_)
+                continue;
+            if (item.literalPrefixReady_ && !item.literalPrefix_.empty() &&
+                !literalPrefixMatches(item.literalPrefix_, path, true))
                 continue;
             const auto &ctrlRegex = item.regex_;
             if (item.binders_[req->method()] &&
@@ -1260,8 +1376,15 @@ RouteResult HttpControllersRouter::route(const HttpRequestImplPtr &req)
             size_t maxRun = 0;
             while (pos + maxRun < path.size() && path[pos + maxRun] != '/')
                 ++maxRun;
+            const RadixToken *nextLiteral = nullptr;
+            if (tokIdx + 1 < routeRec.tokens_.size() &&
+                !routeRec.tokens_[tokIdx + 1].isParam)
+                nextLiteral = &routeRec.tokens_[tokIdx + 1];
             for (size_t split = maxRun + 1; split-- > 0;)
             {
+                if (nextLiteral &&
+                    !radixLiteralMatches(nextLiteral->text, path, pos + split))
+                    continue;
                 captures[paramOrd] =
                     std::string_view(path.data() + pos, split);
                 if (matchFrom(tokIdx + 1, pos + split, paramOrd + 1))
@@ -1330,7 +1453,7 @@ RouteResult HttpControllersRouter::route(const HttpRequestImplPtr &req)
 
 RouteResult HttpControllersRouter::routeWs(const HttpRequestImplPtr &req)
 {
-    const std::string &wsKey = req->getHeaderBy("sec-websocket-key");
+    const auto wsKey = req->findHeaderView("sec-websocket-key");
     if (!wsKey.empty())
     {
         const std::string &path = req->path();
@@ -1352,7 +1475,7 @@ RouteResult HttpControllersRouter::routeWs(const HttpRequestImplPtr &req)
             }
             return true;
         };
-        if (checkWsMap(path))
+        if (!wsCtrlMap_.empty() && checkWsMap(path))
             return routeResult;
         if (std::any_of(path.begin(), path.end(), [](unsigned char c) {
                 return c != tolower(c);
@@ -1363,12 +1486,18 @@ RouteResult HttpControllersRouter::routeWs(const HttpRequestImplPtr &req)
                            path.end(),
                            loweredPath.begin(),
                            [](unsigned char c) { return tolower(c); });
-            if (checkWsMap(loweredPath))
+            if (!wsCtrlMap_.empty() && checkWsMap(loweredPath))
                 return routeResult;
         }
         {
             for (auto &ctrlInfo : wsCtrlVector_)
             {
+                if (ctrlInfo.literalPrefixReady_ &&
+                    !ctrlInfo.literalPrefix_.empty() &&
+                    !literalPrefixMatches(ctrlInfo.literalPrefix_,
+                                          path,
+                                          false))
+                    continue;
                 auto const &wsCtrlRegex = ctrlInfo.regex_;
                 std::smatch result;
                 if (std::regex_match(path, result, wsCtrlRegex))

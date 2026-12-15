@@ -19,7 +19,8 @@ enum class ClickHouseErrorCode
     kServerError,
     kConversionError,
     kTooManyRows,
-    kInternalError
+    kInternalError,
+    kOverloaded
 };
 class ClickHouseException final : public std::exception
 {

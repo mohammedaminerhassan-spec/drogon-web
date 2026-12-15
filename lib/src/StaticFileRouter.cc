@@ -307,12 +307,15 @@ void StaticFileRouter::route(
             }
             std::filesystem::path fsFilePath(utils::toNativePath(filePath));
             std::error_code err;
-            if (!std::filesystem::exists(fsFilePath, err))
+            const auto fileStatus =
+                std::filesystem::status(fsFilePath, err);
+            if (err ||
+                fileStatus.type() == std::filesystem::file_type::not_found)
             {
                 defaultHandler_(req, std::move(callback));
                 return;
             }
-            if (std::filesystem::is_directory(fsFilePath, err))
+            if (std::filesystem::is_directory(fileStatus))
             {
                 if (implicitPageEnable_)
                 {
@@ -399,9 +402,12 @@ void StaticFileRouter::route(
     }
     std::filesystem::path fsDirectoryPath(utils::toNativePath(directoryPath));
     std::error_code err;
-    if (std::filesystem::exists(fsDirectoryPath, err))
+    const auto directoryStatus =
+        std::filesystem::status(fsDirectoryPath, err);
+    if (!err &&
+        directoryStatus.type() != std::filesystem::file_type::not_found)
     {
-        if (std::filesystem::is_directory(fsDirectoryPath, err))
+        if (std::filesystem::is_directory(directoryStatus))
         {
             if (implicitPageEnable_)
             {
@@ -1239,7 +1245,7 @@ void StaticFileRouter::sendStaticFileResponse(
     FileStat fileStat;
     bool fileExists = false;
     std::optional<PinnedOpen> rangePinned;
-    const std::string &rangeStr = req->getHeaderBy("range");
+    const auto rangeStr = req->findHeaderView("range");
     if (enableRange_ && !rangeStr.empty())
     {
         if (walkUsable)
@@ -1264,7 +1270,7 @@ void StaticFileRouter::sendStaticFileResponse(
         }
         fileExists = true;
         formatModifiedTimeStr(fileStat);
-        const std::string &modiStr = req->getHeaderBy("if-modified-since");
+        const auto modiStr = req->findHeaderView("if-modified-since");
         if (enableLastModify_ && modiStr == fileStat.modifiedTimeStr_)
         {
             LOG_TRACE << "Not modified!";
@@ -1280,7 +1286,7 @@ void StaticFileRouter::sendStaticFileResponse(
             callback(resp);
             return;
         }
-        const std::string &ifRange = req->getHeaderBy("if-range");
+        const auto ifRange = req->findHeaderView("if-range");
         if (ifRange.empty() || ifRange == fileStat.modifiedTimeStr_)
         {
             std::vector<FileRange> ranges;
@@ -1324,21 +1330,11 @@ void StaticFileRouter::sendStaticFileResponse(
                                         fileStat.modifiedTimeStr_);
                         if (staticFilesCacheTime_ > 0)
                         {
-                            time_t expiry =
-                                time(nullptr) +
-                                static_cast<time_t>(staticFilesCacheTime_);
-                            struct tm expiryTm;
-#ifdef _WIN32
-                            gmtime_s(&expiryTm, &expiry);
-#else
-                            gmtime_r(&expiry, &expiryTm);
-#endif
-                            char buf[64];
-                            size_t len = strftime(buf,
-                                                  sizeof(buf),
-                                                  "%a, %d %b %Y %H:%M:%S GMT",
-                                                  &expiryTm);
-                            resp->addHeader("Expires", std::string(buf, len));
+                            resp->addHeader(
+                                "Expires",
+                                utils::getHttpFullDateStr(
+                                    trantor::Date::date().after(static_cast<
+                                        double>(staticFilesCacheTime_))));
                         }
                     }
                     callback(resp);
@@ -1405,7 +1401,7 @@ void StaticFileRouter::sendStaticFileResponse(
         cachedResp.reset();
         cachedFingerprint = CachedFileStat{};
     };
-    const auto &acceptEncoding = req->getHeaderBy("accept-encoding");
+    const auto acceptEncoding = req->findHeaderView("accept-encoding");
     const auto selectCompressedFile = [&](const char *encoding,
                                           const char *extension) {
         if (acceptEncoding.find(encoding) == std::string::npos)
@@ -1447,7 +1443,7 @@ void StaticFileRouter::sendStaticFileResponse(
         }
     }
     buildCacheKey(contentEncoding);
-    if (escapesRoot(selectedFilePath))
+    if (selectedFilePath != filePath && escapesRoot(selectedFilePath))
     {
         if (cachedResp)
         {
@@ -1463,7 +1459,7 @@ void StaticFileRouter::sendStaticFileResponse(
         {
             if (static_cast<HttpResponseImpl *>(cachedResp.get())
                     ->getHeaderBy("last-modified") ==
-                req->getHeaderBy("if-modified-since"))
+                req->findHeaderView("if-modified-since"))
             {
                 std::shared_ptr<HttpResponseImpl> resp =
                     std::make_shared<HttpResponseImpl>();
@@ -1489,7 +1485,7 @@ void StaticFileRouter::sendStaticFileResponse(
             }
             fileExists = true;
             formatModifiedTimeStr(fileStat);
-            const std::string &modiStr = req->getHeaderBy("if-modified-since");
+            const auto modiStr = req->findHeaderView("if-modified-since");
             if (modiStr == fileStat.modifiedTimeStr_)
             {
                 LOG_TRACE << "not Modified!";
@@ -1585,20 +1581,10 @@ void StaticFileRouter::sendStaticFileResponse(
             resp->addHeader("Last-Modified", fileStat.modifiedTimeStr_);
             if (staticFilesCacheTime_ > 0)
             {
-                time_t expiry =
-                    time(nullptr) + static_cast<time_t>(staticFilesCacheTime_);
-                struct tm expiryTm;
-#ifdef _WIN32
-                gmtime_s(&expiryTm, &expiry);
-#else
-                gmtime_r(&expiry, &expiryTm);
-#endif
-                char buf[64];
-                size_t len = strftime(buf,
-                                      sizeof(buf),
-                                      "%a, %d %b %Y %H:%M:%S GMT",
-                                      &expiryTm);
-                resp->addHeader("Expires", std::string(buf, len));
+                resp->addHeader(
+                    "Expires",
+                    utils::getHttpFullDateStr(trantor::Date::date().after(
+                        static_cast<double>(staticFilesCacheTime_))));
             }
         }
         if (enableRange_)

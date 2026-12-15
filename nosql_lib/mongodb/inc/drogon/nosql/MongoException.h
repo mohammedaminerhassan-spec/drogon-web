@@ -18,7 +18,8 @@ enum class MongoErrorCode
     kServerError,
     kCursorError,
     kConversionError,
-    kInternalError
+    kInternalError,
+    kOverloaded
 };
 class MongoException final : public std::exception
 {

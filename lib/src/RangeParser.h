@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 #include <vector>
 #include <sys/types.h>
 
@@ -20,7 +21,7 @@ enum FileRangeParseResult
     MultiPart = 2
 };
 
-FileRangeParseResult parseRangeHeader(const std::string &rangeStr,
+FileRangeParseResult parseRangeHeader(std::string_view rangeStr,
                                       size_t contentLength,
                                       std::vector<FileRange> &ranges);
 

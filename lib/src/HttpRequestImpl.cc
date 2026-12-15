@@ -26,54 +26,6 @@ using namespace drogon;
 
 namespace
 {
-std::pair<std::string_view, std::string_view> parseHeaderLineSwar(
-    const char *begin,
-    const char *end)
-{
-    const char *p = begin;
-    const uint64_t needle =
-        uint64_t{0x0101010101010101ULL} *
-        static_cast<uint64_t>(static_cast<unsigned char>(':'));
-    while (end - p >= 8)
-    {
-        uint64_t word = 0;
-        std::memcpy(&word, p, sizeof(word));
-        const uint64_t x = word ^ needle;
-        if (((x - uint64_t{0x0101010101010101ULL}) & ~x &
-             uint64_t{0x8080808080808080ULL}) != 0)
-        {
-            for (int i = 0; i < 8; ++i)
-            {
-                if (p[i] != ':')
-                    continue;
-                const char *colon = p + i;
-                if (colon + 1 != end && *(colon + 1) == ' ')
-                {
-                    return std::make_pair(
-                        std::string_view(begin, colon - begin),
-                        std::string_view(colon + 2, end - colon - 2));
-                }
-                return std::make_pair(
-                    std::string_view(begin, colon - begin),
-                    std::string_view(colon + 1, end - colon - 1));
-            }
-        }
-        p += 8;
-    }
-    for (; p != end; ++p)
-    {
-        if (*p != ':')
-            continue;
-        if (p + 1 != end && *(p + 1) == ' ')
-        {
-            return std::make_pair(std::string_view(begin, p - begin),
-                                  std::string_view(p + 2, end - p - 2));
-        }
-        return std::make_pair(std::string_view(begin, p - begin),
-                              std::string_view(p + 1, end - p - 1));
-    }
-    return std::make_pair(std::string_view(), std::string_view());
-}
 bool containsForbiddenCtl(std::string_view str, bool allowTab)
 {
     for (const unsigned char c : str)
@@ -116,8 +68,8 @@ void HttpRequestImpl::parseJson() const
     if (input.empty())
         return;
     if (contentType_ == CT_APPLICATION_JSON ||
-        getHeaderBy("content-type").find("application/json") !=
-            std::string::npos)
+        findHeaderView("content-type").find(
+            std::string_view{"application/json"}) != std::string_view::npos)
     {
         jsonPtr_ = std::make_shared<JsonValue>();
         drogon::detail::SimdJsonParseOptions options;
@@ -206,7 +158,7 @@ void HttpRequestImpl::parseParameters() const
     input = contentView();
     if (input.empty())
         return;
-    const std::string &contentTypeHeader = getHeaderBy("content-type");
+    const auto contentTypeHeader = findHeaderView("content-type");
     constexpr std::string_view kFormContentType{
         "application/x-www-form-urlencoded"};
     bool isFormContent = contentTypeHeader.empty() ||
@@ -288,6 +240,7 @@ void HttpRequestImpl::appendToBuffer(
     bool tunneled,
     const std::string *proxyAuthorization) const
 {
+    materializeHeaders();
     if (containsForbiddenCtl(path_, false) ||
         containsForbiddenCtl(query_, false) ||
         containsForbiddenCtl(proxyTargetAuthority, false))
@@ -594,6 +547,7 @@ void HttpRequestImpl::appendToBuffer(
 void HttpRequestImpl::appendToIovecs(
     std::vector<trantor::IoSlice> &out) const
 {
+    materializeHeaders();
     std::string_view bodySlice;
     if (cacheFilePtr_)
         bodySlice = cacheFilePtr_->getStringView();
@@ -761,10 +715,182 @@ void HttpRequestImpl::appendToIovecs(
     }
 }
 
+static uint32_t headerNameHashLowered(std::string_view name)
+{
+    uint32_t hash = 2166136261u;
+    for (const unsigned char c : name)
+    {
+        hash ^= static_cast<unsigned char>(internal::asciiToLowerChar(c));
+        hash *= 16777619u;
+    }
+    return hash;
+}
+
+static bool headerNameEqualsLowered(std::string_view storedLowered,
+                                    std::string_view key)
+{
+    if (storedLowered.size() != key.size())
+        return false;
+    for (size_t i = 0; i < key.size(); ++i)
+    {
+        if (storedLowered[i] != internal::asciiToLowerChar(
+                                     static_cast<unsigned char>(key[i])))
+            return false;
+    }
+    return true;
+}
+
+void HttpRequestImpl::materializeHeaders() const
+{
+    if (headersMaterialized_)
+        return;
+    for (const auto &view : headerViews_)
+    {
+        headers_.emplace(std::string(view.name), std::string(view.value));
+    }
+    headerViews_.clear();
+    headersMaterialized_ = true;
+}
+
+std::string_view HttpRequestImpl::findHeaderView(
+    std::string_view lowerField) const
+{
+    if (!headersMaterialized_)
+    {
+        const uint32_t hash = headerNameHashLowered(lowerField);
+        for (const auto &view : headerViews_)
+        {
+            if (view.hash == hash &&
+                headerNameEqualsLowered(view.name, lowerField))
+                return view.value;
+        }
+        return std::string_view{};
+    }
+    for (auto it = headers_.begin(); it != headers_.end(); ++it)
+    {
+        if (headerNameEqualsLowered(it->first, lowerField))
+            return it->second;
+    }
+    return std::string_view{};
+}
+
+void HttpRequestImpl::parseCookieHeader(std::string_view value)
+{
+    LOG_TRACE << "cookies!!!:" << value;
+    std::string_view remaining = value;
+    while (!remaining.empty())
+    {
+        const auto semi = remaining.find(';');
+        const auto pair = remaining.substr(0, semi);
+        remaining = semi == std::string_view::npos
+                        ? std::string_view{}
+                        : remaining.substr(semi + 1);
+        const auto equal = pair.find('=');
+        if (equal == std::string_view::npos)
+            continue;
+        cookies_[std::string(utils::trim(pair.substr(0, equal)))] =
+            std::string(utils::trim(pair.substr(equal + 1)));
+    }
+}
+
+bool HttpRequestImpl::addHeaderViewLine(std::string_view line)
+{
+    auto [fieldView, valueView] = internal::parseHeaderLineSwar(
+        line.data(), line.data() + line.size());
+    if (valueView.data() == nullptr)
+        return false;
+    if (!isValidHeader(fieldView, valueView))
+        return false;
+    while (!valueView.empty() &&
+           (valueView.front() == ' ' || valueView.front() == '\t'))
+        valueView.remove_prefix(1);
+    while (!valueView.empty() &&
+           (valueView.back() == ' ' || valueView.back() == '\t'))
+        valueView.remove_suffix(1);
+    if (utils::ci_equals(fieldView, "cookie"))
+    {
+        parseCookieHeader(valueView);
+        return true;
+    }
+    const bool isContentLength = utils::ci_equals(fieldView, "content-length");
+    if (isContentLength)
+    {
+        size_t parsedLength = 0;
+        if (!parseContentLength(valueView, parsedLength))
+            return false;
+        const bool duplicate = std::any_of(
+            headerViews_.begin(),
+            headerViews_.end(),
+            [&](const HeaderView &view) {
+                return headerNameEqualsLowered(view.name, fieldView);
+            });
+        if (duplicate)
+            return false;
+        contentLengthHeaderValue_ = parsedLength;
+    }
+    else
+    {
+        const bool rejectDuplicate = utils::ci_equals(fieldView, "host") ||
+                                     utils::ci_equals(fieldView,
+                                                      "transfer-encoding") ||
+                                     utils::ci_equals(fieldView, "expect");
+        if (utils::ci_equals(fieldView, "transfer-encoding") &&
+            valueView.empty())
+            return false;
+        if (utils::ci_equals(fieldView, "host") && valueView.empty() &&
+            version_ == Version::kHttp11)
+            return false;
+        if (fieldView.size() == 6 && utils::ci_equals(fieldView, "expect"))
+        {
+            expectPtr_ = std::make_unique<std::string>(valueView);
+        }
+        else if (fieldView.size() == 10 &&
+                 utils::ci_equals(fieldView, "connection"))
+        {
+            if (containsHttpToken(valueView, "close"))
+            {
+                keepAlive_ = false;
+            }
+            else if (version_ == Version::kHttp10 &&
+                     containsHttpToken(valueView, "keep-alive"))
+            {
+                keepAlive_ = true;
+            }
+        }
+        const bool duplicate = std::any_of(
+            headerViews_.begin(),
+            headerViews_.end(),
+            [&](const HeaderView &view) {
+                return headerNameEqualsLowered(view.name, fieldView);
+            });
+        if (duplicate)
+            return !rejectDuplicate;
+    }
+    char *nameCopy = static_cast<char *>(
+        arena_.allocate(fieldView.size() + 1, alignof(char)));
+    uint32_t hash = 2166136261u;
+    for (size_t i = 0; i < fieldView.size(); ++i)
+    {
+        const char lowered = internal::asciiToLowerChar(
+            static_cast<unsigned char>(fieldView[i]));
+        nameCopy[i] = lowered;
+        hash ^= static_cast<unsigned char>(lowered);
+        hash *= 16777619u;
+    }
+    nameCopy[fieldView.size()] = '\0';
+    headerViews_.push_back(HeaderView{
+        std::string_view(nameCopy, fieldView.size()),
+        arena_.copyString(valueView),
+        hash});
+    return true;
+}
+
 bool HttpRequestImpl::addHeader(std::string_view line)
 {
-    auto [fieldView, valueView] =
-        parseHeaderLineSwar(line.data(), line.data() + line.size());
+    if (!headersMaterialized_)
+        return addHeaderViewLine(line);
+    auto [fieldView, valueView] = internal::parseHeaderLineSwar(
+        line.data(), line.data() + line.size());
     if (valueView.data() == nullptr)
         return false;
     if (!isValidHeader(fieldView, valueView))
@@ -780,21 +906,7 @@ bool HttpRequestImpl::addHeader(std::string_view line)
     std::string value(valueView);
     if (field.length() == 6 && field == "cookie")
     {
-        LOG_TRACE << "cookies!!!:" << value;
-        std::string_view remaining = value;
-        while (!remaining.empty())
-        {
-            const auto semi = remaining.find(';');
-            const auto pair = remaining.substr(0, semi);
-            remaining = semi == std::string_view::npos
-                            ? std::string_view{}
-                            : remaining.substr(semi + 1);
-            const auto equal = pair.find('=');
-            if (equal == std::string_view::npos)
-                continue;
-            cookies_[std::string(utils::trim(pair.substr(0, equal)))] =
-                std::string(utils::trim(pair.substr(equal + 1)));
-        }
+        parseCookieHeader(value);
     }
     else if (field == "content-length")
     {
@@ -914,6 +1026,8 @@ void HttpRequestImpl::swap(HttpRequestImpl &that) noexcept
     swap(pathEncode_, that.pathEncode_);
     swap(query_, that.query_);
     swap(headers_, that.headers_);
+    swap(headerViews_, that.headerViews_);
+    swap(headersMaterialized_, that.headersMaterialized_);
     swap(cookies_, that.cookies_);
     swap(contentLengthHeaderValue_, that.contentLengthHeaderValue_);
     swap(realContentLength_, that.realContentLength_);
@@ -1205,7 +1319,7 @@ void HttpRequestImpl::setContentTypeString(const char *typeString,
 
 StreamDecompressStatus HttpRequestImpl::decompressBody()
 {
-    auto &contentEncoding = getHeaderBy("content-encoding");
+    auto contentEncoding = findHeaderView("content-encoding");
     if (contentEncoding.empty() || contentEncoding == "identity")
     {
         removeHeaderBy("content-encoding");

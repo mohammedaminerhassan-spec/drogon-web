@@ -60,7 +60,42 @@ jobs:
         run: cmake --build build --parallel
       - name: Test
         shell: bash
-        run: ctest --test-dir build -R phase3_tests --output-on-failure
+        run: ctest --test-dir build -R 'phase3_tests|phase_b42' --output-on-failure
+
+  sanitizer-tests:
+    name: ASan/UBSan build and tests (permanent)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        shell: bash
+        run: |
+          sudo apt-get update -yqq
+          sudo apt-get install -yqq --no-install-recommends \
+            ninja-build cmake g++ \
+            uuid-dev zlib1g-dev libc-ares-dev libssl-dev \
+            libpq-dev libmariadb-dev libsqlite3-dev libhiredis-dev \
+            libargon2-dev libmongoc-dev libnghttp2-dev \
+            libgrpc++-dev libprotobuf-dev librdkafka-dev librabbitmq-dev \
+            libbrotli-dev libzstd-dev
+      - name: Configure ASan/UBSan
+        shell: bash
+        run: |
+          cmake -S . -B build -GNinja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_STANDARD=20 \
+            -DDROGON_SANITIZE_ASAN=ON \
+            -DDROGON_SANITIZE_UBSAN=ON
+      - name: Build
+        shell: bash
+        run: cmake --build build --parallel
+      - name: Test (ASan/UBSan)
+        shell: bash
+        env:
+          ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=0
+        run: ctest --test-dir build --output-on-failure
 
   benchmark-smoke:
     name: drogon_bench build and loopback smoke

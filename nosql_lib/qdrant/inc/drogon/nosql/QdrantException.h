@@ -18,7 +18,8 @@ enum class QdrantErrorCode
     kTimeout,
     kServerError,
     kConversionError,
-    kInternalError
+    kInternalError,
+    kOverloaded
 };
 class QdrantException final : public std::exception
 {

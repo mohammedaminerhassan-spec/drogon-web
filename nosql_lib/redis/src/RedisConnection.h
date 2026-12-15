@@ -34,6 +34,17 @@ class RedisConnection : public trantor::NonCopyable,
                         public std::enable_shared_from_this<RedisConnection>
 {
   public:
+    // Hard caps (memory-safety backstops, not flow-control tuning). A single
+    // formatted command may reach the Redis default proto-max-bulk-len;
+    // queued bytes per connection and commands buffered while no connection
+    // is ready are bounded so a stalled server cannot grow client memory
+    // without bound. Excess work is rejected through the exception callback
+    // (kQueueFull / kTooLarge), never dropped silently.
+    static constexpr size_t kMaxFormattedCommandBytes = 512 * 1024 * 1024;
+    static constexpr size_t kMaxPendingCommands = 100000;
+    static constexpr size_t kMaxQueuedBytes = 1024 * 1024 * 1024;
+    static constexpr size_t kMaxBufferedTasks = 100000;
+    static constexpr size_t kMaxBufferedBytes = 1024 * 1024 * 1024;
     RedisConnection(const trantor::InetAddress &serverAddress,
                     const std::string &hostname,
                     const std::string &username,
@@ -211,8 +222,14 @@ class RedisConnection : public trantor::NonCopyable,
     std::function<void(std::shared_ptr<RedisConnection> &&)>
         disconnectCallback_;
     std::function<void(const std::shared_ptr<RedisConnection> &)> idleCallback_;
-    std::deque<std::pair<RedisResultCallback, RedisExceptionCallback>>
-        pendingCallbacks_;
+    struct PendingCallback
+    {
+        RedisResultCallback resultCallback;
+        RedisExceptionCallback exceptionCallback;
+        size_t bytes{0};
+    };
+    std::deque<PendingCallback> pendingCallbacks_;
+    size_t queuedBytes_{0};
     std::string formatScratch_;
     ConnectStatus status_{ConnectStatus::kNone};
     bool unhandledErrorLogged_{false};

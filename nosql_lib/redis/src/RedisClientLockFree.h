@@ -70,8 +70,13 @@ class RedisClientLockFree final
     const std::string password_;
     const unsigned int db_;
     const size_t numberOfConnections_;
-    std::list<std::shared_ptr<std::function<void(const RedisConnectionPtr &)>>>
-        tasks_;
+    struct BufferedTask
+    {
+        std::shared_ptr<std::function<void(const RedisConnectionPtr &)>> fn;
+        size_t bytes{0};
+    };
+    std::list<BufferedTask> tasks_;
+    size_t bufferedBytes_{0};
     double timeout_{-1.0};
 
     RedisConnectionPtr newConnection();

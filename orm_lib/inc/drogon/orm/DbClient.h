@@ -78,11 +78,19 @@ struct [[nodiscard]] TransactionAwaiter
     {
     }
 
+    TransactionAwaiter(DbClient *client,
+                       Deadline deadline,
+                       TransactionType transType = TransactionType::Deferred)
+        : client_(client), transType_(transType), deadline_(deadline)
+    {
+    }
+
     void await_suspend(std::coroutine_handle<> handle);
 
   private:
     DbClient *client_;
     TransactionType transType_;
+    Deadline deadline_ = Deadline::none();
 };
 
 #endif
@@ -277,6 +285,27 @@ class DROGON_EXPORT DbClient : public trantor::NonCopyable
     {
         return newTransaction(std::function<void(bool)>(), transType);
     }
+    std::shared_ptr<Transaction> newTransaction(
+        Deadline deadline,
+        TransactionType transType = TransactionType::Deferred) noexcept(false)
+    {
+        return newTransaction(deadline,
+                              std::function<void(bool)>(),
+                              transType);
+    }
+    std::shared_ptr<Transaction> newTransaction(
+        Deadline deadline,
+        const std::function<void(bool)> &commitCallback,
+        TransactionType transType = TransactionType::Deferred) noexcept(false)
+    {
+        if (drogon::internal::deadlineExpired(deadline))
+        {
+            throw TimeoutError(
+                "SQL execution deadline exceeded before dispatch");
+        }
+        drogon::internal::ScopedQueryDeadline guard(deadline);
+        return newTransaction(commitCallback, transType);
+    }
     virtual void newTransactionAsync(
         const std::function<void(const std::shared_ptr<Transaction> &)>
             &callback,
@@ -288,12 +317,32 @@ class DROGON_EXPORT DbClient : public trantor::NonCopyable
     {
         newTransactionAsync(callback, transType);
     }
+    virtual void newTransactionAsync(
+        Deadline deadline,
+        const std::function<void(const std::shared_ptr<Transaction> &)>
+            &callback,
+        TransactionType transType = TransactionType::Deferred)
+    {
+        if (drogon::internal::deadlineExpired(deadline))
+        {
+            callback(nullptr);
+            return;
+        }
+        drogon::internal::ScopedQueryDeadline guard(deadline);
+        newTransactionAsync(callback, transType);
+    }
 
 #ifdef __cpp_impl_coroutine
     orm::internal::TransactionAwaiter newTransactionCoro(
         TransactionType transType = TransactionType::Deferred)
     {
         return orm::internal::TransactionAwaiter(this, transType);
+    }
+    orm::internal::TransactionAwaiter newTransactionCoro(
+        Deadline deadline,
+        TransactionType transType = TransactionType::Deferred)
+    {
+        return orm::internal::TransactionAwaiter(this, deadline, transType);
     }
 #endif
     virtual bool hasAvailableConnections() const noexcept = 0;
@@ -309,6 +358,14 @@ class DROGON_EXPORT DbClient : public trantor::NonCopyable
     }
     virtual void setTimeout(double timeout) = 0;
     virtual void setReconnectInterval(double interval) = 0;
+    virtual void setMaxQueuedBytes(size_t bytes)
+    {
+        maxQueuedBytes_ = bytes;
+    }
+    size_t maxQueuedBytes() const noexcept
+    {
+        return maxQueuedBytes_;
+    }
     virtual void closeAll() = 0;
   private:
     friend internal::SqlBinder;
@@ -325,6 +382,7 @@ class DROGON_EXPORT DbClient : public trantor::NonCopyable
   protected:
     ClientType type_;
     std::string connectionInfo_;
+    size_t maxQueuedBytes_{128 * 1024 * 1024};
 };
 
 using DbClientPtr = std::shared_ptr<DbClient>;
@@ -332,10 +390,6 @@ using DbClientPtr = std::shared_ptr<DbClient>;
 class Transaction : public DbClient
 {
   public:
-    // Explicitly commit this transaction. Call only when no transaction
-    // commands are in flight (for example after synchronous calls have
-    // completed). Destroying a transaction without commit() rolls it
-    // back; it never commits implicitly.
     virtual void commit() = 0;
     virtual void rollback() = 0;
     virtual void setCommitCallback(
@@ -352,6 +406,7 @@ inline void internal::TransactionAwaiter::await_suspend(
 {
     assert(client_ != nullptr);
     client_->newTransactionAsync(
+        deadline_,
         [this, handle](const std::shared_ptr<Transaction> &transaction) {
             if (transaction == nullptr)
                 setException(std::make_exception_ptr(TimeoutError(

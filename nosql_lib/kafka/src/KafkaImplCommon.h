@@ -3,7 +3,11 @@
 #include <librdkafka/rdkafka.h>
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
+#include <map>
 #include <memory>
+#include <optional>
+#include <set>
 #include <string>
 #include <utility>
 
@@ -166,6 +170,134 @@ inline void validateKafkaTopicName(const std::string &topic)
                              "invalid kafka topic name");
     }
 }
+
+// OffsetWatermark tracks, per topic-partition, the next offset that may be
+// committed: the first offset after the longest contiguous run of
+// successfully handled messages. Recording only the latest handled offset
+// (the previous behavior) lets a later success skip over an earlier failed
+// message when commit() runs. Successes ahead of a gap are remembered in a
+// bounded set; if the set fills, further ahead-successes are forgotten and
+// those messages are simply redelivered after the gap commits
+// (at-least-once is preserved, memory stays bounded).
+//
+// Not internally synchronized: KafkaConsumerImpl guards every call with its
+// mutex_, matching how the replaced stored-offset map was used.
+class OffsetWatermark
+{
+  public:
+    static constexpr size_t kMaxAheadPerPartition = 10000;
+
+    void recordHandled(const std::string &topic,
+                       int32_t partition,
+                       int64_t offset) noexcept
+    {
+        try
+        {
+            auto &partitions = committed_[topic];
+            auto it = partitions.find(partition);
+            if (it == partitions.end())
+            {
+                partitions.emplace(partition, offset + 1);
+                return;
+            }
+            int64_t next = it->second;
+            if (offset < next)
+            {
+                return;
+            }
+            if (offset == next)
+            {
+                ++next;
+                auto topicIt = ahead_.find(topic);
+                if (topicIt != ahead_.end())
+                {
+                    auto partIt = topicIt->second.find(partition);
+                    if (partIt != topicIt->second.end())
+                    {
+                        auto &ahead = partIt->second;
+                        while (true)
+                        {
+                            auto found = ahead.find(next);
+                            if (found == ahead.end())
+                            {
+                                break;
+                            }
+                            ahead.erase(found);
+                            ++next;
+                        }
+                        if (ahead.empty())
+                        {
+                            topicIt->second.erase(partIt);
+                        }
+                    }
+                    if (topicIt->second.empty())
+                    {
+                        ahead_.erase(topicIt);
+                    }
+                }
+                it->second = next;
+                return;
+            }
+            auto &ahead = ahead_[topic][partition];
+            if (ahead.size() < kMaxAheadPerPartition)
+            {
+                ahead.insert(offset);
+            }
+        }
+        catch (...)
+        {
+            // Allocation failure: forget the record. The offset stays
+            // uncommitted and the message is redelivered later.
+        }
+    }
+
+    std::optional<int64_t> committedNext(const std::string &topic,
+                                         int32_t partition) const
+    {
+        const auto topicIt = committed_.find(topic);
+        if (topicIt == committed_.end())
+        {
+            return std::nullopt;
+        }
+        const auto partIt = topicIt->second.find(partition);
+        if (partIt == topicIt->second.end())
+        {
+            return std::nullopt;
+        }
+        return partIt->second;
+    }
+
+    void eraseTopicPartition(const std::string &topic, int32_t partition)
+    {
+        const auto topicIt = committed_.find(topic);
+        if (topicIt != committed_.end())
+        {
+            topicIt->second.erase(partition);
+            if (topicIt->second.empty())
+            {
+                committed_.erase(topicIt);
+            }
+        }
+        const auto aheadTopicIt = ahead_.find(topic);
+        if (aheadTopicIt != ahead_.end())
+        {
+            aheadTopicIt->second.erase(partition);
+            if (aheadTopicIt->second.empty())
+            {
+                ahead_.erase(aheadTopicIt);
+            }
+        }
+    }
+
+    const std::map<std::string, std::map<int32_t, int64_t>> &committed() const
+    {
+        return committed_;
+    }
+
+  private:
+    std::map<std::string, std::map<int32_t, int64_t>> committed_;
+    std::map<std::string, std::map<int32_t, std::set<int64_t>>> ahead_;
+};
 
 inline bool isCredentialOption(const char *option)
 {

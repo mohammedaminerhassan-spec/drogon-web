@@ -2,6 +2,7 @@
 #include <drogon/security/Crypto.h>
 #include <drogon/security/Jwt.h>
 #include <drogon/utils/Utilities.h>
+#include <atomic>
 #include <mutex>
 #include <utility>
 
@@ -10,6 +11,14 @@ namespace drogon
 namespace
 {
 
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+std::atomic<std::shared_ptr<const CsrfFilter::Config>> &csrfConfigSlot()
+{
+    static std::atomic<std::shared_ptr<const CsrfFilter::Config>> slot;
+    return slot;
+}
+#else
 std::mutex &csrfConfigMutex()
 {
     static std::mutex mutex;
@@ -21,6 +30,7 @@ std::shared_ptr<const CsrfFilter::Config> &csrfConfigSlot()
     static std::shared_ptr<const CsrfFilter::Config> slot;
     return slot;
 }
+#endif
 
 bool isBearerHeader(std::string_view header)
 {
@@ -29,10 +39,6 @@ bool isBearerHeader(std::string_view header)
         return false;
     if (!drogon::utils::ci_equals(header.substr(0, sep), "Bearer"))
         return false;
-    // The exemption exists for browser requests that cannot attach an
-    // Authorization header without a CORS preflight, so the token itself
-    // must be present and well-formed (mirrors JwtAuthFilter parsing).
-    // A bare "Bearer" scheme word grants nothing.
     std::string_view token = header.substr(sep + 1);
     drogon::utils::trim_inplace(token);
     return !token.empty() &&
@@ -42,8 +48,14 @@ bool isBearerHeader(std::string_view header)
 }
 void CsrfFilter::setConfig(Config config)
 {
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+    csrfConfigSlot().store(
+        std::make_shared<const Config>(std::move(config)));
+#else
     std::lock_guard<std::mutex> lock(csrfConfigMutex());
     csrfConfigSlot() = std::make_shared<const Config>(std::move(config));
+#endif
 }
 
 CsrfFilter::Config CsrfFilter::config()
@@ -56,8 +68,13 @@ CsrfFilter::Config CsrfFilter::config()
 
 std::shared_ptr<const CsrfFilter::Config> CsrfFilter::configSnapshot()
 {
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+    return csrfConfigSlot().load();
+#else
     std::lock_guard<std::mutex> lock(csrfConfigMutex());
     return csrfConfigSlot();
+#endif
 }
 
 std::string CsrfFilter::generateToken()

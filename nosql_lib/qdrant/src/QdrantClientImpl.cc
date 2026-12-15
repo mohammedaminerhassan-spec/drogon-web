@@ -1,4 +1,5 @@
 #include "QdrantClientImpl.h"
+#include "../../BoundedExecutor.h"
 
 #include <drogon/utils/Utilities.h>
 #include <trantor/utils/Logger.h>
@@ -227,35 +228,20 @@ void QdrantClientImpl::launch(QdrantResultCallback &&resultCallback,
                               Operation operation)
 {
     auto self = shared_from_this();
-    try
+    auto onRejected = exceptionCallback;
+    const bool submitted = sharedBoundedExecutor().trySubmit(
+        [self,
+         resultCallback = std::move(resultCallback),
+         exceptionCallback = std::move(exceptionCallback),
+         operation = std::move(operation)]() mutable {
+            self->runOp(std::move(resultCallback),
+                        std::move(exceptionCallback), operation);
+        });
+    if (!submitted && onRejected)
     {
-        std::thread(
-            [self,
-             resultCallback = std::move(resultCallback),
-             exceptionCallback = std::move(exceptionCallback),
-             operation = std::move(operation)]() mutable {
-                self->runOp(std::move(resultCallback),
-                            std::move(exceptionCallback), operation);
-            }).detach();
-    }
-    catch (const std::exception &e)
-    {
-        if (exceptionCallback)
-        {
-            exceptionCallback(QdrantException(
-                QdrantErrorCode::kInternalError,
-                std::string("failed to start Qdrant worker thread: ") +
-                    e.what()));
-        }
-    }
-    catch (...)
-    {
-        if (exceptionCallback)
-        {
-            exceptionCallback(QdrantException(
-                QdrantErrorCode::kInternalError,
-                "failed to start Qdrant worker thread"));
-        }
+        onRejected(QdrantException(QdrantErrorCode::kOverloaded,
+                                   "Qdrant operation rejected: shared "
+                                   "worker pool is overloaded"));
     }
 }
 

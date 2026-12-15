@@ -3,8 +3,10 @@
 #include "impl_forwards.h"
 #include <drogon/WebSocketConnection.h>
 #include <drogon/JsonValue.h>
+#include <zlib.h>
 #include <chrono>
 #include <cstddef>
+#include <mutex>
 #include <optional>
 #include <string_view>
 #include <trantor/utils/NonCopyable.h>
@@ -18,6 +20,8 @@ using WebSocketConnectionImplPtr = std::shared_ptr<WebSocketConnectionImpl>;
 class WebSocketMessageParser
 {
   public:
+    WebSocketMessageParser() = default;
+    ~WebSocketMessageParser();
     bool parse(trantor::MsgBuffer *buffer, bool isServer = true);
     void setPermessageDeflateEnabled(bool enabled)
     {
@@ -35,7 +39,15 @@ class WebSocketMessageParser
     }
 
   private:
+    // Decompresses message_ (compressed form) in place into message_.
+    // The parser runs on a single loop thread per connection, so the
+    // reused inflate stream needs no locking.
+    bool decompressMessage(size_t maxOutput);
+
     std::string message_;
+    std::string compressedScratch_;
+    z_stream inflateStream_{};
+    bool inflateStreamReady_{false};
     WebSocketMessageType type_{WebSocketMessageType::Unknown};
     bool fragmented_{false};
     std::string completedMessage_;
@@ -127,6 +139,12 @@ class WebSocketConnectionImpl final
     std::optional<std::chrono::steady_clock::time_point> awaitingPongSince_;
     static constexpr size_t kMinCompressSize = 64;
     bool permessageDeflate_{false};
+    // Reused across messages instead of deflateInit2/deflateEnd per
+    // message. send() is callable from any thread, hence the mutex;
+    // it is held only for the duration of one compression.
+    std::mutex deflateMutex_;
+    z_stream deflateStream_{};
+    bool deflateStreamReady_{false};
 
     std::function<void(std::string &&,
                        const WebSocketConnectionImplPtr &,
@@ -136,6 +154,7 @@ class WebSocketConnectionImpl final
                               const WebSocketMessageType &) {};
     std::function<void(const WebSocketConnectionImplPtr &)> closeCallback_ =
         [](const WebSocketConnectionImplPtr &) {};
+    bool compressMessage(const char *data, size_t len, std::string &out);
     void sendWsData(const char *msg, uint64_t len, unsigned char opcode);
     void disablePingInLoop();
     void setPingMessageInLoop(std::string &&message,

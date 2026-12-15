@@ -40,6 +40,16 @@ class MigrationRunner
     {
         client_->execSqlSync(ensureTableSql());
     }
+    void ensureTable(Deadline deadline) const
+    {
+        drogon::internal::ScopedQueryDeadline guard(deadline);
+        ensureTable();
+    }
+    std::vector<std::string> appliedVersions(Deadline deadline) const
+    {
+        drogon::internal::ScopedQueryDeadline guard(deadline);
+        return appliedVersions();
+    }
     std::vector<std::string> appliedVersions() const
     {
         ensureTable();
@@ -55,6 +65,12 @@ class MigrationRunner
             }
         }
         return versions;
+    }
+    std::vector<Migration> pending(const std::vector<Migration> &all,
+                                   Deadline deadline) const
+    {
+        drogon::internal::ScopedQueryDeadline guard(deadline);
+        return pending(all);
     }
     std::vector<Migration> pending(
         const std::vector<Migration> &all) const
@@ -79,6 +95,11 @@ class MigrationRunner
             }
         }
         return result;
+    }
+    bool applyUp(const Migration &migration, Deadline deadline)
+    {
+        drogon::internal::ScopedQueryDeadline guard(deadline);
+        return applyUp(migration);
     }
     bool applyUp(const Migration &migration)
     {
@@ -107,6 +128,11 @@ class MigrationRunner
             return false;
         }
         return runInTransaction(migration, true);
+    }
+    bool applyDown(const Migration &migration, Deadline deadline)
+    {
+        drogon::internal::ScopedQueryDeadline guard(deadline);
+        return applyDown(migration);
     }
     bool applyDown(const Migration &migration)
     {
@@ -431,6 +457,7 @@ class MigrationRunner
         try
         {
             trans = client_->newTransaction(
+                drogon::internal::currentQueryDeadline(),
                 [commitPromise](bool committed) {
                     try
                     {
@@ -456,11 +483,6 @@ class MigrationRunner
         {
             if (client_->type() == ClientType::PostgreSQL)
             {
-                // Serialize concurrent runners on this schema with a
-                // transaction-scoped advisory lock: it is held on this
-                // transaction's connection and released by commit or
-                // rollback. Without it, two runners can both pass the
-                // isApplied check and race the DDL below.
                 trans->execSqlSync(
                     "SELECT pg_advisory_xact_lock(hashtext("
                     "'drogon_schema_migrations'))");
@@ -502,12 +524,18 @@ class MigrationRunner
             trans.reset();
             return false;
         }
-
-        // Explicit commit: destroying an uncommitted transaction rolls
-        // back, so the migration must never rely on destruction to commit.
         trans->commit();
         trans.reset();
-        if (commitFuture.wait_for(std::chrono::seconds{30}) !=
+        std::chrono::duration<double> commitWait{30.0};
+        if (const auto remaining = drogon::internal::deadlineRemaining(
+                drogon::internal::currentQueryDeadline()))
+        {
+            if (*remaining < commitWait)
+            {
+                commitWait = *remaining;
+            }
+        }
+        if (commitFuture.wait_for(commitWait) !=
             std::future_status::ready)
         {
             setError("commit outcome unknown (timed out waiting for the "

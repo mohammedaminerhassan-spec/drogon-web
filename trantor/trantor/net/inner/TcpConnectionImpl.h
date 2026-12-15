@@ -350,6 +350,7 @@ class TcpConnectionImpl : public TcpConnection,
     size_t zcInFlightCount(BufferNode *node) const;
     void zcInFlightInc(BufferNode *node);
     void zcInFlightDec(BufferNode *node);
+    bool uringSendInFlight(BufferNode *node) const;
 
   protected:
     enum class ConnStatus

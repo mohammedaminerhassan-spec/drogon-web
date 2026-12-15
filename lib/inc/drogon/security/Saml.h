@@ -23,6 +23,12 @@ struct SamlSignatureContext
     std::string signatureMethod;
     std::string signatureValueBase64;
 };
+// The verifier callback receives the raw document and assertion XML,
+// the reference URI, the transform URIs, and the digest and signature
+// method URIs. Implementing it requires XML canonicalization together
+// with digest and signature verification against a trusted IdP key.
+// This library does not provide that step, and assertion consumption
+// fails closed when no verifier is configured.
 using SamlSignatureVerifier =
     std::function<bool(const SamlSignatureContext &)>;
 

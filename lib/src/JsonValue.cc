@@ -2,7 +2,6 @@
 
 #include "SimdJsonBridge.h"
 
-#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -106,21 +105,6 @@ int compareNumerics(const JsonValue &lhs, const JsonValue &rhs)
     return (a > b) - (a < b);
 }
 
-void appendInt64(std::string &out, int64_t value)
-{
-    char buffer[32];
-    const auto result =
-        std::to_chars(buffer, buffer + sizeof(buffer), value);
-    out.append(buffer, result.ptr);
-}
-
-void appendUInt64(std::string &out, uint64_t value)
-{
-    char buffer[32];
-    const auto result =
-        std::to_chars(buffer, buffer + sizeof(buffer), value);
-    out.append(buffer, result.ptr);
-}
 bool jsonValuesEqual(const JsonValue &lhs, const JsonValue &rhs)
 {
     if (isNumericType(lhs.type()) && isNumericType(rhs.type()))
@@ -199,10 +183,11 @@ void JsonValue::appendJsonTo(std::string &out,
             out.append(std::get<bool>(storage_) ? "true" : "false");
             return;
         case JsonValue::Type::Int:
-            appendInt64(out, std::get<int64_t>(storage_));
+            drogon::detail::appendJsonInt64(out, std::get<int64_t>(storage_));
             return;
         case JsonValue::Type::UInt:
-            appendUInt64(out, std::get<uint64_t>(storage_));
+            drogon::detail::appendJsonUInt64(out,
+                                             std::get<uint64_t>(storage_));
             return;
         case JsonValue::Type::Double:
             drogon::detail::appendJsonDouble(
@@ -289,129 +274,6 @@ void JsonValue::appendJsonTo(std::string &out,
     }
 }
 
-std::size_t JsonValue::estimatedJsonSize(
-    const JsonValueWriteOptions &options,
-    std::size_t depth) const
-{
-    constexpr std::size_t kEstimateLimit = 16 * 1024 * 1024;
-    if (depth > 10000)
-    {
-        return kEstimateLimit;
-    }
-    const auto addSaturated = [kEstimateLimit](std::size_t total,
-                                               std::size_t part) {
-        const std::size_t room = kEstimateLimit - total;
-        return part > room ? kEstimateLimit : total + part;
-    };
-    switch (type())
-    {
-        case Type::Null:
-            return 4;
-        case Type::Bool:
-            return std::get<bool>(storage_) ? 4 : 5;
-        case Type::Int:
-        {
-            char buffer[32];
-            const auto result =
-                std::to_chars(buffer, buffer + sizeof(buffer),
-                              std::get<int64_t>(storage_));
-            return static_cast<std::size_t>(result.ptr - buffer);
-        }
-        case Type::UInt:
-        {
-            char buffer[32];
-            const auto result =
-                std::to_chars(buffer, buffer + sizeof(buffer),
-                              std::get<uint64_t>(storage_));
-            return static_cast<std::size_t>(result.ptr - buffer);
-        }
-        case Type::Double:
-        {
-            if (options.precisionType ==
-                JsonValueWriteOptions::FloatPrecisionType::DecimalPlaces)
-            {
-                return options.precision > 1000
-                           ? 1024
-                           : static_cast<std::size_t>(options.precision) + 24;
-            }
-            const std::size_t allowance =
-                static_cast<std::size_t>(options.precision) + 8;
-            return allowance < 24 ? allowance : 24;
-        }
-        case Type::String:
-            return addSaturated(2, std::get<std::string>(storage_).size());
-        case Type::Array:
-        {
-            const Array &elements = std::get<Array>(storage_);
-            std::size_t total = 2;
-            const std::size_t childIndent =
-                static_cast<std::size_t>(options.indentSpaces) * (depth + 1);
-            bool first = true;
-            for (const JsonValue &element : elements)
-            {
-                if (!first)
-                {
-                    total = addSaturated(total, 1);
-                }
-                first = false;
-                if (options.pretty)
-                {
-                    total = addSaturated(total, 1);
-                    total = addSaturated(total, childIndent);
-                }
-                total = addSaturated(
-                    total, element.estimatedJsonSize(options, depth + 1));
-            }
-            if (options.pretty && !elements.empty())
-            {
-                total = addSaturated(total, 1);
-                total = addSaturated(
-                    total,
-                    static_cast<std::size_t>(options.indentSpaces) * depth);
-            }
-            return total;
-        }
-        case Type::Object:
-        {
-            const Object &members = std::get<Object>(storage_);
-            std::size_t total = 2;
-            const std::size_t childIndent =
-                static_cast<std::size_t>(options.indentSpaces) * (depth + 1);
-            bool first = true;
-            for (const auto &[key, member] : members)
-            {
-                if (!first)
-                {
-                    total = addSaturated(total, 1);
-                }
-                first = false;
-                if (options.pretty)
-                {
-                    total = addSaturated(total, 1);
-                    total = addSaturated(total, childIndent);
-                }
-                total = addSaturated(total, addSaturated(2, key.size()));
-                total = addSaturated(total, 1);
-                if (options.pretty)
-                {
-                    total = addSaturated(total, 1);
-                }
-                total = addSaturated(
-                    total, member.estimatedJsonSize(options, depth + 1));
-            }
-            if (options.pretty && !members.empty())
-            {
-                total = addSaturated(total, 1);
-                total = addSaturated(
-                    total,
-                    static_cast<std::size_t>(options.indentSpaces) * depth);
-            }
-            return total;
-        }
-    }
-    return 0;
-}
-
 JsonValue::JsonValue() noexcept : storage_(std::monostate{})
 {
 }
@@ -487,6 +349,7 @@ bool JsonValue::tryParse(std::string_view utf8Json,
     bridgeOptions.maxElements = options.maxElements;
     bridgeOptions.maxBytes = options.maxBytes;
     bridgeOptions.bigintAsDouble = options.bigintAsDouble;
+    bridgeOptions.maxRetainedBytes = options.maxRetainedBytes;
     return drogon::detail::tryParseJsonFastToOwn(utf8Json,
                                                  out,
                                                  errorOut,
@@ -503,6 +366,7 @@ bool JsonValue::tryParseOnDemand(std::string_view utf8Json,
     bridgeOptions.maxElements = options.maxElements;
     bridgeOptions.maxBytes = options.maxBytes;
     bridgeOptions.bigintAsDouble = options.bigintAsDouble;
+    bridgeOptions.maxRetainedBytes = options.maxRetainedBytes;
     return drogon::detail::tryParseJsonFastOnDemand(utf8Json,
                                                     out,
                                                     errorOut,
@@ -529,11 +393,7 @@ std::string JsonValue::toJsonString(
 void JsonValue::writeToString(std::string &out,
                               const JsonValueWriteOptions &options) const
 {
-    const std::size_t estimate = estimatedJsonSize(options, 0);
-    if (estimate > out.capacity() - out.size())
-    {
-        out.reserve(out.size() + estimate);
-    }
+    // Single walk: string growth is amortized, so no size pre-walk.
     appendJsonTo(out, options, 0);
     if (options.trailingNewline)
     {

@@ -1,4 +1,5 @@
 #include "MongoClientImpl.h"
+#include "../../BoundedExecutor.h"
 
 #include <bson/bson.h>
 #include <mongoc/mongoc.h>
@@ -1178,44 +1179,25 @@ void MongoClientImpl::launch(MongoResultCallback &&resultCallback,
                              Operation operation)
 {
     auto self = shared_from_this();
-    try
+    auto onRejected = exceptionCallback;
+    const bool submitted = sharedBoundedExecutor().trySubmit(
+        [self,
+         resultCallback = std::move(resultCallback),
+         exceptionCallback = std::move(exceptionCallback),
+         operation = std::move(operation)]() mutable {
+            self->runPooled(std::move(resultCallback),
+                            std::move(exceptionCallback), operation);
+        });
+    if (!submitted && onRejected)
     {
-        std::thread(
-            [self,
-             resultCallback = std::move(resultCallback),
-             exceptionCallback = std::move(exceptionCallback),
-             operation = std::move(operation)]() mutable {
-                self->runPooled(std::move(resultCallback),
-                                std::move(exceptionCallback), operation);
-            }).detach();
-    }
-    catch (const std::exception &e)
-    {
-        if (exceptionCallback)
-        {
-            invokeCallbackSafely(
-                [&]() {
-                    exceptionCallback(
-                        MongoException(MongoErrorCode::kInternalError,
-                                       std::string("failed to start MongoDB "
-                                                   "worker thread: ") +
-                                           e.what()));
-                },
-                "exception");
-        }
-    }
-    catch (...)
-    {
-        if (exceptionCallback)
-        {
-            invokeCallbackSafely(
-                [&]() {
-                    exceptionCallback(MongoException(
-                        MongoErrorCode::kInternalError,
-                        "failed to start MongoDB worker thread"));
-                },
-                "exception");
-        }
+        invokeCallbackSafely(
+            [&]() {
+                onRejected(MongoException(
+                    MongoErrorCode::kOverloaded,
+                    "MongoDB operation rejected: shared worker pool is "
+                    "overloaded"));
+            },
+            "exception");
     }
 }
 

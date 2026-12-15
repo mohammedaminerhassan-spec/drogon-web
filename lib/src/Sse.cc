@@ -8,6 +8,13 @@ namespace drogon
 {
 namespace
 {
+std::size_t saturatedAdd(std::size_t a, std::size_t b)
+{
+    return (std::numeric_limits<std::size_t>::max)() - a < b
+               ? (std::numeric_limits<std::size_t>::max)()
+               : a + b;
+}
+
 std::string_view firstLine(std::string_view value)
 {
     const size_t end = value.find_first_of("\r\n");
@@ -56,6 +63,8 @@ void SseParser::reset()
 {
     lineBuffer_.clear();
     swallowLf_ = false;
+    discardingLine_ = false;
+    discardingEvent_ = false;
     currentEvent_.clear();
     currentData_.clear();
     hasData_ = false;
@@ -113,11 +122,42 @@ void SseParser::feedInternal(
             swallowLf_ = false;
             continue;
         }
+        if (discardingLine_)
+        {
+            const size_t end = chunk.find_first_of("\r\n", pos);
+            if (end == std::string_view::npos)
+            {
+                pos = chunk.size();
+                break;
+            }
+            swallowLf_ = chunk[end] == '\r';
+            pos = end + 1;
+            discardingLine_ = false;
+            continue;
+        }
         size_t end = chunk.find_first_of("\r\n", pos);
         if (end == std::string_view::npos)
         {
+            if (maxLineBytes_ > 0 &&
+                lineBuffer_.size() + (chunk.size() - pos) > maxLineBytes_)
+            {
+                lineBuffer_.clear();
+                discardingLine_ = true;
+                pos = chunk.size();
+                break;
+            }
             lineBuffer_.append(chunk.substr(pos));
             break;
+        }
+        if (maxLineBytes_ > 0 &&
+            lineBuffer_.size() + (end - pos) > maxLineBytes_)
+        {
+            // Drop the overlong line whole instead of processing a
+            // truncated prefix as if it were the complete field.
+            lineBuffer_.clear();
+            swallowLf_ = chunk[end] == '\r';
+            pos = end + 1;
+            continue;
         }
         std::string joined;
         bool joinedLive = false;
@@ -149,6 +189,18 @@ void SseParser::processLine(
     std::string_view line,
     const std::function<void(const SseEventView &)> &onEvent)
 {
+    if (discardingEvent_)
+    {
+        if (line.empty())
+        {
+            discardingEvent_ = false;
+            currentEvent_.clear();
+            currentData_.clear();
+            hasData_ = false;
+            currentRetry_.reset();
+        }
+        return;
+    }
     if (line.empty())
     {
         dispatchEvent(onEvent);
@@ -174,6 +226,19 @@ void SseParser::processLine(
 
     if (field == "data")
     {
+        if (maxEventBytes_ > 0 &&
+            currentData_.size() + value.size() + 1 > maxEventBytes_)
+        {
+            // Drop the whole event: buffered fields are cleared and
+            // the remaining lines up to the blank dispatch line are
+            // ignored in processLine().
+            currentData_.clear();
+            currentEvent_.clear();
+            hasData_ = false;
+            currentRetry_.reset();
+            discardingEvent_ = true;
+            return;
+        }
         currentData_.append(value);
         currentData_.push_back('\n');
         hasData_ = true;
@@ -337,8 +402,19 @@ bool SseEmitter::writeFrame(std::string frame)
         }
     }
     const size_t highWaterMark = options_.highWaterMarkBytes;
+    const size_t underlying = underlyingPendingBytesLocked();
     if (buffer_.size() == bufferOffset_)
     {
+        if (highWaterMark != 0 && frame.size() <= highWaterMark &&
+            saturatedAdd(underlying, frame.size()) > highWaterMark)
+        {
+            // The transport already holds a full window of bytes:
+            // keep this frame buffered instead of growing its queue.
+            // A single frame larger than the mark still goes out
+            // directly, otherwise it could never be delivered.
+            buffer_.append(frame);
+            return false;
+        }
         bool delivered = false;
         if (stream_)
             delivered = stream_->send(frame);
@@ -352,7 +428,9 @@ bool SseEmitter::writeFrame(std::string frame)
         return false;
     }
     if (highWaterMark != 0 &&
-        buffer_.size() - bufferOffset_ + frame.size() > highWaterMark)
+        saturatedAdd(saturatedAdd(underlying,
+                                  buffer_.size() - bufferOffset_),
+                     frame.size()) > highWaterMark)
         return false;
     buffer_.append(frame);
     return flushLocked();
@@ -398,6 +476,7 @@ void SseEmitter::close()
     bufferOffset_ = 0;
     sink_ = nullptr;
     stream_.reset();
+    options_.pendingBytesProbe = nullptr;
 }
 
 bool SseEmitter::closed() const
@@ -409,13 +488,37 @@ bool SseEmitter::closed() const
 bool SseEmitter::wouldBlock() const
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    return buffer_.size() - bufferOffset_ > 0;
+    if (buffer_.size() - bufferOffset_ > 0)
+        return true;
+    return options_.highWaterMarkBytes != 0 &&
+           underlyingPendingBytesLocked() >= options_.highWaterMarkBytes;
 }
 
 size_t SseEmitter::pendingBytes() const
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    return buffer_.size() - bufferOffset_;
+    return saturatedAdd(buffer_.size() - bufferOffset_,
+                        underlyingPendingBytesLocked());
+}
+
+std::size_t SseEmitter::underlyingPendingBytesLocked() const
+{
+    if (!options_.pendingBytesProbe)
+        return 0;
+    try
+    {
+        return options_.pendingBytesProbe();
+    }
+    catch (...)
+    {
+        return 0;
+    }
+}
+
+void SseEmitter::setPendingBytesProbe(std::function<std::size_t()> probe)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    options_.pendingBytesProbe = std::move(probe);
 }
 
 void SseEmitter::setHighWaterMark(size_t bytes)

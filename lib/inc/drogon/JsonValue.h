@@ -20,11 +20,11 @@ struct JsonValueParseOptions
 {
     std::size_t maxDepth = 512;
     std::size_t maxElements = 1000000;
-    // Inputs larger than this are rejected before any parser allocation.
     std::size_t maxBytes = 64 * 1024 * 1024;
-    // Integers outside int64/uint64 range: degrade to double (lossy)
-    // instead of failing the whole document.
     bool bigintAsDouble = true;
+    // Retained thread-local parser buffers are trimmed back to this bound
+    // after each parse. Zero disables trimming (grow-only retention).
+    std::size_t maxRetainedBytes = 8 * 1024 * 1024;
 };
 
 struct JsonValueWriteOptions
@@ -283,8 +283,6 @@ class DROGON_EXPORT JsonValue
     void appendJsonTo(std::string &out,
                       const JsonValueWriteOptions &options,
                       std::size_t depth) const;
-    std::size_t estimatedJsonSize(const JsonValueWriteOptions &options,
-                                  std::size_t depth) const;
 };
 
 }

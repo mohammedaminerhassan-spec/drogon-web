@@ -262,7 +262,9 @@ void DbClientImpl::execSql(
         }
         else if (readyConnections_.size() == 0)
         {
-            if (sqlCmdBuffer_.size() > 200000)
+            const size_t cost = sqlCmdApproxBytes(
+                std::string_view{sql, sqlLength}, length);
+            if (sqlCmdBuffer_.size() > 200000 || queuedBytesExceeded(cost))
             {
                 busy = true;
             }
@@ -276,6 +278,7 @@ void DbClientImpl::execSql(
                                              std::move(format),
                                              std::move(rcb),
                                              std::move(exceptCallback));
+                addQueuedBytes(*cmd);
                 sqlCmdBuffer_.push_back(std::move(cmd));
             }
         }
@@ -316,6 +319,52 @@ void DbClientImpl::newTransactionAsync(
     const std::function<void(const std::shared_ptr<Transaction> &)> &callback,
     TransactionType transType)
 {
+    std::optional<std::chrono::duration<double>> waitTimeout;
+    if (timeout_ > 0.0)
+    {
+        waitTimeout = std::chrono::duration<double>(timeout_);
+    }
+    newTransactionAsyncImpl(callback, transType, waitTimeout);
+}
+
+void DbClientImpl::newTransactionAsync(
+    Deadline deadline,
+    const std::function<void(const std::shared_ptr<Transaction> &)> &callback,
+    TransactionType transType)
+{
+    if (drogon::internal::deadlineExpired(deadline))
+    {
+        callback(nullptr);
+        return;
+    }
+    std::optional<std::chrono::duration<double>> waitTimeout =
+        drogon::internal::deadlineRemaining(deadline);
+    if (timeout_ > 0.0)
+    {
+        auto clientTimeout = std::chrono::duration<double>(timeout_);
+        if (!waitTimeout || clientTimeout < *waitTimeout)
+        {
+            waitTimeout = clientTimeout;
+        }
+    }
+    newTransactionAsyncImpl(callback, transType, waitTimeout);
+}
+
+void DbClientImpl::setMaxQueuedBytes(size_t bytes)
+{
+    maxQueuedBytes_ = bytes;
+    std::lock_guard<std::mutex> lock(connectionsMutex_);
+    for (const auto &conn : connections_)
+    {
+        conn->setMaxQueuedBytes(bytes);
+    }
+}
+
+void DbClientImpl::newTransactionAsyncImpl(
+    const std::function<void(const std::shared_ptr<Transaction> &)> &callback,
+    TransactionType transType,
+    std::optional<std::chrono::duration<double>> waitTimeout)
+{
     DbConnectionPtr conn;
     bool unavailable = false;
     {
@@ -335,7 +384,7 @@ void DbClientImpl::newTransactionAsync(
             auto callbackPtr = std::make_shared<
                 std::function<void(const std::shared_ptr<Transaction> &)>>(
                 callback);
-            if (timeout_ > 0.0)
+            if (waitTimeout)
             {
                 auto newCallbackPtr =
                     std::make_shared<std::weak_ptr<std::function<void(
@@ -343,7 +392,7 @@ void DbClientImpl::newTransactionAsync(
                 std::weak_ptr<DbClientImpl> weakThis = shared_from_this();
                 auto timeoutFlagPtr = std::make_shared<TaskTimeoutFlag>(
                     loops_.getNextLoop(),
-                    std::chrono::duration<double>(timeout_),
+                    *waitTimeout,
                     [newCallbackPtr, callbackPtr, weakThis]() {
                         auto cbPtr = (*newCallbackPtr).lock();
                         auto thisPtr = weakThis.lock();
@@ -446,6 +495,7 @@ void DbClientImpl::makeTrans(
         },
         transType);
     trans->doBegin();
+    trans->setMaxQueuedBytes(maxQueuedBytes_);
     if (timeout_ > 0.0)
     {
         trans->setTimeout(timeout_);
@@ -461,6 +511,7 @@ std::shared_ptr<Transaction> DbClientImpl::newTransaction(
     std::promise<std::shared_ptr<Transaction>> pro;
     auto f = pro.get_future();
     newTransactionAsync(
+        drogon::internal::currentQueryDeadline(),
         [&pro](const std::shared_ptr<Transaction> &trans) {
             pro.set_value(trans);
         },
@@ -504,6 +555,7 @@ void DbClientImpl::handleNewTask(const DbConnectionPtr &connPtr)
             {
                 cmd = std::move(sqlCmdBuffer_.front());
                 sqlCmdBuffer_.pop_front();
+                subQueuedBytes(*cmd);
             }
             else
             {
@@ -591,6 +643,7 @@ DbConnectionPtr DbClientImpl::newConnection(trantor::EventLoop *loop)
         return nullptr;
         (void)(loop);
     }
+    connPtr->setMaxQueuedBytes(maxQueuedBytes_);
     std::weak_ptr<DbClientImpl> weakPtr = shared_from_this();
     connPtr->setCloseCallback([weakPtr](const DbConnectionPtr &closeConnPtr) {
         auto thisPtr = weakPtr.lock();
@@ -612,6 +665,7 @@ DbConnectionPtr DbClientImpl::newConnection(trantor::EventLoop *loop)
                     thisPtr->numberOfConnections_)
                 {
                     commands.swap(thisPtr->sqlCmdBuffer_);
+                    thisPtr->queuedCmdBytes_ = 0;
                     transactions.swap(thisPtr->transCallbacks_);
                 }
             }
@@ -724,6 +778,7 @@ void DbClientImpl::execSqlWithTimeout(
                 {
                     if (*iter == cbPtr)
                     {
+                        thisPtr->subQueuedBytes(**iter);
                         thisPtr->sqlCmdBuffer_.erase(iter);
                         break;
                     }
@@ -755,7 +810,9 @@ void DbClientImpl::execSqlWithTimeout(
         }
         else if (readyConnections_.size() == 0)
         {
-            if (sqlCmdBuffer_.size() > 200000)
+            const size_t cost = sqlCmdApproxBytes(
+                std::string_view{sql, sqlLength}, length);
+            if (sqlCmdBuffer_.size() > 200000 || queuedBytesExceeded(cost))
             {
                 busy = true;
             }
@@ -770,6 +827,7 @@ void DbClientImpl::execSqlWithTimeout(
                                              std::move(resultCallback),
                                              std::move(exceptionCallback));
                 command->deadline_ = deadline;
+                addQueuedBytes(*command);
                 sqlCmdBuffer_.emplace_back(command);
                 *cmd = command;
             }

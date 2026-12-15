@@ -29,6 +29,30 @@ void Timer::run() const
 {
     callback_();
 }
+void Timer::resetForReuse(const TimerCallback &cb,
+                          const TimePoint &when,
+                          const TimeInterval &interval)
+{
+    callback_ = cb;
+    when_ = when;
+    interval_ = interval;
+    repeat_ = interval.count() > 0;
+    id_ = timersCreated_.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+void Timer::resetForReuse(TimerCallback &&cb,
+                          const TimePoint &when,
+                          const TimeInterval &interval)
+{
+    callback_ = std::move(cb);
+    when_ = when;
+    interval_ = interval;
+    repeat_ = interval.count() > 0;
+    id_ = timersCreated_.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+void Timer::clearCallback()
+{
+    callback_ = TimerCallback();
+}
 void Timer::restart(const TimePoint &now)
 {
     if (repeat_)

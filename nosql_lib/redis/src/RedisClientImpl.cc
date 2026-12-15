@@ -250,17 +250,41 @@ void RedisClientImpl::execCommandAsync(
             return;
         }
         va_end(args);
-        std::lock_guard<std::mutex> lock(connectionsMutex_);
-        tasks_.emplace_back(
-            std::make_shared<std::function<void(const RedisConnectionPtr &)>>(
-                [resultCallback = std::move(resultCallback),
-                 exceptionCallback = std::move(exceptionCallback),
-                 formattedCmd = std::move(formattedCmd)](
-                    const RedisConnectionPtr &connPtr) mutable {
-                    connPtr->sendFormattedCommand(std::move(formattedCmd),
-                                                  std::move(resultCallback),
-                                                  std::move(exceptionCallback));
-                }));
+        const size_t cmdBytes = formattedCmd.size();
+        bool rejected = false;
+        {
+            std::lock_guard<std::mutex> lock(connectionsMutex_);
+            if (tasks_.size() >= RedisConnection::kMaxBufferedTasks ||
+                bufferedBytes_ > RedisConnection::kMaxBufferedBytes ||
+                cmdBytes > RedisConnection::kMaxBufferedBytes - bufferedBytes_)
+            {
+                rejected = true;
+            }
+            else
+            {
+                BufferedTask task;
+                task.fn = std::make_shared<
+                    std::function<void(const RedisConnectionPtr &)>>(
+                    [resultCallback = std::move(resultCallback),
+                     exceptionCallback = std::move(exceptionCallback),
+                     formattedCmd = std::move(formattedCmd)](
+                        const RedisConnectionPtr &connPtr) mutable {
+                        connPtr->sendFormattedCommand(
+                            std::move(formattedCmd),
+                            std::move(resultCallback),
+                            std::move(exceptionCallback));
+                    });
+                task.bytes = cmdBytes;
+                tasks_.push_back(std::move(task));
+                bufferedBytes_ += cmdBytes;
+            }
+        }
+        if (rejected && exceptionCallback)
+        {
+            exceptionCallback(RedisException(
+                RedisErrorCode::kQueueFull,
+                "redis command buffer is full (no connection available)"));
+        }
     }
 }
 
@@ -324,10 +348,24 @@ void RedisClientImpl::newTransactionAsync(
                 }
                 std::lock_guard<std::mutex> lock(
                     thisPtr->connectionsMutex_);
-                thisPtr->tasks_.push_front(*selfTaskPtr);
+                thisPtr->tasks_.push_front(BufferedTask{*selfTaskPtr, 0});
             };
-            std::lock_guard<std::mutex> lock(connectionsMutex_);
-            tasks_.emplace_back(taskPtr);
+            bool rejected = false;
+            {
+                std::lock_guard<std::mutex> lock(connectionsMutex_);
+                if (tasks_.size() >= RedisConnection::kMaxBufferedTasks)
+                {
+                    rejected = true;
+                }
+                else
+                {
+                    tasks_.push_back(BufferedTask{taskPtr, 0});
+                }
+            }
+            if (rejected)
+            {
+                callback(nullptr);
+            }
         }
         else
         {
@@ -358,8 +396,13 @@ void RedisClientImpl::newTransactionAsync(
                                  iter != thisPtr->tasks_.end();
                                  ++iter)
                             {
-                                if (cbPtr == *iter)
+                                if (cbPtr == iter->fn)
                                 {
+                                    thisPtr->bufferedBytes_ =
+                                        iter->bytes <= thisPtr->bufferedBytes_
+                                            ? thisPtr->bufferedBytes_ -
+                                                  iter->bytes
+                                            : 0;
                                     thisPtr->tasks_.erase(iter);
                                     break;
                                 }
@@ -389,11 +432,24 @@ void RedisClientImpl::newTransactionAsync(
                     return;
                 }
                 std::lock_guard<std::mutex> lock(thisPtr->connectionsMutex_);
-                thisPtr->tasks_.push_front(*selfTaskPtr);
+                thisPtr->tasks_.push_front(BufferedTask{*selfTaskPtr, 0});
             };
+            bool rejected = false;
             {
                 std::lock_guard<std::mutex> lock(connectionsMutex_);
-                tasks_.emplace_back(bufferCbPtr);
+                if (tasks_.size() >= RedisConnection::kMaxBufferedTasks)
+                {
+                    rejected = true;
+                }
+                else
+                {
+                    tasks_.push_back(BufferedTask{bufferCbPtr, 0});
+                }
+            }
+            if (rejected)
+            {
+                (*callbackPtr)(nullptr);
+                return;
             }
             (*transCbPtr) = bufferCbPtr;
             timeoutFlagPtr->runTimer();
@@ -454,18 +510,21 @@ void RedisClientImpl::handleNextTask(const RedisConnectionPtr &connPtr)
     {
         return;
     }
-    std::shared_ptr<std::function<void(const RedisConnectionPtr &)>> taskPtr;
+    BufferedTask task;
     {
         std::lock_guard<std::mutex> lock(connectionsMutex_);
         if (!tasks_.empty())
         {
-            taskPtr = std::move(tasks_.front());
+            task = std::move(tasks_.front());
             tasks_.pop_front();
+            bufferedBytes_ = task.bytes <= bufferedBytes_
+                                 ? bufferedBytes_ - task.bytes
+                                 : 0;
         }
     }
-    if (taskPtr && (*taskPtr))
+    if (task.fn && (*task.fn))
     {
-        (*taskPtr)(connPtr);
+        (*task.fn)(connPtr);
     }
 }
 
@@ -496,8 +555,12 @@ void RedisClientImpl::execCommandAsyncWithTimeout(
                          iter != thisPtr->tasks_.end();
                          ++iter)
                     {
-                        if (bfCbPtr == *iter)
+                        if (bfCbPtr == iter->fn)
                         {
+                            thisPtr->bufferedBytes_ =
+                                iter->bytes <= thisPtr->bufferedBytes_
+                                    ? thisPtr->bufferedBytes_ - iter->bytes
+                                    : 0;
                             thisPtr->tasks_.erase(iter);
                             break;
                         }
@@ -571,6 +634,7 @@ void RedisClientImpl::execCommandAsyncWithTimeout(
             }
             return;
         }
+        const size_t cmdBytes = formattedCmd.size();
         auto bfCbPtr =
             std::make_shared<std::function<void(const RedisConnectionPtr &)>>(
                 [resultCallback = std::move(newResultCallback),
@@ -595,8 +659,32 @@ void RedisClientImpl::execCommandAsyncWithTimeout(
                                                   std::move(exceptionCallback));
                 });
         (*bufferCbPtr) = bfCbPtr;
-        std::lock_guard<std::mutex> lock(connectionsMutex_);
-        tasks_.emplace_back(bfCbPtr);
+        bool rejected = false;
+        {
+            std::lock_guard<std::mutex> lock(connectionsMutex_);
+            if (tasks_.size() >= RedisConnection::kMaxBufferedTasks ||
+                bufferedBytes_ > RedisConnection::kMaxBufferedBytes ||
+                cmdBytes > RedisConnection::kMaxBufferedBytes - bufferedBytes_)
+            {
+                rejected = true;
+            }
+            else
+            {
+                tasks_.push_back(BufferedTask{bfCbPtr, cmdBytes});
+                bufferedBytes_ += cmdBytes;
+            }
+        }
+        if (rejected)
+        {
+            if (*expCbPtr)
+            {
+                (*expCbPtr)(RedisException(
+                    RedisErrorCode::kQueueFull,
+                    "redis command buffer is full (no connection "
+                    "available)"));
+            }
+            return;
+        }
     }
     timeoutFlagPtr->runTimer();
 }

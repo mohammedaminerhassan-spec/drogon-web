@@ -301,11 +301,6 @@ static bool trailerFieldEquals(std::string_view field, const char *expected)
     }
     return true;
 }
-
-// Trailer fields are validated but not merged into the request headers:
-// framing-affecting fields in trailers are a smuggling vector and are
-// rejected outright (mirrors the response parser, which discards
-// trailers within count/size bounds).
 static bool isValidTrailerLine(std::string_view line)
 {
     const auto colon = line.find(':');
@@ -602,12 +597,12 @@ int HttpRequestParser::parseRequestInternal(MsgBuffer *buf)
                 if (!line.empty())
                     continue;
                 if (request_->getVersion() == Version::kHttp11 &&
-                    request_->getHeaderBy("host").empty())
+                    request_->findHeaderView("host").empty())
                 {
                     return -k400BadRequest;
                 }
-                auto &len = request_->getHeaderBy("content-length");
-                auto &encode = request_->getHeaderBy("transfer-encoding");
+                auto len = request_->findHeaderView("content-length");
+                auto encode = request_->findHeaderView("transfer-encoding");
                 if (!len.empty() && !encode.empty())
                 {
                     return -k400BadRequest;

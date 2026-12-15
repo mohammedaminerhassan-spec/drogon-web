@@ -17,6 +17,8 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -30,11 +32,7 @@ namespace
 constexpr std::size_t kMaxTokenLength = 16384;
 constexpr std::size_t kMaxKeyMaterialLength = 1024 * 1024;
 constexpr std::size_t kMaxJwkComponentLength = 2048;
-// A one-day tolerance turns any expired token into a valid one; 5 minutes
-// covers realistic clock drift without opening that window.
 constexpr int64_t kMaxClockSkewSeconds = 300;
-// HS256 keys shorter than 256 bits are brute-forceable offline and are
-// rejected on both encode and verify (RFC 7518 section 3.2).
 constexpr std::size_t kMinHmacSecretBytes = 32;
 struct EvpPkeyDeleter
 {
@@ -182,6 +180,98 @@ EvpPkeyPtr loadEvpKey(const JwtKey &key, bool wantPrivate)
     return nullptr;
 }
 
+// Content-addressed cache of parsed EVP_PKEY objects. The cache key
+// is a SHA-256 fingerprint of a domain separator, the parse mode,
+// and the exact pem and der bytes, with length prefixes so field
+// boundaries cannot collide. Material that changes therefore maps
+// to a different entry and can never hit a stale parse, while
+// unchanged material is parsed once and shared. Callers still run
+// evpKeyMatchesAlgorithm on every use, so caching a key does not
+// weaken the type, curve, or RSA minimum size checks. The cache is
+// bounded: inserting past the limit clears it, and in-flight users
+// keep their own shared reference alive.
+using EvpPkeySharedPtr = std::shared_ptr<EVP_PKEY>;
+constexpr std::size_t kMaxCachedEvpKeys = 128;
+
+std::mutex &evpKeyCacheMutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::unordered_map<std::string, EvpPkeySharedPtr> &evpKeyCache()
+{
+    static std::unordered_map<std::string, EvpPkeySharedPtr> cache;
+    return cache;
+}
+
+std::optional<std::string> evpKeyCacheKey(const JwtKey &key,
+                                          bool wantPrivate)
+{
+    if (key.pem.empty() && key.der.empty())
+        return std::nullopt;
+    if (key.pem.size() > kMaxKeyMaterialLength ||
+        key.der.size() > kMaxKeyMaterialLength)
+        return std::nullopt;
+    EvpMdCtxPtr ctx(EVP_MD_CTX_new());
+    if (!ctx)
+        return std::nullopt;
+    auto updateBytes = [&ctx](const void *data, std::size_t size) {
+        return size == 0 || EVP_DigestUpdate(ctx.get(), data, size) == 1;
+    };
+    auto updateLength = [&updateBytes](uint64_t value) {
+        unsigned char bytes[8] = {};
+        for (int shift = 56; shift >= 0; shift -= 8)
+        {
+            bytes[(56 - shift) / 8] =
+                static_cast<unsigned char>((value >> shift) & 0xff);
+        }
+        return updateBytes(bytes, sizeof(bytes));
+    };
+    static constexpr char kCacheDomain[] = "drogon-jwt-evp-cache-v1";
+    const unsigned char privateFlag = wantPrivate ? 1 : 0;
+    unsigned char digest[EVP_MAX_MD_SIZE] = {};
+    unsigned int digestLength = 0;
+    if (!updateBytes(kCacheDomain, sizeof(kCacheDomain) - 1) ||
+        !updateBytes(&privateFlag, sizeof(privateFlag)) ||
+        !updateLength(static_cast<uint64_t>(key.pem.size())) ||
+        !updateBytes(key.pem.data(), key.pem.size()) ||
+        !updateLength(static_cast<uint64_t>(key.der.size())) ||
+        !updateBytes(key.der.data(), key.der.size()) ||
+        EVP_DigestFinal_ex(ctx.get(), digest, &digestLength) != 1 ||
+        digestLength != 32)
+    {
+        ERR_clear_error();
+        return std::nullopt;
+    }
+    return std::string(reinterpret_cast<const char *>(digest),
+                       digestLength);
+}
+
+EvpPkeySharedPtr loadEvpKeyCached(const JwtKey &key, bool wantPrivate)
+{
+    const std::optional<std::string> cacheKey =
+        evpKeyCacheKey(key, wantPrivate);
+    if (!cacheKey)
+        return nullptr;
+    {
+        std::lock_guard<std::mutex> lock(evpKeyCacheMutex());
+        const auto found = evpKeyCache().find(*cacheKey);
+        if (found != evpKeyCache().end())
+            return found->second;
+    }
+    EvpPkeyPtr parsed = loadEvpKey(key, wantPrivate);
+    if (!parsed)
+        return nullptr;
+    EvpPkeySharedPtr shared(parsed.release(), EvpPkeyDeleter{});
+    std::lock_guard<std::mutex> lock(evpKeyCacheMutex());
+    auto &cache = evpKeyCache();
+    if (cache.size() >= kMaxCachedEvpKeys)
+        cache.clear();
+    cache.emplace(*cacheKey, shared);
+    return shared;
+}
+
 bool evpKeyMatchesAlgorithm(const EVP_PKEY *pkey, JwtAlgorithm algorithm)
 {
     if (pkey == nullptr)
@@ -190,8 +280,6 @@ bool evpKeyMatchesAlgorithm(const EVP_PKEY *pkey, JwtAlgorithm algorithm)
     switch (algorithm)
     {
         case JwtAlgorithm::RS256:
-            // Reject toy RSA keys (512/1024-bit are factorable); 2048-bit
-            // is the floor everywhere else in this codebase.
             return baseId == EVP_PKEY_RSA && EVP_PKEY_bits(pkey) >= 2048;
         case JwtAlgorithm::EdDSA:
             return baseId == EVP_PKEY_ED25519;
@@ -680,6 +768,37 @@ JwtKey JwtKey::fromDerPrivate(JwtAlgorithm algorithm, std::string_view der)
     return key;
 }
 
+void invalidateJwtKeyEvpCache(const JwtKey &key) noexcept
+{
+    try
+    {
+        for (const bool wantPrivate : {false, true})
+        {
+            const std::optional<std::string> cacheKey =
+                evpKeyCacheKey(key, wantPrivate);
+            if (!cacheKey)
+                continue;
+            std::lock_guard<std::mutex> lock(evpKeyCacheMutex());
+            evpKeyCache().erase(*cacheKey);
+        }
+    }
+    catch (...)
+    {
+    }
+}
+
+void clearJwtEvpKeyCache() noexcept
+{
+    try
+    {
+        std::lock_guard<std::mutex> lock(evpKeyCacheMutex());
+        evpKeyCache().clear();
+    }
+    catch (...)
+    {
+    }
+}
+
 std::string base64UrlEncode(std::string_view data)
 {
     return encodeSegment(data);
@@ -745,7 +864,7 @@ JwtEncodeResult encode(const JsonValue &claims,
                 result.error = "asymmetric signing requires a private key";
                 return result;
             }
-            EvpPkeyPtr pkey = loadEvpKey(key, true);
+            EvpPkeySharedPtr pkey = loadEvpKeyCached(key, true);
             if (!pkey)
             {
                 result.error = "failed to load private key";
@@ -925,7 +1044,7 @@ JwtVerifyResult decodeAndVerifyCore(std::string_view token,
                 result.error = "key type does not match algorithm";
                 return result;
             }
-            EvpPkeyPtr pkey = loadEvpKey(*key, false);
+            EvpPkeySharedPtr pkey = loadEvpKeyCached(*key, false);
             if (!pkey)
             {
                 result.error = "failed to load public key";

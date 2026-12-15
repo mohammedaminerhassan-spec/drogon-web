@@ -427,6 +427,94 @@ size_t walkFormat(const char *format, va_list ap, Handler &handler)
     }
     return argc;
 }
+
+// Iterative reply-size guard. A reply tree that exceeds these bounds is
+// reported to the caller as kTooLarge instead of being handed to user code
+// (which copies strings and recurses over arrays). hiredis allocates the
+// reply itself before this check runs; the guard bounds everything the
+// client does with the reply afterwards.
+bool replyWithinLimits(const redisReply *reply)
+{
+    constexpr size_t kMaxReplyBytes = 512 * 1024 * 1024;
+    constexpr size_t kMaxReplyElements = 4000000;
+    constexpr size_t kMaxReplyDepth = 128;
+    if (!reply)
+    {
+        return true;
+    }
+    struct Frame
+    {
+        const redisReply *node;
+        size_t depth;
+    };
+    std::vector<Frame> stack;
+    stack.push_back(Frame{reply, 0});
+    size_t totalBytes = 0;
+    size_t totalNodes = 0;
+    while (!stack.empty())
+    {
+        const Frame frame = stack.back();
+        stack.pop_back();
+        const redisReply *node = frame.node;
+        if (!node)
+        {
+            continue;
+        }
+        if (frame.depth > kMaxReplyDepth)
+        {
+            return false;
+        }
+        if (++totalNodes > kMaxReplyElements)
+        {
+            return false;
+        }
+        switch (node->type)
+        {
+            case REDIS_REPLY_STRING:
+            case REDIS_REPLY_STATUS:
+            case REDIS_REPLY_ERROR:
+#if defined(REDIS_REPLY_BIG_NUMBER)
+            case REDIS_REPLY_BIG_NUMBER:
+#endif
+#if defined(REDIS_REPLY_VERBATIM_STRING)
+            case REDIS_REPLY_VERBATIM_STRING:
+#endif
+            {
+                if (node->str && node->len > 0)
+                {
+                    const size_t len = static_cast<size_t>(node->len);
+                    if (len > kMaxReplyBytes ||
+                        totalBytes > kMaxReplyBytes - len)
+                    {
+                        return false;
+                    }
+                    totalBytes += len;
+                }
+                break;
+            }
+            case REDIS_REPLY_ARRAY:
+#if defined(REDIS_REPLY_MAP)
+            case REDIS_REPLY_MAP:
+#endif
+#if defined(REDIS_REPLY_SET)
+            case REDIS_REPLY_SET:
+#endif
+#if defined(REDIS_REPLY_PUSH)
+            case REDIS_REPLY_PUSH:
+#endif
+            {
+                for (size_t i = 0; i < node->elements; ++i)
+                {
+                    stack.push_back(Frame{node->element[i], frame.depth + 1});
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+    return true;
+}
 }
 
 void RedisConnection::formatCommandInto(std::string &out,
@@ -453,6 +541,12 @@ void RedisConnection::formatCommandInto(std::string &out,
         for (size_t i = 0; i < argc; ++i)
         {
             totlen += bulkLen(measure.argLen(i));
+        }
+        if (totlen > RedisConnection::kMaxFormattedCommandBytes)
+        {
+            throw RedisException(
+                RedisErrorCode::kTooLarge,
+                "redis command exceeds maximum formatted size");
         }
         out.resize(totlen);
         WriteHandler writer{out.data(), totlen, &measure, 0, 0};
@@ -747,12 +841,14 @@ void RedisConnection::handleDisconnect()
     {
         auto entry = std::move(pendingCallbacks_.front());
         pendingCallbacks_.pop_front();
-        if (entry.second)
+        if (entry.exceptionCallback)
         {
-            entry.second(RedisException(RedisErrorCode::kConnectionBroken,
-                                        "Connection is broken"));
+            entry.exceptionCallback(
+                RedisException(RedisErrorCode::kConnectionBroken,
+                               "Connection is broken"));
         }
     }
+    queuedBytes_ = 0;
     status_ = ConnectStatus::kEnd;
     if (channel_)
     {
@@ -861,8 +957,32 @@ void RedisConnection::sendCommandInLoop(
         }
         return;
     }
-    pendingCallbacks_.emplace_back(std::move(resultCallback),
-                                   std::move(exceptionCallback));
+    if (len > kMaxFormattedCommandBytes)
+    {
+        if (exceptionCallback)
+        {
+            exceptionCallback(RedisException(
+                RedisErrorCode::kTooLarge,
+                "redis command exceeds maximum formatted size"));
+        }
+        return;
+    }
+    if (pendingCallbacks_.size() >= kMaxPendingCommands ||
+        queuedBytes_ > kMaxQueuedBytes ||
+        len > kMaxQueuedBytes - queuedBytes_)
+    {
+        if (exceptionCallback)
+        {
+            exceptionCallback(RedisException(
+                RedisErrorCode::kQueueFull,
+                "redis command queue is full for this connection"));
+        }
+        return;
+    }
+    queuedBytes_ += len;
+    pendingCallbacks_.push_back(PendingCallback{std::move(resultCallback),
+                                                std::move(exceptionCallback),
+                                                len});
     const int ret = redisAsyncFormattedCommand(
         redisContext_,
         [](redisAsyncContext *context, void *r, void * ) {
@@ -876,10 +996,14 @@ void RedisConnection::sendCommandInLoop(
     {
         auto entry = std::move(pendingCallbacks_.back());
         pendingCallbacks_.pop_back();
-        if (entry.second)
+        queuedBytes_ = entry.bytes <= queuedBytes_
+                           ? queuedBytes_ - entry.bytes
+                           : 0;
+        if (entry.exceptionCallback)
         {
-            entry.second(RedisException(RedisErrorCode::kInternalError,
-                                        "failed to queue redis command"));
+            entry.exceptionCallback(
+                RedisException(RedisErrorCode::kInternalError,
+                               "failed to queue redis command"));
         }
         if (pendingCallbacks_.empty() && idleCallback_)
         {
@@ -901,9 +1025,26 @@ void RedisConnection::handleResult(redisReply *result)
     }
     auto entry = std::move(pendingCallbacks_.front());
     pendingCallbacks_.pop_front();
-    auto &commandCallback = entry.first;
-    auto &exceptionCallback = entry.second;
-    if (result && result->type != REDIS_REPLY_ERROR)
+    queuedBytes_ = entry.bytes <= queuedBytes_ ? queuedBytes_ - entry.bytes
+                                                : 0;
+    auto &commandCallback = entry.resultCallback;
+    auto &exceptionCallback = entry.exceptionCallback;
+    bool withinLimits = true;
+    try
+    {
+        withinLimits = replyWithinLimits(result);
+    }
+    catch (...)
+    {
+        withinLimits = false;
+    }
+    if (!withinLimits)
+    {
+        exceptionCallback(RedisException(
+            RedisErrorCode::kTooLarge,
+            "redis reply exceeds maximum reply size"));
+    }
+    else if (result && result->type != REDIS_REPLY_ERROR)
     {
         commandCallback(RedisResult(result));
     }
@@ -1030,6 +1171,29 @@ void RedisConnection::sendUnsubscribeInLoop(
 void RedisConnection::handleSubscribeResult(redisReply *result,
                                             SubscribeContext *subCtx)
 {
+    bool subscribeWithinLimits = true;
+    try
+    {
+        subscribeWithinLimits = replyWithinLimits(result);
+    }
+    catch (...)
+    {
+        subscribeWithinLimits = false;
+    }
+    if (result && !subscribeWithinLimits)
+    {
+        LOG_ERROR << "Redis subscribe reply exceeds maximum reply size on "
+                  << hostname_ << ":" << serverAddr_.toPort()
+                  << " (dropped)";
+        if (idleCallback_)
+        {
+            if (auto self = weak_from_this().lock())
+            {
+                idleCallback_(std::move(self));
+            }
+        }
+        return;
+    }
     if (result && result->type == REDIS_REPLY_ARRAY && result->elements >= 3 &&
         result->element[0]->type == REDIS_REPLY_STRING)
     {

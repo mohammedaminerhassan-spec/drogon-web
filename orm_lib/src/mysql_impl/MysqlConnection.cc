@@ -616,6 +616,7 @@ void MysqlConnection::handleClosed()
     }
     closeAllCachedStmts();
     resetStmtState();
+    clearDeadlineState();
     channelPtr_->disableAll();
     channelPtr_->remove();
     assert(closeCallback_);
@@ -642,6 +643,7 @@ void MysqlConnection::disconnect()
         }
         thisPtr->closeAllCachedStmts();
         thisPtr->resetStmtState();
+        thisPtr->clearDeadlineState();
         thisPtr->mysqlPtr_.reset();
         pro.set_value(1);
     });
@@ -971,6 +973,7 @@ void MysqlConnection::execSqlInLoop(
     callback_ = std::move(rcb);
     isWorking_ = true;
     exceptionCallback_ = std::move(exceptCallback);
+    armDeadlineCancelTimer(deadline);
     sql_ = std::string(sql.data(), sql.length());
     auto failValidation = [this](const std::string &message) {
         LOG_ERROR << message << " sql:" << sql_;
@@ -981,6 +984,7 @@ void MysqlConnection::execSqlInLoop(
         }
         exceptionCallback_ = nullptr;
         callback_ = nullptr;
+        clearDeadlineState();
         isWorking_ = false;
         if (idleCb_)
         {
@@ -1184,12 +1188,17 @@ void MysqlConnection::outputError()
     LOG_ERROR << "sql:" << sql_;
     if (isWorking_)
     {
-        auto exceptPtr = std::make_exception_ptr(
-            SqlError(mysql_error(mysqlPtr_.get()), sql_, errorNo, 0));
+        auto exceptPtr =
+            deadlineCancelled_
+                ? std::make_exception_ptr(
+                      TimeoutError("SQL execution deadline exceeded"))
+                : std::make_exception_ptr(
+                      SqlError(mysql_error(mysqlPtr_.get()), sql_, errorNo, 0));
         exceptionCallback_(exceptPtr);
         exceptionCallback_ = nullptr;
 
         callback_ = nullptr;
+        clearDeadlineState();
         isWorking_ = false;
         if (errorNo != CR_SERVER_GONE_ERROR && errorNo != CR_SERVER_LOST)
         {
@@ -1269,6 +1278,10 @@ void MysqlConnection::getResult(MYSQL_RES *res)
                              mysql_insert_id(mysqlPtr_.get()));
     if (isWorking_)
     {
+        if (!mysql_more_results(mysqlPtr_.get()))
+        {
+            clearDeadlineState();
+        }
         callback_(Result);
         if (!mysql_more_results(mysqlPtr_.get()))
         {
@@ -1491,6 +1504,7 @@ void MysqlConnection::finishStmtResult()
         insertId)};
     if (isWorking_)
     {
+        clearDeadlineState();
         callback_(result);
         callback_ = nullptr;
         exceptionCallback_ = nullptr;
@@ -1563,7 +1577,11 @@ void MysqlConnection::failStmtExecution(std::string message)
     if (isWorking_)
     {
         auto exceptPtr =
-            std::make_exception_ptr(SqlError(message, sql_, errorNo, 0));
+            deadlineCancelled_
+                ? std::make_exception_ptr(
+                      TimeoutError("SQL execution deadline exceeded"))
+                : std::make_exception_ptr(
+                      SqlError(message, sql_, errorNo, 0));
         if (exceptionCallback_)
         {
             exceptionCallback_(exceptPtr);
@@ -1572,6 +1590,7 @@ void MysqlConnection::failStmtExecution(std::string message)
         callback_ = nullptr;
         isWorking_ = false;
     }
+    clearDeadlineState();
     if (stmtServerGone_)
     {
         if (stmtFromCache_)

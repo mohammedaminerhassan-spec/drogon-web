@@ -5,6 +5,7 @@
 #include <drogon/security/TenantFilter.h>
 #include <trantor/utils/Logger.h>
 #include <any>
+#include <atomic>
 #include <mutex>
 #include <utility>
 
@@ -13,6 +14,14 @@ namespace drogon
 namespace
 {
 
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+std::atomic<std::shared_ptr<const TenantFilter::Config>> &tenantConfigSlot()
+{
+    static std::atomic<std::shared_ptr<const TenantFilter::Config>> slot;
+    return slot;
+}
+#else
 std::mutex &tenantConfigMutex()
 {
     static std::mutex mutex;
@@ -24,6 +33,7 @@ std::shared_ptr<const TenantFilter::Config> &tenantConfigSlot()
     static std::shared_ptr<const TenantFilter::Config> slot;
     return slot;
 }
+#endif
 
 HttpResponsePtr makeTextResponse(HttpStatusCode code, const char *body)
 {
@@ -86,8 +96,14 @@ void applyTenant(const HttpRequestPtr &req,
 
 void TenantFilter::setConfig(Config config)
 {
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+    tenantConfigSlot().store(
+        std::make_shared<const Config>(std::move(config)));
+#else
     std::lock_guard<std::mutex> lock(tenantConfigMutex());
     tenantConfigSlot() = std::make_shared<const Config>(std::move(config));
+#endif
 }
 
 TenantFilter::Config TenantFilter::config()
@@ -100,8 +116,13 @@ TenantFilter::Config TenantFilter::config()
 
 std::shared_ptr<const TenantFilter::Config> TenantFilter::configSnapshot()
 {
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+    return tenantConfigSlot().load();
+#else
     std::lock_guard<std::mutex> lock(tenantConfigMutex());
     return tenantConfigSlot();
+#endif
 }
 
 std::string TenantFilter::extractTenantId(const HttpRequestPtr &req,
@@ -163,10 +184,6 @@ void TenantFilter::invoke(const HttpRequestPtr &req,
     }
     if (!tenantPresent && !effective.requireTenant)
     {
-        // Tenantless requests pass, and downstream unscoped keys then
-        // collide across tenants. Say so once instead of failing
-        // silently; applications that rely on tenancy should set
-        // requireTenant=true.
         static std::once_flag warnOnce;
         std::call_once(warnOnce, []() {
             LOG_WARN << "TenantFilter: request without a tenant passed "

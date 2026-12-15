@@ -101,8 +101,13 @@ class RedisClientImpl final
     const unsigned int db_;
     const size_t numberOfConnections_;
     double timeout_{-1.0};
-    std::list<std::shared_ptr<std::function<void(const RedisConnectionPtr &)>>>
-        tasks_;
+    struct BufferedTask
+    {
+        std::shared_ptr<std::function<void(const RedisConnectionPtr &)>> fn;
+        size_t bytes{0};
+    };
+    std::list<BufferedTask> tasks_;
+    size_t bufferedBytes_{0};
 
     RedisConnectionPtr newConnection(trantor::EventLoop *loop);
     RedisConnectionPtr newSubscribeConnection(

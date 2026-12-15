@@ -92,7 +92,17 @@ void KafkaProducerImpl::startPollThread()
                     {
                         break;
                     }
-                    self->pollOnce();
+                    bool hadEvent = self->pollOnce(100);
+                    int burst = 128;
+                    while (hadEvent && burst-- > 0 && !stopFlag->load())
+                    {
+                        self = weak.lock();
+                        if (!self)
+                        {
+                            break;
+                        }
+                        hadEvent = self->pollOnce(0);
+                    }
                 }
             });
     }
@@ -324,14 +334,15 @@ void KafkaProducerImpl::setStatsCallback(KafkaStatsCallback callback)
     statsCallback_ = std::move(callback);
 }
 
-void KafkaProducerImpl::pollOnce()
+bool KafkaProducerImpl::pollOnce(int timeoutMs)
 {
-    EventPtr event(rd_kafka_queue_poll(queue_, 100));
+    EventPtr event(rd_kafka_queue_poll(queue_, timeoutMs));
     if (!event)
     {
-        return;
+        return false;
     }
     handleEvent(event.get());
+    return true;
 }
 
 void KafkaProducerImpl::handleEvent(rd_kafka_event_t *event)

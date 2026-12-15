@@ -1,6 +1,7 @@
 #include <drogon/security/ApiKey.h>
 #include <drogon/security/Crypto.h>
 #include <drogon/security/Jwt.h>
+#include <drogon/security/SecureString.h>
 #include <drogon/utils/Utilities.h>
 #include <chrono>
 #include <utility>
@@ -141,13 +142,14 @@ std::optional<std::string> ApiKeyManager::create(
         record.tenantId = params.tenantId;
         record.scopes = params.scopes;
         record.expiresAtUnix = params.expiresAtUnix;
-        const std::string secret = secureRandomBytesString(kSecretBytes);
-        record.digestHex = digestHexOfSecret(secret);
+        const SecureString secret =
+            SecureString::randomBytes(kSecretBytes);
+        record.digestHex = digestHexOfSecret(secret.view());
         if (!store_->put(record))
             return std::nullopt;
         std::string presented = record.keyId;
         presented.push_back('.');
-        presented.append(base64UrlEncode(secret));
+        presented.append(base64UrlEncode(secret.view()));
         return presented;
     }
     catch (...)
@@ -164,18 +166,15 @@ ApiKeyAuthResult ApiKeyManager::authenticate(
     {
         if (!store_)
             return authFailure();
-        const auto parts = splitApiKeyPresented(presentedKey);
+        auto parts = splitApiKeyPresented(presentedKey);
         if (!parts)
         {
-            // Dummy digest so malformed keys cost the same work as
-            // well-formed ones (no parse-shape timing oracle).
             (void)digestHexOfSecret(presentedKey);
             return authFailure();
         }
-        // Compute the digest before any record-dependent early return so
-        // unknown/revoked/expired keyIds cost the same hashing work as
-        // a wrong secret (keyId existence must not leak by timing).
-        const std::string computed = digestHexOfSecret(parts->second);
+        const SecureString secret(parts->second);
+        wipeStdString(parts->second);
+        const std::string computed = digestHexOfSecret(secret.view());
         const auto record = store_->findByKeyId(parts->first);
         if (!record || record->revoked)
         {
@@ -228,16 +227,17 @@ std::optional<std::string> ApiKeyManager::rotate(
         auto record = store_->findByKeyId(keyId);
         if (!record || record->revoked)
             return std::nullopt;
-        const std::string secret = secureRandomBytesString(kSecretBytes);
+        const SecureString secret =
+            SecureString::randomBytes(kSecretBytes);
         record->previousDigestHex = record->digestHex;
         const int64_t grace = graceSeconds < 0 ? 0 : graceSeconds;
         record->previousValidUntilUnix = nowUnixSeconds() + grace;
-        record->digestHex = digestHexOfSecret(secret);
+        record->digestHex = digestHexOfSecret(secret.view());
         if (!store_->put(*record))
             return std::nullopt;
         std::string presented = record->keyId;
         presented.push_back('.');
-        presented.append(base64UrlEncode(secret));
+        presented.append(base64UrlEncode(secret.view()));
         return presented;
     }
     catch (...)

@@ -374,23 +374,41 @@ bool Http2ClientSession::Impl::submitRequest(const HttpRequestPtr &req,
     }
     const std::string_view bodyView = reqImpl->bodyView();
     const bool passThrough = reqImpl->passThrough();
-    std::vector<std::string> storage;
-    storage.reserve(req->headers().size() * 2 + 16);
-    storage.emplace_back(":method");
-    storage.emplace_back(std::string(req->methodString()));
-    storage.emplace_back(":scheme");
-    storage.emplace_back(conn->isSSLConnection() ? "https" : "http");
+    // One contiguous block for every header name and value instead
+    // of one allocation per field. nv pointers are fixed up after
+    // the block is complete; nghttp2 copies the fields at submit.
+    std::string arena;
+    struct FieldRef
+    {
+        size_t nameOff{0};
+        size_t nameLen{0};
+        size_t valueOff{0};
+        size_t valueLen{0};
+    };
+    std::vector<FieldRef> fields;
+    fields.reserve(req->headers().size() + 8);
+    const auto appendField = [&](const std::string &name,
+                                 const std::string &value) {
+        FieldRef ref{};
+        ref.nameOff = arena.size();
+        arena.append(name);
+        ref.nameLen = name.size();
+        ref.valueOff = arena.size();
+        arena.append(value);
+        ref.valueLen = value.size();
+        fields.push_back(ref);
+    };
+    appendField(":method", std::string(req->methodString()));
+    appendField(":scheme", conn->isSSLConnection() ? "https" : "http");
     {
         std::string authority = req->getHeader("host");
         if (authority.empty())
         {
             authority = this->authority;
         }
-        storage.emplace_back(":authority");
-        storage.emplace_back(std::move(authority));
+        appendField(":authority", authority);
     }
-    storage.emplace_back(":path");
-    storage.emplace_back(buildRequestPath(reqImpl));
+    appendField(":path", buildRequestPath(reqImpl));
 
     const auto &headers = req->headers();
     const bool hasContentType = headers.find("content-type") != headers.end();
@@ -413,8 +431,7 @@ bool Http2ClientSession::Impl::submitRequest(const HttpRequestPtr &req,
         {
             continue;
         }
-        storage.emplace_back(name);
-        storage.emplace_back(value);
+        appendField(name, value);
     }
 
     if (!hasContentType)
@@ -425,25 +442,22 @@ bool Http2ClientSession::Impl::submitRequest(const HttpRequestPtr &req,
             const auto mime = contentTypeToMime(ct);
             if (!mime.empty())
             {
-                storage.emplace_back("content-type");
-                storage.emplace_back(mime.data(), mime.size());
+                appendField("content-type",
+                            std::string(mime.data(), mime.size()));
             }
         }
     }
     if (passThrough && hasUserContentLength)
     {
-        storage.emplace_back("content-length");
-        storage.emplace_back(contentLengthIt->second);
+        appendField("content-length", contentLengthIt->second);
     }
     else if (!bodyView.empty())
     {
-        storage.emplace_back("content-length");
-        storage.emplace_back(std::to_string(bodyView.size()));
+        appendField("content-length", std::to_string(bodyView.size()));
     }
     else if (hasUserContentLength)
     {
-        storage.emplace_back("content-length");
-        storage.emplace_back(contentLengthIt->second);
+        appendField("content-length", contentLengthIt->second);
     }
 
     if (!req->cookies().empty())
@@ -459,8 +473,7 @@ bool Http2ClientSession::Impl::submitRequest(const HttpRequestPtr &req,
             cookieHeader += "=";
             cookieHeader += kv.second;
         }
-        storage.emplace_back("cookie");
-        storage.emplace_back(std::move(cookieHeader));
+        appendField("cookie", cookieHeader);
     }
     std::shared_ptr<Http2RequestHolder> holderForSubmit;
     if (!bodyView.empty())
@@ -470,14 +483,15 @@ bool Http2ClientSession::Impl::submitRequest(const HttpRequestPtr &req,
         holderForSubmit->bodyView = bodyView;
     }
     std::vector<nghttp2_nv> nvs;
-    nvs.reserve(storage.size() / 2);
-    for (size_t i = 0; i + 1 < storage.size(); i += 2)
+    nvs.reserve(fields.size());
+    for (const auto &field : fields)
     {
         nghttp2_nv nv{};
-        nv.name = reinterpret_cast<uint8_t *>(storage[i].data());
-        nv.value = reinterpret_cast<uint8_t *>(storage[i + 1].data());
-        nv.namelen = storage[i].size();
-        nv.valuelen = storage[i + 1].size();
+        nv.name = reinterpret_cast<uint8_t *>(arena.data() + field.nameOff);
+        nv.value =
+            reinterpret_cast<uint8_t *>(arena.data() + field.valueOff);
+        nv.namelen = field.nameLen;
+        nv.valuelen = field.valueLen;
         nv.flags = NGHTTP2_NV_FLAG_NONE;
         nvs.push_back(nv);
     }

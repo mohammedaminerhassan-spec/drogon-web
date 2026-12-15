@@ -49,6 +49,21 @@ struct DROGON_EXPORT JwtKey
     }
 };
 
+// Parsed EVP_PKEY objects are cached across encode and decode calls,
+// keyed by a SHA-256 fingerprint of the exact key material, so a key
+// that was loaded once is not parsed again for every token. Because
+// the cache key is derived from the material itself, rotating to
+// different material can never produce a stale hit. These functions
+// make invalidation explicit for operators that rotate or revoke a
+// key and want the parsed material released promptly rather than at
+// cache eviction. invalidateJwtKeyEvpCache drops the entries parsed
+// from the supplied key material (both public and private parses).
+// clearJwtEvpKeyCache drops every cached entry. Both are safe to call
+// concurrently with encode and decode, and neither affects the
+// algorithm or minimum key size checks applied to cached keys.
+DROGON_EXPORT void invalidateJwtKeyEvpCache(const JwtKey &key) noexcept;
+DROGON_EXPORT void clearJwtEvpKeyCache() noexcept;
+
 struct JwtExpected
 {
     std::string issuer;

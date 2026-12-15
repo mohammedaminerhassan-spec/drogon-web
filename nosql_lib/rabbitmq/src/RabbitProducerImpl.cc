@@ -143,39 +143,6 @@ void RabbitProducerImpl::publish(const std::string &exchange,
             "rabbitmq publish priority must be -1 (absent) or 0..9"));
         return;
     }
-    {
-        std::optional<RabbitException> peekError;
-        {
-            std::lock_guard<std::mutex> lock(queueMutex_);
-            if (dead_.load(std::memory_order_relaxed))
-            {
-                peekError = RabbitException(
-                    RabbitErrorCode::kConnection,
-                    "rabbitmq producer connection is dead; create a new "
-                    "RabbitProducer (round-1 no-auto-reconnect)",
-                    true);
-            }
-            else if (closeRequested_)
-            {
-                peekError = RabbitException(
-                    RabbitErrorCode::kInternalError,
-                    "rabbitmq producer is closed");
-            }
-            else if (config_.maxInFlight > 0 &&
-                     inFlight_.load(std::memory_order_relaxed) >=
-                         static_cast<int64_t>(config_.maxInFlight))
-            {
-                peekError = RabbitException(
-                    RabbitErrorCode::kQueueFull,
-                    "rabbitmq producer maxInFlight reached", true);
-            }
-        }
-        if (peekError)
-        {
-            failSync(*peekError);
-            return;
-        }
-    }
     auto job = std::make_shared<PublishJob>();
     job->exchange = exchange;
     job->routingKey = routingKey;
@@ -194,15 +161,7 @@ void RabbitProducerImpl::publish(const std::string &exchange,
     std::optional<RabbitException> syncError;
     {
         std::lock_guard<std::mutex> lock(queueMutex_);
-        if (dead_.load(std::memory_order_relaxed))
-        {
-            syncError = RabbitException(
-                RabbitErrorCode::kConnection,
-                "rabbitmq producer connection is dead; create a new "
-                "RabbitProducer (round-1 no-auto-reconnect)",
-                true);
-        }
-        else if (closeRequested_)
+        if (closeRequested_)
         {
             syncError = RabbitException(RabbitErrorCode::kInternalError,
                                         "rabbitmq producer is closed");
@@ -217,8 +176,11 @@ void RabbitProducerImpl::publish(const std::string &exchange,
         }
         else
         {
+            // While reconnecting the job simply waits in the queue (still
+            // bounded by maxInFlight) and is written after the connection
+            // is re-established.
             inFlight_.fetch_add(1, std::memory_order_relaxed);
-            jobQueue_.push(job);
+            jobQueue_.push_back(job);
         }
     }
     if (syncError)
@@ -231,6 +193,10 @@ void RabbitProducerImpl::publish(const std::string &exchange,
 
 bool RabbitProducerImpl::ioTick()
 {
+    if (reconnecting_.load(std::memory_order_relaxed))
+    {
+        return reconnectTick();
+    }
     bool alive = drainJobQueue();
     if (alive)
     {
@@ -239,6 +205,13 @@ bool RabbitProducerImpl::ioTick()
     if (alive)
     {
         expireConfirms();
+    }
+    if (reconnecting_.load(std::memory_order_relaxed))
+    {
+        // Connection was lost during this tick and reconnect is scheduled;
+        // the IO thread must stay alive. Subsequent ticks (including
+        // close-during-outage) are owned by reconnectTick().
+        return true;
     }
     bool closeRequested = false;
     bool queueEmpty = false;
@@ -249,9 +222,6 @@ bool RabbitProducerImpl::ioTick()
     }
     if (alive && queueEmpty && pending_.empty() && !closeRequested)
     {
-        // Idle: sleep on the queue CV instead of busy-spinning ioTick.
-        // Wakes on publish(), on close(), or after the poll timeout
-        // (which also bounds confirm polling cadence when enabled).
         std::unique_lock<std::mutex> lock(queueMutex_);
         queueCv_.wait_for(
             lock,
@@ -301,27 +271,25 @@ bool RabbitProducerImpl::drainJobQueue()
         while (!jobQueue_.empty())
         {
             jobs.push_back(jobQueue_.front());
-            jobQueue_.pop();
+            jobQueue_.pop_front();
         }
     }
     bool alive = true;
-    for (const auto &job : jobs)
+    for (size_t i = 0; i < jobs.size(); ++i)
     {
-        if (dead_.load(std::memory_order_relaxed))
+        if (!writeJob(jobs[i]))
         {
-            completeWithError(
-                job,
-                RabbitException(
-                    RabbitErrorCode::kConnection,
-                    "rabbitmq producer connection died before the "
-                    "publish was written",
-                    true));
+            // writeJob already failed its own job. Jobs that were never
+            // attempted stay queued (front, in order) for after reconnect;
+            // resending them cannot duplicate anything because they were
+            // never written to the wire.
+            std::lock_guard<std::mutex> lock(queueMutex_);
+            for (size_t k = jobs.size(); k > i + 1; --k)
+            {
+                jobQueue_.push_front(jobs[k - 1]);
+            }
             alive = false;
-            continue;
-        }
-        if (!writeJob(job))
-        {
-            alive = false;
+            break;
         }
     }
     return alive;
@@ -413,7 +381,7 @@ bool RabbitProducerImpl::writeJob(const PublishJobPtr &job)
         auto error =
             makeRabbitExceptionFromStatus(status, "amqp_basic_publish");
         completeWithError(job, error);
-        markDead();
+        markConnectionLost();
         failAllPending(error);
         return false;
     }
@@ -453,7 +421,7 @@ bool RabbitProducerImpl::pollConfirmFrame()
             error = makeRabbitExceptionFromReply(reply, "wait for confirm");
         }
         LOG_ERROR << error.what();
-        markDead();
+        markConnectionLost();
         failAllPending(error);
         return false;
     }
@@ -490,7 +458,7 @@ bool RabbitProducerImpl::pollConfirmFrame()
                     isChannel ? "broker closed channel"
                               : "broker closed connection");
                 LOG_ERROR << error.what();
-                markDead();
+                markConnectionLost();
                 failAllPending(error);
                 return false;
             }
@@ -678,7 +646,7 @@ void RabbitProducerImpl::failQueuedJobs(const RabbitException &error)
         while (!jobQueue_.empty())
         {
             jobs.push_back(jobQueue_.front());
-            jobQueue_.pop();
+            jobQueue_.pop_front();
         }
     }
     for (const auto &job : jobs)
@@ -745,10 +713,126 @@ void RabbitProducerImpl::completeWithError(const PublishJobPtr &job,
     }
 }
 
-void RabbitProducerImpl::markDead()
+namespace
 {
-    dead_.store(true, std::memory_order_relaxed);
+constexpr int64_t kReconnectInitialBackoffMs = 100;
+constexpr int64_t kReconnectMaxBackoffMs = 30000;
+} // namespace
+
+void RabbitProducerImpl::markConnectionLost()
+{
+    // IO thread only. Written-but-unconfirmed jobs have already been failed
+    // by the caller (failAllPending); never-written queued jobs are kept
+    // for after reconnect. The dead connection state is destroyed here so
+    // no code path can touch it again.
+    conn_.reset();
+    reconnecting_.store(true, std::memory_order_relaxed);
+    nextRetryAt_ = std::chrono::steady_clock::now() +
+                   std::chrono::milliseconds(reconnectBackoffMs_);
+    reconnectBackoffMs_ =
+        (std::min)(reconnectBackoffMs_ * 2, kReconnectMaxBackoffMs);
     queueCv_.notify_all();
+}
+
+bool RabbitProducerImpl::tryReconnect()
+{
+    try
+    {
+        RabbitConnection conn = openConnection(config_.connection);
+        openChannel(conn.get(), kPublishChannel);
+        if (config_.publisherConfirms)
+        {
+            checkOkResult(amqp_confirm_select(conn.get(), kPublishChannel),
+                          conn.get(), "amqp_confirm_select");
+        }
+        conn_ = std::move(conn);
+        nextSeqNo_ = 1;
+        LOG_WARN << "rabbitmq producer reconnected";
+        return true;
+    }
+    catch (const RabbitException &e)
+    {
+        LOG_ERROR << "rabbitmq producer reconnect attempt failed: "
+                  << e.what();
+        return false;
+    }
+    catch (const std::exception &e)
+    {
+        LOG_ERROR << "rabbitmq producer reconnect attempt failed: "
+                  << e.what();
+        return false;
+    }
+}
+
+bool RabbitProducerImpl::reconnectTick()
+{
+    bool closeRequested = false;
+    bool queueEmpty = false;
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        closeRequested = closeRequested_;
+        queueEmpty = jobQueue_.empty();
+    }
+    if (closeRequested)
+    {
+        if (queueEmpty && pending_.empty())
+        {
+            return false;
+        }
+        const int64_t nowMs = std::chrono::duration_cast<
+                                  std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now()
+                                      .time_since_epoch())
+                                  .count();
+        const int64_t deadline =
+            shutdownDeadlineMs_.load(std::memory_order_relaxed);
+        if (nowMs >= deadline)
+        {
+            failQueuedJobs(RabbitException(
+                RabbitErrorCode::kConnection,
+                "rabbitmq producer closed before the publish was written",
+                true));
+            failAllPending(RabbitException(
+                RabbitErrorCode::kConfirmTimeout,
+                "rabbitmq producer closed with a publisher-confirm "
+                "outstanding (the message may already be routed; a retry "
+                "can duplicate it)",
+                true));
+            return false;
+        }
+        std::unique_lock<std::mutex> lock(queueMutex_);
+        queueCv_.wait_for(
+            lock,
+            std::chrono::milliseconds((std::max)(1, config_.ioPollTimeoutMs)));
+        return true;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now < nextRetryAt_)
+    {
+        const auto remaining =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                nextRetryAt_ - now);
+        const auto capped =
+            (std::min)(remaining,
+                       std::chrono::milliseconds(
+                           (std::max)(1, config_.ioPollTimeoutMs)));
+        std::unique_lock<std::mutex> lock(queueMutex_);
+        queueCv_.wait_for(lock, capped, [this]() {
+            return closeRequested_;
+        });
+        return true;
+    }
+    if (tryReconnect())
+    {
+        reconnecting_.store(false, std::memory_order_relaxed);
+        reconnectBackoffMs_ = kReconnectInitialBackoffMs;
+        return true;
+    }
+    nextRetryAt_ = std::chrono::steady_clock::now() +
+                   std::chrono::milliseconds(reconnectBackoffMs_);
+    reconnectBackoffMs_ =
+        (std::min)(reconnectBackoffMs_ * 2, kReconnectMaxBackoffMs);
+    return true;
 }
 RabbitQueueDeclareResponse RabbitProducerImpl::declareQueueOnAdminConnection(
     const std::string &name,

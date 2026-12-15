@@ -64,6 +64,132 @@ void RabbitConsumerImpl::markFatal()
     fatal_ = true;
 }
 
+namespace
+{
+constexpr int64_t kReconnectInitialBackoffMs = 100;
+constexpr int64_t kReconnectMaxBackoffMs = 30000;
+} // namespace
+
+void RabbitConsumerImpl::setupConsumeOnConnection()
+{
+    uint16_t prefetch = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        prefetch = prefetch_;
+    }
+    doApplyQos(prefetch);
+    if (config_.autoDeclare)
+    {
+        (void)doDeclareQueue(config_.queue, config_.declareDurable,
+                             config_.declareExclusive,
+                             config_.declareAutoDelete,
+                             config_.declareArguments);
+    }
+    if (config_.bindToExchange)
+    {
+        doDeclareExchange(config_.exchange,
+                          rabbitExchangeTypeName(config_.exchangeType),
+                          config_.exchangeDurable,
+                          false, false);
+        doBindQueue(config_.queue, config_.exchange,
+                    config_.routingKey.empty() ? config_.queue
+                                               : config_.routingKey);
+    }
+    amqp_basic_consume_ok_t *ok = amqp_basic_consume(
+        conn_.get(), kConsumeChannel, bytesFromView(config_.queue),
+        bytesFromView(config_.consumerTag),
+        0, 0, 0,
+        emptyTable());
+    if (!ok)
+    {
+        throw makeRabbitExceptionFromReply(amqp_get_rpc_reply(conn_.get()),
+                                           "amqp_basic_consume");
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        consumerTag_ = ok->consumer_tag.len && ok->consumer_tag.bytes
+                           ? bytesToString(ok->consumer_tag)
+                           : config_.consumerTag;
+    }
+    consuming_.store(true, std::memory_order_relaxed);
+}
+
+void RabbitConsumerImpl::markConnectionLost(const RabbitException &error)
+{
+    // Poll thread only. Unacked deliveries are not settled here: their
+    // delivery tags belong to the dead channel, and the broker redelivers
+    // them on the new connection. Queued declares are failed (their
+    // callers must not hang through an outage); controlClosed_ is reset
+    // after a successful reconnect.
+    reportError(error);
+    consuming_.store(false, std::memory_order_relaxed);
+    outstandingTags_.clear();
+    conn_.reset();
+    failQueuedControlJobs(error);
+    reconnecting_.store(true, std::memory_order_relaxed);
+    nextRetryAt_ = std::chrono::steady_clock::now() +
+                   std::chrono::milliseconds(reconnectBackoffMs_);
+    reconnectBackoffMs_ =
+        (std::min)(reconnectBackoffMs_ * 2, kReconnectMaxBackoffMs);
+}
+
+bool RabbitConsumerImpl::tryReconnectConsume()
+{
+    try
+    {
+        RabbitConnection conn = openConnection(config_.connection);
+        openChannel(conn.get(), kConsumeChannel);
+        conn_ = std::move(conn);
+        setupConsumeOnConnection();
+        return true;
+    }
+    catch (const RabbitException &e)
+    {
+        LOG_ERROR << "rabbitmq consumer reconnect attempt failed: "
+                  << e.what();
+        return false;
+    }
+    catch (const std::exception &e)
+    {
+        LOG_ERROR << "rabbitmq consumer reconnect attempt failed: "
+                  << e.what();
+        return false;
+    }
+}
+
+bool RabbitConsumerImpl::reconnectTick()
+{
+    if (cancelRequested_.load(std::memory_order_relaxed))
+    {
+        closeConnectionFromOwner();
+        return false;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now < nextRetryAt_)
+    {
+        // Bounded slices keep stop() responsive without busy-spinning.
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        return true;
+    }
+    if (tryReconnectConsume())
+    {
+        reconnecting_.store(false, std::memory_order_relaxed);
+        reconnectBackoffMs_ = kReconnectInitialBackoffMs;
+        outstandingTags_.clear();
+        {
+            std::lock_guard<std::mutex> lock(controlMutex_);
+            controlClosed_ = false;
+        }
+        LOG_WARN << "rabbitmq consumer reconnected";
+        return true;
+    }
+    nextRetryAt_ = std::chrono::steady_clock::now() +
+                   std::chrono::milliseconds(reconnectBackoffMs_);
+    reconnectBackoffMs_ =
+        (std::min)(reconnectBackoffMs_ * 2, kReconnectMaxBackoffMs);
+    return true;
+}
+
 void RabbitConsumerImpl::reportError(const RabbitException &error)
 {
     RabbitExceptionCallback callback;
@@ -117,46 +243,7 @@ void RabbitConsumerImpl::start(RabbitMessageCallback &&callback)
     }
     try
     {
-        uint16_t prefetch = 0;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            prefetch = prefetch_;
-        }
-        doApplyQos(prefetch);
-        if (config_.autoDeclare)
-        {
-            (void)doDeclareQueue(config_.queue, config_.declareDurable,
-                                 config_.declareExclusive,
-                                 config_.declareAutoDelete,
-                                 config_.declareArguments);
-        }
-        if (config_.bindToExchange)
-        {
-            doDeclareExchange(config_.exchange,
-                              rabbitExchangeTypeName(config_.exchangeType),
-                              config_.exchangeDurable,
-                              false, false);
-            doBindQueue(config_.queue, config_.exchange,
-                        config_.routingKey.empty() ? config_.queue
-                                                   : config_.routingKey);
-        }
-        amqp_basic_consume_ok_t *ok = amqp_basic_consume(
-            conn_.get(), kConsumeChannel, bytesFromView(config_.queue),
-            bytesFromView(config_.consumerTag),
-            0, 0, 0,
-            emptyTable());
-        if (!ok)
-        {
-            throw makeRabbitExceptionFromReply(
-                amqp_get_rpc_reply(conn_.get()), "amqp_basic_consume");
-        }
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            consumerTag_ = ok->consumer_tag.len && ok->consumer_tag.bytes
-                               ? bytesToString(ok->consumer_tag)
-                               : config_.consumerTag;
-        }
-        consuming_.store(true, std::memory_order_relaxed);
+        setupConsumeOnConnection();
     }
     catch (...)
     {
@@ -278,7 +365,7 @@ void RabbitConsumerImpl::closeConnectionFromOwner()
 bool RabbitConsumerImpl::enqueueControl(const ControlJobPtr &job)
 {
     std::lock_guard<std::mutex> lock(controlMutex_);
-    if (controlClosed_)
+    if (controlClosed_ || controlQueue_.size() >= 10000)
     {
         return false;
     }
@@ -317,10 +404,12 @@ void RabbitConsumerImpl::enqueueAck(AckKind kind,
 {
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (stopped_ || fatal_)
+        if (stopped_ || fatal_ ||
+            reconnecting_.load(std::memory_order_relaxed))
         {
-            LOG_WARN << "rabbitmq consumer: ack/nack after stop/fatal "
-                        "error dropped (deliveryTag="
+            LOG_WARN << "rabbitmq consumer: ack/nack dropped while the "
+                        "consumer is stopped, dead, or reconnecting "
+                        "(deliveryTag="
                      << deliveryTag << ")";
             return;
         }
@@ -338,6 +427,14 @@ void RabbitConsumerImpl::enqueueAck(AckKind kind,
     request.requeue = requeue;
     {
         std::lock_guard<std::mutex> lock(ackMutex_);
+        if (ackQueue_.size() >= 100000)
+        {
+            LOG_WARN << "rabbitmq consumer: ack/nack queue full, dropping "
+                        "ack/nack (deliveryTag="
+                     << deliveryTag
+                     << "); the delivery will be redelivered";
+            return;
+        }
         ackQueue_.push(request);
     }
 }
@@ -443,10 +540,11 @@ void RabbitConsumerImpl::setPrefetchCount(uint16_t prefetchCount)
     bool running = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (stopped_ || fatal_)
+        if (stopped_ || fatal_ ||
+            reconnecting_.load(std::memory_order_relaxed))
         {
             LOG_WARN << "rabbitmq consumer: setPrefetchCount on a "
-                        "stopped/dead consumer ignored";
+                        "stopped/dead/reconnecting consumer ignored";
             return;
         }
         prefetch_ = prefetchCount;
@@ -468,6 +566,10 @@ void RabbitConsumerImpl::setPrefetchCount(uint16_t prefetchCount)
 
 bool RabbitConsumerImpl::pollTick()
 {
+    if (reconnecting_.load(std::memory_order_relaxed))
+    {
+        return reconnectTick();
+    }
     drainAckQueue();
     drainControlQueue();
     if (cancelRequested_.load(std::memory_order_relaxed))
@@ -522,6 +624,15 @@ bool RabbitConsumerImpl::pollTick()
     {
         auto error = makeRabbitExceptionFromReply(reply, "consume poll");
         LOG_ERROR << error.what();
+        if (reply.reply_type == AMQP_RESPONSE_LIBRARY_EXCEPTION)
+        {
+            // Socket/connection loss: reconnect with bounded backoff
+            // instead of dying. Server exceptions (channel errors such as
+            // precondition failures) stay fatal below, since reconnecting
+            // would deterministically replay the same failure.
+            markConnectionLost(error);
+            return true;
+        }
         markFatal();
         consuming_.store(false, std::memory_order_relaxed);
         reportError(error);
@@ -862,6 +973,13 @@ RabbitQueueDeclareResponse RabbitConsumerImpl::declareQueue(
             throw RabbitException(RabbitErrorCode::kInternalError,
                                   "rabbitmq consumer is stopped");
         }
+        if (reconnecting_.load(std::memory_order_relaxed))
+        {
+            throw RabbitException(RabbitErrorCode::kConnectionClosed,
+                                  "rabbitmq consumer connection is lost; "
+                                  "retry after reconnect",
+                                  true);
+        }
         running = started_;
     }
     if (onPollThread() || !running)
@@ -909,6 +1027,13 @@ void RabbitConsumerImpl::declareExchange(const std::string &name,
             throw RabbitException(RabbitErrorCode::kInternalError,
                                   "rabbitmq consumer is stopped");
         }
+        if (reconnecting_.load(std::memory_order_relaxed))
+        {
+            throw RabbitException(RabbitErrorCode::kConnectionClosed,
+                                  "rabbitmq consumer connection is lost; "
+                                  "retry after reconnect",
+                                  true);
+        }
         running = started_;
     }
     if (onPollThread() || !running)
@@ -953,6 +1078,13 @@ void RabbitConsumerImpl::bindQueue(const std::string &queue,
         {
             throw RabbitException(RabbitErrorCode::kInternalError,
                                   "rabbitmq consumer is stopped");
+        }
+        if (reconnecting_.load(std::memory_order_relaxed))
+        {
+            throw RabbitException(RabbitErrorCode::kConnectionClosed,
+                                  "rabbitmq consumer connection is lost; "
+                                  "retry after reconnect",
+                                  true);
         }
         running = started_;
     }

@@ -41,6 +41,32 @@ class DROGON_EXPORT SseParser
 
     void reset();
 
+    // Resource caps for untrusted streams. A line longer than
+    // maxLineBytes is discarded up to its line ending. An event whose
+    // accumulated data would exceed maxEventBytes is dropped whole
+    // (fields are ignored until the blank line that ends it) and is
+    // never dispatched. A value of 0 disables the corresponding cap.
+    void setMaxLineBytes(std::size_t bytes)
+    {
+        maxLineBytes_ = bytes;
+    }
+    std::size_t maxLineBytes() const
+    {
+        return maxLineBytes_;
+    }
+    void setMaxEventBytes(std::size_t bytes)
+    {
+        maxEventBytes_ = bytes;
+    }
+    std::size_t maxEventBytes() const
+    {
+        return maxEventBytes_;
+    }
+    bool discarding() const
+    {
+        return discardingLine_ || discardingEvent_;
+    }
+
     const std::string &lastEventId() const
     {
         return lastEventId_;
@@ -68,6 +94,10 @@ class DROGON_EXPORT SseParser
 
     std::string lineBuffer_;
     bool swallowLf_{false};
+    std::size_t maxLineBytes_{256 * 1024};
+    std::size_t maxEventBytes_{16 * 1024 * 1024};
+    bool discardingLine_{false};
+    bool discardingEvent_{false};
 
     std::string currentEvent_;
     std::string currentData_;
@@ -84,6 +114,14 @@ class DROGON_EXPORT SseEmitter
     struct Options
     {
         std::size_t highWaterMarkBytes;
+        // Optional probe reporting bytes queued below this emitter
+        // (for example in the transport write queue). When set, the
+        // high water mark bounds buffered plus underlying bytes, and
+        // wouldBlock()/pendingBytes() include the underlying count.
+        // The probe runs under the emitter lock: it must be cheap and
+        // must not call back into this emitter. Exceptions thrown by
+        // the probe are treated as zero pending bytes.
+        std::function<std::size_t()> pendingBytesProbe;
         Options(std::size_t highWaterMarkBytesValue = 64 * 1024)
             : highWaterMarkBytes(highWaterMarkBytesValue)
         {
@@ -112,6 +150,7 @@ class DROGON_EXPORT SseEmitter
 
     void setHighWaterMark(size_t bytes);
     size_t highWaterMark() const;
+    void setPendingBytesProbe(std::function<std::size_t()> probe);
     static std::string formatEvent(
         std::string_view event,
         std::string_view id,
@@ -123,6 +162,7 @@ class DROGON_EXPORT SseEmitter
     bool bindStream(ResponseStreamPtr stream);
     bool writeFrame(std::string frame);
     bool flushLocked();
+    std::size_t underlyingPendingBytesLocked() const;
 
     Sink sink_;
     ResponseStreamPtr stream_;

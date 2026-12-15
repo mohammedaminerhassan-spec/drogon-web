@@ -104,60 +104,41 @@ inline bool isValidUtf8Text(const char *data, size_t len)
         return simdjson::validate_utf8(data, len);
     return utils::isValidUTF8(std::string_view(data, len));
 }
-bool compressPermessage(const char *data, size_t len, std::string &out)
-{
-    if (len > (std::numeric_limits<uInt>::max)())
-        return false;
-    z_stream zs{};
-    if (deflateInit2(&zs,
-                     Z_BEST_SPEED,
-                     Z_DEFLATED,
-                     -15,
-                     8,
-                     Z_DEFAULT_STRATEGY) != Z_OK)
-        return false;
-    const uLong bound = deflateBound(&zs, static_cast<uLong>(len));
-    if (bound > (std::numeric_limits<uInt>::max)())
-    {
-        deflateEnd(&zs);
-        return false;
-    }
-    out.resize(static_cast<size_t>(bound));
-    zs.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(data));
-    zs.avail_in = static_cast<uInt>(len);
-    zs.next_out = reinterpret_cast<Bytef *>(out.data());
-    zs.avail_out = static_cast<uInt>(bound);
-    const int ret = deflate(&zs, Z_SYNC_FLUSH);
-    const size_t produced = static_cast<size_t>(zs.total_out);
-    deflateEnd(&zs);
-    if (ret != Z_OK)
-    {
-        out.clear();
-        return false;
-    }
-    out.resize(produced);
-    static constexpr char kFlushTail[4] = {0x00, 0x00, static_cast<char>(0xFF),
-                                           static_cast<char>(0xFF)};
-    if (produced < 4 || std::memcmp(out.data() + produced - 4, kFlushTail, 4) != 0)
-    {
-        out.clear();
-        return false;
-    }
-    out.resize(produced - 4);
-    return true;
 }
-bool decompressPermessage(const std::string &compressed,
-                          std::string &out,
-                          size_t maxOutput)
+
+WebSocketMessageParser::~WebSocketMessageParser()
 {
-    if (compressed.size() > (std::numeric_limits<uInt>::max)())
+    if (inflateStreamReady_)
+    {
+        inflateEnd(&inflateStream_);
+        inflateStreamReady_ = false;
+    }
+}
+
+bool WebSocketMessageParser::decompressMessage(size_t maxOutput)
+{
+    if (message_.size() > (std::numeric_limits<uInt>::max)())
         return false;
-    z_stream zs{};
-    if (inflateInit2(&zs, -15) != Z_OK)
+    // The reused stream is reset per message. inflateReset is
+    // equivalent to a fresh inflateInit2 with the same window bits,
+    // so the produced bytes are identical to the one-shot path.
+    if (!inflateStreamReady_)
+    {
+        if (inflateInit2(&inflateStream_, -15) != Z_OK)
+            return false;
+        inflateStreamReady_ = true;
+    }
+    else if (inflateReset(&inflateStream_) != Z_OK)
+    {
         return false;
+    }
+    compressedScratch_.swap(message_);
+    message_.clear();
     static constexpr unsigned char kFlushTail[4] = {0x00, 0x00, 0xFF, 0xFF};
-    zs.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(compressed.data()));
-    zs.avail_in = static_cast<uInt>(compressed.size());
+    auto &zs = inflateStream_;
+    zs.next_in =
+        reinterpret_cast<Bytef *>(const_cast<char *>(compressedScratch_.data()));
+    zs.avail_in = static_cast<uInt>(compressedScratch_.size());
     bool tailFed = false;
     char chunk[8192];
     bool ok = false;
@@ -175,12 +156,12 @@ bool decompressPermessage(const std::string &compressed,
         const size_t produced = sizeof(chunk) - zs.avail_out;
         if (produced > 0)
         {
-            if (produced > maxOutput - out.size())
+            if (produced > maxOutput - message_.size())
             {
                 ok = false;
                 break;
             }
-            out.append(chunk, produced);
+            message_.append(chunk, produced);
         }
         if (ret == Z_STREAM_END)
         {
@@ -202,9 +183,70 @@ bool decompressPermessage(const std::string &compressed,
             continue;
         break;
     }
-    inflateEnd(&zs);
     return ok;
 }
+
+bool WebSocketConnectionImpl::compressMessage(const char *data,
+                                              size_t len,
+                                              std::string &out)
+{
+    if (len > (std::numeric_limits<uInt>::max)())
+        return false;
+    std::lock_guard<std::mutex> lock(deflateMutex_);
+    if (!deflateStreamReady_)
+    {
+        if (deflateInit2(&deflateStream_,
+                         Z_BEST_SPEED,
+                         Z_DEFLATED,
+                         -15,
+                         8,
+                         Z_DEFAULT_STRATEGY) != Z_OK)
+            return false;
+        deflateStreamReady_ = true;
+    }
+    else if (deflateReset(&deflateStream_) != Z_OK)
+    {
+        // Reset failed; fall back to a fresh stream once.
+        deflateEnd(&deflateStream_);
+        deflateStreamReady_ = false;
+        if (deflateInit2(&deflateStream_,
+                         Z_BEST_SPEED,
+                         Z_DEFLATED,
+                         -15,
+                         8,
+                         Z_DEFAULT_STRATEGY) != Z_OK)
+            return false;
+        deflateStreamReady_ = true;
+    }
+    auto &zs = deflateStream_;
+    const uLong bound = deflateBound(&zs, static_cast<uLong>(len));
+    if (bound > (std::numeric_limits<uInt>::max)())
+    {
+        out.clear();
+        return false;
+    }
+    out.resize(static_cast<size_t>(bound));
+    zs.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(data));
+    zs.avail_in = static_cast<uInt>(len);
+    zs.next_out = reinterpret_cast<Bytef *>(out.data());
+    zs.avail_out = static_cast<uInt>(bound);
+    const int ret = deflate(&zs, Z_SYNC_FLUSH);
+    const size_t produced = static_cast<size_t>(zs.total_out);
+    if (ret != Z_OK)
+    {
+        out.clear();
+        return false;
+    }
+    out.resize(produced);
+    static constexpr char kFlushTail[4] = {0x00, 0x00, static_cast<char>(0xFF),
+                                           static_cast<char>(0xFF)};
+    if (produced < 4 || std::memcmp(out.data() + produced - 4, kFlushTail, 4) != 0)
+    {
+        out.clear();
+        return false;
+    }
+    out.resize(produced - 4);
+    return true;
 }
 
 WebSocketConnectionImpl::WebSocketConnectionImpl(
@@ -220,6 +262,11 @@ WebSocketConnectionImpl::WebSocketConnectionImpl(
 
 WebSocketConnectionImpl::~WebSocketConnectionImpl()
 {
+    if (deflateStreamReady_)
+    {
+        deflateEnd(&deflateStream_);
+        deflateStreamReady_ = false;
+    }
     shutdown();
 }
 
@@ -268,7 +315,7 @@ void WebSocketConnectionImpl::sendWsData(const char *msg,
         len >= kMinCompressSize &&
         len <= (std::numeric_limits<size_t>::max)())
     {
-        if (compressPermessage(msg, static_cast<size_t>(len), compressed) &&
+        if (compressMessage(msg, static_cast<size_t>(len), compressed) &&
             compressed.size() < len)
         {
             payload = compressed.data();
@@ -379,24 +426,34 @@ void WebSocketConnectionImpl::sendWsData(const char *msg,
         tcpConnectionPtr_->send(stackBuf, total);
         return;
     }
+    if (!masked)
+    {
+        // Gather header and payload instead of materializing one
+        // contiguous frame string. The slices reference only this
+        // call frame and the caller payload, which outlive sendv():
+        // on the loop thread sendv writes or copies each slice once,
+        // and off the loop thread it copies them into one owned
+        // buffer before returning. Frame atomicity is preserved.
+        std::vector<trantor::IoSlice> slices;
+        slices.reserve(2);
+        slices.push_back(trantor::IoSlice{prefix, prefixLen});
+        if (payloadLen > 0)
+        {
+            slices.push_back(
+                trantor::IoSlice{payload, static_cast<size_t>(payloadLen)});
+        }
+        tcpConnectionPtr_->sendv(std::move(slices));
+        return;
+    }
     std::string frame;
     frame.resize(total);
     std::memcpy(frame.data(), prefix, prefixLen);
-    if (masked)
-    {
-        applyWebSocketMask(frame.data() + prefixLen,
-                           payload,
-                           static_cast<size_t>(payloadLen),
-                           maskWord,
-                           reinterpret_cast<const unsigned char *>(
-                               prefix + prefixLen - 4));
-    }
-    else if (payloadLen > 0)
-    {
-        std::memcpy(frame.data() + prefixLen,
-                    payload,
-                    static_cast<size_t>(payloadLen));
-    }
+    applyWebSocketMask(frame.data() + prefixLen,
+                       payload,
+                       static_cast<size_t>(payloadLen),
+                       maskWord,
+                       reinterpret_cast<const unsigned char *>(
+                           prefix + prefixLen - 4));
     tcpConnectionPtr_->send(std::move(frame));
 }
 
@@ -713,16 +770,14 @@ bool WebSocketMessageParser::parse(trantor::MsgBuffer *buffer, bool isServer)
             if (compressedMessage_)
             {
                 compressedMessage_ = false;
-                std::string decompressed;
                 const auto maxOutput = HttpAppFrameworkImpl::instance()
                                            .getClientMaxWebSocketMessageSize();
-                if (!decompressPermessage(message_, decompressed, maxOutput))
+                if (!decompressMessage(maxOutput))
                 {
                     LOG_ERROR << "Bad frame: permessage-deflate "
                                  "decompression failed or exceeded size cap";
                     return false;
                 }
-                message_.swap(decompressed);
             }
             if (type_ == WebSocketMessageType::Text &&
                 !isValidUtf8Text(message_.data(), message_.size()))

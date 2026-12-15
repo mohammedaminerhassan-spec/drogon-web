@@ -64,5 +64,21 @@ class TimerQueue : NonCopyable
     size_t timerIdUsed_{0};
     size_t timerIdTombstones_{0};
     std::vector<TimerPtr> expiredScratch_;
+    // Free list of expired one-shot Timer husks (callback cleared,
+    // id already erased from timerIdSlots_) reused by acquireTimer
+    // on the loop thread, so steady-state in-loop timer creation
+    // performs no heap allocation. Bounded by kMaxFreeTimers.
+    enum
+    {
+        kMaxFreeTimers = 512
+    };
+    std::vector<TimerPtr> freeTimers_;
+    TimerPtr acquireTimer(const TimerCallback &cb,
+                          const TimePoint &when,
+                          const TimeInterval &interval);
+    TimerPtr acquireTimer(TimerCallback &&cb,
+                          const TimePoint &when,
+                          const TimeInterval &interval);
+    void recycleTimer(const TimerPtr &timer);
 };
 }

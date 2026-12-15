@@ -7,6 +7,7 @@
 #include <liburing.h>
 
 #include <cstdint>
+#include <functional>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -94,6 +95,29 @@ class IoUringPoller : public Poller
         Channel *channel{nullptr};
         int inflightEvents{0};
     };
+    struct PendingSendKey
+    {
+        int fd{-1};
+        const void *data{nullptr};
+        std::size_t len{0};
+        bool operator==(const PendingSendKey &other) const
+        {
+            return fd == other.fd && data == other.data && len == other.len;
+        }
+    };
+    struct PendingSendKeyHash
+    {
+        std::size_t operator()(const PendingSendKey &key) const noexcept
+        {
+            std::size_t h = std::hash<const void *>{}(key.data);
+            const std::size_t lenHash = std::hash<std::size_t>{}(key.len);
+            h ^= lenHash + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            const std::size_t fdHash =
+                std::hash<int>{}(key.fd);
+            h ^= fdHash + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
 
     bool initRing();
     bool tryRegisterBuffers();
@@ -139,6 +163,8 @@ class IoUringPoller : public Poller
     struct io_uring_buf_ring *bufRing_{nullptr};
     std::vector<unsigned char> bufRingStorage_;
     std::unordered_map<std::uint64_t, SendCompletion> pendingSends_;
+    std::unordered_map<std::uint64_t, PendingSendKey> sendKeyById_;
+    std::unordered_set<PendingSendKey, PendingSendKeyHash> pendingSendKeys_;
     std::uint64_t nextSendId_{1};
     std::unordered_map<Channel *, std::vector<char>> stagedByChannel_;
     std::unordered_set<Channel *> multishotArmed_;

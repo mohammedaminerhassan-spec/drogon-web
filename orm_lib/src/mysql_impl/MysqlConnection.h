@@ -5,6 +5,7 @@
 #include <trantor/net/EventLoop.h>
 #include <trantor/net/Channel.h>
 #include <trantor/utils/NonCopyable.h>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <iostream>
@@ -176,6 +177,52 @@ class MysqlConnection : public DbConnection,
         StmtClose
     };
     ExecStatus execStatus_{ExecStatus::None};
+    uint64_t deadlineGeneration_{0};
+    bool deadlineCancelled_{false};
+    void clearDeadlineState()
+    {
+        deadlineCancelled_ = false;
+        ++deadlineGeneration_;
+    }
+    void armDeadlineCancelTimer(Deadline deadline)
+    {
+        deadlineCancelled_ = false;
+        if (deadline.isNone())
+        {
+            ++deadlineGeneration_;
+            return;
+        }
+        auto remaining = drogon::internal::deadlineRemaining(deadline);
+        if (!remaining)
+        {
+            ++deadlineGeneration_;
+            return;
+        }
+        auto generation = ++deadlineGeneration_;
+        std::weak_ptr<MysqlConnection> weakThis = weak_from_this();
+        loop_->runAfter(
+            remaining->count(),
+            [weakThis, generation]() {
+                auto thisPtr = weakThis.lock();
+                if (!thisPtr || thisPtr->deadlineGeneration_ != generation ||
+                    !thisPtr->isWorking_ || thisPtr->deadlineCancelled_ ||
+                    !thisPtr->mysqlPtr_ ||
+                    thisPtr->status_ != ConnectStatus::Ok)
+                {
+                    return;
+                }
+                const auto phase = thisPtr->execStatus_;
+                if (phase == ExecStatus::None ||
+                    phase == ExecStatus::StmtClose)
+                {
+                    return;
+                }
+                thisPtr->deadlineCancelled_ = true;
+#ifdef LIBMARIADB
+                mariadb_cancel(thisPtr->mysqlPtr_.get());
+#endif
+            });
+    }
 
     void outputError();
     void startStmtPrepare();

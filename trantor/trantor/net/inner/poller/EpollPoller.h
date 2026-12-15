@@ -7,7 +7,6 @@
 #if defined __linux__ || defined _WIN32
 #include <memory>
 #include <map>
-#include <unordered_map>
 using EventList = std::vector<struct epoll_event>;
 #endif
 namespace trantor

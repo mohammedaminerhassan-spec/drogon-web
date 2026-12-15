@@ -223,10 +223,6 @@ HttpServer::HttpServer(EventLoop *loop,
         }
     });
 #if defined(__linux__)
-    // MSG_ZEROCOPY for large plaintext sends (TLS connections keep
-    // using the provider path). Per-socket probing in Trantor turns
-    // this off where the kernel or socket does not support it, and
-    // the send path falls back to plain writes on error.
     server_.setZeroCopyEnabled(true);
 #endif
     server_.setTlsHandshakeTimeout(
@@ -1706,7 +1702,7 @@ static inline HttpResponsePtr getCompressedResponse(
     {
         return response;
     }
-    const std::string &acceptEncoding = req->getHeaderBy("accept-encoding");
+    const auto acceptEncoding = req->findHeaderView("accept-encoding");
 #ifdef USE_BROTLI
     if (app().isBrotliEnabled() &&
         acceptEncoding.find("br") != std::string::npos)

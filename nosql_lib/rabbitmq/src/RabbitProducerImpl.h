@@ -7,6 +7,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -91,7 +92,9 @@ class RabbitProducerImpl final
     void completeWithResult(const PublishJobPtr &job, bool confirmed);
     void completeWithError(const PublishJobPtr &job,
                            const RabbitException &error);
-    void markDead();
+    void markConnectionLost();
+    bool tryReconnect();
+    bool reconnectTick();
     RabbitQueueDeclareResponse declareQueueOnAdminConnection(
         const std::string &name,
         bool durable,
@@ -111,9 +114,12 @@ class RabbitProducerImpl final
     rabbit_internal::RabbitConnection conn_;
     std::mutex queueMutex_;
     std::condition_variable queueCv_;
-    std::queue<PublishJobPtr> jobQueue_;
+    std::deque<PublishJobPtr> jobQueue_;
     bool closeRequested_{false};
-    std::atomic<bool> dead_{false};
+    std::atomic<bool> reconnecting_{false};
+    // Reconnect scheduling state, touched only by the IO thread.
+    std::chrono::steady_clock::time_point nextRetryAt_{};
+    int64_t reconnectBackoffMs_{100};
     std::atomic<int64_t> inFlight_{0};
     std::map<uint64_t, PublishJobPtr> pending_;
     uint64_t nextSeqNo_{1};

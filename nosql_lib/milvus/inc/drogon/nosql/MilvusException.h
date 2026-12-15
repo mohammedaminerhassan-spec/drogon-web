@@ -18,7 +18,8 @@ enum class MilvusErrorCode
     kTimeout,
     kServerError,
     kConversionError,
-    kInternalError
+    kInternalError,
+    kOverloaded
 };
 class MilvusException final : public std::exception
 {

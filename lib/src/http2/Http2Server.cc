@@ -51,7 +51,11 @@ struct Http2ResponseHolder
     std::string asyncPending;
     size_t asyncOffset{0};
     bool asyncClosed{false};
-    std::vector<std::string> storage;
+    // One contiguous block holding every header name and value of
+    // this response. nghttp2_nv entries point into it and are fixed
+    // up only after the block is fully built, so reallocation while
+    // appending cannot dangle them. The pool retains the capacity.
+    std::string headerArena;
     std::vector<nghttp2_nv> nvs;
 };
 class Http2AsyncStream final : public trantor::AsyncStream
@@ -165,6 +169,7 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
     std::vector<Http2StreamState *> streamPool;
     std::vector<Http2ResponseHolder *> holderPool;
     size_t pooledHolderBytes{0};
+    size_t pooledStreamBytes{0};
     bool poolClosed{false};
     size_t retainedBytes{0};
     size_t effectiveRetainedBudget{0};
@@ -180,6 +185,7 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
             delete p;
         holderPool.clear();
         pooledHolderBytes = 0;
+        pooledStreamBytes = 0;
         destroySession();
         if (callbacks)
         {
@@ -201,6 +207,26 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
         auto it = streams.find(streamId);
         return it == streams.end() ? nullptr : it->second;
     }
+    // Combined retained bytes of both object pools. The ceiling is
+    // the same 16 MiB default as the derived retained budget, lowered
+    // further when an explicit retained budget is configured, so pool
+    // retention honors that budget instead of sitting outside it.
+    size_t poolRetainedCap() const
+    {
+        size_t cap = kHolderPoolRetainedCap;
+        if (effectiveRetainedBudget > 0 && effectiveRetainedBudget < cap)
+            cap = effectiveRetainedBudget;
+        return cap;
+    }
+    size_t pooledBytes() const
+    {
+        return pooledHolderBytes + pooledStreamBytes;
+    }
+    static size_t streamRetainedBytes(const Http2StreamState *p)
+    {
+        return p->coalesce.capacity() + p->headerScratch.capacity();
+    }
+
     std::shared_ptr<Http2StreamState> acquireStreamState()
     {
         Http2StreamState *raw = nullptr;
@@ -208,6 +234,10 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
         {
             raw = streamPool.back();
             streamPool.pop_back();
+            const size_t retained = streamRetainedBytes(raw);
+            pooledStreamBytes = pooledStreamBytes >= retained
+                                    ? pooledStreamBytes - retained
+                                    : 0;
         }
         else
         {
@@ -236,6 +266,13 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
             return;
         }
         resetStreamState(p);
+        const size_t bytes = streamRetainedBytes(p);
+        if (pooledBytes() + bytes > poolRetainedCap())
+        {
+            delete p;
+            return;
+        }
+        pooledStreamBytes += bytes;
         streamPool.push_back(p);
     }
     void resetStreamState(Http2StreamState *p)
@@ -307,12 +344,8 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
 
     static size_t holderRetainedBytes(const Http2ResponseHolder *p)
     {
-        size_t bytes = p->body.capacity() + p->asyncPending.capacity();
-        for (const auto &s : p->storage)
-        {
-            bytes += s.capacity();
-        }
-        return bytes;
+        return p->body.capacity() + p->asyncPending.capacity() +
+               p->headerArena.capacity();
     }
 
     void releaseResponseHolder(Http2ResponseHolder *p)
@@ -348,11 +381,15 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
                 std::string{}.swap(p->asyncPending);
             }
         }
-        p->storage.clear();
+        p->headerArena.clear();
+        if (p->headerArena.capacity() > 256 * 1024)
+        {
+            std::string{}.swap(p->headerArena);
+        }
         p->nvs.clear();
         const size_t bytes = holderRetainedBytes(p);
         if (holderPool.size() < kHolderPoolCap &&
-            pooledHolderBytes + bytes <= kHolderPoolRetainedCap)
+            pooledBytes() + bytes <= poolRetainedCap())
         {
             pooledHolderBytes += bytes;
             holderPool.push_back(p);
@@ -452,6 +489,7 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
             delete p;
         holderPool.clear();
         pooledHolderBytes = 0;
+        pooledStreamBytes = 0;
         retainedBytes = 0;
         aggregateBodyBytes = 0;
         if (blockedRetryArmed)
@@ -741,13 +779,19 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
             status != static_cast<int>(k101SwitchingProtocols))
         {
             auto holder = acquireResponseHolder();
-            holder->storage.push_back(":status");
-            holder->storage.push_back(std::to_string(status));
+            auto &arena = holder->headerArena;
+            const size_t nameOff = arena.size();
+            arena.append(":status");
+            const std::string statusStr = std::to_string(status);
+            const size_t valueOff = arena.size();
+            arena.append(statusStr);
             nghttp2_nv nv{};
-            nv.name = reinterpret_cast<uint8_t *>(holder->storage[0].data());
-            nv.value = reinterpret_cast<uint8_t *>(holder->storage[1].data());
-            nv.namelen = holder->storage[0].size();
-            nv.valuelen = holder->storage[1].size();
+            nv.name =
+                reinterpret_cast<uint8_t *>(arena.data() + nameOff);
+            nv.value =
+                reinterpret_cast<uint8_t *>(arena.data() + valueOff);
+            nv.namelen = 7;
+            nv.valuelen = statusStr.size();
             nv.flags = NGHTTP2_NV_FLAG_NONE;
             nghttp2_submit_headers(session,
                                    NGHTTP2_FLAG_NONE,
@@ -957,13 +1001,29 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
                               Http2ResponseHolder &holder)
     {
         (void)state;
-        auto &storage = holder.storage;
-        storage.emplace_back(":status");
-        storage.emplace_back(std::to_string(status));
-
+        auto &arena = holder.headerArena;
+        struct FieldRef
+        {
+            size_t nameOff{0};
+            size_t nameLen{0};
+            size_t valueOff{0};
+            size_t valueLen{0};
+        };
+        std::vector<FieldRef> fields;
         const auto &headers = respPtr->headers();
-        storage.reserve(storage.size() + 2 * (headers.size() +
-                                              respPtr->cookies().size() + 4));
+        fields.reserve(headers.size() + respPtr->cookies().size() + 4);
+        const auto appendField = [&](const std::string &name,
+                                     const std::string &value) {
+            FieldRef ref{};
+            ref.nameOff = arena.size();
+            arena.append(name);
+            ref.nameLen = name.size();
+            ref.valueOff = arena.size();
+            arena.append(value);
+            ref.valueLen = value.size();
+            fields.push_back(ref);
+        };
+        appendField(":status", std::to_string(status));
         const bool hasContentType = headers.find("content-type") != headers.end();
         const bool hasContentLength =
             headers.find("content-length") != headers.end();
@@ -972,14 +1032,12 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
             auto ct = respPtr->contentTypeString();
             if (!ct.empty())
             {
-                storage.emplace_back("content-type");
-                storage.emplace_back(std::move(ct));
+                appendField("content-type", ct);
             }
         }
         if (knownLength && !hasContentLength)
         {
-            storage.emplace_back("content-length");
-            storage.emplace_back(std::to_string(*knownLength));
+            appendField("content-length", std::to_string(*knownLength));
         }
 
         static constexpr std::string_view kSkip[] = {
@@ -1005,19 +1063,16 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
             }
             if (!skip)
             {
-                storage.emplace_back(name);
-                storage.emplace_back(kv.second);
+                appendField(name, kv.second);
             }
         }
         if (hasContentLength)
         {
-            storage.emplace_back("content-length");
-            storage.emplace_back(headers.at("content-length"));
+            appendField("content-length", headers.at("content-length"));
         }
         if (hasContentType)
         {
-            storage.emplace_back("content-type");
-            storage.emplace_back(headers.at("content-type"));
+            appendField("content-type", headers.at("content-type"));
         }
 
         for (const auto &kv : respPtr->cookies())
@@ -1037,8 +1092,7 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
             }
             if (!line.empty())
             {
-                storage.emplace_back("set-cookie");
-                storage.emplace_back(std::move(line));
+                appendField("set-cookie", line);
             }
         }
 
@@ -1058,26 +1112,27 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
             }
             if (!value.empty())
             {
-                storage.emplace_back("server");
-                storage.emplace_back(std::move(value));
+                appendField("server", value);
             }
         }
         if (framework.sendDateHeader())
         {
-            storage.emplace_back("date");
-            storage.emplace_back(
-                utils::getHttpFullDateStr(trantor::Date::date()));
+            appendField("date",
+                        utils::getHttpFullDateStr(trantor::Date::date()));
         }
 
-        holder.nvs.reserve(storage.size() / 2);
-        for (size_t i = 0; i + 1 < holder.storage.size(); i += 2)
+        // Fix up nv pointers only now that the arena will not grow
+        // again for this response.
+        holder.nvs.reserve(fields.size());
+        for (const auto &field : fields)
         {
             nghttp2_nv nv{};
-            nv.name = reinterpret_cast<uint8_t *>(holder.storage[i].data());
+            nv.name =
+                reinterpret_cast<uint8_t *>(arena.data() + field.nameOff);
             nv.value =
-                reinterpret_cast<uint8_t *>(holder.storage[i + 1].data());
-            nv.namelen = holder.storage[i].size();
-            nv.valuelen = holder.storage[i + 1].size();
+                reinterpret_cast<uint8_t *>(arena.data() + field.valueOff);
+            nv.namelen = field.nameLen;
+            nv.valuelen = field.valueLen;
             nv.flags = NGHTTP2_NV_FLAG_NONE;
             holder.nvs.push_back(nv);
         }

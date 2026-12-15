@@ -2,6 +2,7 @@
 
 #include <drogon/JsonValue.h>
 #include <drogon/exports.h>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -120,8 +121,13 @@ class DROGON_EXPORT AbacPolicyStore
     AbacDecision evaluate(const AbacRequest &request) const noexcept;
 
   private:
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+    std::atomic<std::shared_ptr<const AbacPolicy>> policy_;
+#else
     mutable std::mutex mutex_;
     std::shared_ptr<const AbacPolicy> policy_;
+#endif
 };
 
 }

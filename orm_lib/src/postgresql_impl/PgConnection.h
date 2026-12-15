@@ -7,6 +7,7 @@
 #include <trantor/utils/NonCopyable.h>
 #include <drogon/orm/Exception.h>
 #include <libpq-fe.h>
+#include <algorithm>
 #include <unordered_map>
 #include <cstdint>
 #include <memory>
@@ -203,6 +204,11 @@ class PgConnection : public DbConnection,
         return connectionPtr_;
     }
 
+    void setMaxQueuedBytes(size_t bytes) override
+    {
+        maxQueuedBytes_ = bytes;
+    }
+
     void setMessageCallback(MessageCallback cb)
     {
         messageCallback_ = std::move(cb);
@@ -288,6 +294,7 @@ class PgConnection : public DbConnection,
     std::string_view sql_;
     uint64_t deadlineGeneration_{0};
     bool deadlineCancelled_{false};
+    size_t maxQueuedBytes_{kDefaultMaxQueuedBytes};
     void armDeadlineCancelTimer(Deadline deadline)
     {
         deadlineCancelled_ = false;
@@ -336,6 +343,24 @@ class PgConnection : public DbConnection,
                           bool isAbortPipeline = false,
                           PGresult *result = nullptr);
     void sendMaintenanceDeallocate(const std::string &name);
+    void refreshBatchDeadlineTimer();
+    size_t batchQueuedBytes_{0};
+    void addBatchQueuedBytes(const SqlCmd &cmd)
+    {
+        batchQueuedBytes_ += sqlCmdApproxBytes(cmd);
+    }
+    void subBatchQueuedBytes(const SqlCmd &cmd)
+    {
+        const size_t cost = sqlCmdApproxBytes(cmd);
+        batchQueuedBytes_ =
+            cost >= batchQueuedBytes_ ? 0 : batchQueuedBytes_ - cost;
+    }
+    bool batchQueuedBytesExceeded(size_t cost) const noexcept
+    {
+        return maxQueuedBytes_ > 0 &&
+               cost > maxQueuedBytes_ -
+                          (std::min)(batchQueuedBytes_, maxQueuedBytes_);
+    }
     std::list<std::shared_ptr<SqlCmd>> batchCommandsForWaitingResults_;
     std::deque<std::shared_ptr<SqlCmd>> batchSqlCommands_;
     void sendBatchedSql();

@@ -5,8 +5,11 @@
 #include <trantor/exports.h>
 #include <thread>
 #include <memory>
+#include <deque>
 #include <vector>
 #include <mutex>
+#include <cstdint>
+#include <utility>
 #include <queue>
 #include <functional>
 #include <chrono>
@@ -106,10 +109,6 @@ class TRANTOR_EXPORT EventLoop : NonCopyable
         return looping_.load(std::memory_order_acquire) &&
                (!quit_.load(std::memory_order_acquire));
     }
-    // Current time, cached once per loop iteration. Loop thread only.
-    // Hot paths that need "now" on every event (idle-timeout bookkeeping
-    // in TcpConnectionImpl) share this single clock read per turn
-    // instead of one gettimeofday per read/write chunk.
     const Date &now()
     {
         assertInLoopThread();
@@ -154,7 +153,15 @@ class TRANTOR_EXPORT EventLoop : NonCopyable
 
     bool eventHandling_;
     std::vector<std::shared_ptr<void>> deferredReleases_;
-    MpscQueue<Func> funcs_;
+    // Bounded ring for cross-thread work; overflow spills to the
+    // mutex-protected ticket-ordered deque below so queueInLoop
+    // never drops a task and never blocks the loop thread. The
+    // drain merges ring and spill by enqueue ticket, preserving
+    // per-producer FIFO across the two tiers.
+    BoundedMpmcQueue<Func> funcs_{1024};
+    std::mutex overflowMutex_;
+    std::deque<std::pair<std::uint64_t, Func>> overflowFuncs_;
+    std::atomic<bool> overflowPending_{false};
     std::unique_ptr<TimerQueue> timerQueue_;
     MpscQueue<Func> funcsOnQuit_;
     bool callingFuncs_{false};
@@ -171,6 +178,11 @@ class TRANTOR_EXPORT EventLoop : NonCopyable
 #endif
 
     void doRunInLoopFuncs();
+    bool enqueueToRing(const Func &cb, std::uint64_t &ticket);
+    bool enqueueToRing(Func &&cb, std::uint64_t &ticket);
+    void spillFunc(std::uint64_t ticket, Func &&cb);
+    bool peekOverflowTicket(std::uint64_t &ticket);
+    bool dequeueOverflow(Func &output);
     uint64_t iteration_{0};
     Date iterationNow_;
     bool iterationNowValid_{false};

@@ -2,12 +2,10 @@
 
 #include <simdjson.h>
 
-#include <charconv>
-#include <cmath>
+#include <drogon/utils/JsonSerialize.h>
+
 #include <cstdint>
 #include <cstdlib>
-#include <cstdio>
-#include <cstring>
 #include <utility>
 
 namespace drogon::detail
@@ -185,10 +183,6 @@ bool convertElementToOwn(const simdjson::dom::element &element,
                 return failWith(errorOut,
                                 "simdjson bridge: integer out of range");
             }
-            // Degrade lossily to double (serde_json-compatible) instead
-            // of failing the whole document for one out-of-range int.
-            // get_double() rejects BIGINT tape entries; get_bigint()
-            // returns the raw digit string to convert from.
             std::string_view digits;
             const auto error = element.get_bigint().get(digits);
             if (error)
@@ -209,10 +203,90 @@ bool convertElementToOwn(const simdjson::dom::element &element,
     }
     return failWith(errorOut, "simdjson bridge: unknown element type");
 }
-simdjson::dom::parser &threadLocalParser()
+struct ThreadLocalDomParserState
 {
-    thread_local simdjson::dom::parser parser;
-    return parser;
+    simdjson::dom::parser parser;
+    std::size_t allocatedDepth{0};
+};
+ThreadLocalDomParserState &threadLocalDomParserState()
+{
+    thread_local ThreadLocalDomParserState state;
+    return state;
+}
+template <typename TrimFn>
+struct ParserTrimGuard
+{
+    TrimFn trimFn;
+    const SimdJsonParseOptions &options;
+    ParserTrimGuard(TrimFn fn, const SimdJsonParseOptions &opts) noexcept
+        : trimFn(fn), options(opts)
+    {
+    }
+    ParserTrimGuard(const ParserTrimGuard &) = delete;
+    ParserTrimGuard &operator=(const ParserTrimGuard &) = delete;
+    ~ParserTrimGuard()
+    {
+        try
+        {
+            trimFn(options);
+        }
+        catch (...)
+        {
+        }
+    }
+};
+std::size_t requiredParserDepth(const SimdJsonParseOptions &options)
+{
+    std::size_t depth = options.maxDepth;
+    if (depth == 0)
+    {
+        depth = 1;
+    }
+    return depth < 1024 ? depth : 1024;
+}
+// Grow-only: capacity and allocated depth never shrink during reuse.
+// Shrinking allocated depth would make a later deeper parse fail inside
+// simdjson even when its options allow that depth.
+bool ensureDomParserCapacity(size_t viewSize,
+                             const SimdJsonParseOptions &options,
+                             std::string *errorOut)
+{
+    auto &state = threadLocalDomParserState();
+    const std::size_t requiredDepth = requiredParserDepth(options);
+    if (state.parser.capacity() >= viewSize &&
+        state.allocatedDepth >= requiredDepth)
+    {
+        return true;
+    }
+    const std::size_t newCapacity =
+        state.parser.capacity() > viewSize ? state.parser.capacity()
+                                           : viewSize;
+    const std::size_t newDepth = state.allocatedDepth > requiredDepth
+                                     ? state.allocatedDepth
+                                     : requiredDepth;
+    const auto allocError = state.parser.allocate(newCapacity, newDepth);
+    if (allocError)
+    {
+        return failWith(errorOut, simdErrorString(allocError));
+    }
+    state.allocatedDepth = newDepth;
+    return true;
+}
+void trimDomParser(const SimdJsonParseOptions &options)
+{
+    auto &state = threadLocalDomParserState();
+    const std::size_t ceiling = options.maxRetainedBytes;
+    if (ceiling == 0 || state.parser.capacity() <= ceiling)
+    {
+        return;
+    }
+    state.parser = simdjson::dom::parser();
+    state.allocatedDepth = 0;
+    const std::size_t warmDepth = requiredParserDepth(options);
+    if (state.parser.allocate(ceiling, warmDepth) == simdjson::SUCCESS)
+    {
+        state.allocatedDepth = warmDepth;
+    }
 }
 
 bool parseOnDemandToOwn(simdjson::padded_string_view view,
@@ -227,30 +301,20 @@ bool parseDomToOwn(simdjson::padded_string_view view,
 {
     try
     {
-        // Grow the thread-local parser only when the input exceeds its
-        // retained capacity (allocate() reallocates on any size change,
-        // so calling it per parse would thrash). Depth is applied here
-        // too so the parser itself enforces the configured bound.
-        auto &parser = threadLocalParser();
-        if (view.size() > parser.capacity())
+        // Declared first so the guard runs last, after the document
+        // produced below has been destroyed.
+        [[maybe_unused]] const ParserTrimGuard trimGuard(trimDomParser,
+                                                         options);
+        auto &state = threadLocalDomParserState();
+        if (!ensureDomParserCapacity(view.size(), options, errorOut))
         {
-            const size_t depthForAllocate =
-                options.maxDepth < 1024 ? options.maxDepth : 1024;
-            const auto allocError =
-                parser.allocate(view.size(), depthForAllocate);
-            if (allocError)
-            {
-                return failWith(errorOut, simdErrorString(allocError));
-            }
+            return false;
         }
-        auto document = parser.parse(view);
+        auto document = state.parser.parse(view);
         simdjson::dom::element root;
         const auto error = std::move(document).get(root);
         if (error)
         {
-            // simdjson stage-2 rejects BIGINT integers at parse time;
-            // when degradation is enabled, retry through On-Demand,
-            // which can hand us the raw token for a lossy double.
             if (error == simdjson::BIGINT_ERROR && options.bigintAsDouble)
             {
                 return parseOnDemandToOwn(view, out, errorOut, options);
@@ -278,10 +342,58 @@ bool parseDomToOwn(simdjson::padded_string_view view,
     }
 }
 
-simdjson::ondemand::parser &threadLocalOnDemandParser()
+struct ThreadLocalOnDemandParserState
 {
-    thread_local simdjson::ondemand::parser parser;
-    return parser;
+    simdjson::ondemand::parser parser;
+    std::size_t allocatedDepth{0};
+};
+ThreadLocalOnDemandParserState &threadLocalOnDemandParserState()
+{
+    thread_local ThreadLocalOnDemandParserState state;
+    return state;
+}
+bool ensureOnDemandParserCapacity(size_t viewSize,
+                                  const SimdJsonParseOptions &options,
+                                  std::string *errorOut)
+{
+    auto &state = threadLocalOnDemandParserState();
+    const std::size_t requiredDepth = requiredParserDepth(options);
+    if (state.parser.capacity() >= viewSize &&
+        state.allocatedDepth >= requiredDepth)
+    {
+        return true;
+    }
+    const std::size_t newCapacity =
+        state.parser.capacity() > viewSize ? state.parser.capacity()
+                                           : viewSize;
+    const std::size_t newDepth = state.allocatedDepth > requiredDepth
+                                     ? state.allocatedDepth
+                                     : requiredDepth;
+    const auto allocError = state.parser.allocate(newCapacity, newDepth);
+    if (allocError)
+    {
+        return failWith(errorOut, simdErrorString(allocError));
+    }
+    state.allocatedDepth = newDepth;
+    return true;
+}
+// On-Demand allocate() never shrinks an existing buffer, so trimming
+// replaces the parser object and warms it back up to the ceiling.
+void trimOnDemandParser(const SimdJsonParseOptions &options)
+{
+    auto &state = threadLocalOnDemandParserState();
+    const std::size_t ceiling = options.maxRetainedBytes;
+    if (ceiling == 0 || state.parser.capacity() <= ceiling)
+    {
+        return;
+    }
+    state.parser = simdjson::ondemand::parser();
+    state.allocatedDepth = 0;
+    const std::size_t warmDepth = requiredParserDepth(options);
+    if (state.parser.allocate(ceiling, warmDepth) == simdjson::SUCCESS)
+    {
+        state.allocatedDepth = warmDepth;
+    }
 }
 bool convertValueToOwn(simdjson::ondemand::value &value,
                        JsonValue &out,
@@ -334,10 +446,6 @@ bool convertValueToOwn(simdjson::ondemand::value &value,
 
         case simdjson::ondemand::json_type::number:
         {
-            // Capture the raw token before get_number(): after a
-            // BIGINT_ERROR the iterator state no longer reliably peeks
-            // the original token. raw_json_token() is a non-consuming
-            // peek at the current token.
             const std::string_view rawToken = value.raw_json_token();
             simdjson::ondemand::number number{};
             const auto error = value.get_number().get(number);
@@ -351,9 +459,6 @@ bool convertValueToOwn(simdjson::ondemand::value &value,
                             errorOut,
                             "simdjson bridge: integer out of range");
                     }
-                    // Degrade lossily to double via the raw token,
-                    // mirroring the DOM path. ondemand::value's
-                    // raw_json_token() returns the view directly.
                     const std::string_view token = rawToken;
                     if (token.empty())
                     {
@@ -521,7 +626,16 @@ bool parseOnDemandToOwn(simdjson::padded_string_view view,
 {
     try
     {
-        auto documentResult = threadLocalOnDemandParser().iterate(view);
+        // Declared first so the guard runs last, after the document
+        // produced below has been destroyed.
+        [[maybe_unused]] const ParserTrimGuard trimGuard(
+            trimOnDemandParser, options);
+        auto &state = threadLocalOnDemandParserState();
+        if (!ensureOnDemandParserCapacity(view.size(), options, errorOut))
+        {
+            return false;
+        }
+        auto documentResult = state.parser.iterate(view);
         simdjson::ondemand::document document;
         const auto documentError =
             std::move(documentResult).get(document);
@@ -534,8 +648,6 @@ bool parseOnDemandToOwn(simdjson::padded_string_view view,
         const auto valueError = std::move(valueResult).get(root);
         if (valueError == simdjson::SCALAR_DOCUMENT_AS_VALUE)
         {
-            // Scalar roots (number/bool/null/string) cannot be obtained
-            // as a value; read them straight from the document.
             simdjson::ondemand::json_type dtype{};
             const auto typeError = document.type().get(dtype);
             if (typeError)
@@ -649,454 +761,6 @@ bool parseOnDemandToOwn(simdjson::padded_string_view view,
     }
 }
 
-unsigned utf8ToCodepointFast(const char *&s, const char *e)
-{
-    const unsigned replacement = 0xFFFD;
-    const unsigned firstByte = static_cast<unsigned char>(*s);
-    if (firstByte < 0x80)
-    {
-        return firstByte;
-    }
-    if (firstByte < 0xE0)
-    {
-        if (e - s < 2)
-        {
-            return replacement;
-        }
-        const unsigned cp =
-            ((firstByte & 0x1F) << 6) |
-            (static_cast<unsigned char>(s[1]) & 0x3F);
-        s += 1;
-        return cp < 0x80 ? replacement : cp;
-    }
-    if (firstByte < 0xF0)
-    {
-        if (e - s < 3)
-        {
-            return replacement;
-        }
-        const unsigned cp =
-            ((firstByte & 0x0F) << 12) |
-            ((static_cast<unsigned char>(s[1]) & 0x3F) << 6) |
-            (static_cast<unsigned char>(s[2]) & 0x3F);
-        s += 2;
-        if (cp >= 0xD800 && cp <= 0xDFFF)
-        {
-            return replacement;
-        }
-        return cp < 0x800 ? replacement : cp;
-    }
-    if (firstByte < 0xF8)
-    {
-        if (e - s < 4)
-        {
-            return replacement;
-        }
-        const unsigned cp =
-            ((firstByte & 0x07) << 18) |
-            ((static_cast<unsigned char>(s[1]) & 0x3F) << 12) |
-            ((static_cast<unsigned char>(s[2]) & 0x3F) << 6) |
-            (static_cast<unsigned char>(s[3]) & 0x3F);
-        s += 3;
-        return cp < 0x10000 ? replacement : cp;
-    }
-    return replacement;
-}
-
-void appendHexEscape(std::string &out, unsigned cp)
-{
-    static constexpr char hex[] = "0123456789abcdef";
-    out.push_back('\\');
-    out.push_back('u');
-    out.push_back(hex[(cp >> 12) & 0xF]);
-    out.push_back(hex[(cp >> 8) & 0xF]);
-    out.push_back(hex[(cp >> 4) & 0xF]);
-    out.push_back(hex[cp & 0xF]);
-}
-
-constexpr std::uint64_t kSwarOnes = 0x0101010101010101ULL;
-constexpr std::uint64_t kSwarHighs = 0x8080808080808080ULL;
-
-inline bool wordHasByteLessThan(std::uint64_t word, std::uint64_t limit) noexcept
-{
-    return ((word - kSwarOnes * limit) & ~word & kSwarHighs) != 0;
-}
-
-inline bool wordHasByteEqual(std::uint64_t word, std::uint64_t byte) noexcept
-{
-    const std::uint64_t xored = word ^ (kSwarOnes * byte);
-    return ((xored - kSwarOnes) & ~xored & kSwarHighs) != 0;
-}
-inline bool wordNeedsEscape(std::uint64_t word, bool emitUTF8) noexcept
-{
-    if (wordHasByteLessThan(word, 0x20) || wordHasByteEqual(word, '"') ||
-        wordHasByteEqual(word, '\\'))
-    {
-        return true;
-    }
-    return !emitUTF8 && (word & kSwarHighs) != 0;
-}
-void appendQuotedStringFast(std::string &out,
-                            const char *data,
-                            size_t len,
-                            bool emitUTF8)
-{
-    out.push_back('"');
-    if (len == 0)
-    {
-        out.push_back('"');
-        return;
-    }
-    const char *end = data + len;
-    std::size_t chunkStart = 0;
-    const auto flushChunk = [&](std::size_t chunkEnd) {
-        if (chunkEnd > chunkStart)
-        {
-            out.append(data + chunkStart, chunkEnd - chunkStart);
-        }
-    };
-    const auto escapeAt = [&](std::size_t pos, std::size_t &advance) {
-        const auto c = static_cast<unsigned char>(data[pos]);
-        switch (c)
-        {
-            case '"':
-                flushChunk(pos);
-                out.append("\\\"", 2);
-                chunkStart = pos + 1;
-                advance = 1;
-                break;
-            case '\\':
-                flushChunk(pos);
-                out.append("\\\\", 2);
-                chunkStart = pos + 1;
-                advance = 1;
-                break;
-            case '\b':
-                flushChunk(pos);
-                out.append("\\b", 2);
-                chunkStart = pos + 1;
-                advance = 1;
-                break;
-            case '\f':
-                flushChunk(pos);
-                out.append("\\f", 2);
-                chunkStart = pos + 1;
-                advance = 1;
-                break;
-            case '\n':
-                flushChunk(pos);
-                out.append("\\n", 2);
-                chunkStart = pos + 1;
-                advance = 1;
-                break;
-            case '\r':
-                flushChunk(pos);
-                out.append("\\r", 2);
-                chunkStart = pos + 1;
-                advance = 1;
-                break;
-            case '\t':
-                flushChunk(pos);
-                out.append("\\t", 2);
-                chunkStart = pos + 1;
-                advance = 1;
-                break;
-            default:
-            {
-                advance = 1;
-                if (c < 0x20)
-                {
-                    flushChunk(pos);
-                    appendHexEscape(out, c);
-                    chunkStart = pos + 1;
-                }
-                else if (c >= 0x80 && !emitUTF8)
-                {
-                    flushChunk(pos);
-                    const char *cursor = data + pos;
-                    unsigned cp = utf8ToCodepointFast(cursor, end);
-                    advance = static_cast<std::size_t>(cursor - (data + pos)) + 1;
-                    if (cp < 0x20)
-                    {
-                        appendHexEscape(out, cp);
-                    }
-                    else if (cp < 0x80)
-                    {
-                        out.push_back(static_cast<char>(cp));
-                    }
-                    else if (cp < 0x10000)
-                    {
-                        appendHexEscape(out, cp);
-                    }
-                    else
-                    {
-                        cp -= 0x10000;
-                        appendHexEscape(out, 0xD800 + ((cp >> 10) & 0x3FF));
-                        appendHexEscape(out, 0xDC00 + (cp & 0x3FF));
-                    }
-                    chunkStart = pos + advance;
-                }
-            }
-            break;
-        }
-    };
-    const auto needsEscapeByte = [&](unsigned char c) {
-        return c < 0x20 || c == '"' || c == '\\' ||
-               (!emitUTF8 && c >= 0x80);
-    };
-    std::size_t i = 0;
-    while (i + 8 <= len)
-    {
-        std::uint64_t word = 0;
-        std::memcpy(&word, data + i, sizeof(word));
-        if (!wordNeedsEscape(word, emitUTF8))
-        {
-            i += 8;
-            continue;
-        }
-        std::size_t k = 0;
-        while (k < 8)
-        {
-            std::size_t advance = 1;
-            const auto c = static_cast<unsigned char>(data[i + k]);
-            if (needsEscapeByte(c))
-            {
-                escapeAt(i + k, advance);
-            }
-            k += advance;
-        }
-        i += 8;
-        if (chunkStart > i)
-        {
-            i = chunkStart;
-        }
-    }
-    while (i < len)
-    {
-        std::size_t advance = 1;
-        const auto c = static_cast<unsigned char>(data[i]);
-        if (needsEscapeByte(c))
-        {
-            escapeAt(i, advance);
-        }
-        i += advance;
-    }
-    flushChunk(len);
-    out.push_back('"');
-}
-void stripTrailingDecimalZeros(std::string &buffer, unsigned precision)
-{
-    size_t end = buffer.size();
-    while (end > 0 && buffer[end - 1] == '0')
-    {
-        if (end >= 2 && end - 2 > 0 && buffer[end - 2] == '.')
-        {
-            if (precision > 0)
-            {
-                break;
-            }
-            end -= 2;
-            break;
-        }
-        --end;
-    }
-    buffer.resize(end);
-}
-
-#if defined(__cpp_lib_to_chars) && (__cpp_lib_to_chars >= 201611L)
-template <typename Float>
-inline constexpr bool kHasFloatingToChars =
-    requires(char *first, char *last, Float value) {
-        std::to_chars(first, last, value);
-    };
-#else
-template <typename Float>
-inline constexpr bool kHasFloatingToChars = false;
-#endif
-
-template <typename Float>
-void appendDoubleFastImpl(std::string &out,
-                          Float value,
-                          unsigned precision,
-                          bool decimalPlaces)
-{
-    if (!std::isfinite(value))
-    {
-        // One policy everywhere (matches JsonSerialize): non-finite
-        // doubles have no JSON representation and serialize as null,
-        // never as sentinel exponents like 1e+9999.
-        out.append("null");
-        return;
-    }
-    if constexpr (kHasFloatingToChars<Float>)
-    {
-        if (precision <= 1000)
-        {
-            char buffer[64];
-            std::to_chars_result result;
-            if (decimalPlaces)
-            {
-                result = std::to_chars(buffer,
-                                       buffer + sizeof(buffer),
-                                       value,
-                                       std::chars_format::fixed,
-                                       static_cast<int>(precision));
-            }
-            else if (precision == 17)
-            {
-                result = std::to_chars(buffer, buffer + sizeof(buffer), value);
-            }
-            else
-            {
-                result = std::to_chars(buffer,
-                                       buffer + sizeof(buffer),
-                                       value,
-                                       std::chars_format::general,
-                                       static_cast<int>(precision));
-            }
-            if (result.ec == std::errc{})
-            {
-                std::size_t len =
-                    static_cast<std::size_t>(result.ptr - buffer);
-                // Type preservation: shortest round-trip formatting of
-                // 1.0 is "1", which would re-parse as an integer. In
-                // non-decimal mode append ".0" when the text carries no
-                // fraction or exponent marker.
-                bool hasDotOrExp = false;
-                for (size_t i = 0; i < len; ++i)
-                {
-                    if (buffer[i] == '.' || buffer[i] == 'e' ||
-                        buffer[i] == 'E')
-                    {
-                        hasDotOrExp = true;
-                        break;
-                    }
-                }
-                if (decimalPlaces)
-                {
-                    std::size_t end = len;
-                    while (end > 0 && buffer[end - 1] == '0')
-                    {
-                        if (end >= 2 && end - 2 > 0 && buffer[end - 2] == '.')
-                        {
-                            if (precision > 0)
-                            {
-                                break;
-                            }
-                            end -= 2;
-                            break;
-                        }
-                        --end;
-                    }
-                    len = end;
-                }
-                out.append(buffer, len);
-                if (!decimalPlaces && !hasDotOrExp)
-                {
-                    out.append(".0");
-                }
-                return;
-            }
-        }
-    }
-    char stackBuffer[512];
-    const int stackLen = std::snprintf(stackBuffer,
-                                       sizeof(stackBuffer),
-                                       decimalPlaces ? "%.*f" : "%.*g",
-                                       precision,
-                                       value);
-    if (stackLen >= 0 &&
-        static_cast<size_t>(stackLen) + 2 <= sizeof(stackBuffer))
-    {
-        size_t outLen = static_cast<size_t>(stackLen);
-        bool hasDotOrExp = false;
-        for (size_t i = 0; i < outLen; ++i)
-        {
-            char &ch = stackBuffer[i];
-            if (ch == ',')
-            {
-                ch = '.';
-            }
-            if (ch == '.' || ch == 'e')
-            {
-                hasDotOrExp = true;
-            }
-        }
-        if (!hasDotOrExp)
-        {
-            stackBuffer[outLen] = '.';
-            stackBuffer[outLen + 1] = '0';
-            outLen += 2;
-        }
-        if (decimalPlaces)
-        {
-            size_t end = outLen;
-            while (end > 0 && stackBuffer[end - 1] == '0')
-            {
-                if (end >= 2 && end - 2 > 0 && stackBuffer[end - 2] == '.')
-                {
-                    if (precision > 0)
-                    {
-                        break;
-                    }
-                    end -= 2;
-                    break;
-                }
-                --end;
-            }
-            outLen = end;
-        }
-        out.append(stackBuffer, outLen);
-        return;
-    }
-    std::string buffer(64, '\0');
-    for (;;)
-    {
-        const int len = std::snprintf(buffer.data(),
-                                      buffer.size(),
-                                      decimalPlaces ? "%.*f" : "%.*g",
-                                      precision,
-                                      value);
-        if (len < 0)
-        {
-            return;
-        }
-        if (static_cast<size_t>(len) < buffer.size())
-        {
-            buffer.resize(static_cast<size_t>(len));
-            break;
-        }
-        buffer.resize(static_cast<size_t>(len) + 1);
-    }
-    for (char &ch : buffer)
-    {
-        if (ch == ',')
-        {
-            ch = '.';
-        }
-    }
-    const bool hasDotOrExp =
-        buffer.find('.') != std::string::npos ||
-        buffer.find('e') != std::string::npos;
-    if (!hasDotOrExp)
-    {
-        buffer.append(".0");
-    }
-    if (decimalPlaces)
-    {
-        stripTrailingDecimalZeros(buffer, precision);
-    }
-    out.append(buffer);
-}
-
-void appendDoubleFast(std::string &out,
-                      double value,
-                      unsigned precision,
-                      bool decimalPlaces)
-{
-    appendDoubleFastImpl<double>(out, value, precision, decimalPlaces);
-}
-
 }
 
 bool tryParseJsonFastPadded(const char *data,
@@ -1153,7 +817,7 @@ void appendJsonDouble(std::string &out,
                       unsigned precision,
                       bool decimalPlaces)
 {
-    appendDoubleFast(out, value, precision, decimalPlaces);
+    appendJsonNumber(out, value, precision, decimalPlaces);
 }
 
 void appendJsonQuotedString(std::string &out,
@@ -1161,7 +825,27 @@ void appendJsonQuotedString(std::string &out,
                             size_t len,
                             bool emitUTF8)
 {
-    appendQuotedStringFast(out, data, len, emitUTF8);
+    appendJsonString(out, std::string_view(data, len), emitUTF8);
+}
+
+void appendJsonInt64(std::string &out, int64_t value)
+{
+    appendJsonInteger(out, value);
+}
+
+void appendJsonUInt64(std::string &out, uint64_t value)
+{
+    appendJsonInteger(out, value);
+}
+
+std::size_t simdjsonDomParserRetainedCapacity() noexcept
+{
+    return threadLocalDomParserState().parser.capacity();
+}
+
+std::size_t simdjsonOnDemandParserRetainedCapacity() noexcept
+{
+    return threadLocalOnDemandParserState().parser.capacity();
 }
 
 bool tryParseJsonFastToOwn(std::string_view utf8Json,

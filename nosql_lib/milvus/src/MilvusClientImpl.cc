@@ -1,4 +1,5 @@
 #include "MilvusClientImpl.h"
+#include "../../BoundedExecutor.h"
 
 #include <drogon/utils/Utilities.h>
 #include <trantor/utils/Logger.h>
@@ -231,35 +232,20 @@ void MilvusClientImpl::launch(MilvusResultCallback &&resultCallback,
                               Operation operation)
 {
     auto self = shared_from_this();
-    try
+    auto onRejected = exceptionCallback;
+    const bool submitted = sharedBoundedExecutor().trySubmit(
+        [self,
+         resultCallback = std::move(resultCallback),
+         exceptionCallback = std::move(exceptionCallback),
+         operation = std::move(operation)]() mutable {
+            self->runOp(std::move(resultCallback),
+                        std::move(exceptionCallback), operation);
+        });
+    if (!submitted && onRejected)
     {
-        std::thread(
-            [self,
-             resultCallback = std::move(resultCallback),
-             exceptionCallback = std::move(exceptionCallback),
-             operation = std::move(operation)]() mutable {
-                self->runOp(std::move(resultCallback),
-                            std::move(exceptionCallback), operation);
-            }).detach();
-    }
-    catch (const std::exception &e)
-    {
-        if (exceptionCallback)
-        {
-            exceptionCallback(MilvusException(
-                MilvusErrorCode::kInternalError,
-                std::string("failed to start Milvus worker thread: ") +
-                    e.what()));
-        }
-    }
-    catch (...)
-    {
-        if (exceptionCallback)
-        {
-            exceptionCallback(MilvusException(
-                MilvusErrorCode::kInternalError,
-                "failed to start Milvus worker thread"));
-        }
+        onRejected(MilvusException(MilvusErrorCode::kOverloaded,
+                                   "Milvus operation rejected: shared "
+                                   "worker pool is overloaded"));
     }
 }
 

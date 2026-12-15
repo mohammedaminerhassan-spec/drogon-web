@@ -22,7 +22,10 @@ struct RabbitProducerConfig
     bool mandatory{false};
     bool autoMessageId{true};
     bool autoCorrelationId{false};
-    size_t maxInFlight{0};
+    // Finite by default so a stalled broker cannot grow the publish queue
+    // without bound; publish() fails fast with kQueueFull at the limit.
+    // Set to 0 to explicitly opt out (unbounded queueing).
+    size_t maxInFlight{1000};
     int confirmTimeoutMs{0};
     int shutdownConfirmWaitMs{5000};
     int ioPollTimeoutMs{10};

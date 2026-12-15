@@ -68,55 +68,6 @@ static std::optional<std::string> contentDispositionAttachment(
     value.push_back('"');
     return value;
 }
-static std::pair<std::string_view, std::string_view> parseHeaderLineSwar(
-    const char *begin,
-    const char *end)
-{
-    const char *p = begin;
-    const uint64_t needle =
-        uint64_t{0x0101010101010101ULL} *
-        static_cast<uint64_t>(static_cast<unsigned char>(':'));
-    while (end - p >= 8)
-    {
-        uint64_t word = 0;
-        std::memcpy(&word, p, sizeof(word));
-        const uint64_t x = word ^ needle;
-        if (((x - uint64_t{0x0101010101010101ULL}) & ~x &
-             uint64_t{0x8080808080808080ULL}) != 0)
-        {
-            for (int i = 0; i < 8; ++i)
-            {
-                if (p[i] != ':')
-                    continue;
-                const char *colon = p + i;
-                if (colon + 1 != end && *(colon + 1) == ' ')
-                {
-                    return std::make_pair(
-                        std::string_view(begin, colon - begin),
-                        std::string_view(colon + 2, end - colon - 2));
-                }
-                return std::make_pair(
-                    std::string_view(begin, colon - begin),
-                    std::string_view(colon + 1, end - colon - 1));
-            }
-        }
-        p += 8;
-    }
-    for (; p != end; ++p)
-    {
-        if (*p != ':')
-            continue;
-        if (p + 1 != end && *(p + 1) == ' ')
-        {
-            return std::make_pair(std::string_view(begin, p - begin),
-                                  std::string_view(p + 2, end - p - 2));
-        }
-        return std::make_pair(std::string_view(begin, p - begin),
-                              std::string_view(p + 1, end - p - 1));
-    }
-    return std::make_pair(std::string_view(), std::string_view());
-}
-
 void HttpResponseImpl::setAllowCompression(bool allow)
 {
     allowCompression_ = allow;
@@ -999,6 +950,14 @@ void HttpResponseImpl::makeHeaderString(trantor::MsgBuffer &buffer)
     }
 }
 
+void HttpResponseImpl::appendCookiesToBuffer(trantor::MsgBuffer &buffer)
+{
+    for (auto it = cookies_.begin(); it != cookies_.end(); ++it)
+    {
+        buffer.append(it->second.cookieString());
+    }
+}
+
 void HttpResponseImpl::renderToBuffer(trantor::MsgBuffer &buffer)
 {
     if (expriedTime_ >= 0)
@@ -1016,13 +975,7 @@ void HttpResponseImpl::renderToBuffer(trantor::MsgBuffer &buffer)
     {
         buffer.append(*fullHeaderString_);
     }
-    if (!cookies_.empty())
-    {
-        for (auto it = cookies_.begin(); it != cookies_.end(); ++it)
-        {
-            buffer.append(it->second.cookieString());
-        }
-    }
+    appendCookiesToBuffer(buffer);
     if (!passThrough_ &&
         drogon::HttpAppFrameworkImpl::instance().sendDateHeader())
     {
@@ -1090,13 +1043,7 @@ std::shared_ptr<trantor::MsgBuffer> HttpResponseImpl::renderToBuffer()
     {
         httpString->append(*fullHeaderString_);
     }
-    if (!cookies_.empty())
-    {
-        for (auto it = cookies_.begin(); it != cookies_.end(); ++it)
-        {
-            httpString->append(it->second.cookieString());
-        }
-    }
+    appendCookiesToBuffer(*httpString);
     if (!passThrough_ &&
         drogon::HttpAppFrameworkImpl::instance().sendDateHeader())
     {
@@ -1133,13 +1080,7 @@ void HttpResponseImpl::renderHeaderForHeadMethod(trantor::MsgBuffer &buffer)
     {
         buffer.append(*fullHeaderString_);
     }
-    if (!cookies_.empty())
-    {
-        for (auto it = cookies_.begin(); it != cookies_.end(); ++it)
-        {
-            buffer.append(it->second.cookieString());
-        }
-    }
+    appendCookiesToBuffer(buffer);
     if (!passThrough_ &&
         drogon::HttpAppFrameworkImpl::instance().sendDateHeader())
     {
@@ -1191,8 +1132,8 @@ void HttpResponseImpl::appendToIovecs(std::vector<trantor::IoSlice> &out)
 
 bool HttpResponseImpl::addHeader(std::string_view line)
 {
-    auto [fieldView, valueView] =
-        parseHeaderLineSwar(line.data(), line.data() + line.size());
+    auto [fieldView, valueView] = internal::parseHeaderLineSwar(
+        line.data(), line.data() + line.size());
     if (valueView.data() == nullptr)
         return false;
     if (!isValidHeader(fieldView, valueView))
