@@ -656,7 +656,7 @@ class FakeTcpConnection : public trantor::TcpConnection
     void sendFile(const wchar_t *, long long, long long) override
     {
     }
-    void sendStream(std::function<std::size_t(char *, std::size_t>) override
+    void sendStream(std::function<std::size_t(char *, std::size_t)> callback) override
     {
     }
     trantor::AsyncStreamPtr sendAsyncStream(bool) override
@@ -705,7 +705,7 @@ class FakeTcpConnection : public trantor::TcpConnection
     void keepAlive() override
     {
     }
-    bool isKeepAlive() const override
+    bool isKeepAlive() override
     {
         return true;
     }

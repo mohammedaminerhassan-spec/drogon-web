@@ -185,7 +185,7 @@ class RedisSentinelClient
             std::move(resultCallback),
             std::move(exceptionCallback),
             std::move(command),
-            std::forward<Args>(args)...);
+            redisCoroVararg(std::forward<Args>(args))...);
     }
 
     template <typename... Args>
@@ -199,7 +199,7 @@ class RedisSentinelClient
                                         std::move(resultCallback),
                                         std::move(exceptionCallback),
                                         std::move(command),
-                                        std::forward<Args>(args)...);
+                                        redisCoroVararg(std::forward<Args>(args))...);
         routeState(state);
     }
     template <typename F, typename... Args>
@@ -211,7 +211,7 @@ class RedisSentinelClient
         return execCommandSync(std::forward<F>(processFunc),
                                Deadline::none(),
                                command,
-                               std::forward<Args>(args)...);
+                               redisCoroVararg(std::forward<Args>(args))...);
     }
 
     template <typename F, typename... Args>
@@ -252,7 +252,7 @@ class RedisSentinelClient
                 }
             },
             command,
-            std::forward<Args>(args)...);
+            redisCoroVararg(std::forward<Args>(args))...);
         return fut.get();
     }
 
@@ -268,7 +268,7 @@ class RedisSentinelClient
                 execCommandAsync(std::move(commandCallback),
                                  std::move(exceptionCallback),
                                  std::move(command),
-                                 args...);
+                                 redisCoroVararg(args)...);
             });
     }
 
@@ -287,7 +287,7 @@ class RedisSentinelClient
                                              std::move(commandCallback),
                                              std::move(exceptionCallback),
                                              std::move(command),
-                                             args...);
+                                             redisCoroVararg(args)...);
             });
     }
 #endif

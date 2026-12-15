@@ -365,10 +365,10 @@ void networkTests()
            std::function<void(const HttpResponsePtr &)> &&cb) {
             auto resp = HttpResponse::newAsyncStreamResponse(
                 [](ResponseStreamPtr stream) {
-                    stream->send("chunk1");
+                    stream->send(std::string_view{"chunk1"});
                     app().getLoop()->runAfter(
                         3.0, [stream = std::move(stream)]() mutable {
-                            stream->send("chunk2");
+                            stream->send(std::string_view{"chunk2"});
                         });
                 });
             cb(resp);

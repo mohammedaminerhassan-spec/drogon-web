@@ -201,7 +201,7 @@ class RedisClusterClient
                                      std::move(resultCallback),
                                      std::move(exceptionCallback),
                                      std::move(command),
-                                     std::forward<Args>(args)...);
+                                     redisCoroVararg(std::forward<Args>(args))...);
     }
 
     template <typename... Args>
@@ -216,7 +216,7 @@ class RedisClusterClient
                                         std::move(resultCallback),
                                         std::move(exceptionCallback),
                                         std::move(command),
-                                        std::forward<Args>(args)...);
+                                        redisCoroVararg(std::forward<Args>(args))...);
         state->slot = keySlot(key);
         state->hasSlot = true;
         routeState(state);
@@ -232,7 +232,7 @@ class RedisClusterClient
             std::move(resultCallback),
             std::move(exceptionCallback),
             std::move(command),
-            std::forward<Args>(args)...);
+            redisCoroVararg(std::forward<Args>(args))...);
     }
 
     template <typename... Args>
@@ -246,7 +246,7 @@ class RedisClusterClient
                                         std::move(resultCallback),
                                         std::move(exceptionCallback),
                                         std::move(command),
-                                        std::forward<Args>(args)...);
+                                        redisCoroVararg(std::forward<Args>(args))...);
         state->hasSlot = false;
         routeState(state);
     }
@@ -262,7 +262,7 @@ class RedisClusterClient
                                       std::move(resultCallback),
                                       std::move(exceptionCallback),
                                       std::move(command),
-                                      std::forward<Args>(args)...);
+                                      redisCoroVararg(std::forward<Args>(args))...);
     }
 
     template <typename... Args>
@@ -298,7 +298,7 @@ class RedisClusterClient
                                         std::move(resultCallback),
                                         std::move(exceptionCallback),
                                         std::move(command),
-                                        std::forward<Args>(args)...);
+                                        redisCoroVararg(std::forward<Args>(args))...);
         state->slot = slot;
         state->hasSlot = true;
         routeState(state);
@@ -374,7 +374,7 @@ class RedisClusterClient
                                     Deadline::none(),
                                     key,
                                     command,
-                                    std::forward<Args>(args)...);
+                                    redisCoroVararg(std::forward<Args>(args))...);
     }
 
     template <typename F, typename... Args>
@@ -417,7 +417,7 @@ class RedisClusterClient
                 }
             },
             command,
-            std::forward<Args>(args)...);
+            redisCoroVararg(std::forward<Args>(args))...);
         return fut.get();
     }
 
@@ -437,7 +437,7 @@ class RedisClusterClient
                                  std::move(commandCallback),
                                  std::move(exceptionCallback),
                                  std::move(command),
-                                 args...);
+                                 redisCoroVararg(args)...);
             });
     }
 
@@ -459,7 +459,7 @@ class RedisClusterClient
                                              std::move(commandCallback),
                                              std::move(exceptionCallback),
                                              std::move(command),
-                                             args...);
+                                             redisCoroVararg(args)...);
             });
     }
 
@@ -474,7 +474,7 @@ class RedisClusterClient
                 execCommandAsync(std::move(commandCallback),
                                  std::move(exceptionCallback),
                                  std::move(command),
-                                 args...);
+                                 redisCoroVararg(args)...);
             });
     }
 
@@ -493,7 +493,7 @@ class RedisClusterClient
                                              std::move(commandCallback),
                                              std::move(exceptionCallback),
                                              std::move(command),
-                                             args...);
+                                             redisCoroVararg(args)...);
             });
     }
 #endif

@@ -11,6 +11,8 @@
 #include <memory>
 #include <functional>
 #include <future>
+#include <type_traits>
+#include <utility>
 #include <vector>
 #ifdef __cpp_impl_coroutine
 #include <drogon/utils/coroutine.h>
@@ -70,6 +72,29 @@ struct [[nodiscard]] RedisTransactionAwaiter
 #endif
 
 class RedisTransaction;
+
+// Convert a coroutine/sync template argument for forwarding into the
+// variadic execCommandAsync format call: std::string and std::string_view
+// objects must not pass through varargs (non-trivial types are UB there
+// and clang rejects them); their character pointers are passed instead.
+// The pointed-to storage is owned by the captured arguments and outlives
+// the synchronous format+dispatch inside execCommandAsync.
+template <typename T>
+auto redisCoroVararg(T &&arg) -> decltype(auto)
+{
+    if constexpr (std::is_same_v<std::decay_t<T>, std::string>)
+    {
+        return arg.c_str();
+    }
+    else if constexpr (std::is_same_v<std::decay_t<T>, std::string_view>)
+    {
+        return arg.data();
+    }
+    else
+    {
+        return std::forward<T>(arg);
+    }
+}
 
 // Escape an argv command into drogon's format mini-language with no varargs
 // (each '%' doubled, elements joined by single spaces). Used by the
@@ -137,7 +162,7 @@ class DROGON_EXPORT RedisClient
         execCommandAsync(std::move(resultCallback),
                          std::move(exceptionCallback),
                          std::move(command),
-                         std::forward<Args>(args)...);
+                         redisCoroVararg(std::forward<Args>(args))...);
     }
     template <typename F, typename... Args>
     std::invoke_result_t<F, const RedisResult &> execCommandSync(
@@ -154,7 +179,7 @@ class DROGON_EXPORT RedisClient
         drogon::internal::ScopedQueryDeadline guard(deadline);
         return execCommandSync(std::forward<F>(processFunc),
                                command,
-                               std::forward<Args>(args)...);
+                               redisCoroVararg(std::forward<Args>(args))...);
     }
     template <typename T, typename... Args>
     T execCommandSync(std::function<T(const RedisResult &)> &&processFunc,
@@ -162,7 +187,7 @@ class DROGON_EXPORT RedisClient
                       Args &&...args)
     {
         return execCommandSync<std::decay_t<decltype(processFunc)>>(
-            std::move(processFunc), command, std::forward<Args>(args)...);
+            std::move(processFunc), command, redisCoroVararg(std::forward<Args>(args))...);
     }
     template <typename F, typename... Args>
     std::invoke_result_t<F, const RedisResult &> execCommandSync(
@@ -187,7 +212,7 @@ class DROGON_EXPORT RedisClient
                 prom.set_exception(std::make_exception_ptr(err));
             },
             command,
-            std::forward<Args>(args)...);
+            redisCoroVararg(std::forward<Args>(args))...);
 
         return prom.get_future().get();
     }
@@ -265,7 +290,7 @@ class DROGON_EXPORT RedisClient
                 execCommandAsync(std::move(commandCallback),
                                  std::move(exceptionCallback),
                                  std::move(command),
-                                 args...);
+                                 redisCoroVararg(args)...);
             });
     }
     template <typename... Arguments>
@@ -293,7 +318,7 @@ class DROGON_EXPORT RedisClient
                 execCommandAsync(std::move(commandCallback),
                                  std::move(exceptionCallback),
                                  std::move(command),
-                                 args...);
+                                 redisCoroVararg(args)...);
             });
     }
     internal::RedisTransactionAwaiter newTransactionCoro()

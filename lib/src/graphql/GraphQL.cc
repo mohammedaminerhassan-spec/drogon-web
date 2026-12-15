@@ -496,6 +496,7 @@ class Lexer
     std::size_t pos_{0};
     ParseErrorInfo error_;
 };
+struct ValueField;
 struct ValueNode
 {
     enum class Kind
@@ -515,8 +516,14 @@ struct ValueNode
     bool blockString{false};
     bool boolValue{false};
     std::vector<ValueNode> items;
-    std::vector<std::pair<std::string_view, ValueNode>> fields;
+    std::vector<ValueField> fields;
     std::size_t pos{0};
+};
+
+struct ValueField
+{
+    std::string_view name{};
+    ValueNode value;
 };
 
 struct ArgumentNode
@@ -1235,7 +1242,8 @@ class Parser
                     {
                         return false;
                     }
-                    out.fields.emplace_back(key, std::move(fieldValue));
+                    out.fields.push_back(
+                        ValueField{key, std::move(fieldValue)});
                     (void)keyPos;
                 }
                 advance();
@@ -2255,7 +2263,7 @@ class Executor
                 JsonValue out(JsonValue::Type::Object);
                 for (const auto &field : node.fields)
                 {
-                    out[field.first] = valueToJson(field.second, depth + 1);
+                    out[field.name] = valueToJson(field.value, depth + 1);
                 }
                 return out;
             }
