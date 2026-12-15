@@ -488,7 +488,8 @@ int runClient(const Options &opt)
                               &phaseStart,
                               w,
                               windowPerWorker,
-                              quotas]() {
+                              quotas,
+                               workers]() {
             // Declaration order is lifetime order: elt is declared first
             // so it is destroyed LAST. HttpClientImpl's destructor calls
             // queueInLoop on its loop, so the client state must die

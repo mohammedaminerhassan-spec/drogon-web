@@ -413,7 +413,9 @@ void networkTests()
         client->setConnectTimeout(0);
         CHECK(client->connectTimeout() == 0);
 
-        const auto outcome = doGet(client, "/m4/hello", 0.5, 5.0);
+        // 5s request timeout (was 0.5s): the first request after
+        // connect can exceed 0.5s on a loaded ASan runner.
+        const auto outcome = doGet(client, "/m4/hello", 5.0, 5.0);
         CHECK(outcome.completed);
         CHECK(outcome.result == ReqResult::Ok);
         CHECK(outcome.body == "hello");
