@@ -775,10 +775,12 @@ void webAuthnCoseCacheTests()
     params.publicKey.kty = 2;
     params.publicKey.algorithm = -7;
     params.publicKey.curve = 1;
+    // 32-byte coordinates (the B4-3 fixture originally split the
+    // concatenated X||Y one byte off: 31-byte x and 33-byte y).
     params.publicKey.x = hexDecodeRaw(
-        "eb8470ed03c4a4633e6d2d211afede5b7c6128dc41c22170295252f99fcc74");
+        "eb8470ed03c4a4633e6d2d211afede5b7c6128dc41c22170295252f99fcc746d");
     params.publicKey.y = hexDecodeRaw(
-        "6de7073b896af7e94c065ab2b4c9c604700e17bb33723a4ac68e323d53a2c1691b");
+        "e7073b896af7e94c065ab2b4c9c604700e17bb33723a4ac68e323d53a2c1691b");
     params.storedSignCount = 1;
     const auto firstVerify = verifyWebAuthnAssertion(params);
     if (!firstVerify.ok)
