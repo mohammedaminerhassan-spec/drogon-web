@@ -17,6 +17,59 @@ namespace nosql
 namespace
 {
 constexpr size_t kMaxErrorExcerpt = 512;
+// Payload byte estimate for BoundedExecutor byte admission. Estimate
+// only: ~64 bytes per JsonValue node plus string/key bytes, explicit
+// stack (no recursion), saturated above the executor limit.
+size_t estimateJsonPayloadBytes(const JsonValue &value)
+{
+    constexpr size_t kSaturation = 256 * 1024 * 1024;
+    size_t total = 0;
+    std::vector<const JsonValue *> stack;
+    stack.push_back(&value);
+    while (!stack.empty())
+    {
+        const JsonValue *node = stack.back();
+        stack.pop_back();
+        total += 64;
+        if (total >= kSaturation)
+        {
+            return total;
+        }
+        if (node->isString())
+        {
+            total += node->asStringView().size();
+        }
+        else if (node->isObject())
+        {
+            for (const auto &member : node->members())
+            {
+                total += member.first.size();
+                stack.push_back(&member.second);
+            }
+        }
+        else if (node->isArray())
+        {
+            for (const auto &element : node->elements())
+            {
+                stack.push_back(&element);
+            }
+        }
+    }
+    return total;
+}
+size_t estimateJsonPayloadBytes(const std::vector<JsonValue> &values)
+{
+    size_t total = 0;
+    for (const auto &value : values)
+    {
+        total += estimateJsonPayloadBytes(value);
+        if (total >= 256 * 1024 * 1024)
+        {
+            break;
+        }
+    }
+    return total;
+}
 
 std::string excerpt(std::string_view body)
 {
@@ -229,7 +282,8 @@ void MilvusClientImpl::runOp(MilvusResultCallback &&resultCallback,
 
 void MilvusClientImpl::launch(MilvusResultCallback &&resultCallback,
                               MilvusExceptionCallback &&exceptionCallback,
-                              Operation operation)
+                              Operation operation,
+                size_t payloadBytes)
 {
     const bool counted = options_.maxInFlight > 0;
     if (counted && inFlightOps_.fetch_add(1) >= options_.maxInFlight)
@@ -263,7 +317,8 @@ void MilvusClientImpl::launch(MilvusResultCallback &&resultCallback,
             {
                 self->inFlightOps_.fetch_sub(1);
             }
-        });
+        },
+        payloadBytes);
     if (!submitted)
     {
         if (counted)
@@ -351,7 +406,8 @@ void MilvusClientImpl::createCollection(
            [this, collection, schema]() {
                return doPost("/v2/vectordb/collections/create",
                              withCollection(schema, collection));
-           });
+           },
+           estimateJsonPayloadBytes(schema) + collection.size());
 }
 void MilvusClientImpl::describeCollection(
     const std::string &collection,
@@ -410,7 +466,9 @@ void MilvusClientImpl::insertEntities(
                }
                return doPost("/v2/vectordb/entities/insert",
                              withCollection(std::move(body), collection));
-           });
+           },
+           estimateJsonPayloadBytes(rows) + collection.size() +
+               partitionName.size());
 }
 void MilvusClientImpl::upsertEntities(
     const std::string &collection,
@@ -435,7 +493,9 @@ void MilvusClientImpl::upsertEntities(
                }
                return doPost("/v2/vectordb/entities/upsert",
                              withCollection(std::move(body), collection));
-           });
+           },
+           estimateJsonPayloadBytes(rows) + collection.size() +
+               partitionName.size());
 }
 void MilvusClientImpl::queryEntities(
     const std::string &collection,
@@ -464,7 +524,8 @@ void MilvusClientImpl::queryEntities(
                }
                return doPost("/v2/vectordb/entities/query",
                              withCollection(std::move(body), collection));
-           });
+           },
+           estimateJsonPayloadBytes(filter) + collection.size());
 }
 void MilvusClientImpl::searchEntities(
     const std::string &collection,
@@ -476,7 +537,8 @@ void MilvusClientImpl::searchEntities(
            [this, collection, params]() {
                return doPost("/v2/vectordb/entities/search",
                              withCollection(params, collection));
-           });
+           },
+           estimateJsonPayloadBytes(params) + collection.size());
 }
 void MilvusClientImpl::deleteEntities(
     const std::string &collection,
@@ -493,7 +555,8 @@ void MilvusClientImpl::deleteEntities(
                }
                return doPost("/v2/vectordb/entities/delete",
                              withCollection(std::move(body), collection));
-           });
+           },
+           estimateJsonPayloadBytes(filter) + collection.size());
 }
 
 }

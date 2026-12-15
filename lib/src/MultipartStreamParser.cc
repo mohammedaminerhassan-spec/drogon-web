@@ -1,6 +1,7 @@
 #include "MultipartStreamParser.h"
 #include "HttpUtils.h"
 #include <cassert>
+#include <cstring>
 
 using namespace drogon;
 using drogon::internal::parseHeaderParameter;
@@ -245,26 +246,47 @@ std::string_view MultipartStreamParser::Buffer::view() const
 
 void MultipartStreamParser::Buffer::append(const char *data, size_t length)
 {
-    size_t remainSize = size();
-    if (remainSize > 0 && bufHead_ > 0)
+    // Invariant maintained here: when capacity() > 0 the string size
+    // equals capacity(), so writes through data() stay in bounds.
+    // clear() is the only place that shrinks size below capacity.
+    if (buffer_.size() < buffer_.capacity())
+        buffer_.resize(buffer_.capacity());
+    const size_t remainSize = size();
+    if (bufTail_ + length > buffer_.capacity())
     {
-        for (size_t i = 0; i < remainSize; i++)
+        if (remainSize + length <= buffer_.capacity())
         {
-            buffer_[i] = buffer_[bufHead_ + i];
+            // Tail room exhausted but the live range fits: compact
+            // in place. Compaction happens only here (when the
+            // head has advanced far enough that the tail hit the
+            // end), not on every append.
+            if (remainSize > 0 && bufHead_ > 0)
+                std::memmove(buffer_.data(),
+                             buffer_.data() + bufHead_,
+                             remainSize);
         }
+        else
+        {
+            // Doubling growth instead of exact-fit resize per
+            // append (which realloc-copied the live range on
+            // every incrementally growing line).
+            size_t newCapacity = buffer_.capacity() != 0
+                                     ? buffer_.capacity() * 2
+                                     : remainSize + length;
+            if (newCapacity < remainSize + length)
+                newCapacity = remainSize + length;
+            buffer_.reserve(newCapacity);
+            if (remainSize > 0 && bufHead_ > 0)
+                std::memmove(buffer_.data(),
+                             buffer_.data() + bufHead_,
+                             remainSize);
+            buffer_.resize(buffer_.capacity());
+        }
+        bufHead_ = 0;
+        bufTail_ = remainSize;
     }
-    bufHead_ = 0;
-    bufTail_ = remainSize;
-
-    if (remainSize + length > buffer_.size())
-    {
-        buffer_.resize(remainSize + length);
-    }
-
-    for (size_t i = 0; i < length; ++i)
-    {
-        buffer_[bufTail_ + i] = data[i];
-    }
+    if (length > 0)
+        std::memcpy(buffer_.data() + bufTail_, data, length);
     bufTail_ += length;
 }
 

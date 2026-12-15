@@ -11,7 +11,8 @@ namespace drogon
 {
 namespace plugin
 {
-class DROGON_EXPORT Hodor : public drogon::Plugin<Hodor>
+class DROGON_EXPORT Hodor : public drogon::Plugin<Hodor>,
+                            public std::enable_shared_from_this<Hodor>
 {
   public:
     Hodor()
@@ -65,7 +66,8 @@ class DROGON_EXPORT Hodor : public drogon::Plugin<Hodor>
     bool checkLimit(const drogon::HttpRequestPtr &req,
                     const LimitStrategy &strategy,
                     const trantor::InetAddress &ip,
-                    const std::optional<std::string> &userId);
+                    const std::optional<std::string> &userId,
+                    bool pathMatched);
     HttpResponsePtr rejectResponse_;
 };
 }

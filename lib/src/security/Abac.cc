@@ -33,6 +33,24 @@ std::vector<std::string_view> splitPath(std::string_view path)
     return segments;
 }
 
+// Builds compiledConditionPaths for a policy about to be published
+// (parse/load/reload) or copied. The string_views point into this
+// policy object's AbacCondition::path strings; callers must
+// compile after any mutation of rules/paths and before sharing.
+void compileAbacPolicyPaths(AbacPolicy &policy)
+{
+    policy.compiledConditionPaths.clear();
+    policy.compiledConditionPaths.reserve(policy.rules.size());
+    for (const auto &rule : policy.rules)
+    {
+        std::vector<std::vector<std::string_view>> perRule;
+        perRule.reserve(rule.conditions.size());
+        for (const auto &condition : rule.conditions)
+            perRule.push_back(splitPath(condition.path));
+        policy.compiledConditionPaths.push_back(std::move(perRule));
+    }
+}
+
 bool isRootSegment(std::string_view segment) noexcept
 {
     return segment == "subject" || segment == "object" ||
@@ -87,10 +105,10 @@ const JsonValue *resolvePathSegment(const JsonValue *current,
     }
 }
 
-const JsonValue *resolveAttribute(const AbacRequest &request,
-                                  std::string_view path) noexcept
+const JsonValue *resolveAttribute(
+    const AbacRequest &request,
+    const std::vector<std::string_view> &segments) noexcept
 {
-    const auto segments = splitPath(path);
     if (segments.empty() || !isRootSegment(segments.front()))
         return nullptr;
     const JsonValue *current = nullptr;
@@ -201,12 +219,12 @@ std::optional<int> jsonNumericCompare(const JsonValue &lhs,
 }
 
 bool evaluateCondition(const AbacRequest &request,
-                       const AbacCondition &condition) noexcept
+                       const AbacCondition &condition,
+                       const std::vector<std::string_view> &segments) noexcept
 {
     try
     {
-        const JsonValue *attribute =
-            resolveAttribute(request, condition.path);
+        const JsonValue *attribute = resolveAttribute(request, segments);
         if (condition.op == AbacConditionOp::Exists)
         {
             if (condition.operand.isBool())
@@ -284,15 +302,30 @@ bool evaluateCondition(const AbacRequest &request,
     }
 }
 
-bool ruleMatches(const AbacRequest &request, const AbacRule &rule) noexcept
+bool ruleMatches(
+    const AbacRequest &request,
+    const AbacRule &rule,
+    const std::vector<std::vector<std::string_view>> *compiledSegments) noexcept
 {
     if (rule.conditions.empty())
     {
         return rule.effect == AbacEffect::Deny;
     }
-    for (const AbacCondition &condition : rule.conditions)
+    const bool useCompiled =
+        compiledSegments != nullptr &&
+        compiledSegments->size() == rule.conditions.size();
+    for (std::size_t i = 0; i < rule.conditions.size(); ++i)
     {
-        if (!evaluateCondition(request, condition))
+        const AbacCondition &condition = rule.conditions[i];
+        // Fallback for never-compiled policies: split per request
+        // (allocation confined to this condition's scope).
+        const std::vector<std::string_view> fallback;
+        const std::vector<std::string_view> &segments =
+            useCompiled ? (*compiledSegments)[i]
+                        : fallback;
+        if (!evaluateCondition(request, condition,
+                               useCompiled ? segments
+                                           : splitPath(condition.path)))
             return false;
     }
     return true;
@@ -353,6 +386,25 @@ AbacDecision deniedDecision(std::string reason)
     return decision;
 }
 
+}
+
+AbacPolicy::AbacPolicy(const AbacPolicy &other)
+    : version(other.version), combining(other.combining), rules(other.rules)
+{
+    // Rebuild views against this object's own path strings.
+    compileAbacPolicyPaths(*this);
+}
+
+AbacPolicy &AbacPolicy::operator=(const AbacPolicy &other)
+{
+    if (this != &other)
+    {
+        version = other.version;
+        combining = other.combining;
+        rules = other.rules;
+        compileAbacPolicyPaths(*this);
+    }
+    return *this;
 }
 
 std::string_view toString(AbacEffect effect) noexcept
@@ -417,11 +469,23 @@ AbacDecision evaluateAbacPolicy(const AbacPolicy &policy,
     try
     {
         AbacDecision decision;
+        // Precompiled segments are used only when they line up
+        // exactly with the rules (published policies); otherwise
+        // ruleMatches falls back to per-request splitting.
+        const bool hasCompiled =
+            policy.compiledConditionPaths.size() == policy.rules.size();
+        auto compiledFor = [&policy, hasCompiled](
+                               std::size_t index)
+            -> const std::vector<std::vector<std::string_view>> * {
+            return hasCompiled ? &policy.compiledConditionPaths[index]
+                               : nullptr;
+        };
         if (policy.combining == AbacCombiningAlgorithm::FirstApplicable)
         {
-            for (const AbacRule &rule : policy.rules)
+            for (std::size_t i = 0; i < policy.rules.size(); ++i)
             {
-                if (!ruleMatches(request, rule))
+                const AbacRule &rule = policy.rules[i];
+                if (!ruleMatches(request, rule, compiledFor(i)))
                     continue;
                 if (rule.effect == AbacEffect::Deny)
                 {
@@ -440,9 +504,10 @@ AbacDecision evaluateAbacPolicy(const AbacPolicy &policy,
             decision.reason = "no applicable rule";
             return decision;
         }
-        for (const AbacRule &rule : policy.rules)
+        for (std::size_t i = 0; i < policy.rules.size(); ++i)
         {
-            if (!ruleMatches(request, rule))
+            const AbacRule &rule = policy.rules[i];
+            if (!ruleMatches(request, rule, compiledFor(i)))
                 continue;
             if (rule.effect == AbacEffect::Deny)
                 decision.matchedDenyRuleIds.push_back(rule.id);
@@ -659,6 +724,7 @@ std::optional<AbacPolicy> parseAbacPolicy(
         }
         if (!validateAbacPolicy(policy, errorOut))
             return std::nullopt;
+        compileAbacPolicyPaths(policy);
         return policy;
     }
     catch (...)
@@ -679,6 +745,7 @@ AbacPolicyStore::AbacPolicyStore(AbacPolicy initialPolicy)
     std::string error;
     if (validateAbacPolicy(initialPolicy, error))
     {
+        compileAbacPolicyPaths(initialPolicy);
 #if defined(__cpp_lib_atomic_shared_ptr) && \
     __cpp_lib_atomic_shared_ptr >= 201711L
         policy_.store(std::make_shared<const AbacPolicy>(
@@ -709,6 +776,7 @@ bool AbacPolicyStore::reload(AbacPolicy policy,
     {
         if (!validateAbacPolicy(policy, errorOut))
             return false;
+        compileAbacPolicyPaths(policy);
         auto next = std::make_shared<const AbacPolicy>(
             std::move(policy));
 #if defined(__cpp_lib_atomic_shared_ptr) && \

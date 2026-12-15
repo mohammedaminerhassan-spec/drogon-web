@@ -288,6 +288,7 @@ void PgConnection::execSqlInLoop(
     cmd->deadline_ = deadline;
     addBatchQueuedBytes(*cmd);
     batchSqlCommands_.emplace_back(std::move(cmd));
+    noteBatchDeadline(batchSqlCommands_.back());
     refreshBatchDeadlineTimer();
     if (batchSqlCommands_.size() == 1 && !channel_.isWriting())
     {
@@ -320,6 +321,16 @@ int PgConnection::sendBatchEnd()
 // among queued and waiting commands, so a queued command expiring can
 // cancel the currently executing earlier command; that attribution is
 // inherent to connection-granular cancel in pipeline mode.
+void PgConnection::noteBatchDeadline(const std::shared_ptr<SqlCmd> &cmd)
+{
+    if (!cmd || cmd->isMaintenance_ || cmd->deadline_.isNone())
+    {
+        return;
+    }
+    batchDeadlineHeap_.push(BatchDeadlineEntry{
+        cmd->deadline_.timePoint(), ++batchDeadlineSeq_, cmd});
+}
+
 void PgConnection::refreshBatchDeadlineTimer()
 {
     loop_->assertInLoopThread();
@@ -327,81 +338,91 @@ void PgConnection::refreshBatchDeadlineTimer()
     {
         return;
     }
-    const auto generation = ++deadlineGeneration_;
-    std::optional<std::chrono::duration<double>> earliest;
-    const auto consider = [&earliest](const SqlCmd &cmd) {
-        if (cmd.isMaintenance_)
-        {
-            return;
-        }
-        const auto remaining =
-            drogon::internal::deadlineRemaining(cmd.deadline_);
-        if (remaining && (!earliest || *remaining < *earliest))
-        {
-            earliest = remaining;
-        }
-    };
-    for (const auto &cmd : batchCommandsForWaitingResults_)
+    while (!batchDeadlineHeap_.empty())
     {
-        if (cmd)
+        auto locked = batchDeadlineHeap_.top().cmd.lock();
+        if (locked && !locked->completed_ && !locked->isMaintenance_)
         {
-            consider(*cmd);
+            break;
         }
+        batchDeadlineHeap_.pop();
     }
-    for (const auto &cmd : batchSqlCommands_)
+    if (batchDeadlineHeap_.empty())
     {
-        if (cmd)
-        {
-            consider(*cmd);
-        }
+        armedBatchDeadline_.reset();
+        return;
     }
-    if (!earliest)
+    const auto earliest = batchDeadlineHeap_.top().when;
+    if (armedBatchDeadline_ && *armedBatchDeadline_ == earliest)
     {
         return;
     }
+    armedBatchDeadline_ = earliest;
+    const auto generation = ++deadlineGeneration_;
     std::weak_ptr<PgConnection> weakThis = weak_from_this();
-    loop_->runAfter(earliest->count(),
-                    [weakThis, generation]() {
-                        auto thisPtr = weakThis.lock();
-                        if (!thisPtr ||
-                            thisPtr->deadlineGeneration_ != generation ||
-                            thisPtr->deadlineCancelled_ ||
-                            !thisPtr->connectionPtr_)
-                        {
-                            return;
-                        }
-                        bool waiting = false;
-                        for (const auto &pending :
-                             thisPtr->batchCommandsForWaitingResults_)
-                        {
-                            if (pending && !pending->isMaintenance_)
-                            {
-                                waiting = true;
-                                break;
-                            }
-                        }
-                        if (!waiting && !thisPtr->batchSqlCommands_.empty())
-                        {
-                            const auto &front =
-                                thisPtr->batchSqlCommands_.front();
-                            waiting = front &&
-                                      !front->preparingStatement_.empty();
-                        }
-                        if (!waiting)
-                        {
-                            return;
-                        }
-                        PGcancel *cancel =
-                            PQgetCancel(thisPtr->connectionPtr_.get());
-                        if (cancel == nullptr)
-                        {
-                            return;
-                        }
-                        char errorBuffer[256] = {};
-                        PQcancel(cancel, errorBuffer, sizeof(errorBuffer));
-                        PQfreeCancel(cancel);
-                        thisPtr->deadlineCancelled_ = true;
-                    });
+    auto delay = std::chrono::duration_cast<std::chrono::duration<double>>(
+        earliest - std::chrono::steady_clock::now());
+    if (delay.count() < 0)
+    {
+        delay = std::chrono::duration<double>(0);
+    }
+    loop_->runAfter(delay.count(), [weakThis, generation]() {
+        auto thisPtr = weakThis.lock();
+        if (!thisPtr ||
+            thisPtr->deadlineGeneration_ != generation ||
+            thisPtr->deadlineCancelled_ || !thisPtr->connectionPtr_)
+        {
+            return;
+        }
+        thisPtr->onBatchDeadlineFired();
+    });
+}
+
+void PgConnection::onBatchDeadlineFired()
+{
+    loop_->assertInLoopThread();
+    armedBatchDeadline_.reset();
+    const auto now = std::chrono::steady_clock::now();
+    bool cancelExecuting = false;
+    while (!batchDeadlineHeap_.empty() &&
+           batchDeadlineHeap_.top().when <= now)
+    {
+        auto entry = batchDeadlineHeap_.top();
+        batchDeadlineHeap_.pop();
+        auto cmd = entry.cmd.lock();
+        if (!cmd || cmd->completed_ || cmd->isMaintenance_)
+        {
+            continue;
+        }
+        auto queuedIt = std::find(batchSqlCommands_.begin(),
+                                  batchSqlCommands_.end(), cmd);
+        if (queuedIt != batchSqlCommands_.end())
+        {
+            batchSqlCommands_.erase(queuedIt);
+            subBatchQueuedBytes(*cmd);
+            cmd->completed_ = true;
+            if (cmd->exceptionCallback_)
+            {
+                cmd->exceptionCallback_(std::make_exception_ptr(TimeoutError(
+                    "SQL execution deadline exceeded while waiting in "
+                    "pipeline queue")));
+            }
+            continue;
+        }
+        cancelExecuting = true;
+    }
+    if (cancelExecuting && connectionPtr_ &&
+        !batchCommandsForWaitingResults_.empty())
+    {
+        if (auto *cancel = PQgetCancel(connectionPtr_.get()))
+        {
+            char errorBuffer[256] = {};
+            PQcancel(cancel, errorBuffer, sizeof(errorBuffer));
+            PQfreeCancel(cancel);
+            deadlineCancelled_ = true;
+        }
+    }
+    refreshBatchDeadlineTimer();
 }
 
 void PgConnection::sendBatchedSql()
@@ -431,6 +452,7 @@ void PgConnection::sendBatchedSql()
             auto expiredCmd = cmd;
             batchSqlCommands_.pop_front();
             subBatchQueuedBytes(*expiredCmd);
+            expiredCmd->completed_ = true;
             if (expiredCmd->exceptionCallback_)
             {
                 expiredCmd->exceptionCallback_(std::make_exception_ptr(
@@ -645,6 +667,7 @@ void PgConnection::handleRead()
             }
             subBatchQueuedBytes(
                 *batchCommandsForWaitingResults_.front());
+            batchCommandsForWaitingResults_.front()->completed_ = true;
             batchCommandsForWaitingResults_.pop_front();
             continue;
         }
@@ -688,6 +711,7 @@ void PgConnection::handleRead()
             }
             auto r = makeResult(std::move(res));
             subBatchQueuedBytes(*cmd);
+            cmd->completed_ = true;
             if (deadlineCancelled_)
             {
                 clearDeadlineState();
@@ -755,6 +779,7 @@ void PgConnection::handleFatalError(bool clearAll,
     {
         for (auto &cmd : batchCommandsForWaitingResults_)
         {
+            cmd->completed_ = true;
             if (cmd->exceptionCallback_)
             {
                 cmd->exceptionCallback_(exceptPtr);
@@ -762,6 +787,7 @@ void PgConnection::handleFatalError(bool clearAll,
         }
         for (auto &cmd : batchSqlCommands_)
         {
+            cmd->completed_ = true;
             if (cmd->exceptionCallback_)
             {
                 cmd->exceptionCallback_(exceptPtr);
@@ -791,6 +817,7 @@ void PgConnection::handleFatalError(bool clearAll,
                 command->exceptionCallback_(commandError);
             }
             subBatchQueuedBytes(*batchSqlCommands_.front());
+            batchSqlCommands_.front()->completed_ = true;
             batchSqlCommands_.pop_front();
             if (deadlineCancelled_)
             {
@@ -819,6 +846,7 @@ void PgConnection::handleFatalError(bool clearAll,
                 evictPreparedStatement(cmd->sql_);
             }
             subBatchQueuedBytes(*cmd);
+            cmd->completed_ = true;
             batchCommandsForWaitingResults_.pop_front();
             if (deadlineCancelled_)
             {
@@ -842,6 +870,7 @@ void PgConnection::batchSql(std::deque<std::shared_ptr<SqlCmd>> &&sqlCommands)
         if (cmd)
         {
             addBatchQueuedBytes(*cmd);
+            noteBatchDeadline(cmd);
         }
     }
     for (const auto &cmd : batchSqlCommands_)
@@ -849,6 +878,7 @@ void PgConnection::batchSql(std::deque<std::shared_ptr<SqlCmd>> &&sqlCommands)
         if (cmd)
         {
             addBatchQueuedBytes(*cmd);
+            noteBatchDeadline(cmd);
         }
     }
     refreshBatchDeadlineTimer();

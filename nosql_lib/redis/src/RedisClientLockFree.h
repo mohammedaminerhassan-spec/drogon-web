@@ -84,10 +84,12 @@ class RedisClientLockFree final
     };
     std::list<BufferedTask> tasks_;
     size_t bufferedBytes_{0};
-    std::atomic<size_t> limitPending_{RedisConnection::kMaxPendingCommands};
-    std::atomic<size_t> limitBufferedBytes_{RedisConnection::kMaxBufferedBytes};
+    std::atomic<size_t> limitPending_{
+        RedisConnection::kDefaultMaxPendingCommands};
+    std::atomic<size_t> limitBufferedBytes_{
+        RedisConnection::kDefaultMaxBufferedBytes};
     std::atomic<size_t> limitCommandBytes_{
-        RedisConnection::kMaxFormattedCommandBytes};
+        RedisConnection::kDefaultMaxCommandBytes};
     double timeout_{-1.0};
 
     RedisConnectionPtr newConnection();

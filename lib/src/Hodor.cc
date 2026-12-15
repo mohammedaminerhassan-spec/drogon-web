@@ -1,6 +1,8 @@
 #include <drogon/plugins/Hodor.h>
 #include <drogon/plugins/RealIpResolver.h>
 
+#include <array>
+
 using namespace drogon::plugin;
 
 Hodor::LimitStrategy Hodor::makeLimitStrategy(const JsonValue &config)
@@ -116,11 +118,19 @@ void Hodor::initAndStart(const JsonValue &config)
         trustCIDRs_.emplace_back(ipOrCidr.asString());
     }
 
-    app().registerPreHandlingAdvice([this](const drogon::HttpRequestPtr &req,
-                                           AdviceCallback &&acb,
-                                           AdviceChainCallback &&accb) {
-        onHttpRequest(req, std::move(acb), std::move(accb));
-    });
+    std::weak_ptr<Hodor> weakPtr = shared_from_this();
+    app().registerPreHandlingAdvice(
+        [weakPtr](const drogon::HttpRequestPtr &req,
+                  AdviceCallback &&acb,
+                  AdviceChainCallback &&accb) {
+            auto thisPtr = weakPtr.lock();
+            if (!thisPtr)
+            {
+                accb();
+                return;
+            }
+            thisPtr->onHttpRequest(req, std::move(acb), std::move(accb));
+        });
 }
 
 void Hodor::shutdown()
@@ -131,18 +141,13 @@ void Hodor::shutdown()
 bool Hodor::checkLimit(const drogon::HttpRequestPtr &req,
                        const LimitStrategy &strategy,
                        const trantor::InetAddress &ip,
-                       const std::optional<std::string> &userId)
+                       const std::optional<std::string> &userId,
+                       bool pathMatched)
 {
-    if (RealIpResolver::matchCidr(ip, trustCIDRs_))
+    (void)req;
+    if (!pathMatched)
     {
         return true;
-    }
-    if (strategy.regexFlag)
-    {
-        if (!std::regex_match(req->path(), strategy.urlsRegex))
-        {
-            return true;
-        }
     }
     if (strategy.globalLimiterPtr)
     {
@@ -230,9 +235,36 @@ void Hodor::onHttpRequest(const drogon::HttpRequestPtr &req,
     {
         userId = userIdGetter_(req);
     }
-    for (auto &strategy : limitStrategies_)
+    // Trusted peers bypass every strategy; evaluate the CIDR list
+    // once per request instead of once per strategy.
+    if (RealIpResolver::matchCidr(ip, trustCIDRs_))
     {
-        if (!checkLimit(req, strategy, ip, userId))
+        chainCallback();
+        return;
+    }
+    // Match the path against every strategy pattern exactly once and
+    // keep the matched set for the limiter checks below.
+    std::array<char, 8> matchedBuf{};
+    std::vector<char> matchedBig;
+    char *matched = matchedBuf.data();
+    if (limitStrategies_.size() > matchedBuf.size())
+    {
+        matchedBig.assign(limitStrategies_.size(), 0);
+        matched = matchedBig.data();
+    }
+    for (size_t i = 0; i < limitStrategies_.size(); ++i)
+    {
+        const auto &strategy = limitStrategies_[i];
+        matched[i] =
+            (!strategy.regexFlag ||
+             std::regex_match(req->path(), strategy.urlsRegex))
+                ? 1
+                : 0;
+    }
+    for (size_t i = 0; i < limitStrategies_.size(); ++i)
+    {
+        auto &strategy = limitStrategies_[i];
+        if (!checkLimit(req, strategy, ip, userId, matched[i] != 0))
         {
             if (rejectResponseFactory_)
             {

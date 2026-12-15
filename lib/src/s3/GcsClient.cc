@@ -171,6 +171,23 @@ GcsClient::GcsClient(GcsConfig config, HttpClientPtr defaultClient)
     {
         defaultClient_ = HttpClient::newHttpClient(config_.endpoint);
     }
+    if (config_.ssrfGuardEnabled && defaultClient_)
+    {
+        defaultClient_->setSsrfPolicy(config_.ssrfPolicy);
+    }
+    signer_ = SigV4Signer(SigV4Credentials{config_.accessKeyId,
+                                           config_.secretAccessKey,
+                                           config_.sessionToken,
+                                           config_.region,
+                                           "storage"});
+}
+
+void GcsClient::setSsrfPolicy(const security::SsrfPolicy &policy)
+{
+    config_.ssrfPolicy = policy;
+    config_.ssrfGuardEnabled = true;
+    if (defaultClient_)
+        defaultClient_->setSsrfPolicy(policy);
 }
 
 GcsClient::GcsClient(GcsConfig config)
@@ -248,12 +265,7 @@ HttpRequestPtr GcsClient::buildSignedRequest(
     signRequest.amzDate = now.first;
     signRequest.dateStamp = now.second;
 
-    const SigV4Signer signer(SigV4Credentials{config_.accessKeyId,
-                                              config_.secretAccessKey,
-                                              config_.sessionToken,
-                                              config_.region,
-                                              "storage"});
-    if (!signer.sign(signRequest))
+    if (!signer_.sign(signRequest))
     {
         errorOut = "SigV4 signing failed";
         return nullptr;

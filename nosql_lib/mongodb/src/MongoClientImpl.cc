@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -180,6 +181,65 @@ void validateJsonLimits(const JsonValue &value,
             validateJsonLimits(*it, depth + 1, nodes, what);
         }
     }
+}
+// Payload byte estimate for BoundedExecutor byte admission (Phase-1).
+// Estimate only: ~64 bytes per node plus string/key bytes, computed with
+// an explicit stack (no recursion-depth risk on caller-built trees) and
+// saturated just above the executor byte limit so oversized payloads are
+// rejected at admission instead of occupying the shared queue.
+size_t estimateJsonPayloadBytes(const JsonValue &value)
+{
+    constexpr size_t kSaturation = 256 * 1024 * 1024;
+    size_t total = 0;
+    std::vector<const JsonValue *> stack;
+    stack.push_back(&value);
+    while (!stack.empty())
+    {
+        const JsonValue *node = stack.back();
+        stack.pop_back();
+        total += 64;
+        if (total >= kSaturation)
+        {
+            return total;
+        }
+        if (node->isString())
+        {
+            total += node->asStringView().size();
+        }
+        else if (node->isObject())
+        {
+            for (const auto &member : node->members())
+            {
+                total += member.first.size();
+                stack.push_back(&member.second);
+            }
+        }
+        else if (node->isArray())
+        {
+            for (const auto &element : node->elements())
+            {
+                stack.push_back(&element);
+            }
+        }
+        if (total >= kSaturation)
+        {
+            return total;
+        }
+    }
+    return total;
+}
+size_t estimateJsonPayloadBytes(const std::vector<JsonValue> &values)
+{
+    size_t total = 0;
+    for (const auto &value : values)
+    {
+        total += estimateJsonPayloadBytes(value);
+        if (total >= 256 * 1024 * 1024)
+        {
+            break;
+        }
+    }
+    return total;
 }
 [[noreturn]] void throwUnrepresentable(const char *what, const char *detail)
 {
@@ -786,6 +846,44 @@ JsonValue bsonExtendedJsonFallback(const bson_iter_t *iter)
     return parsed["v"];
 }
 
+// Format a non-negative epoch-millisecond value as relaxed extended JSON
+// does: YYYY-MM-DDTHH:MM:SS.mmmZ (proleptic Gregorian civil conversion).
+// Only called for the relaxed date range [0, 253402300799999], so all
+// intermediate values are non-negative.
+void formatRelaxedDateMs(int64_t ms, char *buf, size_t bufSize)
+{
+    const int64_t days = ms / 86400000LL;
+    int64_t rem = ms % 86400000LL;
+    const int hour = static_cast<int>(rem / 3600000LL);
+    rem %= 3600000LL;
+    const int minute = static_cast<int>(rem / 60000LL);
+    rem %= 60000LL;
+    const int second = static_cast<int>(rem / 1000LL);
+    const int millis = static_cast<int>(rem % 1000LL);
+    // civil_from_days (Howard Hinnant), shifted to 1970-01-01 epoch.
+    const int64_t z = days + 719468;
+    const int64_t era = z / 146097;
+    const unsigned doe = static_cast<unsigned>(z - era * 146097);
+    const unsigned yoe =
+        (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int64_t year = static_cast<int64_t>(yoe) + era * 400;
+    const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const unsigned mp = (5 * doy + 2) / 153;
+    const unsigned day = doy - (153 * mp + 2) / 5 + 1;
+    const unsigned month = mp < 10 ? mp + 3 : mp - 9;
+    year += month <= 2;
+    std::snprintf(buf,
+                  bufSize,
+                  "%04lld-%02u-%02uT%02d:%02d:%02d.%03dZ",
+                  static_cast<long long>(year),
+                  month,
+                  day,
+                  hour,
+                  minute,
+                  second,
+                  millis);
+}
+
 JsonValue bsonValueFromIter(const bson_iter_t *iter,
                             size_t depth,
                             size_t &nodes)
@@ -865,7 +963,140 @@ JsonValue bsonValueFromIter(const bson_iter_t *iter,
             }
             return array;
         }
+        case BSON_TYPE_DATE_TIME:
+        {
+            // Relaxed format: ISO string inside [1970, 9999], otherwise
+            // {"$date":{"$numberLong":"<ms>"}}.
+            constexpr int64_t kMaxRelaxedDateMs = 253402300799999LL;
+            const int64_t ms = bson_iter_date_time(iter);
+            JsonValue wrapper(JsonValue::Type::Object);
+            if (ms >= 0 && ms <= kMaxRelaxedDateMs)
+            {
+                char buf[32];
+                formatRelaxedDateMs(ms, buf, sizeof(buf));
+                wrapper.insertOrAssign("$date", JsonValue(std::string(buf)));
+            }
+            else
+            {
+                JsonValue inner(JsonValue::Type::Object);
+                inner.insertOrAssign("$numberLong",
+                                     JsonValue(std::to_string(ms)));
+                wrapper.insertOrAssign("$date", std::move(inner));
+            }
+            return wrapper;
+        }
+        case BSON_TYPE_BINARY:
+        {
+            bson_subtype_t subtype = BSON_SUBTYPE_BINARY;
+            const uint8_t *data = nullptr;
+            uint32_t len = 0;
+            bson_iter_binary(iter, &subtype, &data, &len);
+            std::string encoded;
+            if (data && len > 0)
+            {
+                const uint8_t *encData = data;
+                uint32_t encLen = len;
+                // Relaxed extended JSON excludes the inner length prefix
+                // of old-binary (subtype 2) payloads from the base64.
+                if (subtype == BSON_SUBTYPE_BINARY_OLD && len > 4)
+                {
+                    encData = data + 4;
+                    encLen = len - 4;
+                }
+                encoded = drogon::utils::base64Encode(
+                    reinterpret_cast<const unsigned char *>(encData),
+                    encLen);
+            }
+            char subBuf[8];
+            std::snprintf(subBuf,
+                          sizeof(subBuf),
+                          "%02x",
+                          static_cast<unsigned>(subtype));
+            JsonValue inner(JsonValue::Type::Object);
+            inner.insertOrAssign("base64", JsonValue(std::move(encoded)));
+            inner.insertOrAssign("subType", JsonValue(std::string(subBuf)));
+            JsonValue wrapper(JsonValue::Type::Object);
+            wrapper.insertOrAssign("$binary", std::move(inner));
+            return wrapper;
+        }
+        case BSON_TYPE_DECIMAL128:
+        {
+            bson_decimal128_t dec;
+            bson_iter_decimal128(iter, &dec);
+            char buf[64];
+            const char *text = bson_decimal128_to_string(&dec, buf);
+            JsonValue wrapper(JsonValue::Type::Object);
+            wrapper.insertOrAssign(
+                "$numberDecimal",
+                JsonValue(std::string(text ? text : buf)));
+            return wrapper;
+        }
+        case BSON_TYPE_TIMESTAMP:
+        {
+            uint32_t t = 0;
+            uint32_t inc = 0;
+            bson_iter_timestamp(iter, &t, &inc);
+            JsonValue inner(JsonValue::Type::Object);
+            inner.insertOrAssign("t",
+                                 JsonValue(static_cast<int64_t>(t)));
+            inner.insertOrAssign("i",
+                                 JsonValue(static_cast<int64_t>(inc)));
+            JsonValue wrapper(JsonValue::Type::Object);
+            wrapper.insertOrAssign("$timestamp", std::move(inner));
+            return wrapper;
+        }
+        case BSON_TYPE_REGEX:
+        {
+            const char *options = nullptr;
+            const char *pattern = bson_iter_regex(iter, &options);
+            JsonValue wrapper(JsonValue::Type::Object);
+            wrapper.insertOrAssign(
+                "$regex",
+                JsonValue(pattern ? std::string(pattern) : std::string{}));
+            wrapper.insertOrAssign(
+                "$options",
+                JsonValue(options ? std::string(options) : std::string{}));
+            return wrapper;
+        }
+        case BSON_TYPE_CODE:
+        {
+            uint32_t len = 0;
+            const char *code = bson_iter_code(iter, &len);
+            JsonValue wrapper(JsonValue::Type::Object);
+            wrapper.insertOrAssign(
+                "$code",
+                JsonValue(code ? std::string(code, len) : std::string{}));
+            return wrapper;
+        }
+        case BSON_TYPE_UNDEFINED:
+        {
+            JsonValue wrapper(JsonValue::Type::Object);
+            wrapper.insertOrAssign("$undefined", JsonValue(true));
+            return wrapper;
+        }
+        case BSON_TYPE_MINKEY:
+        {
+            JsonValue wrapper(JsonValue::Type::Object);
+            wrapper.insertOrAssign("$minKey",
+                                   JsonValue(static_cast<int64_t>(1)));
+            return wrapper;
+        }
+        case BSON_TYPE_MAXKEY:
+        {
+            JsonValue wrapper(JsonValue::Type::Object);
+            wrapper.insertOrAssign("$maxKey",
+                                   JsonValue(static_cast<int64_t>(1)));
+            return wrapper;
+        }
+        case BSON_TYPE_SYMBOL:
+        {
+            uint32_t len = 0;
+            const char *text = bson_iter_utf8(iter, &len);
+            return JsonValue(text ? std::string(text, len) : std::string{});
+        }
         default:
+            // Remaining types (DBPointer, CodeWithScope, and anything
+            // future) keep the exact relaxed-extended-JSON fallback.
             return bsonExtendedJsonFallback(iter);
     }
 }
@@ -997,16 +1228,41 @@ class ClientGuard
     {
         auto deadline = std::chrono::steady_clock::now() +
                         std::chrono::milliseconds(kPoolPopTimeoutMs);
+        // Exponential backoff 5ms -> 50ms cap with jitter while try_pop
+        // fails: ~10x fewer wakeups than the previous fixed 5ms poll over
+        // the same 5s bound, and waiters desynchronize from each other.
+        thread_local std::mt19937_64 rng(
+            static_cast<uint64_t>(
+                std::chrono::steady_clock::now().time_since_epoch().count()) ^
+            static_cast<uint64_t>(
+                std::hash<std::thread::id>{}(std::this_thread::get_id())));
+        int64_t delayMs = 5;
         while (!(client_ = mongoc_client_pool_try_pop(pool)))
         {
-            if (std::chrono::steady_clock::now() >= deadline)
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline)
             {
                 throw MongoException(
                     MongoErrorCode::kConnection,
                     "timed out waiting for a pooled MongoDB client "
                     "(pool exhausted or pool closing)");
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            const int64_t remainingMs =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - now)
+                    .count();
+            int64_t sleepMs =
+                delayMs + static_cast<int64_t>(rng() % 5);
+            if (sleepMs > remainingMs)
+            {
+                sleepMs = remainingMs;
+            }
+            if (sleepMs < 1)
+            {
+                sleepMs = 1;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs));
+            delayMs = delayMs * 2 > 50 ? 50 : delayMs * 2;
         }
     }
     ~ClientGuard()
@@ -1176,7 +1432,8 @@ void MongoClientImpl::runPooled(MongoResultCallback &&resultCallback,
 
 void MongoClientImpl::launch(MongoResultCallback &&resultCallback,
                              MongoExceptionCallback &&exceptionCallback,
-                             Operation operation)
+                             Operation operation,
+                             size_t payloadBytes)
 {
     const size_t limit = maxInFlight_.load();
     const bool counted = limit > 0;
@@ -1215,7 +1472,8 @@ void MongoClientImpl::launch(MongoResultCallback &&resultCallback,
             {
                 self->inFlightOps_.fetch_sub(1);
             }
-        });
+        },
+        payloadBytes);
     if (!submitted)
     {
         if (counted)
@@ -1257,7 +1515,9 @@ void MongoClientImpl::insertOne(const std::string &db,
     launch(std::move(resultCallback), std::move(exceptionCallback),
            [this, db, collection, document](mongoc_client_t *client) {
                return doInsert(client, db, collection, document);
-           });
+           },
+           estimateJsonPayloadBytes(document) + db.size() +
+               collection.size());
 }
 
 void MongoClientImpl::insertMany(const std::string &db,
@@ -1269,7 +1529,9 @@ void MongoClientImpl::insertMany(const std::string &db,
     launch(std::move(resultCallback), std::move(exceptionCallback),
            [this, db, collection, documents](mongoc_client_t *client) {
                return doInsertMany(client, db, collection, documents);
-           });
+           },
+           estimateJsonPayloadBytes(documents) + db.size() +
+               collection.size());
 }
 
 void MongoClientImpl::find(const std::string &db,
@@ -1283,7 +1545,9 @@ void MongoClientImpl::find(const std::string &db,
            [this, db, collection, filter, maxDocs](mongoc_client_t *client) {
                return doFind(client, db, collection, filter, maxDocs, 0,
                              JsonValue());
-           });
+           },
+           estimateJsonPayloadBytes(filter) + db.size() +
+               collection.size());
 }
 
 void MongoClientImpl::find(const std::string &db,
@@ -1300,7 +1564,10 @@ void MongoClientImpl::find(const std::string &db,
                mongoc_client_t *client) {
                return doFind(client, db, collection, filter, maxDocs, skip,
                              sort);
-           });
+           },
+           estimateJsonPayloadBytes(filter) +
+               estimateJsonPayloadBytes(sort) + db.size() +
+               collection.size());
 }
 
 void MongoClientImpl::findOne(const std::string &db,
@@ -1313,7 +1580,9 @@ void MongoClientImpl::findOne(const std::string &db,
            [this, db, collection, filter](mongoc_client_t *client) {
                return doFind(client, db, collection, filter, 1, 0,
                              JsonValue());
-           });
+           },
+           estimateJsonPayloadBytes(filter) + db.size() +
+               collection.size());
 }
 
 void MongoClientImpl::updateOne(const std::string &db,
@@ -1329,7 +1598,10 @@ void MongoClientImpl::updateOne(const std::string &db,
                mongoc_client_t *client) {
                return doUpdate(client, db, collection, filter, update,
                                upsert, false);
-           });
+           },
+           estimateJsonPayloadBytes(filter) +
+               estimateJsonPayloadBytes(update) + db.size() +
+               collection.size());
 }
 
 void MongoClientImpl::updateMany(const std::string &db,
@@ -1345,7 +1617,10 @@ void MongoClientImpl::updateMany(const std::string &db,
                mongoc_client_t *client) {
                return doUpdate(client, db, collection, filter, update,
                                upsert, true);
-           });
+           },
+           estimateJsonPayloadBytes(filter) +
+               estimateJsonPayloadBytes(update) + db.size() +
+               collection.size());
 }
 
 void MongoClientImpl::deleteOne(const std::string &db,
@@ -1357,7 +1632,9 @@ void MongoClientImpl::deleteOne(const std::string &db,
     launch(std::move(resultCallback), std::move(exceptionCallback),
            [this, db, collection, filter](mongoc_client_t *client) {
                return doDelete(client, db, collection, filter, false);
-           });
+           },
+           estimateJsonPayloadBytes(filter) + db.size() +
+               collection.size());
 }
 
 void MongoClientImpl::deleteMany(const std::string &db,
@@ -1369,7 +1646,9 @@ void MongoClientImpl::deleteMany(const std::string &db,
     launch(std::move(resultCallback), std::move(exceptionCallback),
            [this, db, collection, filter](mongoc_client_t *client) {
                return doDelete(client, db, collection, filter, true);
-           });
+           },
+           estimateJsonPayloadBytes(filter) + db.size() +
+               collection.size());
 }
 
 MongoResult MongoClientImpl::doPing(mongoc_client_t *client)
@@ -1568,7 +1847,10 @@ void MongoClientImpl::findStream(const std::string &db,
                                    skip,
                                    sort,
                                    rowCallback);
-           });
+           },
+           estimateJsonPayloadBytes(filter) +
+               estimateJsonPayloadBytes(sort) + db.size() +
+               collection.size());
 }
 
 MongoResult MongoClientImpl::doFindStream(

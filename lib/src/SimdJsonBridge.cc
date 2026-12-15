@@ -5,8 +5,9 @@
 #include <drogon/utils/JsonBinding.h>
 #include <drogon/utils/JsonSerialize.h>
 
+#include <charconv>
+#include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <optional>
 #include <utility>
 
@@ -33,6 +34,34 @@ std::string simdErrorString(simdjson::error_code error)
     const char *text = simdjson::error_message(error);
     message.append(text != nullptr ? text : "unknown");
     return message;
+}
+// simdjson has already validated the token syntax before reporting
+// BIGINT_ERROR, so a locale-independent from_chars on the view can
+// replace the old copy-to-NUL-terminated-string plus strtod. A token
+// too large for double saturates to infinity, matching strtod.
+bool parseBigIntToken(std::string_view token, double &out) noexcept
+{
+    if (token.empty())
+    {
+        return false;
+    }
+    const char *first = token.data();
+    const char *last = first + token.size();
+    double value = 0.0;
+    const auto result = std::from_chars(first, last, value);
+    if (result.ec == std::errc::result_out_of_range)
+    {
+        out = token.front() == '-'
+                  ? -std::numeric_limits<double>::infinity()
+                  : std::numeric_limits<double>::infinity();
+        return true;
+    }
+    if (result.ec != std::errc{} || result.ptr != last)
+    {
+        return false;
+    }
+    out = value;
+    return true;
 }
 bool convertElementToOwn(const simdjson::dom::element &element,
                          JsonValue &out,
@@ -191,10 +220,8 @@ bool convertElementToOwn(const simdjson::dom::element &element,
             {
                 return failWith(errorOut, simdErrorString(error));
             }
-            const std::string digitsText(digits);
-            char *end = nullptr;
-            const double value = std::strtod(digitsText.c_str(), &end);
-            if (end == digitsText.c_str())
+            double value = 0.0;
+            if (!parseBigIntToken(digits, value))
             {
                 return failWith(errorOut,
                                 "simdjson bridge: integer out of range");
@@ -237,6 +264,11 @@ struct ParserTrimGuard
         }
     }
 };
+// simdjson permits depths up to SIMDJSON_MAX_DEPTH, but parser depth
+// arrays are allocated proportionally to this value and the bridge
+// converters recurse once per level, so the bridge keeps a bounded
+// cap well above the historical 1024 default.
+constexpr std::size_t kMaxParserDepth = 65536;
 std::size_t requiredParserDepth(const SimdJsonParseOptions &options)
 {
     std::size_t depth = options.maxDepth;
@@ -244,7 +276,31 @@ std::size_t requiredParserDepth(const SimdJsonParseOptions &options)
     {
         depth = 1;
     }
-    return depth < 1024 ? depth : 1024;
+    if (depth < 1024)
+    {
+        return depth;
+    }
+    return depth < kMaxParserDepth ? depth : kMaxParserDepth;
+}
+// Geometric growth: round the needed capacity up to a power of two
+// so a sequence of slowly growing inputs does not reallocate the
+// thread-local parser buffers on every parse. Never shrinks.
+std::size_t geometricCapacity(std::size_t current, std::size_t needed)
+{
+    if (current >= needed)
+    {
+        return current;
+    }
+    std::size_t capacity = 1;
+    while (capacity < needed)
+    {
+        if (capacity > (std::numeric_limits<std::size_t>::max)() / 2)
+        {
+            return needed;
+        }
+        capacity <<= 1;
+    }
+    return capacity;
 }
 std::size_t resolvedRetainedCeiling(const SimdJsonParseOptions &options)
 {
@@ -267,8 +323,7 @@ bool ensureDomParserCapacity(size_t viewSize,
         return true;
     }
     const std::size_t newCapacity =
-        state.parser.capacity() > viewSize ? state.parser.capacity()
-                                           : viewSize;
+        geometricCapacity(state.parser.capacity(), viewSize);
     const std::size_t newDepth = state.allocatedDepth > requiredDepth
                                      ? state.allocatedDepth
                                      : requiredDepth;
@@ -375,8 +430,7 @@ bool ensureOnDemandParserCapacity(size_t viewSize,
         return true;
     }
     const std::size_t newCapacity =
-        state.parser.capacity() > viewSize ? state.parser.capacity()
-                                           : viewSize;
+        geometricCapacity(state.parser.capacity(), viewSize);
     const std::size_t newDepth = state.allocatedDepth > requiredDepth
                                      ? state.allocatedDepth
                                      : requiredDepth;
@@ -478,11 +532,8 @@ bool convertValueToOwn(simdjson::ondemand::value &value,
                             errorOut,
                             "simdjson bridge: integer out of range");
                     }
-                    const std::string tokenText(token);
-                    char *end = nullptr;
-                    const double parsed =
-                        std::strtod(tokenText.c_str(), &end);
-                    if (end == tokenText.c_str())
+                    double parsed = 0.0;
+                    if (!parseBigIntToken(token, parsed))
                     {
                         return failWith(
                             errorOut,
@@ -636,6 +687,16 @@ bool parseOnDemandToOwn(simdjson::padded_string_view view,
                         std::string *errorOut,
                         const SimdJsonParseOptions &options)
 {
+    // An open JsonReader on this thread shares the thread-local
+    // On-Demand parser; iterating here would rewind it underneath
+    // the reader document. Fail cleanly instead.
+    if (onDemandReaderActive)
+    {
+        return failWith(
+            errorOut,
+            "simdjson bridge: On-Demand parse while a JsonReader is "
+            "open on this thread");
+    }
     try
     {
         // Declared first so the guard runs last, after the document
@@ -724,11 +785,8 @@ bool parseOnDemandToOwn(simdjson::padded_string_view view,
                         options.bigintAsDouble && !tokenError &&
                         !token.empty())
                     {
-                        const std::string tokenText(token);
-                        char *end = nullptr;
-                        const double parsed =
-                            std::strtod(tokenText.c_str(), &end);
-                        if (end != tokenText.c_str())
+                        double parsed = 0.0;
+                        if (parseBigIntToken(token, parsed))
                         {
                             out = JsonValue(parsed);
                             return true;
@@ -916,10 +974,8 @@ bool fillBigIntNumber(JsonReader::Impl &impl,
     {
         return impl.fail("simdjson bridge: integer out of range");
     }
-    const std::string tokenText(token);
-    char *end = nullptr;
-    const double parsed = std::strtod(tokenText.c_str(), &end);
-    if (end == tokenText.c_str())
+    double parsed = 0.0;
+    if (!parseBigIntToken(token, parsed))
     {
         return impl.fail("simdjson bridge: integer out of range");
     }

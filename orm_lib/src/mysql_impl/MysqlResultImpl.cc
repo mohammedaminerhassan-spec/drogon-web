@@ -18,9 +18,9 @@ Result::RowSizeType MysqlResultImpl::columns() const noexcept
 const char *MysqlResultImpl::columnName(RowSizeType number) const
 {
     assert(number < fieldsNumber_);
-    if (number >= 0 &&
-        static_cast<size_t>(number) < fieldNames_.size())
-        return fieldNames_[number].c_str();
+    if (meta_ && number >= 0 &&
+        static_cast<size_t>(number) < meta_->fieldNames.size())
+        return meta_->fieldNames[number].c_str();
     return "";
 }
 
@@ -31,14 +31,12 @@ Result::SizeType MysqlResultImpl::affectedRows() const noexcept
 
 Result::RowSizeType MysqlResultImpl::columnNumber(const char colName[]) const
 {
-    if (!fieldsMapPtr_)
-        return -1;
-    std::string col(colName);
-    std::transform(col.begin(), col.end(), col.begin(), [](unsigned char c) {
-        return tolower(c);
-    });
-    const auto iter = fieldsMapPtr_->find(col);
-    if (iter != fieldsMapPtr_->end())
+    if (!meta_ || !meta_->fieldsMap)
+    {
+        throw RangeError(std::string("no column named ") + colName);
+    }
+    const auto iter = meta_->fieldsMap->find(std::string_view{colName});
+    if (iter != meta_->fieldsMap->end())
         return iter->second;
     throw RangeError(std::string("no column named ") + colName);
 }
@@ -87,5 +85,10 @@ unsigned long long MysqlResultImpl::insertId() const noexcept
 
 const ColumnMeta &MysqlResultImpl::columnMeta(SizeType column) const
 {
-    return columnMeta_.at(column);
+    static const ColumnMeta dummy{};
+    if (!meta_)
+    {
+        return dummy;
+    }
+    return meta_->columnMetas.at(column);
 }

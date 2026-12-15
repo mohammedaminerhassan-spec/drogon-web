@@ -81,18 +81,35 @@ void trantor_sha256_init(SHA256_CTX *ctx)
 
 void trantor_sha256_update(SHA256_CTX *ctx, const uint8_t data[], size_t len)
 {
-    uint32_t i;
-
-    for (i = 0; i < len; ++i)
+    if (len == 0)
+        return;
+    if (ctx->datalen > 0)
     {
-        ctx->data[ctx->datalen] = data[i];
-        ctx->datalen++;
-        if (ctx->datalen == 64)
+        const size_t fill = 64 - ctx->datalen;
+        if (len < fill)
         {
-            trantor_sha256_transform(ctx, ctx->data);
-            ctx->bitlen += 512;
-            ctx->datalen = 0;
+            memcpy(ctx->data + ctx->datalen, data, len);
+            ctx->datalen += static_cast<uint32_t>(len);
+            return;
         }
+        memcpy(ctx->data + ctx->datalen, data, fill);
+        trantor_sha256_transform(ctx, ctx->data);
+        ctx->bitlen += 512;
+        data += fill;
+        len -= fill;
+        ctx->datalen = 0;
+    }
+    while (len >= 64)
+    {
+        trantor_sha256_transform(ctx, data);
+        ctx->bitlen += 512;
+        data += 64;
+        len -= 64;
+    }
+    if (len > 0)
+    {
+        memcpy(ctx->data, data, len);
+        ctx->datalen = static_cast<uint32_t>(len);
     }
 }
 

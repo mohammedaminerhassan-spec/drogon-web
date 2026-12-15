@@ -276,22 +276,57 @@ void handleSegment(
         callback(response);
         return;
     }
+    const bool isHead = req->method() == HttpMethod::Head;
+    if (isHead)
+    {
+        // HEAD keeps the buffered shape (body is discarded for HEAD
+        // by the server; avoids a chunked terminator on HEAD).
+        if (rangeResult == SingleRangeResult::Ok)
+        {
+            response = HttpResponse::newHttpResponse(
+                k206PartialContent, CT_APPLICATION_OCTET_STREAM);
+            response->setBody(data.substr(range.offset, range.length));
+        }
+        else
+        {
+            response = HttpResponse::newHttpResponse(
+                k200OK, CT_APPLICATION_OCTET_STREAM);
+            response->setBody(data);
+        }
+    }
+    else
+    {
+        // Zero-copy GET: stream a view into the segment's shared
+        // string instead of copying the whole segment into a body.
+        auto segmentData = segment->data;
+        const std::size_t offset =
+            rangeResult == SingleRangeResult::Ok ? range.offset : 0;
+        const std::size_t length =
+            rangeResult == SingleRangeResult::Ok ? range.length
+                                                 : data.size();
+        response = HttpResponse::newAsyncStreamResponse(
+            [segmentData, offset, length](ResponseStreamPtr stream) {
+                if (!stream)
+                    return;
+                if (length > 0)
+                {
+                    stream->send(
+                        std::string_view{*segmentData}.substr(offset,
+                                                              length));
+                }
+                stream->close();
+            });
+        response->setStatusCode(rangeResult == SingleRangeResult::Ok
+                                    ? k206PartialContent
+                                    : k200OK);
+    }
     if (rangeResult == SingleRangeResult::Ok)
     {
-        response = HttpResponse::newHttpResponse(k206PartialContent,
-                                                 CT_APPLICATION_OCTET_STREAM);
-        response->setBody(data.substr(range.offset, range.length));
         response->addHeader(
             "Content-Range",
             "bytes " + std::to_string(range.offset) + "-" +
                 std::to_string(range.offset + range.length - 1) + "/" +
                 std::to_string(data.size()));
-    }
-    else
-    {
-        response = HttpResponse::newHttpResponse(k200OK,
-                                                 CT_APPLICATION_OCTET_STREAM);
-        response->setBody(data);
     }
     response->setContentTypeString(segment->contentType.empty()
                                        ? std::string{
@@ -558,10 +593,22 @@ void pollLiveStream(const std::shared_ptr<LiveStreamState> &state)
             ? std::numeric_limits<std::size_t>::max()
             : state->options.liveMaxBytesPerTick;
 
+    const std::size_t subscriberCap =
+        state->subscription.maxPendingBytes != 0
+            ? state->subscription.maxPendingBytes
+            : state->options.perSubscriberCapBytes;
     std::size_t sentBytes = 0;
     std::size_t sentSegments = 0;
     while (sentSegments < maxSegments)
     {
+        // Backpressure: do not queue more into the stream than the
+        // subscriber cap. Segments are committed below only after
+        // they were actually queued, so a gated tick loses nothing.
+        if (subscriberCap > 0 &&
+            state->stream->pendingBytes() >= subscriberCap)
+        {
+            break;
+        }
         auto segment = state->engine->peekNext(state->subscription);
         if (!segment)
             break;
@@ -664,9 +711,11 @@ void MediaCongestionController::AdmissionToken::release()
     if (!active_ || !controller_)
         return;
     active_ = false;
-    controller_->releaseAdmission(priority_, reservedBytes_);
+    auto controller = controller_;
     controller_ = nullptr;
+    const std::size_t reserved = reservedBytes_;
     reservedBytes_ = 0;
+    controller->releaseAdmission(priority_, reserved);
 }
 
 void MediaCongestionController::releaseAdmission(
@@ -773,7 +822,9 @@ MediaCongestionController::tryAdmit(MediaPriority priority,
     activeByPriority_[priorityIndex(priority)].value.fetch_add(
         1, std::memory_order_acq_rel);
     admitted_.value.fetch_add(1, std::memory_order_relaxed);
-    token.controller_ = this;
+    // Requires the controller to be shared-owned (the normal case:
+    // enable_shared_from_this is part of the class contract).
+    token.controller_ = shared_from_this();
     token.priority_ = priority;
     token.reservedBytes_ = reserveBytes;
     token.active_ = true;

@@ -237,12 +237,19 @@ static void doAdviceChain(
                     auto ioLoop = req->getLoop();
                     if (ioLoop && !ioLoop->isInLoopThread())
                     {
+                        // Own the chain for the queued continuation;
+                        // the copy only happens on this off-loop hop.
+                        auto adviceChainCopy = std::make_shared<
+                            const std::vector<std::function<void(
+                                const HttpRequestPtr &,
+                                AdviceCallback &&,
+                                AdviceChainCallback &&)>>>(adviceChain);
                         ioLoop->queueInLoop(
                             [index,
                              req,
                              callbackPtr = std::move(callbackPtr),
-                             &adviceChain]() mutable {
-                                doAdviceChain(adviceChain,
+                             adviceChainCopy]() mutable {
+                                doAdviceChain(*adviceChainCopy,
                                               index + 1,
                                               req,
                                               std::move(callbackPtr));

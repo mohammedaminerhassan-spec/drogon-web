@@ -189,6 +189,12 @@ void KafkaConsumerImpl::start(KafkaMessageCallback &&callback)
                         }
                         hadMessage = self->pollOnce(0);
                     }
+                    // One batched loop wakeup per burst (pollOnce also
+                    // flushes immediately when the batch fills).
+                    if (self)
+                    {
+                        self->flushLoopBatch();
+                    }
                 }
             });
     }
@@ -291,6 +297,38 @@ void KafkaConsumerImpl::handleRebalance(
         for (const auto &tp : tps)
         {
             offsets_.eraseTopicPartition(tp.topic, tp.partition);
+        }
+    }
+    {
+        // Cache the current assignment for backpressure pause/resume.
+        std::lock_guard<std::mutex> lock(assignedMutex_);
+        if (event == KafkaRebalanceEvent::kAssigned)
+        {
+            assignedPartitions_ = tps;
+        }
+        else
+        {
+            auto &cache = assignedPartitions_;
+            cache.erase(std::remove_if(cache.begin(),
+                                       cache.end(),
+                                       [&tps](const KafkaTopicPartition &tp) {
+                                           for (const auto &revoked : tps)
+                                           {
+                                               if (revoked.topic == tp.topic &&
+                                                   revoked.partition ==
+                                                       tp.partition)
+                                               {
+                                                   return true;
+                                               }
+                                           }
+                                           return false;
+                                       }),
+                        cache.end());
+            if (cache.empty())
+            {
+                backpressurePaused_.store(false,
+                                          std::memory_order_relaxed);
+            }
         }
     }
     KafkaRebalanceCallback callback;
@@ -403,40 +441,19 @@ bool KafkaConsumerImpl::pollOnce(int timeoutMs)
     bool delivered = callback != nullptr;
     if (callback && loop_)
     {
-        std::weak_ptr<KafkaConsumerImpl> weakSelf = weak_from_this();
-        const std::string topic = out.topic;
-        const int32_t partition = message->partition;
-        const int64_t offset = message->offset;
-        loop_->queueInLoop([weakSelf,
-                            callback = std::move(callback),
-                            msg = std::move(out),
-                            topic,
-                            partition,
-                            offset]() mutable {
-            bool handled = false;
-            try
-            {
-                callback(msg);
-                handled = true;
-            }
-            catch (const std::exception &e)
-            {
-                LOG_ERROR << "kafka message callback threw: " << e.what();
-            }
-            catch (...)
-            {
-                LOG_ERROR << "kafka message callback threw unknown "
-                             "exception";
-            }
-            if (handled)
-            {
-                if (auto self = weakSelf.lock())
-                {
-                    std::lock_guard<std::mutex> lock(self->mutex_);
-                    self->offsets_.recordHandled(topic, partition, offset);
-                }
-            }
-        });
+        // Accumulate into the poll-thread batch; flushLoopBatch submits
+        // one loop task per burst. The message carries its own
+        // topic/partition/offset for watermark recording on the loop.
+        bool flushNow = false;
+        {
+            std::lock_guard<std::mutex> lock(loopBatchMutex_);
+            loopBatch_.push_back(std::move(out));
+            flushNow = loopBatch_.size() >= kLoopBatchSize;
+        }
+        if (flushNow)
+        {
+            flushLoopBatch();
+        }
     }
     else if (callback)
     {
@@ -464,6 +481,154 @@ bool KafkaConsumerImpl::pollOnce(int timeoutMs)
     }
     rd_kafka_message_destroy(message);
     return true;
+}
+
+kafka_internal::TopicPartitionListPtr
+KafkaConsumerImpl::buildPartitionList(
+    const std::vector<KafkaTopicPartition> &partitions)
+{
+    if (partitions.empty())
+    {
+        return nullptr;
+    }
+    kafka_internal::TopicPartitionListPtr list(
+        rd_kafka_topic_partition_list_new(partitions.size()));
+    if (!list)
+    {
+        return nullptr;
+    }
+    for (const auto &tp : partitions)
+    {
+        rd_kafka_topic_partition_list_add(list.get(),
+                                          tp.topic.c_str(),
+                                          tp.partition);
+    }
+    return list;
+}
+
+void KafkaConsumerImpl::applyAssignmentPause(bool pause)
+{
+    if (!rk_)
+    {
+        return;
+    }
+    std::vector<KafkaTopicPartition> partitions;
+    {
+        std::lock_guard<std::mutex> lock(assignedMutex_);
+        partitions = assignedPartitions_;
+    }
+    auto list = buildPartitionList(partitions);
+    if (!list)
+    {
+        return;
+    }
+    // Note: auto-resume resumes the whole assignment; a manual pause() of
+    // an individual partition during a backpressure episode may therefore
+    // be lifted when the backlog drains.
+    const auto err = pause ? rd_kafka_pause_partitions(rk_.get(), list.get())
+                           : rd_kafka_resume_partitions(rk_.get(), list.get());
+    if (err != RD_KAFKA_RESP_ERR_NO_ERROR)
+    {
+        LOG_ERROR << "kafka consumer "
+                  << (pause ? "pause" : "resume")
+                  << " of assigned partitions failed: "
+                  << rd_kafka_err2str(err);
+    }
+}
+
+void KafkaConsumerImpl::pauseAssignedIfBacklogged()
+{
+    if (queuedUndelivered_.load(std::memory_order_relaxed) <=
+            kBackpressureHighWatermark ||
+        backpressurePaused_.exchange(true, std::memory_order_relaxed))
+    {
+        return;
+    }
+    LOG_WARN << "kafka consumer loop backlog exceeds "
+             << kBackpressureHighWatermark
+             << " undelivered messages; pausing assigned partitions";
+    applyAssignmentPause(true);
+}
+
+void KafkaConsumerImpl::maybeResumeAssignedAfterBatch(size_t batchSize)
+{
+    const size_t queued =
+        queuedUndelivered_.fetch_sub(batchSize, std::memory_order_relaxed) -
+        batchSize;
+    if (queued < kBackpressureLowWatermark &&
+        backpressurePaused_.exchange(false, std::memory_order_relaxed))
+    {
+        LOG_WARN << "kafka consumer loop backlog drained to " << queued
+                 << "; resuming assigned partitions";
+        applyAssignmentPause(false);
+    }
+}
+
+void KafkaConsumerImpl::flushLoopBatch()
+{
+    if (!loop_)
+    {
+        return;
+    }
+    std::vector<KafkaMessage> batch;
+    {
+        std::lock_guard<std::mutex> lock(loopBatchMutex_);
+        if (loopBatch_.empty())
+        {
+            return;
+        }
+        batch.swap(loopBatch_);
+    }
+    const size_t batchSize = batch.size();
+    KafkaMessageCallback callback;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        callback = messageCallback_;
+    }
+    if (!callback)
+    {
+        return;
+    }
+    queuedUndelivered_.fetch_add(batchSize, std::memory_order_relaxed);
+    std::weak_ptr<KafkaConsumerImpl> weakSelf = weak_from_this();
+    loop_->queueInLoop([weakSelf,
+                        callback = std::move(callback),
+                        batch = std::move(batch),
+                        batchSize]() mutable {
+        for (auto &msg : batch)
+        {
+            bool handled = false;
+            try
+            {
+                callback(msg);
+                handled = true;
+            }
+            catch (const std::exception &e)
+            {
+                LOG_ERROR << "kafka message callback threw: " << e.what();
+            }
+            catch (...)
+            {
+                LOG_ERROR << "kafka message callback threw unknown "
+                             "exception";
+            }
+            if (handled)
+            {
+                if (auto self = weakSelf.lock())
+                {
+                    std::lock_guard<std::mutex> lock(self->mutex_);
+                    self->offsets_.recordHandled(msg.topic,
+                                                 msg.partition,
+                                                 msg.offset);
+                }
+            }
+        }
+        if (auto self = weakSelf.lock())
+        {
+            self->maybeResumeAssignedAfterBatch(batchSize);
+        }
+    });
+    pauseAssignedIfBacklogged();
 }
 
 kafka_internal::TopicPartitionListPtr

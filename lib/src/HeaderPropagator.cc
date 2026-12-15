@@ -17,7 +17,11 @@ using drogon::JsonValue;
 constexpr std::size_t kMaxPropagatedHeaders = 64;
 constexpr std::size_t kMaxPropagatedValueSize = 4096;
 
-thread_local drogon::utils::PropagatedHeaders currentHeaders;
+// Captured headers live behind a shared pointer so the thread-local
+// current set and the per-request attribute snapshot can share one
+// immutable map instead of copying it per hop.
+thread_local std::shared_ptr<const drogon::utils::PropagatedHeaders>
+    currentHeadersPtr;
 thread_local uint64_t currentGeneration{0};
 thread_local bool hasCurrentHeaders{false};
 thread_local uint64_t nextGeneration{0};
@@ -107,6 +111,14 @@ drogon::utils::PropagatedHeaders filterHeaders(
     }
     return out;
 }
+const std::string &propagatedGenerationAttributeKey()
+{
+    static const std::string key =
+        std::string(
+            drogon::plugin::HeaderPropagator::propagatedHeadersAttributeKey()) +
+        ".generation";
+    return key;
+}
 void clearMatchedCurrentHeaders(const drogon::HttpRequestPtr &req)
 {
     if (!req)
@@ -114,14 +126,11 @@ void clearMatchedCurrentHeaders(const drogon::HttpRequestPtr &req)
     auto attrs = req->attributes();
     if (!attrs)
         return;
-    const std::string key =
-        drogon::plugin::HeaderPropagator::propagatedHeadersAttributeKey();
+    const std::string &key = propagatedGenerationAttributeKey();
     if (!attrs->find(key))
         return;
-    const auto &snapshot =
-        attrs->get<drogon::utils::PropagatedHeadersSnapshot>(key);
-    drogon::utils::clearCurrentPropagatedHeadersIfGeneration(
-        snapshot.generation);
+    const uint64_t generation = attrs->get<uint64_t>(key);
+    drogon::utils::clearCurrentPropagatedHeadersIfGeneration(generation);
 }
 
 bool readBool(const JsonValue &config,
@@ -129,29 +138,30 @@ bool readBool(const JsonValue &config,
               bool fallback,
               const char *pluginName)
 {
-    if (!config.isMember(key))
+    const JsonValue *value = config.find(key);
+    if (value == nullptr)
         return fallback;
-    const auto &value = config[key];
-    if (!value.isBool())
+    if (!value->isBool())
     {
         LOG_ERROR << pluginName << ": config '" << key
                   << "' must be a boolean, using "
                   << (fallback ? "true" : "false");
         return fallback;
     }
-    return value.asBool();
+    return value->asBool();
 }
 std::vector<std::string> readStringList(const JsonValue &config,
                                         const char *key,
                                         const char *pluginName)
 {
     std::vector<std::string> out;
-    if (!config.isMember(key))
+    const JsonValue *found = config.find(key);
+    if (found == nullptr)
         return out;
-    const auto &value = config[key];
+    const auto &value = *found;
     if (value.isString())
     {
-        const auto text = value.asString();
+        const std::string_view text = value.asStringView();
         for (const auto token : drogon::utils::splitStringView(text, ","))
         {
             if (!token.empty())
@@ -174,7 +184,7 @@ std::vector<std::string> readStringList(const JsonValue &config,
             continue;
         }
         const auto trimmed =
-            drogon::utils::trim(std::string_view(element.asString()));
+            drogon::utils::trim(element.asStringView());
         if (!trimmed.empty())
             out.push_back(std::string(trimmed));
     }
@@ -216,7 +226,25 @@ namespace utils
 
 const PropagatedHeaders *getCurrentPropagatedHeaders()
 {
-    return hasCurrentHeaders ? &currentHeaders : nullptr;
+    return hasCurrentHeaders && currentHeadersPtr ? currentHeadersPtr.get()
+                                                  : nullptr;
+}
+
+uint64_t adoptCurrentPropagatedHeaders(
+    std::shared_ptr<const PropagatedHeaders> headers)
+{
+    if (!headers || headers->empty())
+    {
+        clearCurrentPropagatedHeaders();
+        return 0;
+    }
+    uint64_t generation = ++nextGeneration;
+    if (generation == 0)
+        generation = ++nextGeneration;
+    currentHeadersPtr = std::move(headers);
+    currentGeneration = generation;
+    hasCurrentHeaders = true;
+    return generation;
 }
 
 uint64_t setCurrentPropagatedHeaders(const PropagatedHeaders &headers)
@@ -227,18 +255,13 @@ uint64_t setCurrentPropagatedHeaders(const PropagatedHeaders &headers)
         clearCurrentPropagatedHeaders();
         return 0;
     }
-    uint64_t generation = ++nextGeneration;
-    if (generation == 0)
-        generation = ++nextGeneration;
-    currentHeaders = std::move(filtered);
-    currentGeneration = generation;
-    hasCurrentHeaders = true;
-    return generation;
+    return adoptCurrentPropagatedHeaders(
+        std::make_shared<const PropagatedHeaders>(std::move(filtered)));
 }
 
 void clearCurrentPropagatedHeaders()
 {
-    currentHeaders.clear();
+    currentHeadersPtr.reset();
     currentGeneration = 0;
     hasCurrentHeaders = false;
 }
@@ -310,7 +333,9 @@ utils::PropagatedHeaders HeaderPropagator::propagatedHeadersFromRequest(
     const std::string key = propagatedHeadersAttributeKey();
     if (!attrs->find(key))
         return utils::PropagatedHeaders{};
-    return attrs->get<utils::PropagatedHeadersSnapshot>(key).headers;
+    const auto shared =
+        attrs->get<std::shared_ptr<const utils::PropagatedHeaders>>(key);
+    return shared ? *shared : utils::PropagatedHeaders{};
 }
 
 void HeaderPropagator::onRequest(const HttpRequestPtr &req)
@@ -318,9 +343,14 @@ void HeaderPropagator::onRequest(const HttpRequestPtr &req)
     utils::clearCurrentPropagatedHeaders();
     if (!req)
         return;
+    // Capture directly into the final map: headerNames_ were
+    // trimmed and lowercased at init, and values are trimmed and
+    // validated below, so no second filtering pass is needed.
     utils::PropagatedHeaders captured;
     for (const auto &name : headerNames_)
     {
+        if (captured.size() >= kMaxPropagatedHeaders)
+            break;
         const auto &raw = req->getHeader(name);
         if (raw.empty())
             continue;
@@ -390,18 +420,19 @@ void HeaderPropagator::onRequest(const HttpRequestPtr &req)
     }
     if (captured.empty())
         return;
+    auto shared = std::make_shared<const utils::PropagatedHeaders>(
+        std::move(captured));
     const uint64_t generation =
-        utils::setCurrentPropagatedHeaders(captured);
+        utils::adoptCurrentPropagatedHeaders(shared);
     if (generation == 0)
-        return;
-    const auto *stored = utils::getCurrentPropagatedHeaders();
-    if (!stored)
         return;
     if (auto attrs = req->attributes())
     {
-        attrs->insert(propagatedHeadersAttributeKey(),
-                      utils::PropagatedHeadersSnapshot{*stored,
-                                                       generation});
+        // Share the same immutable map with the request snapshot
+        // (refcount copy only); the generation travels in its own
+        // attribute for matched clearing.
+        attrs->insert(propagatedHeadersAttributeKey(), std::move(shared));
+        attrs->insert(propagatedGenerationAttributeKey(), generation);
     }
 }
 

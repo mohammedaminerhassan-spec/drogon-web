@@ -104,6 +104,59 @@ void EventLoop::resetTimerQueue()
 void EventLoop::resetAfterFork()
 {
     poller_->resetAfterFork();
+#ifdef __linux__
+    if (timerQueue_)
+        timerQueue_->resetAfterFork();
+#endif
+    // The wakeup eventfd/pipe is inherited across fork and shared
+    // with the parent: a wakeup written here would wake the
+    // parent's loop (and vice versa). Recreate it and its channel.
+    // The fork callers run this before loop() on the loop's own
+    // thread, so recreation is normally synchronous; queue it
+    // otherwise, mirroring TimerQueue::reset().
+#if defined(__linux__)
+    {
+        auto recreateWakeup = [this]() {
+            wakeupChannelPtr_->disableAll();
+            wakeupChannelPtr_->remove();
+            wakeupChannelPtr_.reset();
+            close(wakeupFd_);
+            wakeupPending_.store(false, std::memory_order_relaxed);
+            wakeupFd_ = createEventfd();
+            wakeupChannelPtr_ = std::make_unique<Channel>(this, wakeupFd_);
+            wakeupChannelPtr_->setReadCallback([this]() { wakeupRead(); });
+            wakeupChannelPtr_->enableReading();
+        };
+        if (isInLoopThread())
+            recreateWakeup();
+        else
+            queueInLoop(recreateWakeup);
+    }
+#elif !defined(_WIN32)
+    {
+        auto recreateWakeup = [this]() {
+            wakeupChannelPtr_->disableAll();
+            wakeupChannelPtr_->remove();
+            wakeupChannelPtr_.reset();
+            close(wakeupFd_[0]);
+            close(wakeupFd_[1]);
+            wakeupPending_.store(false, std::memory_order_relaxed);
+            auto r = pipe(wakeupFd_);
+            (void)r;
+            assert(!r);
+            fcntl(wakeupFd_[0], F_SETFL, O_NONBLOCK | O_CLOEXEC);
+            fcntl(wakeupFd_[1], F_SETFL, O_NONBLOCK | O_CLOEXEC);
+            wakeupChannelPtr_ =
+                std::make_unique<Channel>(this, wakeupFd_[0]);
+            wakeupChannelPtr_->setReadCallback([this]() { wakeupRead(); });
+            wakeupChannelPtr_->enableReading();
+        };
+        if (isInLoopThread())
+            recreateWakeup();
+        else
+            queueInLoop(recreateWakeup);
+    }
+#endif
     // The overflow mutex may have been held by a producer thread
     // that does not exist in the child. try_lock never blocks: in
     // the normal unlocked case the deque is cleared under the lock

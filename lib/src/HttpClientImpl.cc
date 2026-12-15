@@ -67,12 +67,13 @@ bool trySendRequestGathered(ReqImpl *reqImpl,
                             std::string_view proxyTarget,
                             bool tunneled,
                             const std::string *proxyAuthorization,
-                            size_t &totalBytes)
+                            size_t &totalBytes,
+                            std::vector<trantor::IoSlice> &slices)
 {
     totalBytes = 0;
+    slices.clear();
     if constexpr (AppendToIovecs4Trait<ReqImpl>::value)
     {
-        std::vector<trantor::IoSlice> slices;
         reqImpl->appendToIovecs(slices,
                                 proxyTarget,
                                 tunneled,
@@ -86,14 +87,13 @@ bool trySendRequestGathered(ReqImpl *reqImpl,
         }
         if (totalBytes == 0)
             return false;
-        connPtr->sendv(std::move(slices));
+        connPtr->sendv(slices.data(), slices.size());
         return true;
     }
     else if constexpr (AppendToIovecs1Trait<ReqImpl>::value)
     {
         if (!proxyTarget.empty() || tunneled || proxyAuthorization != nullptr)
             return false;
-        std::vector<trantor::IoSlice> slices;
         reqImpl->appendToIovecs(slices);
         if (slices.empty())
             return false;
@@ -104,7 +104,7 @@ bool trySendRequestGathered(ReqImpl *reqImpl,
         }
         if (totalBytes == 0)
             return false;
-        connPtr->sendv(std::move(slices));
+        connPtr->sendv(slices.data(), slices.size());
         return true;
     }
     else
@@ -114,6 +114,7 @@ bool trySendRequestGathered(ReqImpl *reqImpl,
         (void)proxyTarget;
         (void)tunneled;
         (void)proxyAuthorization;
+        (void)slices;
         return false;
     }
 }
@@ -1238,6 +1239,8 @@ struct TimedRequestCallback
 
         params->timeoutFlag = true;
         auto client = std::move(params->clientPtr);
+        if (client)
+            client->eraseRequestDeadline(*params);
         auto callback = std::exchange(params->callback, {});
         callback(result, response);
     }
@@ -1295,6 +1298,26 @@ void HttpClientImpl::armDeadlineTimer()
         });
 }
 
+void HttpClientImpl::eraseRequestDeadline(RequestCallbackParams &params)
+{
+    loop_->assertInLoopThread();
+    if (params.deadlineErased || !params.deadline)
+        return;
+    params.deadlineErased = true;
+    const auto deadline = *params.deadline;
+    params.deadline.reset();
+    DeadlineEntry probe;
+    probe.deadline = deadline;
+    probe.sequence = params.deadlineSequence;
+    auto it = deadlines_.find(probe);
+    if (it == deadlines_.end())
+        return;
+    const bool wasEarliest = it == deadlines_.begin();
+    deadlines_.erase(it);
+    if (wasEarliest)
+        armDeadlineTimer();
+}
+
 void HttpClientImpl::drainDeadlines()
 {
     loop_->assertInLoopThread();
@@ -1330,6 +1353,11 @@ void HttpClientImpl::fireRequestDeadline(
     if (callbackParamsPtr->timeoutFlag)
         return;
     callbackParamsPtr->timeoutFlag = true;
+    // drainDeadlines() has already popped this entry from
+    // deadlines_; mark it erased so a later TimedRequestCallback
+    // invocation for the same params stays a no-op for the set.
+    callbackParamsPtr->deadlineErased = true;
+    callbackParamsPtr->deadline.reset();
     auto thisPtr = std::move(callbackParamsPtr->clientPtr);
     auto callback = std::exchange(callbackParamsPtr->callback, {});
 
@@ -1437,6 +1465,8 @@ void HttpClientImpl::sendRequestInLoopImpl(const drogon::HttpRequestPtr &req,
         entry.sequence = ++requestDeadlineSequence_;
         entry.kind = DeadlineKind::RequestTimeout;
         entry.params = callbackParamsPtr;
+        callbackParamsPtr->deadline = entry.deadline;
+        callbackParamsPtr->deadlineSequence = entry.sequence;
         deadlines_.insert(std::move(entry));
         armDeadlineTimer();
         callback = TimedRequestCallback{std::move(callbackParamsPtr)};
@@ -2549,7 +2579,8 @@ void HttpClientImpl::sendReq(const trantor::TcpConnectionPtr &connPtr,
                                proxyTarget,
                                usesTunnel(),
                                proxyAuthorization,
-                               gatheredBytes))
+                               gatheredBytes,
+                               sendSlices_))
     {
         bytesSent_.fetch_add(gatheredBytes, std::memory_order_relaxed);
         if (!proxyTarget.empty())
@@ -3667,15 +3698,30 @@ void HttpClientImpl::rearmStreamIdleTimer(const ConnectionPtr &conn,
         return;
     if (entry.streamTag == 0)
         entry.streamTag = ++streamSequence_;
+    const auto now = std::chrono::steady_clock::now();
     if (entry.streamIdleHeapIt)
     {
+        // Coalesce rearms: the idle deadline has seconds granularity,
+        // so refreshing it on every DATA chunk (set erase/insert +
+        // timer rearm) is wasted churn. Skip the refresh until at
+        // least idleLimit/8 (min 250 ms) has passed since the last
+        // rearm; the previously armed entry stays valid (same
+        // generation) and fires at most one interval late.
+        auto minInterval = std::chrono::duration_cast<
+            std::chrono::milliseconds>(
+            std::chrono::seconds(static_cast<long long>(limit)) / 8);
+        if (minInterval < std::chrono::milliseconds(250))
+            minInterval = std::chrono::milliseconds(250);
+        if (now - entry.lastIdleRearm < minInterval)
+            return;
         deadlines_.erase(*entry.streamIdleHeapIt);
         entry.streamIdleHeapIt.reset();
     }
+    entry.lastIdleRearm = now;
     ++entry.streamIdleGeneration;
     DeadlineEntry deadline;
-    deadline.deadline = std::chrono::steady_clock::now() +
-                        std::chrono::seconds(static_cast<long long>(limit));
+    deadline.deadline =
+        now + std::chrono::seconds(static_cast<long long>(limit));
     deadline.sequence = ++requestDeadlineSequence_;
     deadline.kind = DeadlineKind::StreamIdle;
     deadline.conn = conn;
@@ -4169,9 +4215,37 @@ void HttpClientImpl::handleRedirectCompletion(
         target.scheme + "://" + redirectHostDisplay(target.host);
     if (target.portExplicit)
         originUrl += ":" + std::to_string(target.port);
-    auto hopClient =
-        std::make_shared<HttpClientImpl>(loop_, originUrl, validateCert_);
-    copySettingsToRedirectClient(*hopClient, true);
+    const std::string cacheKey = originUrl + '\x1f' + clientCertPath_ +
+                                 '\x1f' + clientKeyPath_;
+    std::shared_ptr<HttpClientImpl> hopClient;
+    if (auto it = redirectClientCache_.find(cacheKey);
+        it != redirectClientCache_.end())
+        hopClient = it->second.lock();
+    if (!hopClient)
+    {
+        hopClient =
+            std::make_shared<HttpClientImpl>(loop_, originUrl, validateCert_);
+        copySettingsToRedirectClient(*hopClient, true);
+        // Lazy prune on insert only (not per request): drop expired
+        // entries, then arbitrary entries past the bound.
+        constexpr size_t kMaxRedirectClients = 16;
+        if (redirectClientCache_.size() >= kMaxRedirectClients)
+        {
+            for (auto it = redirectClientCache_.begin();
+                 it != redirectClientCache_.end() &&
+                 redirectClientCache_.size() >= kMaxRedirectClients;)
+            {
+                if (it->second.expired())
+                    it = redirectClientCache_.erase(it);
+                else
+                    ++it;
+            }
+            while (redirectClientCache_.size() >= kMaxRedirectClients)
+                redirectClientCache_.erase(
+                    redirectClientCache_.begin());
+        }
+        redirectClientCache_[cacheKey] = hopClient;
+    }
     state->hopClient = hopClient;
     hopClient->sendRequest(nextReq, std::move(hopCallback), state->timeout);
 }
@@ -4250,7 +4324,11 @@ size_t HttpClientImpl::samplePooledConnectionBytes(
 
 size_t HttpClientImpl::idlePooledBytesEstimate() const
 {
-    size_t total = 0;
+    // Client-global send scratches are counted once here (not per
+    // pooled connection) so evictIdleByBytes() sees their retained
+    // capacity without multiplying it by the idle-conn count.
+    size_t total = sendScratch_.capacityBytes() +
+                   sendSlices_.capacity() * sizeof(trantor::IoSlice);
     for (const auto &conn : idleConns_)
     {
         total += conn->retainedBytes != 0

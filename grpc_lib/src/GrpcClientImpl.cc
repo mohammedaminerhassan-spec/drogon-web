@@ -550,6 +550,79 @@ void deliverGrpcException(const GrpcExceptionCallback &callback,
         LOG_ERROR << "gRPC: unknown exception escaped exception callback";
     }
 }
+
+void enqueueGrpcDelivery(const std::shared_ptr<GrpcDeliveryCore> &core,
+                         std::function<void()> work)
+{
+    if (!core)
+    {
+        work();
+        return;
+    }
+    bool stopped = false;
+    {
+        std::lock_guard<std::mutex> lock(core->mutex);
+        stopped = core->stop;
+        if (!stopped)
+        {
+            core->queue.push_back(std::move(work));
+        }
+    }
+    if (stopped)
+    {
+        try
+        {
+            std::thread(std::move(work)).detach();
+        }
+        catch (...)
+        {
+            LOG_ERROR << "gRPC: failed to deliver callback during shutdown";
+        }
+        return;
+    }
+    core->cv.notify_one();
+}
+
+void deliverGrpcBytesResult(const std::shared_ptr<GrpcDeliveryCore> &core,
+                            const GrpcBytesResultCallback &callback,
+                            std::string bytes,
+                            const GrpcResult &result)
+{
+    enqueueGrpcDelivery(core,
+                        [callback, bytes = std::move(bytes), result]() mutable {
+                            deliverGrpcBytesResult(callback,
+                                                   std::move(bytes),
+                                                   result);
+                        });
+}
+
+void deliverGrpcMessage(const std::shared_ptr<GrpcDeliveryCore> &core,
+                        const GrpcBytesMessageCallback &callback,
+                        std::string bytes)
+{
+    enqueueGrpcDelivery(core,
+                        [callback, bytes = std::move(bytes)]() mutable {
+                            deliverGrpcMessage(callback, std::move(bytes));
+                        });
+}
+
+void deliverGrpcFinished(const std::shared_ptr<GrpcDeliveryCore> &core,
+                         const GrpcFinishedCallback &callback,
+                         const GrpcResult &result)
+{
+    enqueueGrpcDelivery(core, [callback, result]() {
+        deliverGrpcFinished(callback, result);
+    });
+}
+
+void deliverGrpcException(const std::shared_ptr<GrpcDeliveryCore> &core,
+                          const GrpcExceptionCallback &callback,
+                          const GrpcException &error)
+{
+    enqueueGrpcDelivery(core, [callback, error]() {
+        deliverGrpcException(callback, error);
+    });
+}
 GrpcUnaryCallState::GrpcUnaryCallState(
     std::shared_ptr<::grpc::Channel> channel,
     std::shared_ptr<::grpc::CompletionQueue> completionQueue,
@@ -559,7 +632,8 @@ GrpcUnaryCallState::GrpcUnaryCallState(
     std::shared_ptr<std::atomic<bool>> shuttingDown,
     int64_t maxResponseBytes,
     GrpcBytesResultCallback resultCallback,
-    GrpcExceptionCallback exceptionCallback)
+    GrpcExceptionCallback exceptionCallback,
+    std::shared_ptr<GrpcDeliveryCore> deliveryCore)
     : channel_(std::move(channel)),
       completionQueue_(std::move(completionQueue)),
       method_(std::move(method)),
@@ -568,13 +642,17 @@ GrpcUnaryCallState::GrpcUnaryCallState(
       shuttingDown_(std::move(shuttingDown)),
       maxResponseBytes_(maxResponseBytes),
       resultCallback_(std::move(resultCallback)),
-      exceptionCallback_(std::move(exceptionCallback))
+      exceptionCallback_(std::move(exceptionCallback)),
+      deliveryCore_(std::move(deliveryCore))
 {
 }
 
 bool GrpcUnaryCallState::start(std::string requestBytes)
 {
-    requestBuffer_ = byteBufferFromBytes(requestBytes);
+    requestBytes_ = std::move(requestBytes);
+    ::grpc::Slice requestSlice = ::grpc::Slice::FromStaticBuffer(
+        requestBytes_.data(), requestBytes_.size());
+    requestBuffer_ = ::grpc::ByteBuffer(&requestSlice, 1);
     context_ = makeGrpcClientContext(options_, defaultTimeout_);
     ::grpc::GenericStub stub(channel_);
     reader_ = stub.PrepareUnaryCall(context_.get(),
@@ -614,6 +692,7 @@ void GrpcUnaryCallState::onCompletion(GrpcOpKind kind, bool ok)
                                    bytes.size()))
         {
             deliverGrpcException(
+                deliveryCore_,
                 exceptionCallback_,
                 makeGrpcLocalException(
                     GrpcErrorCode::kResourceExhausted,
@@ -621,13 +700,15 @@ void GrpcUnaryCallState::onCompletion(GrpcOpKind kind, bool ok)
                     "response exceeds maxResponseBytes"));
             return;
         }
-        deliverGrpcBytesResult(resultCallback_,
+        deliverGrpcBytesResult(deliveryCore_,
+                               resultCallback_,
                                std::move(bytes),
                                resultFromGrpcStatus(status_));
     }
     else if (status_.ok())
     {
         deliverGrpcException(
+            deliveryCore_,
             exceptionCallback_,
             makeGrpcLocalException(
                 GrpcErrorCode::kCancelled,
@@ -636,7 +717,8 @@ void GrpcUnaryCallState::onCompletion(GrpcOpKind kind, bool ok)
     }
     else
     {
-        deliverGrpcException(exceptionCallback_,
+        deliverGrpcException(deliveryCore_,
+                             exceptionCallback_,
                              exceptionFromGrpcStatus(method_, status_));
     }
 }
@@ -658,7 +740,8 @@ GrpcServerStreamCallState::GrpcServerStreamCallState(
     int64_t maxResponseBytes,
     GrpcBytesMessageCallback messageCallback,
     GrpcFinishedCallback finishedCallback,
-    GrpcExceptionCallback exceptionCallback)
+    GrpcExceptionCallback exceptionCallback,
+    std::shared_ptr<GrpcDeliveryCore> deliveryCore)
     : channel_(std::move(channel)),
       completionQueue_(std::move(completionQueue)),
       method_(std::move(method)),
@@ -668,7 +751,8 @@ GrpcServerStreamCallState::GrpcServerStreamCallState(
       maxResponseBytes_(maxResponseBytes),
       messageCallback_(std::move(messageCallback)),
       finishedCallback_(std::move(finishedCallback)),
-      exceptionCallback_(std::move(exceptionCallback))
+      exceptionCallback_(std::move(exceptionCallback)),
+      deliveryCore_(std::move(deliveryCore))
 {
 }
 
@@ -679,7 +763,7 @@ void GrpcServerStreamCallState::finishLocally(GrpcException &&error)
         return;
     }
     step_.store(Step::kDone);
-    deliverGrpcException(exceptionCallback_, error);
+    deliverGrpcException(deliveryCore_, exceptionCallback_, error);
 }
 
 bool GrpcServerStreamCallState::start(std::string requestBytes)
@@ -729,13 +813,23 @@ void GrpcServerStreamCallState::deliverTerminal(bool ok)
         return;
     }
     step_.store(Step::kDone);
+    if (terminalError_)
+    {
+        deliverGrpcException(deliveryCore_,
+                             exceptionCallback_,
+                             std::move(*terminalError_));
+        return;
+    }
     if (ok && status_.ok())
     {
-        deliverGrpcFinished(finishedCallback_, resultFromGrpcStatus(status_));
+        deliverGrpcFinished(deliveryCore_,
+                            finishedCallback_,
+                            resultFromGrpcStatus(status_));
     }
     else if (status_.ok())
     {
         deliverGrpcException(
+            deliveryCore_,
             exceptionCallback_,
             makeGrpcLocalException(
                 GrpcErrorCode::kCancelled,
@@ -744,7 +838,8 @@ void GrpcServerStreamCallState::deliverTerminal(bool ok)
     }
     else
     {
-        deliverGrpcException(exceptionCallback_,
+        deliverGrpcException(deliveryCore_,
+                             exceptionCallback_,
                              exceptionFromGrpcStatus(method_, status_));
     }
 }
@@ -799,17 +894,20 @@ void GrpcServerStreamCallState::onCompletion(GrpcOpKind kind, bool ok)
                 std::string bytes = bytesFromByteBuffer(currentBuffer_);
                 if (grpcRequestBytesExceed(maxResponseBytes_, bytes.size()))
                 {
+                    terminalError_ = makeGrpcLocalException(
+                        GrpcErrorCode::kResourceExhausted,
+                        method_,
+                        "stream message exceeds maxResponseBytes");
                     if (context_)
                     {
                         context_->TryCancel();
                     }
-                    finishLocally(makeGrpcLocalException(
-                        GrpcErrorCode::kResourceExhausted,
-                        method_,
-                        "stream message exceeds maxResponseBytes"));
+                    beginFinish();
                     break;
                 }
-                deliverGrpcMessage(messageCallback_, std::move(bytes));
+                deliverGrpcMessage(deliveryCore_,
+                                   messageCallback_,
+                                   std::move(bytes));
             }
             if (finished_.load())
             {
@@ -847,7 +945,8 @@ GrpcClientStreamCallState::GrpcClientStreamCallState(
     int64_t maxRequestBytes,
     int64_t maxResponseBytes,
     GrpcBytesResultCallback resultCallback,
-    GrpcExceptionCallback exceptionCallback)
+    GrpcExceptionCallback exceptionCallback,
+    std::shared_ptr<GrpcDeliveryCore> deliveryCore)
     : channel_(std::move(channel)),
       completionQueue_(std::move(completionQueue)),
       method_(std::move(method)),
@@ -857,7 +956,8 @@ GrpcClientStreamCallState::GrpcClientStreamCallState(
       maxRequestBytes_(maxRequestBytes),
       maxResponseBytes_(maxResponseBytes),
       resultCallback_(std::move(resultCallback)),
-      exceptionCallback_(std::move(exceptionCallback))
+      exceptionCallback_(std::move(exceptionCallback)),
+      deliveryCore_(std::move(deliveryCore))
 {
 }
 
@@ -867,7 +967,7 @@ void GrpcClientStreamCallState::finishLocally(GrpcException &&error)
     {
         return;
     }
-    deliverGrpcException(exceptionCallback_, error);
+    deliverGrpcException(deliveryCore_, exceptionCallback_, error);
 }
 
 bool GrpcClientStreamCallState::start()
@@ -1074,6 +1174,7 @@ void GrpcClientStreamCallState::onCompletion(GrpcOpKind kind, bool ok)
             if (responseOversize_)
             {
                 deliverGrpcException(
+                    deliveryCore_,
                     exceptionCallback_,
                     makeGrpcLocalException(
                         GrpcErrorCode::kResourceExhausted,
@@ -1082,13 +1183,15 @@ void GrpcClientStreamCallState::onCompletion(GrpcOpKind kind, bool ok)
             }
             else if (status_.ok() && hasResponse_)
             {
-                deliverGrpcBytesResult(resultCallback_,
+                deliverGrpcBytesResult(deliveryCore_,
+                                       resultCallback_,
                                        responseBytes_,
                                        resultFromGrpcStatus(status_));
             }
             else if (status_.ok())
             {
                 deliverGrpcException(
+                    deliveryCore_,
                     exceptionCallback_,
                     makeGrpcLocalException(
                         GrpcErrorCode::kUnknown,
@@ -1097,7 +1200,8 @@ void GrpcClientStreamCallState::onCompletion(GrpcOpKind kind, bool ok)
             }
             else
             {
-                deliverGrpcException(exceptionCallback_,
+                deliverGrpcException(deliveryCore_,
+                                     exceptionCallback_,
                                      exceptionFromGrpcStatus(method_, status_));
             }
             break;
@@ -1133,7 +1237,8 @@ GrpcBidiStreamCallState::GrpcBidiStreamCallState(
     int64_t maxResponseBytes,
     GrpcBytesMessageCallback messageCallback,
     GrpcFinishedCallback finishedCallback,
-    GrpcExceptionCallback exceptionCallback)
+    GrpcExceptionCallback exceptionCallback,
+    std::shared_ptr<GrpcDeliveryCore> deliveryCore)
     : channel_(std::move(channel)),
       completionQueue_(std::move(completionQueue)),
       method_(std::move(method)),
@@ -1144,7 +1249,8 @@ GrpcBidiStreamCallState::GrpcBidiStreamCallState(
       maxResponseBytes_(maxResponseBytes),
       messageCallback_(std::move(messageCallback)),
       finishedCallback_(std::move(finishedCallback)),
-      exceptionCallback_(std::move(exceptionCallback))
+      exceptionCallback_(std::move(exceptionCallback)),
+      deliveryCore_(std::move(deliveryCore))
 {
 }
 
@@ -1154,7 +1260,7 @@ void GrpcBidiStreamCallState::finishLocally(GrpcException &&error)
     {
         return;
     }
-    deliverGrpcException(exceptionCallback_, error);
+    deliverGrpcException(deliveryCore_, exceptionCallback_, error);
 }
 
 bool GrpcBidiStreamCallState::start()
@@ -1230,7 +1336,8 @@ void GrpcBidiStreamCallState::driveWrite()
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!started_ || writeOutstanding_ || finishIssued_ ||
-            writeSideDone_ || finished_.load())
+            writeSideDone_ || terminalError_.has_value() ||
+            finished_.load())
         {
             return;
         }
@@ -1346,17 +1453,24 @@ void GrpcBidiStreamCallState::onCompletion(GrpcOpKind kind, bool ok)
                 std::string bytes = bytesFromByteBuffer(currentBuffer_);
                 if (grpcRequestBytesExceed(maxResponseBytes_, bytes.size()))
                 {
+                    {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        terminalError_ = makeGrpcLocalException(
+                            GrpcErrorCode::kResourceExhausted,
+                            method_,
+                            "stream message exceeds maxResponseBytes");
+                        readDone_ = true;
+                    }
                     if (context_)
                     {
                         context_->TryCancel();
                     }
-                    finishLocally(makeGrpcLocalException(
-                        GrpcErrorCode::kResourceExhausted,
-                        method_,
-                        "stream message exceeds maxResponseBytes"));
+                    maybeFinish();
                     break;
                 }
-                deliverGrpcMessage(messageCallback_, std::move(bytes));
+                deliverGrpcMessage(deliveryCore_,
+                                   messageCallback_,
+                                   std::move(bytes));
                 std::lock_guard<std::mutex> lock(mutex_);
                 if (!readDone_ && !finishIssued_ && !finished_.load() &&
                     !shuttingDown_->load())
@@ -1381,15 +1495,17 @@ void GrpcBidiStreamCallState::onCompletion(GrpcOpKind kind, bool ok)
         }
         case GrpcOpKind::kWrite:
         {
+            bool stopWrite = false;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 writeOutstanding_ = false;
-                if (!ok)
+                stopWrite = !ok || terminalError_.has_value();
+                if (stopWrite)
                 {
                     writeSideDone_ = true;
                 }
             }
-            if (ok)
+            if (!stopWrite)
             {
                 driveWrite();
             }
@@ -1414,14 +1530,30 @@ void GrpcBidiStreamCallState::onCompletion(GrpcOpKind kind, bool ok)
             {
                 return;
             }
+            {
+                std::optional<GrpcException> terminalError;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    terminalError = terminalError_;
+                }
+                if (terminalError)
+                {
+                    deliverGrpcException(deliveryCore_,
+                                         exceptionCallback_,
+                                         std::move(*terminalError));
+                    break;
+                }
+            }
             if (ok && status_.ok())
             {
-                deliverGrpcFinished(finishedCallback_,
+                deliverGrpcFinished(deliveryCore_,
+                                    finishedCallback_,
                                     resultFromGrpcStatus(status_));
             }
             else if (status_.ok())
             {
                 deliverGrpcException(
+                    deliveryCore_,
                     exceptionCallback_,
                     makeGrpcLocalException(
                         GrpcErrorCode::kCancelled,
@@ -1430,7 +1562,8 @@ void GrpcBidiStreamCallState::onCompletion(GrpcOpKind kind, bool ok)
             }
             else
             {
-                deliverGrpcException(exceptionCallback_,
+                deliverGrpcException(deliveryCore_,
+                                     exceptionCallback_,
                                      exceptionFromGrpcStatus(method_, status_));
             }
             break;
@@ -1686,29 +1819,7 @@ void GrpcClientImpl::deliverExceptionAsync(GrpcException &&error,
                  error = std::move(error)]() mutable {
         internal::deliverGrpcException(callback, error);
     };
-    bool stopped = false;
-    {
-        std::lock_guard<std::mutex> lock(deliveryCore_->mutex);
-        stopped = deliveryCore_->stop;
-        if (!stopped)
-        {
-            deliveryCore_->queue.push_back(std::move(work));
-        }
-    }
-    if (stopped)
-    {
-        try
-        {
-            std::thread(std::move(work)).detach();
-        }
-        catch (...)
-        {
-            LOG_ERROR << "gRPC: failed to deliver exception callback "
-                         "during shutdown";
-        }
-        return;
-    }
-    deliveryCore_->cv.notify_one();
+    internal::enqueueGrpcDelivery(deliveryCore_, std::move(work));
 }
 
 void GrpcClientImpl::registerCall(
@@ -1909,7 +2020,8 @@ GrpcCallHandlePtr GrpcClientImpl::startUnaryCall(
         shuttingDownFlag_,
         maxResponseBytes(),
         std::move(resultCallback),
-        std::move(exceptionCallback));
+        std::move(exceptionCallback),
+        deliveryCore_);
     registerCall(state);
     if (!state->start(std::move(requestBytes)))
     {
@@ -1950,7 +2062,8 @@ GrpcCallHandlePtr GrpcClientImpl::startServerStreamCall(
         maxResponseBytes(),
         std::move(messageCallback),
         std::move(finishedCallback),
-        std::move(exceptionCallback));
+        std::move(exceptionCallback),
+        deliveryCore_);
     registerCall(state);
     if (!state->start(std::move(requestBytes)))
     {
@@ -1986,7 +2099,8 @@ GrpcClientImpl::startClientStreamCall(
         maxRequestBytes(),
         maxResponseBytes(),
         std::move(resultCallback),
-        std::move(exceptionCallback));
+        std::move(exceptionCallback),
+        deliveryCore_);
     registerCall(state);
     if (!state->start())
     {
@@ -2022,7 +2136,8 @@ std::shared_ptr<GrpcBidiStreamHandleBase> GrpcClientImpl::startBidiStreamCall(
         maxResponseBytes(),
         std::move(messageCallback),
         std::move(finishedCallback),
-        std::move(exceptionCallback));
+        std::move(exceptionCallback),
+        deliveryCore_);
     registerCall(state);
     if (!state->start())
     {

@@ -20,9 +20,9 @@ void DbClientManager::addDbClient(const DbConfig &)
 
 bool DbClientManager::areAllDbClientsAvailable() const noexcept
 {
-    LOG_FATAL << "No database is supported by drogon, please install the "
+    LOG_ERROR << "No database is supported by drogon, please install the "
                  "database development library first.";
-    abort();
+    return false;
 }
 
 DbClientManager::~DbClientManager()

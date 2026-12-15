@@ -35,14 +35,14 @@ Result::SizeType PostgreSQLResultImpl::affectedRows() const noexcept
 Result::RowSizeType PostgreSQLResultImpl::columnNumber(
     const char colName[]) const
 {
-    auto ptr = const_cast<PGresult *>(result_.get());
-    if (ptr)
+    if (result_)
     {
-        auto N = PQfnumber(ptr, colName);
-        if (N == -1)
-            throw RangeError(std::string("there is no column named ") +
-                             colName);
-        return N;
+        auto iter = columnIndex_.find(std::string_view{colName});
+        if (iter != columnIndex_.end())
+        {
+            return iter->second;
+        }
+        throw RangeError(std::string("there is no column named ") + colName);
     }
     throw "nullptr result";
 }

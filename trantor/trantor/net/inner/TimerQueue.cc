@@ -154,6 +154,14 @@ void TimerQueue::reset()
         }
     });
 }
+void TimerQueue::resetAfterFork()
+{
+    // An inherited timerfd is shared with the parent process;
+    // recreate it exactly like reset() (runInLoop executes inline
+    // when already on the loop thread, as in the pre-loop fork
+    // path, and queues otherwise).
+    reset();
+}
 #endif
 TimerQueue::~TimerQueue()
 {

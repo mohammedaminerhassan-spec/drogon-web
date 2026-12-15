@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdint>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -49,6 +50,22 @@ int64_t expiryFromNow(std::chrono::milliseconds ttl)
         return (std::numeric_limits<int64_t>::max)();
     }
     return now + span;
+}
+
+// +-50% jitter so concurrent waiters on one key do not retry in
+// phase (thundering herd on the lock backend).
+std::chrono::milliseconds jitteredSleep(std::chrono::milliseconds base)
+{
+    if (base.count() <= 0)
+        return base;
+    thread_local std::mt19937_64 rng(
+        std::random_device{}() ^
+        (std::hash<std::thread::id>{}(std::this_thread::get_id()) << 32));
+    std::uniform_real_distribution<double> dist(0.5, 1.5);
+    const double value =
+        static_cast<double>(base.count()) * dist(rng);
+    const int64_t ms = static_cast<int64_t>(value);
+    return std::chrono::milliseconds(ms < 1 ? 1 : ms);
 }
 
 #ifndef USE_REDIS
@@ -168,9 +185,12 @@ std::optional<LockToken> DistLock::acquire(
     const std::chrono::milliseconds kMaxBackoff{250};
     const auto deadline = std::chrono::steady_clock::now() + waitTimeout;
     std::chrono::milliseconds backoff = kInitialBackoff;
+    // One owner token for all attempts of this acquire call
+    // (previously a fresh secure-random token per retry).
+    const std::string ownerToken = getSecureTokenHex(16);
     for (;;)
     {
-        auto token = tryLock(key, ttl);
+        auto token = tryLockWithOwnerToken(key, ttl, ownerToken);
         if (token.has_value())
         {
             return token;
@@ -183,7 +203,11 @@ std::optional<LockToken> DistLock::acquire(
         const auto remaining =
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 deadline - now);
-        std::this_thread::sleep_for((std::min)(backoff, remaining));
+        auto sleepFor = jitteredSleep((std::min)(backoff, remaining));
+        if (sleepFor > remaining)
+            sleepFor = remaining;
+        if (sleepFor.count() > 0)
+            std::this_thread::sleep_for(sleepFor);
         backoff = (std::min)(backoff * 2, kMaxBackoff);
     }
 }
@@ -200,14 +224,24 @@ std::optional<LockToken> RedisDistLock::tryLock(
     const std::string &key,
     std::chrono::milliseconds ttl)
 {
+    return tryLockWithOwnerToken(key, ttl, "");
+}
+
+std::optional<LockToken> RedisDistLock::tryLockWithOwnerToken(
+    const std::string &key,
+    std::chrono::milliseconds ttl,
+    const std::string &ownerTokenParam)
+{
     validateKey(key);
     validateTtl(ttl);
 #ifndef USE_REDIS
     (void)key;
     (void)ttl;
+    (void)ownerTokenParam;
     throwRedisUnavailable();
 #else
-    const std::string ownerToken = getSecureTokenHex(16);
+    const std::string ownerToken =
+        ownerTokenParam.empty() ? getSecureTokenHex(16) : ownerTokenParam;
     const std::string lockKey = redisLockKey(key);
     const std::string fenceKey = redisFenceKey(key);
     const std::string ttlMs = std::to_string(ttl.count());
@@ -514,6 +548,14 @@ bool PgDistLock::sessionStillHoldsLocked(const std::string &key, bool &lost)
 std::optional<LockToken> PgDistLock::tryLock(const std::string &key,
                                              std::chrono::milliseconds ttl)
 {
+    return tryLockWithOwnerToken(key, ttl, "");
+}
+
+std::optional<LockToken> PgDistLock::tryLockWithOwnerToken(
+    const std::string &key,
+    std::chrono::milliseconds ttl,
+    const std::string &ownerTokenParam)
+{
     validateKey(key);
     validateTtl(ttl);
     std::lock_guard<std::mutex> lock(mutex_);
@@ -525,7 +567,8 @@ std::optional<LockToken> PgDistLock::tryLock(const std::string &key,
     }
     ensureFencingSequenceLocked();
 
-    const std::string ownerToken = getSecureTokenHex(16);
+    const std::string ownerToken =
+        ownerTokenParam.empty() ? getSecureTokenHex(16) : ownerTokenParam;
     orm::Result lockResult = client_->execSqlSync(pgTryLockSql(), key);
     if (lockResult.empty())
     {

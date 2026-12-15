@@ -225,19 +225,27 @@ bool WebSocketConnectionImpl::compressMessage(const char *data,
         out.clear();
         return false;
     }
-    out.resize(static_cast<size_t>(bound));
+    // Deflate into the reused scratch (size kept == capacity, so
+    // only capacity growth ever memsets) instead of resizing the
+    // output string to the worst-case bound, which value-initialized
+    // (memset) the whole buffer before every message.
+    if (deflateScratch_.capacity() < static_cast<size_t>(bound))
+    {
+        deflateScratch_.reserve(static_cast<size_t>(bound));
+        deflateScratch_.resize(deflateScratch_.capacity());
+    }
     zs.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(data));
     zs.avail_in = static_cast<uInt>(len);
-    zs.next_out = reinterpret_cast<Bytef *>(out.data());
+    zs.next_out = reinterpret_cast<Bytef *>(deflateScratch_.data());
     zs.avail_out = static_cast<uInt>(bound);
     const int ret = deflate(&zs, Z_SYNC_FLUSH);
     const size_t produced = static_cast<size_t>(zs.total_out);
-    if (ret != Z_OK)
+    if (ret != Z_OK || produced > static_cast<size_t>(bound))
     {
         out.clear();
         return false;
     }
-    out.resize(produced);
+    out.assign(deflateScratch_.data(), produced);
     static constexpr char kFlushTail[4] = {0x00, 0x00, static_cast<char>(0xFF),
                                            static_cast<char>(0xFF)};
     if (produced < 4 || std::memcmp(out.data() + produced - 4, kFlushTail, 4) != 0)

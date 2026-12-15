@@ -33,7 +33,9 @@ struct CompletedRecord
     std::string fingerprint;
     int status{0};
     std::string contentType;
-    std::string body;
+    // Shared immutable body: lookup/replay copies become refcount
+    // bumps instead of up-to-maxStoredBodyBytes string copies.
+    std::shared_ptr<const std::string> body;
     std::vector<std::pair<std::string, std::string>> headers;
 };
 
@@ -100,7 +102,8 @@ HttpResponsePtr replayRecord(const CompletedRecord &record)
         resp->setContentTypeString(record.contentType);
     for (const auto &header : record.headers)
         resp->addHeader(header.first, header.second);
-    resp->setBody(record.body);
+    if (record.body)
+        resp->setBody(*record.body);
     resp->addHeader("X-Idempotency-Replayed", "true");
     return resp;
 }
@@ -112,7 +115,8 @@ CompletedRecord captureRecord(const HttpResponsePtr &resp,
     record.fingerprint = fingerprint;
     record.status = static_cast<int>(resp->statusCode());
     record.contentType = resp->getHeader("content-type");
-    record.body = std::string(resp->getBody());
+    record.body =
+        std::make_shared<const std::string>(std::string(resp->getBody()));
     for (const char *name : {"location", "etag", "cache-control"})
     {
         const auto &value = resp->getHeader(name);
@@ -213,8 +217,16 @@ struct LookupResult
 LookupResult memoryLookup(MemoryStore &store, const std::string &key)
 {
     std::lock_guard<std::mutex> lock(store.mutex);
-    if (auto record = store.completed.get(key))
-        return {LookupState::Found, std::move(*record)};
+    LookupResult found;
+    // withValue copies only the (now shared-body) record metadata
+    // instead of the whole cached body.
+    if (store.completed.withValue(
+            key,
+            [&found](const CompletedRecord &record) {
+                found = {LookupState::Found, record};
+                return true;
+            }))
+        return found;
     if (store.inflight.find(key) != store.inflight.end())
         return {LookupState::Inflight, std::nullopt};
     return {};
@@ -258,7 +270,8 @@ std::string redisRecordToJson(const std::string &fingerprint,
         root["state"] = JsonValue("done");
         root["status"] = JsonValue(done->status);
         root["ct"] = JsonValue(done->contentType);
-        root["body"] = JsonValue(done->body);
+        root["body"] =
+            JsonValue(done->body ? *done->body : std::string{});
         JsonValue headers(JsonValue::Type::Array);
         for (const auto &header : done->headers)
         {
@@ -291,7 +304,10 @@ std::optional<CompletedRecord> completedFromRedis(const JsonValue &root)
     if (root.isMember("ct") && root["ct"].isString())
         record.contentType = root["ct"].asString();
     if (root.isMember("body") && root["body"].isString())
-        record.body = root["body"].asString();
+    {
+        record.body = std::make_shared<const std::string>(
+            root["body"].asString());
+    }
     if (root.isMember("headers") && root["headers"].isArray())
     {
         for (const auto &entry : root["headers"])

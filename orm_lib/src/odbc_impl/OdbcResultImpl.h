@@ -32,6 +32,12 @@ class OdbcResultImpl : public ResultImpl
 
   private:
     friend class OdbcConnection;
+    struct PreparedMeta
+    {
+        std::vector<std::string> columnNames;
+        detail::ColumnIndexMap columnNamesMap;
+        std::vector<ColumnMeta> columnMetas;
+    };
     struct Cell
     {
         size_t offset{0};
@@ -69,8 +75,9 @@ class OdbcResultImpl : public ResultImpl
     std::string arena_;
     std::vector<Cell> cells_;
     size_t columnCount_{0};
+    std::shared_ptr<const PreparedMeta> meta_;
     std::vector<std::string> columnNames_;
-    std::unordered_map<std::string, size_t> columnNamesMap_;
+    detail::ColumnIndexMap columnNamesMap_;
     std::vector<ColumnMeta> columnMeta_;
     size_t affectedRows_{0};
 };

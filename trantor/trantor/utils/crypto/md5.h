@@ -2,7 +2,7 @@
 #define MD5_H
 #include <stddef.h>
 #include <stdint.h>
-#define MD5_BLOCK_SIZE 32
+#define MD5_BLOCK_SIZE 64
 
 typedef struct
 {

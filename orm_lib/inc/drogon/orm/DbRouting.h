@@ -3,8 +3,11 @@
 #include <drogon/exports.h>
 #include <drogon/orm/DbClient.h>
 #include <trantor/utils/NonCopyable.h>
+#include <atomic>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -69,10 +72,16 @@ class DROGON_EXPORT DbRouting : public trantor::NonCopyable
   private:
     DbRouting() = default;
     DbClientPtr pickReplicaLocked(const std::string &logicalName) const;
-    mutable std::mutex mutex_;
+    std::shared_ptr<std::atomic<size_t>> counterForLocked(
+        const std::string &logicalName);
+    mutable std::shared_mutex mutex_;
     std::unordered_map<std::string, DbClientPtr> primaries_;
     std::unordered_map<std::string, std::vector<DbClientPtr>> replicas_;
-    mutable std::unordered_map<std::string, size_t> roundRobin_;
+    // Reverse index so readClientFor(primary) is O(1) instead of a scan.
+    std::unordered_map<DbClient *, std::string> primaryNameByClient_;
+    mutable std::unordered_map<std::string,
+                               std::shared_ptr<std::atomic<size_t>>>
+        roundRobin_;
     ShardRouter shardRouter_;
 };
 

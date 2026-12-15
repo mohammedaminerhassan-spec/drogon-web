@@ -4,6 +4,8 @@
 #include <drogon/nosql/KafkaProducer.h>
 #include <trantor/utils/NonCopyable.h>
 #include <atomic>
+#include <iterator>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -42,7 +44,15 @@ class KafkaProducerImpl final
         KafkaExceptionCallback exceptionCallback;
     };
 
-    rd_kafka_topic_t *topicFor(const std::string &topic);
+    // Handle pins the topic against cache eviction (which needs the
+    // unique lock) for as long as the caller is inside producev.
+    struct TopicHandle
+    {
+        rd_kafka_topic_t *topic{nullptr};
+        std::shared_lock<std::shared_mutex> lock;
+    };
+    static constexpr size_t kMaxCachedTopics = 1024;
+    TopicHandle topicFor(const std::string &topic);
     // Returns true when an event was handled.
     bool pollOnce(int timeoutMs);
     void handleEvent(rd_kafka_event_t *event);
@@ -50,7 +60,14 @@ class KafkaProducerImpl final
 
     kafka_internal::RdKafkaPtr rk_;
     rd_kafka_queue_t *queue_{nullptr};
-    std::map<std::string, rd_kafka_topic_t *> topics_;
+    // Bounded topic cache: topicOrder_ front is least-recently-used.
+    // Eviction destroys the librdkafka topic object, but only while no
+    // messages are in flight.
+    std::map<std::string,
+             std::pair<rd_kafka_topic_t *,
+                       std::list<std::string>::iterator>>
+        topics_;
+    std::list<std::string> topicOrder_;
     std::shared_mutex topicsMutex_;
     std::mutex statsMutex_;
     KafkaStatsCallback statsCallback_;

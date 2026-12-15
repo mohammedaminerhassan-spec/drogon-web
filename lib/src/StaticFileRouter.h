@@ -5,7 +5,9 @@
 #include <drogon/CacheMap.h>
 #include <drogon/IOThreadStorage.h>
 #include <cstdint>
+#include <ctime>
 #include <functional>
+#include <optional>
 #include <set>
 #include <string>
 #include <memory>
@@ -13,6 +15,21 @@
 
 namespace drogon
 {
+// One stat result threaded from route() into the static responder so
+// a request pays for a single stat/upfront probe instead of repeated
+// status/canonical/stat calls at each layer.
+struct FileStat
+{
+    size_t fileSize_{0};
+    std::tm modifiedTime_{};
+    std::string modifiedTimeStr_;
+    bool timeStrFormatted_{false};
+    std::int64_t mtimeSec_{0};
+    std::int64_t mtimeNsec_{0};
+    std::uint64_t ino_{0};
+    std::uint64_t dev_{0};
+};
+
 class StaticFileRouter
 {
   public:
@@ -112,7 +129,8 @@ class StaticFileRouter
         const std::string &filePath,
         const HttpRequestImplPtr &req,
         std::function<void(const HttpResponsePtr &)> &&callback,
-        const std::string_view &defaultContentType);
+        const std::string_view &defaultContentType,
+        std::optional<FileStat> preStat = std::nullopt);
     struct CachedFileStat
     {
         bool valid_{false};
@@ -203,6 +221,11 @@ class StaticFileRouter
             }
         }
     };
+
+    // Resolves a Location's real/canonical root paths and root fd
+    // exactly once (at init); route() only calls this as a no-op
+    // fallback for locations registered after init.
+    void ensureLocationResolved(Location &location);
 
     std::shared_ptr<IOThreadStorage<std::vector<Location>>> ioLocationsPtr_;
     std::vector<Location> locations_;

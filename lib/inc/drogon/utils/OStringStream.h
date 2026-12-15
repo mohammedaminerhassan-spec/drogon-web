@@ -2,6 +2,8 @@
 #include <string>
 #include <sstream>
 #include <string_view>
+#include <charconv>
+#include <type_traits>
 
 namespace drogon
 {
@@ -18,6 +20,21 @@ struct CanConvertToString<
     std::void_t<decltype(std::to_string(std::declval<T>()))>> : std::true_type
 {
 };
+
+#if defined(__cpp_lib_to_chars) && (__cpp_lib_to_chars >= 201611L)
+template <typename T>
+inline constexpr bool kOStringHasFloatingToChars =
+    requires(char *first, char *last, T value) {
+        std::to_chars(first,
+                      last,
+                      value,
+                      std::chars_format::general,
+                      6);
+    };
+#else
+template <typename T>
+inline constexpr bool kOStringHasFloatingToChars = false;
+#endif
 }
 
 class OStringStream
@@ -33,7 +50,20 @@ class OStringStream
     template <typename T>
     OStringStream &operator<<(T &&value)
     {
-        if constexpr (internal::CanConvertToString<T>::value)
+        using Decayed = std::decay_t<T>;
+        if constexpr (std::is_same_v<Decayed, bool> ||
+                      std::is_integral_v<Decayed>)
+        {
+            appendInteger(value);
+            return *this;
+        }
+        else if constexpr (std::is_same_v<Decayed, double> ||
+                           std::is_same_v<Decayed, float>)
+        {
+            appendFloating(value);
+            return *this;
+        }
+        else if constexpr (internal::CanConvertToString<T>::value)
         {
             buffer_.append(std::to_string(std::forward<T>(value)));
             return *this;
@@ -74,39 +104,33 @@ class OStringStream
 
     OStringStream &operator<<(std::string &&str)
     {
-        buffer_.append(std::move(str));
+        // std::string::append has no move overload; append the
+        // characters (the previous std::move here was a no-op).
+        buffer_.append(str);
         return *this;
     }
 
     OStringStream &operator<<(const double &d)
     {
-        std::stringstream ss;
-        ss << d;
-        buffer_.append(ss.str());
+        appendFloating(d);
         return *this;
     }
 
     OStringStream &operator<<(const float &f)
     {
-        std::stringstream ss;
-        ss << f;
-        buffer_.append(ss.str());
+        appendFloating(f);
         return *this;
     }
 
     OStringStream &operator<<(double &&d)
     {
-        std::stringstream ss;
-        ss << d;
-        buffer_.append(ss.str());
+        appendFloating(d);
         return *this;
     }
 
     OStringStream &operator<<(float &&f)
     {
-        std::stringstream ss;
-        ss << f;
-        buffer_.append(ss.str());
+        appendFloating(f);
         return *this;
     }
 
@@ -131,6 +155,73 @@ class OStringStream
     }
 
   private:
+    // Stack buffer + to_chars: no allocation or iostream state per
+    // insertion. Integer output matches std::to_string (including
+    // bool as 1/0 and char as its numeric code, via the long long
+    // cast mirroring integer promotion in std::to_string calls).
+    template <typename T>
+    void appendInteger(T value)
+    {
+        using Decayed = std::decay_t<T>;
+        if constexpr (std::is_same_v<Decayed, bool>)
+        {
+            buffer_.push_back(value ? '1' : '0');
+            return;
+        }
+        char buf[32];
+        std::to_chars_result result;
+        if constexpr (std::is_signed_v<Decayed>)
+        {
+            result = std::to_chars(buf,
+                                   buf + sizeof(buf),
+                                   static_cast<long long>(value));
+            if (result.ec != std::errc{})
+                buffer_.append(
+                    std::to_string(static_cast<long long>(value)));
+            else
+                buffer_.append(buf, static_cast<size_t>(result.ptr - buf));
+        }
+        else
+        {
+            result = std::to_chars(buf,
+                                   buf + sizeof(buf),
+                                   static_cast<unsigned long long>(value));
+            if (result.ec != std::errc{})
+                buffer_.append(std::to_string(
+                    static_cast<unsigned long long>(value)));
+            else
+                buffer_.append(buf, static_cast<size_t>(result.ptr - buf));
+        }
+    }
+
+    // Precision 6 with general format matches the iostream default
+    // (6 significant digits) previously produced via stringstream,
+    // without constructing one per insertion.
+    template <typename T>
+    void appendFloating(T value)
+    {
+        using Decayed = std::decay_t<T>;
+        if constexpr (internal::kOStringHasFloatingToChars<Decayed>)
+        {
+            char buf[64];
+            const auto result =
+                std::to_chars(buf,
+                              buf + sizeof(buf),
+                              value,
+                              std::chars_format::general,
+                              6);
+            if (result.ec == std::errc{})
+            {
+                buffer_.append(buf,
+                                 static_cast<size_t>(result.ptr - buf));
+                return;
+            }
+        }
+        std::stringstream ss;
+        ss << value;
+        buffer_.append(ss.str());
+    }
+
     std::string buffer_;
 };
 }

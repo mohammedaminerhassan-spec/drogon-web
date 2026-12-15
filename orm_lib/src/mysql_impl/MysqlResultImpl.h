@@ -252,7 +252,7 @@ class MysqlResultImpl : public ResultImpl
                                            f.length,
                                            f.decimals});
             }
-            initFromFields(fields);
+            meta_ = buildMeta(std::move(fields));
         }
 
         if (size() > 0)
@@ -277,21 +277,31 @@ class MysqlResultImpl : public ResultImpl
             }
         }
     }
+    struct PreparedMeta
+    {
+        std::vector<FieldInfo> fields;
+        std::vector<std::string> fieldNames;
+        std::vector<ColumnMeta> columnMetas;
+        std::shared_ptr<detail::ColumnIndexMap> fieldsMap;
+    };
+    static std::shared_ptr<const PreparedMeta> buildMeta(
+        std::vector<FieldInfo> fields);
+
     MysqlResultImpl(
-        std::vector<FieldInfo> fields,
+        std::shared_ptr<const PreparedMeta> meta,
         OwnedData rows,
         SizeType affectedRows,
         unsigned long long insertId) noexcept
-        : rowsNumber_(fields.empty()
+        : rowsNumber_(!meta || meta->fields.empty()
                           ? 0
-                          : rows.cells.size() / fields.size()),
-          fieldsNumber_(fields.size()),
+                          : rows.cells.size() / meta->fields.size()),
+          meta_(std::move(meta)),
+          fieldsNumber_(meta_ ? meta_->fields.size() : 0),
           affectedRows_(affectedRows),
           insertId_(insertId),
           ownedData_(std::move(rows)),
           owned_(true)
     {
-        initFromFields(fields);
     }
 
     SizeType size() const noexcept override;
@@ -306,32 +316,42 @@ class MysqlResultImpl : public ResultImpl
     const ColumnMeta &columnMeta(SizeType column) const override;
 
   private:
-    void initFromFields(const std::vector<FieldInfo> &fields)
+    const std::shared_ptr<MYSQL_RES> result_;
+    const Result::SizeType rowsNumber_;
+    std::shared_ptr<const PreparedMeta> meta_;
+    const Result::RowSizeType fieldsNumber_;
+    const SizeType affectedRows_;
+    const unsigned long long insertId_;
+    std::vector<char **> rowPtrs_;
+    std::vector<unsigned long> rowLengths_;
+    OwnedData ownedData_;
+    bool owned_{false};
+};
+
+inline std::shared_ptr<const MysqlResultImpl::PreparedMeta>
+MysqlResultImpl::buildMeta(std::vector<FieldInfo> fields)
+{
+    auto meta = std::make_shared<PreparedMeta>();
+    meta->fields = fields;
+    meta->fieldNames.reserve(fields.size());
+    for (const auto &f : fields)
     {
-        fieldNames_.reserve(fields.size());
-        for (const auto &f : fields)
-        {
-            fieldNames_.push_back(f.name);
-        }
-        if (fields.empty())
-        {
-            return;
-        }
-        columnMeta_.resize(fields.size());
-
-        fieldsMapPtr_ =
-            std::make_shared<std::unordered_map<std::string, RowSizeType>>();
-        fieldsMapPtr_->reserve(fields.size());
-
-        for (RowSizeType i = 0; i < fieldsNumber_; ++i)
+        meta->fieldNames.push_back(f.name);
+    }
+    if (!fields.empty())
+    {
+        meta->columnMetas.resize(fields.size());
+        meta->fieldsMap = std::make_shared<detail::ColumnIndexMap>();
+        meta->fieldsMap->reserve(fields.size() * 2);
+        for (size_t i = 0; i < fields.size(); ++i)
         {
             const FieldInfo &f = fields[i];
-            auto &meta = columnMeta_[i];
-            meta.type = mysqlTypeToSql(f.type, f.flags, f.length);
+            auto &columnMeta = meta->columnMetas[i];
+            columnMeta.type = mysqlTypeToSql(f.type, f.flags, f.length);
             const char *typeName = mysqlFieldTypeToName(f.type, f.flags);
-            meta.nativeType = typeName ? typeName : "UNKNOWN";
-            meta.nullable = !(f.flags & NOT_NULL_FLAG);
-            meta.unsigned_ = (f.flags & UNSIGNED_FLAG) != 0;
+            columnMeta.nativeType = typeName ? typeName : "UNKNOWN";
+            columnMeta.nullable = !(f.flags & NOT_NULL_FLAG);
+            columnMeta.unsigned_ = (f.flags & UNSIGNED_FLAG) != 0;
             if (f.type == MYSQL_TYPE_VARCHAR ||
                 f.type == MYSQL_TYPE_VAR_STRING ||
                 f.type == MYSQL_TYPE_STRING || f.type == MYSQL_TYPE_BLOB ||
@@ -339,12 +359,12 @@ class MysqlResultImpl : public ResultImpl
                 f.type == MYSQL_TYPE_MEDIUM_BLOB ||
                 f.type == MYSQL_TYPE_LONG_BLOB || f.type == MYSQL_TYPE_BIT)
             {
-                meta.length = static_cast<int64_t>(f.length);
+                columnMeta.length = static_cast<int64_t>(f.length);
             }
             if (f.type == MYSQL_TYPE_DECIMAL ||
                 f.type == MYSQL_TYPE_NEWDECIMAL)
             {
-                meta.scale = static_cast<int>(f.decimals);
+                columnMeta.scale = static_cast<int>(f.decimals);
                 const unsigned int displayWidth = f.length;
                 const unsigned int signWidth =
                     (f.flags & UNSIGNED_FLAG) ? 0U : 1U;
@@ -353,34 +373,16 @@ class MysqlResultImpl : public ResultImpl
                 const unsigned int overhead = signWidth + decimalPointWidth;
                 if (displayWidth >= overhead + f.decimals)
                 {
-                    meta.precision =
+                    columnMeta.precision =
                         static_cast<int>(displayWidth - overhead);
                 }
             }
 
-            std::string fieldName = f.name;
-            std::transform(fieldName.begin(),
-                           fieldName.end(),
-                           fieldName.begin(),
-                           [](unsigned char c) { return tolower(c); });
-
-            (*fieldsMapPtr_)[fieldName] = i;
+            meta->fieldsMap->emplace(f.name, i);
         }
     }
-
-    const std::shared_ptr<MYSQL_RES> result_;
-    const Result::SizeType rowsNumber_;
-    std::vector<std::string> fieldNames_;
-    std::vector<ColumnMeta> columnMeta_;
-    const Result::RowSizeType fieldsNumber_;
-    const SizeType affectedRows_;
-    const unsigned long long insertId_;
-    std::shared_ptr<std::unordered_map<std::string, RowSizeType>> fieldsMapPtr_;
-    std::vector<char **> rowPtrs_;
-    std::vector<unsigned long> rowLengths_;
-    OwnedData ownedData_;
-    bool owned_{false};
-};
+    return meta;
+}
 
 }
 }

@@ -79,11 +79,11 @@ class TcpConnectionImpl : public TcpConnection,
             storage_[head_] = T{};
             ++head_;
             if (head_ == storage_.size())
-                releaseStorage();
+                releaseIfOversized();
         }
         void clear()
         {
-            releaseStorage();
+            releaseIfOversized();
         }
         bool eraseAt(size_t index)
         {
@@ -94,7 +94,7 @@ class TcpConnectionImpl : public TcpConnection,
                 storage_[i] = std::move(storage_[i + 1]);
             storage_.pop_back();
             if (empty())
-                releaseStorage();
+                releaseIfOversized();
             return true;
         }
         iterator begin()
@@ -136,11 +136,22 @@ class TcpConnectionImpl : public TcpConnection,
             if (storage_.capacity() == 0)
                 storage_.reserve(8);
         }
-        void releaseStorage()
+        // Retain drained storage up to a small slot count so a
+        // burst/quiet cycle does not free and regrow the vector;
+        // only oversized capacities are returned to the allocator.
+        void releaseIfOversized()
         {
-            std::vector<T>().swap(storage_);
+            if (storage_.capacity() > kRetainSlots)
+            {
+                std::vector<T>().swap(storage_);
+            }
+            else
+            {
+                storage_.clear();
+            }
             head_ = 0;
         }
+        static constexpr size_t kRetainSlots = 64;
         std::vector<T> storage_;
         size_t head_{0};
     };
@@ -176,7 +187,7 @@ class TcpConnectionImpl : public TcpConnection,
                       const InetAddress &peerAddr,
                       TLSPolicyPtr policy = nullptr,
                       SSLContextPtr ctx = nullptr,
-                      size_t readBufferInitCap = 512);
+                      size_t readBufferInitCap = 8192);
     ~TcpConnectionImpl() override;
     void sendv(std::vector<IoSlice> &&slices) override;
     void sendv(const IoSlice *slices, std::size_t count) override;
@@ -352,6 +363,16 @@ class TcpConnectionImpl : public TcpConnection,
   private:
     void extendLife();
     void releaseReadBufferIfOversized();
+    // Peak readableBytes() observed between release checks; drives
+    // slow-decay read-buffer retention (see .cc).
+    void noteReadBufferPeak();
+    size_t readBufferHighWater_{0};
+    // Cached sum of remainingBytes() over counting nodes in both
+    // write lists, maintained by appendQueued()/retrieveQueued().
+    // The TLS provider buffered bytes are added at query time (O(1)).
+    size_t queuedMemBytesCache_{0};
+    void appendQueued(BufferNode *node, const char *data, size_t len);
+    void retrieveQueued(BufferNode *node, size_t len);
     void sendFile(BufferNodePtr &&fileNode);
     size_t zcInFlightCount(BufferNode *node) const;
     void zcInFlightInc(BufferNode *node);
@@ -386,6 +407,10 @@ class TcpConnectionImpl : public TcpConnection,
     {
         BufferNodePtr node;
         std::chrono::steady_clock::time_point sentAt;
+        // Slice handed to MSG_ZEROCOPY; pinned on the node until the
+        // errqueue completion (or force-complete timeout) releases it.
+        const char *data{nullptr};
+        std::size_t len{0};
     };
     static constexpr size_t kZeroCopyMinBytes = 64 * 1024;
     NodeQueue<ZeroCopyPending> zcPending_;
@@ -415,6 +440,10 @@ class TcpConnectionImpl : public TcpConnection,
     {
         BufferNodePtr node;
         std::size_t submittedLen{0};
+        // Slice handed to io_uring SEND/SEND_ZC; pinned on the node
+        // until its CQE completion releases it.
+        const char *data{nullptr};
+        std::size_t len{0};
     };
     NodeQueue<UringSendPending> uringSendPending_;
     bool uringSendEnabled_{false};

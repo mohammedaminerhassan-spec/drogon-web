@@ -69,7 +69,8 @@ class MilvusClientImpl final
                const Operation &operation);
     void launch(MilvusResultCallback &&resultCallback,
                 MilvusExceptionCallback &&exceptionCallback,
-                Operation operation);
+                Operation operation,
+                size_t payloadBytes = 0);
     MilvusResult doPost(const std::string &path, const JsonValue &body);
 
     std::string baseUrl_;

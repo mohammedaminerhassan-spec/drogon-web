@@ -2,8 +2,12 @@
 #include <drogon/drogon.h>
 #include <drogon/plugins/AccessLogger.h>
 #include <drogon/plugins/RealIpResolver.h>
+#include <drogon/utils/JsonSerialize.h>
 #include <regex>
 #include <thread>
+#include <array>
+#include <charconv>
+#include <cstring>
 #if !defined _WIN32 && !defined __HAIKU__
 #include <unistd.h>
 #include <sys/syscall.h>
@@ -44,6 +48,78 @@
 
 using namespace drogon;
 using namespace drogon::plugin;
+
+namespace
+{
+// One clock reading per log line, shared by the date and
+// processing-time formatters (saved/restored around nested calls).
+thread_local trantor::Date logNowStorage;
+thread_local bool logNowValidStorage{false};
+trantor::Date currentLogNow()
+{
+    return logNowValidStorage ? logNowStorage : trantor::Date::now();
+}
+// Formats "ip:port" exactly like InetAddress::toIpPort() without
+// allocating a std::string. Returns a view into buf.
+std::string_view formatIpPort(const trantor::InetAddress &addr,
+                              char *buf,
+                              std::size_t cap)
+{
+    char *p = buf;
+    char *const end = buf + cap;
+    const auto appendByte = [&](char ch) {
+        if (p < end)
+            *p++ = ch;
+    };
+    const auto appendText = [&](std::string_view text) {
+        for (const char ch : text)
+            appendByte(ch);
+    };
+    const auto appendUnsigned = [&](unsigned value) {
+        char tmp[16];
+        const auto res = std::to_chars(tmp, tmp + sizeof(tmp), value);
+        appendText(std::string_view(tmp, static_cast<std::size_t>(res.ptr - tmp)));
+    };
+    if (addr.isIpV6())
+    {
+#ifdef _WIN32
+        const char *text = ::inet_ntop(AF_INET6,
+                                       (PVOID)addr.ip6NetEndian(),
+                                       p,
+                                       static_cast<int>(end - p));
+#else
+        const char *text = ::inet_ntop(AF_INET6,
+                                       addr.ip6NetEndian(),
+                                       p,
+                                       static_cast<socklen_t>(end - p));
+#endif
+        if (text != nullptr)
+            p += std::strlen(p);
+        if (p > end)
+            p = end;
+    }
+    else
+    {
+        const uint32_t net = addr.ipNetEndian();
+        unsigned char octets[4];
+        std::memcpy(octets, &net, sizeof(octets));
+        for (int i = 0; i < 4; ++i)
+        {
+            if (i > 0)
+                appendByte('.');
+            appendUnsigned(octets[i]);
+        }
+    }
+    appendByte(':');
+    appendUnsigned(addr.toPort());
+    return std::string_view(buf, static_cast<std::size_t>(p - buf));
+}
+bool isLiteralExemptPattern(std::string_view pattern)
+{
+    return pattern.find_first_of(".^$|()[]{}\\*+?") ==
+           std::string_view::npos;
+}
+}  // namespace
 
 bool AccessLogger::useRealIp_ = false;
 
@@ -106,40 +182,46 @@ void AccessLogger::initAndStart(const JsonValue &config)
 
     if (config.isMember("path_exempt"))
     {
+        // Partition patterns: metacharacter-free patterns are matched
+        // exactly (regex_match is a full match, so exact equality is
+        // equivalent); only patterns with regex metacharacters go
+        // through std::regex.
+        const auto addPattern = [this](const std::string &pattern,
+                                       std::vector<std::string> &regexParts) {
+            if (isLiteralExemptPattern(pattern))
+                exemptExact_.push_back(pattern);
+            else
+                regexParts.push_back(pattern);
+        };
+        std::vector<std::string> regexParts;
         if (config["path_exempt"].isArray())
         {
             const auto &exempts = config["path_exempt"];
-            size_t exemptsCount = exempts.size();
-            if (exemptsCount)
+            for (const auto &exempt : exempts)
             {
-                std::string regexString;
-                size_t len = 0;
-                for (const auto &exempt : exempts)
-                {
-                    assert(exempt.isString());
-                    len += exempt.size();
-                }
-                regexString.reserve((exemptsCount * (1 + 2)) - 1 + len);
-
-                const auto last = --exempts.end();
-                for (auto exempt = exempts.begin(); exempt != last; ++exempt)
-                    regexString.append("(")
-                        .append(exempt->asString())
-                        .append(")|");
-                regexString.append("(").append(last->asString()).append(")");
-
-                exemptRegex_ = std::regex(regexString);
-                regexFlag_ = true;
+                assert(exempt.isString());
+                addPattern(exempt.asString(), regexParts);
             }
         }
         else if (config["path_exempt"].isString())
         {
-            exemptRegex_ = std::regex(config["path_exempt"].asString());
-            regexFlag_ = true;
+            addPattern(config["path_exempt"].asString(), regexParts);
         }
         else
         {
             LOG_ERROR << "path_exempt must be a string or string array!";
+        }
+        if (!regexParts.empty())
+        {
+            std::string regexString;
+            for (size_t i = 0; i < regexParts.size(); ++i)
+            {
+                if (i > 0)
+                    regexString.append("|");
+                regexString.append("(").append(regexParts[i]).append(")");
+            }
+            exemptRegex_ = std::regex(regexString);
+            regexFlag_ = true;
         }
     }
 
@@ -240,17 +322,15 @@ void AccessLogger::initAndStart(const JsonValue &config)
     drogon::app().registerPreSendingAdvice(
         [this](const drogon::HttpRequestPtr &req,
                const drogon::HttpResponsePtr &resp) {
-            if (regexFlag_)
+            const auto &path = req->path();
+            for (const auto &exact : exemptExact_)
             {
-                if (!std::regex_match(req->path(), exemptRegex_))
-                {
-                    logging(LOG_RAW_TO(logIndex_), req, resp);
-                }
+                if (path == exact)
+                    return;
             }
-            else
-            {
-                logging(LOG_RAW_TO(logIndex_), req, resp);
-            }
+            if (regexFlag_ && std::regex_match(path, exemptRegex_))
+                return;
+            logging(LOG_RAW_TO(logIndex_), req, resp);
         });
 }
 
@@ -262,75 +342,125 @@ void AccessLogger::logging(trantor::LogStream &stream,
                            const drogon::HttpRequestPtr &req,
                            const drogon::HttpResponsePtr &resp)
 {
+    // Single clock reading for the whole line; formatters consult
+    // currentLogNow() instead of calling Date::now() themselves.
+    const auto savedNow = logNowStorage;
+    const auto savedValid = logNowValidStorage;
+    logNowStorage = trantor::Date::now();
+    logNowValidStorage = true;
+    const auto restoreNow = [&]() {
+        logNowStorage = savedNow;
+        logNowValidStorage = savedValid;
+    };
     if (jsonAuditMode_)
     {
-        JsonValue audit(JsonValue::Type::Object);
+        // Stream the audit object into a reused buffer (no DOM).
+        // Member order matches the previous std::map-backed
+        // JsonValue serialization (alphabetical by key).
+        thread_local std::string auditBuf;
+        auditBuf.clear();
         const auto start = req->creationDate();
-        const auto end = trantor::Date::now();
-        audit["ts_us"] = JsonValue(start.microSecondsSinceEpoch());
-        audit["method"] = JsonValue(
-            req->methodString() != nullptr
-                ? std::string(req->methodString())
-                : std::string{});
-        audit["path"] = JsonValue(std::string(req->path()));
-        audit["status"] =
-            JsonValue(static_cast<int64_t>(resp->statusCode()));
-        audit["latency_ms"] = JsonValue(
+        const auto &end = logNowStorage;
+        bool first = true;
+        const auto appendKey = [&](const char *key) {
+            if (!first)
+                auditBuf.push_back(',');
+            first = false;
+            auditBuf.push_back('"');
+            auditBuf.append(key);
+            auditBuf.append("\":");
+        };
+        const auto appendStringField = [&](const char *key,
+                                           std::string_view value) {
+            appendKey(key);
+            drogon::detail::appendJsonString(auditBuf, value, false);
+        };
+        const auto appendIntField = [&](const char *key, int64_t value) {
+            appendKey(key);
+            drogon::detail::appendJsonInteger(auditBuf, value);
+        };
+        auditBuf.push_back('{');
+        appendKey("latency_ms");
+        drogon::detail::appendJsonNumber(
+            auditBuf,
             static_cast<double>(end.microSecondsSinceEpoch() -
                                 start.microSecondsSinceEpoch()) /
-            1000.0);
-        audit["remote_addr"] = JsonValue(
-            useRealIp_ ? RealIpResolver::GetRealAddr(req).toIpPort()
-                       : req->peerAddr().toIpPort());
-        audit["response_bytes"] =
-            JsonValue(static_cast<int64_t>(resp->getBody().size()));
-        drogon::utils::TraceContext traceContext;
-        bool haveTraceContext = false;
-        if (const auto *current = drogon::utils::getCurrentTraceContext();
-            current != nullptr && current->isValid())
+                1000.0,
+            17,
+            false);
+        appendStringField(
+            "method",
+            req->methodString() != nullptr
+                ? std::string_view(req->methodString())
+                : std::string_view{});
+        appendStringField("path", req->path());
         {
-            traceContext = *current;
-            haveTraceContext = true;
+            char ipBuf[64];
+            const auto ipPort = formatIpPort(
+                useRealIp_ ? RealIpResolver::GetRealAddr(req)
+                           : req->peerAddr(),
+                ipBuf,
+                sizeof(ipBuf));
+            appendStringField("remote_addr", ipPort);
         }
-        else if (drogon::utils::parseTraceparent(
-                     req->getHeader("traceparent"), traceContext))
-        {
-            haveTraceContext = true;
-        }
-        if (haveTraceContext)
-        {
-            const auto traceparent =
-                drogon::utils::formatTraceparent(traceContext);
-            if (traceparent.size() >= 35)
-                audit["trace_id"] =
-                    JsonValue(traceparent.substr(3, 32));
-        }
+        appendIntField("response_bytes",
+                       static_cast<int64_t>(resp->getBody().size()));
+        appendIntField("status", static_cast<int64_t>(resp->statusCode()));
         if (auto attrs = req->attributes())
         {
             if (attrs->find("drogon.jwt.claims"))
             {
                 const auto claims =
                     attrs->get<JsonValue>("drogon.jwt.claims");
-                if (claims.isObject() && claims.isMember("sub") &&
-                    claims["sub"].isString())
-                {
-                    audit["subject"] = JsonValue(claims["sub"].asString());
-                }
+                const JsonValue *sub =
+                    claims.isObject() ? claims.find("sub") : nullptr;
+                if (sub != nullptr && sub->isString())
+                    appendStringField("subject", sub->asStringView());
             }
         }
+        {
+            drogon::utils::TraceContext parsedContext;
+            const drogon::utils::TraceContext *traceContext = nullptr;
+            if (const auto *current = drogon::utils::getCurrentTraceContext();
+                current != nullptr && current->isValid())
+            {
+                traceContext = current;
+            }
+            else if (drogon::utils::parseTraceparent(
+                         req->getHeader("traceparent"), parsedContext))
+            {
+                traceContext = &parsedContext;
+            }
+            if (traceContext != nullptr)
+            {
+                const auto traceparent =
+                    drogon::utils::formatTraceparent(*traceContext);
+                if (traceparent.size() >= 35)
+                    appendStringField(
+                        "trace_id",
+                        std::string_view(traceparent).substr(3, 32));
+            }
+        }
+        appendIntField("ts_us", start.microSecondsSinceEpoch());
         const auto &userAgent = req->getHeader("user-agent");
         if (!userAgent.empty())
         {
-            audit["user_agent"] = JsonValue(std::string(
-                std::string_view(userAgent).substr(0, 256)));
+            appendStringField(
+                "user_agent",
+                std::string_view(userAgent).substr(0, 256));
         }
-        stream << audit.toJsonString();
+        auditBuf.push_back('}');
+        stream.append(auditBuf.data(), auditBuf.size());
+        if (auditBuf.capacity() > 65536)
+            auditBuf.shrink_to_fit();
+        restoreNow();
         return;
     }
     for (auto &func : logFunctions_)
     {
         func(stream, req, resp);
     }
+    restoreNow();
 }
 
 void AccessLogger::createLogFunctions(std::string format)
@@ -454,12 +584,12 @@ void AccessLogger::outputDate(trantor::LogStream &stream,
     {
         if (useLocalTime_)
         {
-            stream << trantor::Date::now().toCustomFormattedStringLocal(
+            stream << currentLogNow().toCustomFormattedStringLocal(
                 timeFormat_, showMicroseconds_);
         }
         else
         {
-            stream << trantor::Date::now().toCustomFormattedString(
+            stream << currentLogNow().toCustomFormattedString(
                 timeFormat_, showMicroseconds_);
         }
     }
@@ -467,12 +597,12 @@ void AccessLogger::outputDate(trantor::LogStream &stream,
     {
         if (useLocalTime_)
         {
-            stream << trantor::Date::now().toFormattedStringLocal(
+            stream << currentLogNow().toFormattedStringLocal(
                 showMicroseconds_);
         }
         else
         {
-            stream << trantor::Date::now().toFormattedString(showMicroseconds_);
+            stream << currentLogNow().toFormattedString(showMicroseconds_);
         }
     }
 }
@@ -554,21 +684,23 @@ void AccessLogger::outputRemoteAddr(trantor::LogStream &stream,
                                     const drogon::HttpRequestPtr &req,
                                     const drogon::HttpResponsePtr &)
 {
-    if (useRealIp_)
-    {
-        stream << RealIpResolver::GetRealAddr(req).toIpPort();
-    }
-    else
-    {
-        stream << req->peerAddr().toIpPort();
-    }
+    char ipBuf[64];
+    const auto ipPort = formatIpPort(useRealIp_
+                                         ? RealIpResolver::GetRealAddr(req)
+                                         : req->peerAddr(),
+                                     ipBuf,
+                                     sizeof(ipBuf));
+    stream.append(ipPort.data(), ipPort.size());
 }
 
 void AccessLogger::outputLocalAddr(trantor::LogStream &stream,
                                    const drogon::HttpRequestPtr &req,
                                    const drogon::HttpResponsePtr &)
 {
-    stream << req->localAddr().toIpPort();
+    char ipBuf[64];
+    const auto ipPort =
+        formatIpPort(req->localAddr(), ipBuf, sizeof(ipBuf));
+    stream.append(ipPort.data(), ipPort.size());
 }
 
 void AccessLogger::outputReqLength(trantor::LogStream &stream,
@@ -665,7 +797,7 @@ void AccessLogger::outputProcessingTime(trantor::LogStream &stream,
                                         const drogon::HttpResponsePtr &)
 {
     auto start = req->creationDate();
-    auto end = trantor::Date::now();
+    auto end = currentLogNow();
     auto duration =
         end.microSecondsSinceEpoch() - start.microSecondsSinceEpoch();
     auto seconds = static_cast<double>(duration) / 1000000.0;

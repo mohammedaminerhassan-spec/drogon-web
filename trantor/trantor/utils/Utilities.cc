@@ -2,6 +2,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <ntsecapi.h>
+#include <process.h>
 #include <algorithm>
 #else
 #include <unistd.h>
@@ -297,13 +298,23 @@ static bool systemRandomBytes(void *ptr, size_t size)
 }
 #endif
 
-struct RngState
+// Fallback-generator state (non-OpenSSL, non-Botan builds) and
+// the pid probe used to invalidate the pool after fork().
+struct RandomPool
 {
-    Hash256 secret;
-    Hash256 prev;
-    int64_t time;
-    uint64_t counter = 0;
+    unsigned char bytes[256]{};
+    size_t offset{sizeof(bytes)};
+    int pid{0};
 };
+
+inline int currentProcessId()
+{
+#ifdef _WIN32
+    return _getpid();
+#else
+    return static_cast<int>(getpid());
+#endif
+}
 
 bool secureRandomBytes(void *data, size_t len)
 {
@@ -321,73 +332,34 @@ bool secureRandomBytes(void *data, size_t len)
     rng.randomize((unsigned char *)data, len);
     return true;
 #else
-    namespace chrono = std::chrono;
-    static_assert(sizeof(RngState) < 128,
-                  "RngState must be less then BLAKE2b's chunk size");
-
-    thread_local int useCount = 0;
-    thread_local RngState state;
-    static const int64_t shiftAmount = []() {
-        int64_t shift = 0;
-        if (!systemRandomBytes(&shift, sizeof(shift)))
+    // Bytes come directly from the OS entropy source (the same
+    // systemRandomBytes the previous custom BLAKE2b DRBG used only
+    // to seed itself every 1024 calls -- here every output byte is
+    // OS entropy, buffered 256 bytes at a time per thread; 256 is
+    // also the getentropy() length cap). Consumed bytes are zeroed
+    // after being copied out, and the pool is refilled whenever
+    // the pid changes, so a forked child never replays its
+    // parent's remaining stream. Refill failure fails closed.
+    thread_local RandomPool pool;
+    unsigned char *out = static_cast<unsigned char *>(data);
+    size_t written = 0;
+    while (written < len)
+    {
+        if (pool.pid != currentProcessId() ||
+            pool.offset >= sizeof(pool.bytes))
         {
-            shift = std::random_device{}();
+            if (!systemRandomBytes(pool.bytes, sizeof(pool.bytes)))
+                return false;
+            pool.offset = 0;
+            pool.pid = currentProcessId();
         }
-        return shift;
-    }();
-    if (useCount == 0)
-    {
-        if (!systemRandomBytes(&state.secret, sizeof(state.secret)))
-            return false;
-    }
-    useCount = (useCount + 1) % 1024;
-#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || \
-    defined(_M_IX86)
-    state.time = __rdtsc();
-#elif defined(__aarch64__) || defined(_M_ARM64)
-#ifdef _MSC_VER
-    state.time = _ReadStatusReg(ARM64_CNTVCT_EL0);
-#else
-    asm volatile("mrs %0, cntvct_el0" : "=r"(state.time));
-#endif
-#elif defined(__riscv) && __riscv_xlen == 64
-    asm volatile("rdtime %0" : "=r"(state.time));
-#elif defined(__riscv) && __riscv_xlen == 32
-    uint32_t timeLo, timeHi;
-    asm volatile("rdtimeh %0" : "=r"(timeHi));
-    asm volatile("rdtime %0" : "=r"(timeLo));
-    state.time = (uint64_t)timeHi << 32 | timeLo;
-#elif defined(__s390__)
-    asm volatile("stck %0" : "=Q"(state.time));
-#else
-    auto now = chrono::steady_clock::now();
-    state.time = chrono::time_point_cast<chrono::microseconds>(now)
-                     .time_since_epoch()
-                     .count();
-    void *stack_ptr = &now;
-    uint32_t *stack_ptr32 = (uint32_t *)&stack_ptr;
-    uint32_t garbage = *stack_ptr32;
-    static_assert(sizeof(void *) >= sizeof(uint32_t), "pointer size too small");
-    for (size_t i = 1; i < sizeof(void *) / sizeof(uint32_t); i++)
-        garbage ^= stack_ptr32[i];
-    state.time ^= garbage;
-#endif
-    state.time += shiftAmount;
-    for (size_t i = 0; i < len / sizeof(Hash256); i++)
-    {
-        auto hash = blake2b(&state, sizeof(state));
-        memcpy((char *)data + i * sizeof(hash), &hash, sizeof(hash));
-        state.counter++;
-        state.prev = hash;
-    }
-    if (len % sizeof(Hash256) != 0)
-    {
-        auto hash = blake2b(&state, sizeof(state));
-        memcpy((char *)data + len - len % sizeof(hash),
-               &hash,
-               len % sizeof(hash));
-        state.counter++;
-        state.prev = hash;
+        const size_t available = sizeof(pool.bytes) - pool.offset;
+        const size_t remaining = len - written;
+        const size_t chunk = available < remaining ? available : remaining;
+        memcpy(out + written, pool.bytes + pool.offset, chunk);
+        memset(pool.bytes + pool.offset, 0, chunk);
+        pool.offset += chunk;
+        written += chunk;
     }
     return true;
 #endif

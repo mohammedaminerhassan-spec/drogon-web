@@ -14,6 +14,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -180,7 +181,7 @@ inline const char *binderStoName()
 }
 
 template <typename T>
-inline T parseBinderIntegral(const std::string &p)
+inline T parseBinderIntegral(std::string_view p)
 {
     const char *begin = skipBinderSpace(p.data(), p.data() + p.size());
     const char *const end = p.data() + p.size();
@@ -234,7 +235,7 @@ inline T parseBinderIntegral(const std::string &p)
 }
 
 template <typename T>
-inline T parseBinderFloating(const std::string &p)
+inline T parseBinderFloating(std::string_view p)
 {
     const char *begin = skipBinderSpace(p.data(), p.data() + p.size());
     const char *const end = p.data() + p.size();
@@ -251,7 +252,7 @@ inline T parseBinderFloating(const std::string &p)
         (*valueBegin >= 'a' && *valueBegin <= 'z') ||
         (*valueBegin >= 'A' && *valueBegin <= 'Z'))
     {
-        return getHandlerArgumentValue<T>(std::string(p));
+        return getHandlerArgumentValue<T>(std::string(p.data(), p.size()));
     }
 #if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L && \
     !defined(_LIBCPP_VERSION)
@@ -263,12 +264,12 @@ inline T parseBinderFloating(const std::string &p)
         throw std::out_of_range(binderStoName<T>());
     return value;
 #else
-    return getHandlerArgumentValue<T>(std::string(p));
+    return getHandlerArgumentValue<T>(std::string(p.data(), p.size()));
 #endif
 }
 
 template <typename T>
-inline T convertPathParameter(const std::string &p)
+inline T convertPathParameter(std::string_view p)
 {
     if constexpr (std::is_same_v<T, int> || std::is_same_v<T, long> ||
                   std::is_same_v<T, long long> ||
@@ -285,7 +286,9 @@ inline T convertPathParameter(const std::string &p)
     }
     else
     {
-        return getHandlerArgumentValue<T>(std::string(p));
+        // Single owning copy at final handler-argument conversion
+        // (specialized string path moves this into the argument).
+        return getHandlerArgumentValue<T>(std::string(p.data(), p.size()));
     }
 }
 
@@ -308,6 +311,21 @@ class HttpBinderBase
         std::deque<std::string> dequeArguments(pathArguments.begin(),
                                                pathArguments.end());
         handleHttpRequest(dequeArguments, req, std::move(callback));
+    }
+    // View-based cursor entry point: captures reference storage owned
+    // by the request (path/query strings). The default implementation
+    // materializes owning strings for binders that predate views;
+    // HttpBinder overrides it to convert views directly.
+    virtual void handleHttpRequestCursorView(
+        const std::vector<std::string_view> &pathArguments,
+        const HttpRequestPtr &req,
+        std::function<void(const HttpResponsePtr &)> &&callback)
+    {
+        std::vector<std::string> owned;
+        owned.reserve(pathArguments.size());
+        for (const auto &arg : pathArguments)
+            owned.emplace_back(arg.data(), arg.size());
+        handleHttpRequestCursor(owned, req, std::move(callback));
     }
     virtual size_t paramCount() = 0;
     virtual const std::string &handlerName() const = 0;
@@ -348,19 +366,32 @@ class HttpBinder : public HttpBinderBase
         const HttpRequestPtr &req,
         std::function<void(const HttpResponsePtr &)> &&callback) override
     {
-        std::vector<std::string> arguments;
+        // Views into the deque elements: conversion inside run()
+        // happens synchronously, before the deque is cleared below.
+        std::vector<std::string_view> arguments;
         arguments.reserve(pathArguments.size());
-        while (!pathArguments.empty())
-        {
-            arguments.push_back(std::move(pathArguments.front()));
-            pathArguments.pop_front();
-        }
+        for (const auto &arg : pathArguments)
+            arguments.emplace_back(arg.data(), arg.size());
         size_t argumentIndex = 0;
         run(arguments, argumentIndex, req, std::move(callback));
+        pathArguments.clear();
     }
 
     void handleHttpRequestCursor(
         const std::vector<std::string> &pathArguments,
+        const HttpRequestPtr &req,
+        std::function<void(const HttpResponsePtr &)> &&callback) override
+    {
+        std::vector<std::string_view> views;
+        views.reserve(pathArguments.size());
+        for (const auto &arg : pathArguments)
+            views.emplace_back(arg.data(), arg.size());
+        size_t argumentIndex = 0;
+        run(views, argumentIndex, req, std::move(callback));
+    }
+
+    void handleHttpRequestCursorView(
+        const std::vector<std::string_view> &pathArguments,
         const HttpRequestPtr &req,
         std::function<void(const HttpResponsePtr &)> &&callback) override
     {
@@ -422,7 +453,7 @@ class HttpBinder : public HttpBinderBase
               std::size_t Boundary = argument_count,
               bool isStreamHandler = traits::isStreamHandler,
               bool isCoroutine = traits::isCoroutine>
-    void run(const std::vector<std::string> &pathArguments,
+    void run(const std::vector<std::string_view> &pathArguments,
              size_t &argumentIndex,
              const HttpRequestPtr &req,
              std::function<void(const HttpResponsePtr &)> &&callback,
@@ -439,7 +470,7 @@ class HttpBinder : public HttpBinderBase
                 std::remove_reference_t<nth_argument_type<sizeof...(Values)>>>;
             if (argumentIndex < pathArguments.size())
             {
-                const std::string &v = pathArguments[argumentIndex++];
+                const std::string_view v = pathArguments[argumentIndex++];
                 try
                 {
                     if (!v.empty())

@@ -1054,12 +1054,14 @@ void SqlTimingHookRegistry::setSink(std::shared_ptr<SqlTimingSink> sink)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     sink_ = std::move(sink);
+    hasSink_.store(sink_ != nullptr, std::memory_order_release);
 }
 
 void SqlTimingHookRegistry::clearSink()
 {
     std::lock_guard<std::mutex> lock(mutex_);
     sink_.reset();
+    hasSink_.store(false, std::memory_order_release);
 }
 
 std::shared_ptr<SqlTimingSink> SqlTimingHookRegistry::sink() const
@@ -1074,6 +1076,8 @@ void SqlTimingHookRegistry::record(
     std::chrono::duration<double, std::milli> duration,
     bool ok) const
 {
+    if (!hasSink())
+        return;
     auto current = sink();
     if (!current)
         return;

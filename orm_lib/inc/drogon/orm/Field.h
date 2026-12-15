@@ -87,7 +87,7 @@ class DROGON_EXPORT Field
         auto data_ = result_.getValue(row_, column_);
         if (data_ == nullptr)
             return T();
-        return parseNumeric<T>(data_);
+        return parseNumeric<T>(data_, result_.getLength(row_, column_));
     }
     ArrayParser getArrayParser() const
     {
@@ -109,7 +109,8 @@ class DROGON_EXPORT Field
             if (arrVal.first == ArrayParser::juncture::string_value)
             {
                 ret.push_back(
-                    std::make_shared<T>(parseNumeric<T>(arrVal.second.c_str())));
+                    std::make_shared<T>(parseNumeric<T>(
+                        arrVal.second.c_str(), arrVal.second.size())));
             }
             else if (arrVal.first == ArrayParser::juncture::null_value)
             {
@@ -127,7 +128,7 @@ class DROGON_EXPORT Field
 
   private:
     template <typename T>
-    static bool tryParseFull(const char *data, T &out) noexcept
+    static bool tryParseFull(const char *data, size_t len, T &out) noexcept
     {
 #if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L &&   \
     (!defined(__GLIBCXX__) || __GLIBCXX__ >= 20210420) &&             \
@@ -137,7 +138,7 @@ class DROGON_EXPORT Field
             return false;
         }
         const char *const begin = data;
-        const char *const end = begin + std::strlen(begin);
+        const char *const end = begin + len;
         if (begin == end)
         {
             return false;
@@ -146,13 +147,14 @@ class DROGON_EXPORT Field
         return result.ec == std::errc() && result.ptr == end;
 #else
         (void)data;
+        (void)len;
         (void)out;
         return false;
 #endif
     }
 
     template <typename T>
-    static T parseNumeric(const char *data)
+    static T parseNumeric(const char *data, size_t len)
     {
         if (data == nullptr)
             return T();
@@ -168,7 +170,7 @@ class DROGON_EXPORT Field
             if constexpr (std::is_signed_v<T>)
             {
                 T fast{};
-                if (tryParseFull(data, fast))
+                if (tryParseFull(data, len, fast))
                 {
                     return fast;
                 }
@@ -188,7 +190,7 @@ class DROGON_EXPORT Field
             else
             {
                 T fast{};
-                if (tryParseFull(data, fast))
+                if (tryParseFull(data, len, fast))
                 {
                     return fast;
                 }
@@ -208,7 +210,7 @@ class DROGON_EXPORT Field
                           std::is_same_v<T, double>)
             {
                 T fast{};
-                if (tryParseFull(data, fast))
+                if (tryParseFull(data, len, fast))
                 {
                     return fast;
                 }
@@ -220,7 +222,7 @@ class DROGON_EXPORT Field
             T value = T();
             try
             {
-                std::stringstream ss(data);
+                std::stringstream ss{std::string(data, len)};
                 ss >> value;
             }
             catch (...)
@@ -262,11 +264,11 @@ inline float Field::as<float>() const
         return 0.0;
     const auto *data = result_.getValue(row_, column_);
     float fast{};
-    if (tryParseFull(data, fast))
+    if (tryParseFull(data, result_.getLength(row_, column_), fast))
     {
         return fast;
     }
-    return std::stof(data);
+    return static_cast<float>(std::strtod(data, nullptr));
 }
 
 template <>
@@ -276,11 +278,11 @@ inline double Field::as<double>() const
         return 0.0;
     const auto *data = result_.getValue(row_, column_);
     double fast{};
-    if (tryParseFull(data, fast))
+    if (tryParseFull(data, result_.getLength(row_, column_), fast))
     {
         return fast;
     }
-    return std::stod(data);
+    return std::strtod(data, nullptr);
 }
 
 template <>
@@ -307,11 +309,20 @@ inline int Field::as<int>() const
         return 0;
     const auto *data = result_.getValue(row_, column_);
     int fast{};
-    if (tryParseFull(data, fast))
+    if (tryParseFull(data, result_.getLength(row_, column_), fast))
     {
         return fast;
     }
-    return std::stoi(data);
+    const long long parsed = std::strtoll(data, nullptr, 10);
+    if (parsed > static_cast<long long>((std::numeric_limits<int>::max)()))
+    {
+        return (std::numeric_limits<int>::max)();
+    }
+    if (parsed < static_cast<long long>((std::numeric_limits<int>::min)()))
+    {
+        return (std::numeric_limits<int>::min)();
+    }
+    return static_cast<int>(parsed);
 }
 
 template <>
@@ -321,11 +332,20 @@ inline long Field::as<long>() const
         return 0;
     const auto *data = result_.getValue(row_, column_);
     long fast{};
-    if (tryParseFull(data, fast))
+    if (tryParseFull(data, result_.getLength(row_, column_), fast))
     {
         return fast;
     }
-    return std::stol(data);
+    const long long parsed = std::strtoll(data, nullptr, 10);
+    if (parsed > static_cast<long long>((std::numeric_limits<long>::max)()))
+    {
+        return (std::numeric_limits<long>::max)();
+    }
+    if (parsed < static_cast<long long>((std::numeric_limits<long>::min)()))
+    {
+        return (std::numeric_limits<long>::min)();
+    }
+    return static_cast<long>(parsed);
 }
 
 template <>
@@ -335,7 +355,7 @@ inline int8_t Field::as<int8_t>() const
         return 0;
     const auto *data = result_.getValue(row_, column_);
     int8_t fast{};
-    if (tryParseFull(data, fast))
+    if (tryParseFull(data, result_.getLength(row_, column_), fast))
     {
         return fast;
     }
@@ -349,7 +369,7 @@ inline long long Field::as<long long>() const
         return 0;
     const auto *data = result_.getValue(row_, column_);
     long long fast{};
-    if (tryParseFull(data, fast))
+    if (tryParseFull(data, result_.getLength(row_, column_), fast))
     {
         return fast;
     }
@@ -363,11 +383,18 @@ inline unsigned int Field::as<unsigned int>() const
         return 0;
     const auto *data = result_.getValue(row_, column_);
     unsigned int fast{};
-    if (tryParseFull(data, fast))
+    if (tryParseFull(data, result_.getLength(row_, column_), fast))
     {
         return fast;
     }
-    return static_cast<unsigned int>(std::stoul(data));
+    const unsigned long long parsed = std::strtoull(data, nullptr, 10);
+    if (parsed >
+        static_cast<unsigned long long>(
+            (std::numeric_limits<unsigned int>::max)()))
+    {
+        return (std::numeric_limits<unsigned int>::max)();
+    }
+    return static_cast<unsigned int>(parsed);
 }
 
 template <>
@@ -377,11 +404,18 @@ inline unsigned long Field::as<unsigned long>() const
         return 0;
     const auto *data = result_.getValue(row_, column_);
     unsigned long fast{};
-    if (tryParseFull(data, fast))
+    if (tryParseFull(data, result_.getLength(row_, column_), fast))
     {
         return fast;
     }
-    return std::stoul(data);
+    const unsigned long long parsed = std::strtoull(data, nullptr, 10);
+    if (parsed >
+        static_cast<unsigned long long>(
+            (std::numeric_limits<unsigned long>::max)()))
+    {
+        return (std::numeric_limits<unsigned long>::max)();
+    }
+    return static_cast<unsigned long>(parsed);
 }
 
 template <>
@@ -391,7 +425,7 @@ inline uint8_t Field::as<uint8_t>() const
         return 0;
     const auto *data = result_.getValue(row_, column_);
     uint8_t fast{};
-    if (tryParseFull(data, fast))
+    if (tryParseFull(data, result_.getLength(row_, column_), fast))
     {
         return fast;
     }
@@ -405,11 +439,11 @@ inline unsigned long long Field::as<unsigned long long>() const
         return 0;
     const auto *data = result_.getValue(row_, column_);
     unsigned long long fast{};
-    if (tryParseFull(data, fast))
+    if (tryParseFull(data, result_.getLength(row_, column_), fast))
     {
         return fast;
     }
-    return std::stoull(data);
+    return std::strtoull(data, nullptr, 10);
 }
 }
 }

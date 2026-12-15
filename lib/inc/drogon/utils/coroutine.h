@@ -751,6 +751,12 @@ struct [[nodiscard]] EventLoopAwaiter : public drogon::CallbackAwaiter<T>
                 this->setException(std::current_exception());
                 handle.resume();
             }
+            catch (...)
+            {
+                LOG_ERROR << "Unknown exception in queued loop task";
+                this->setException(std::current_exception());
+                handle.resume();
+            }
         });
     }
 
@@ -769,15 +775,19 @@ struct WhenAllAwaiter
     {
     }
 
-    void await_suspend(std::coroutine_handle<> handle)
+    // Returning false lets the framework resume the caller without
+    // suspending. Resuming inline here and then returning would
+    // suspend a frame that may already have run to completion.
+    bool await_suspend(std::coroutine_handle<> handle)
     {
         if (counter_ == 0)
         {
-            handle.resume();
-            return;
+            this->setValue(std::move(results_));
+            return false;
         }
 
         await_suspend_impl(handle, std::index_sequence_for<Tasks...>{});
+        return true;
     }
 
   private:
@@ -841,13 +851,14 @@ struct WhenAllAwaiter<std::vector<Task<T>>>
     {
     }
 
-    void await_suspend(std::coroutine_handle<> handle)
+    // See the variadic WhenAllAwaiter: return false instead of
+    // resuming inline when there is nothing to wait for.
+    bool await_suspend(std::coroutine_handle<> handle)
     {
         if (tasks_.empty())
         {
             this->setValue(std::vector<T>{});
-            handle.resume();
-            return;
+            return false;
         }
 
         const size_t count = tasks_.size();
@@ -878,6 +889,7 @@ struct WhenAllAwaiter<std::vector<Task<T>>>
                 }
             }(this, handle, std::move(tasks_[i]), i);
         }
+        return true;
     }
 
   private:
@@ -895,12 +907,13 @@ struct WhenAllAwaiter<std::vector<Task<void>>> : public CallbackAwaiter<void>
     {
     }
 
-    void await_suspend(std::coroutine_handle<> handle)
+    // See the variadic WhenAllAwaiter: return false instead of
+    // resuming inline when there is nothing to wait for.
+    bool await_suspend(std::coroutine_handle<> handle)
     {
         if (tasks_.empty())
         {
-            handle.resume();
-            return;
+            return false;
         }
 
         const size_t count =
@@ -924,6 +937,7 @@ struct WhenAllAwaiter<std::vector<Task<void>>> : public CallbackAwaiter<void>
                     handle.resume();
             }(this, handle, std::move(tasks_[i]));
         }
+        return true;
     }
 
     std::vector<Task<void>> tasks_;

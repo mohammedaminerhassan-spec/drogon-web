@@ -53,15 +53,28 @@ class Collector : public CollectorBase
                 "label names!");
         }
         std::lock_guard<std::mutex> guard(mutex_);
-        auto iter = metrics_.find(labelValues);
-        if (iter != metrics_.end())
+        // Single lookup: try_emplace finds or inserts the slot, so
+        // the hit path avoids a second tree traversal and the miss
+        // path avoids copying labelValues into the map twice. The
+        // mutex is held throughout, so the placeholder entry is
+        // never observable by another thread.
+        auto [iter, inserted] = metrics_.try_emplace(labelValues, nullptr);
+        if (!inserted)
         {
             return iter->second;
         }
-        auto metric =
-            std::make_shared<T>(name_, labelsNames_, labelValues, args...);
-        metrics_[labelValues] = metric;
-        return metrics_[labelValues];
+        try
+        {
+            iter->second =
+                std::make_shared<T>(name_, labelsNames_, labelValues,
+                                    args...);
+        }
+        catch (...)
+        {
+            metrics_.erase(iter);
+            throw;
+        }
+        return iter->second;
     }
 
     std::vector<SamplesGroup> collect() const override

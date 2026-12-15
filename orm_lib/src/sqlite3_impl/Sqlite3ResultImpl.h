@@ -30,6 +30,11 @@ class Sqlite3ResultImpl : public ResultImpl
 
   private:
     friend class Sqlite3Connection;
+    struct PreparedMeta
+    {
+        std::vector<std::string> columnNames;
+        detail::ColumnIndexMap columnNamesMap;
+    };
     struct Cell
     {
         size_t offset{0};
@@ -63,8 +68,9 @@ class Sqlite3ResultImpl : public ResultImpl
     std::string arena_;
     std::vector<Cell> cells_;
     size_t columnCount_{0};
+    std::shared_ptr<const PreparedMeta> meta_;
     std::vector<std::string> columnNames_;
-    std::unordered_map<std::string, size_t> columnNamesMap_;
+    detail::ColumnIndexMap columnNamesMap_;
     size_t affectedRows_{0};
     size_t insertId_{0};
 };

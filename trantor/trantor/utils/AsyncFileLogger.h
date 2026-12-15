@@ -81,7 +81,7 @@ class TRANTOR_EXPORT AsyncFileLogger : NonCopyable
     std::atomic<uint64_t> droppedBytes_{0};
     void writeLogToFile(const std::vector<StringPtr> &bufs);
     std::unique_ptr<std::thread> threadPtr_;
-    bool stopFlag_{false};
+    std::atomic<bool> stopFlag_{false};
     void logThreadFunc();
     std::string filePath_{"./"};
     std::string fileBaseName_{"trantor"};
@@ -140,6 +140,10 @@ class TRANTOR_EXPORT AsyncFileLogger : NonCopyable
 
     uint64_t lostCounter_{0};
     void swapBuffer();
+    // Caller must hold mutex_. Retains buf as the next log buffer or
+    // in the free list only while total retained capacity stays
+    // within the cap defined in the .cc file; returns whether kept.
+    bool recycleBufferLocked(const StringPtr &buf);
 };
 
 }

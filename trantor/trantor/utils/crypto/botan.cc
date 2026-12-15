@@ -15,62 +15,58 @@ namespace
     LOG_FATAL << "Botan hash function unavailable: " << name;
     std::abort();
 }
+
+// HashFunction::create (factory string lookup plus allocation) used
+// to run on every hash. Each algorithm below keeps one thread_local
+// object created lazily on first use and cleared before reuse; the
+// one-shot helpers here always hash exactly one buffer per call, so
+// no state is ever carried between calls.
+template <typename Hash>
+Hash runHash(const char *name,
+             const void* data,
+             size_t len,
+             Botan::HashFunction *hashObj)
+{
+    Hash hash{};
+    if (hashObj == nullptr)
+        fatalHashUnavailable(name);
+    hashObj->clear();
+    hashObj->update((const unsigned char*)data, len);
+    hashObj->final((unsigned char*)&hash);
+    return hash;
 }
+}  // namespace
 
 Hash128 md5(const void* data, size_t len)
 {
-    Hash128 hash{};
-    auto md5 = Botan::HashFunction::create("MD5");
-    if (!md5)
-        fatalHashUnavailable("MD5");
-    md5->update((const unsigned char*)data, len);
-    md5->final((unsigned char*)&hash);
-    return hash;
+    thread_local auto hashObj = Botan::HashFunction::create("MD5");
+    return runHash<Hash128>("MD5", data, len, hashObj.get());
 }
 
 Hash160 sha1(const void* data, size_t len)
 {
-    Hash160 hash{};
-    auto sha1 = Botan::HashFunction::create("SHA-1");
-    if (!sha1)
-        fatalHashUnavailable("SHA-1");
-    sha1->update((const unsigned char*)data, len);
-    sha1->final((unsigned char*)&hash);
-    return hash;
+    thread_local auto hashObj = Botan::HashFunction::create("SHA-1");
+    return runHash<Hash160>("SHA-1", data, len, hashObj.get());
 }
 
 Hash256 sha256(const void* data, size_t len)
 {
-    Hash256 hash{};
-    auto sha256 = Botan::HashFunction::create("SHA-256");
-    if (!sha256)
-        fatalHashUnavailable("SHA-256");
-    sha256->update((const unsigned char*)data, len);
-    sha256->final((unsigned char*)&hash);
-    return hash;
+    thread_local auto hashObj = Botan::HashFunction::create("SHA-256");
+    return runHash<Hash256>("SHA-256", data, len, hashObj.get());
 }
 
 Hash256 sha3(const void* data, size_t len)
 {
-    Hash256 hash{};
-    auto sha3 = Botan::HashFunction::create("SHA-3(256)");
-    if (!sha3)
-        fatalHashUnavailable("SHA-3(256)");
-    sha3->update((const unsigned char*)data, len);
-    sha3->final((unsigned char*)&hash);
-    return hash;
+    thread_local auto hashObj = Botan::HashFunction::create("SHA-3(256)");
+    return runHash<Hash256>("SHA-3(256)", data, len, hashObj.get());
 }
 
 Hash256 blake2b(const void* data, size_t len)
 {
-    Hash256 hash{};
-    auto blake2b = Botan::HashFunction::create("BLAKE2b(256)");
-    if (!blake2b)
-        fatalHashUnavailable("BLAKE2b(256)");
-    blake2b->update((const unsigned char*)data, len);
-    blake2b->final((unsigned char*)&hash);
-    return hash;
+    thread_local auto hashObj =
+        Botan::HashFunction::create("BLAKE2b(256)");
+    return runHash<Hash256>("BLAKE2b(256)", data, len, hashObj.get());
 }
 
-}
-}
+}  // namespace utils
+}  // namespace trantor

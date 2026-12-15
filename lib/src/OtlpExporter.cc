@@ -214,9 +214,16 @@ JsonValue toOtlpValue(const JsonValue &v)
     return val;
 }
 
-std::string serializeJson(const JsonValue &root)
+std::string serializeJson(const JsonValue &root, std::size_t reserveHint = 0)
 {
-    return root.toJsonString();
+    if (reserveHint == 0)
+    {
+        return root.toJsonString();
+    }
+    std::string out;
+    out.reserve(reserveHint);
+    root.writeToString(out);
+    return out;
 }
 
 double retryDelaySeconds(double base, int attempt)
@@ -569,7 +576,20 @@ std::string OtlpExporter::buildLogsPayload(
     JsonValue entries(JsonValue::Type::Array);
     entries.append(std::move(resourceLogs));
     root["resourceLogs"] = std::move(entries);
-    return serializeJson(root);
+    std::size_t estimate = 512;
+    for (const auto &record : batch)
+    {
+        estimate += 200 + record.body.size() + record.severityText.size() +
+                    record.traceIdHex.size() + record.spanIdHex.size();
+        for (const auto &attr : record.attributes)
+        {
+            estimate += attr.first.size() + 32 +
+                        (attr.second.isString()
+                             ? attr.second.asStringView().size()
+                             : 0);
+        }
+    }
+    return serializeJson(root, estimate);
 }
 
 std::string OtlpExporter::buildMetricsPayload()
@@ -762,7 +782,7 @@ std::string OtlpExporter::buildMetricsPayload()
     JsonValue entries(JsonValue::Type::Array);
     entries.append(std::move(resourceMetrics));
     root["resourceMetrics"] = std::move(entries);
-    return serializeJson(root);
+    return serializeJson(root, 16384 + collectors.size() * 1024);
 }
 
 std::string OtlpExporter::buildTracesPayload(
@@ -822,7 +842,7 @@ std::string OtlpExporter::buildTracesPayload(
     JsonValue entries(JsonValue::Type::Array);
     entries.append(std::move(resourceSpans));
     root["resourceSpans"] = std::move(entries);
-    return serializeJson(root);
+    return serializeJson(root, 512 + batch.size() * 256);
 }
 
 void OtlpExporter::flusherLoop()
@@ -936,7 +956,11 @@ void OtlpExporter::postBatch(const std::string &path,
     auto *loop = app().getLoop();
     std::weak_ptr<OtlpExporter> weakPtr = weak_from_this();
     loop->runInLoop(
-        [weakPtr, path, body = std::move(body), gzipped, completion]() mutable {
+        [weakPtr,
+         path,
+         body = std::make_shared<const std::string>(std::move(body)),
+         gzipped,
+         completion]() mutable {
             if (auto self = weakPtr.lock())
             {
                 self->postOnLoop(path, std::move(body), gzipped, 0, completion);
@@ -979,7 +1003,7 @@ void OtlpExporter::postBatch(const std::string &path,
 }
 
 void OtlpExporter::postOnLoop(std::string path,
-                              std::string body,
+                              std::shared_ptr<const std::string> body,
                               bool gzipped,
                               int attempt,
                               CompletionPtr completion)
@@ -993,11 +1017,13 @@ void OtlpExporter::postOnLoop(std::string path,
             httpClient_->addHeader(kv.first, kv.second);
     }
     const std::string retryPath = path;
-    std::string retryBody = body;
+    // Retries share the immutable body instead of copying it again
+    // for every attempt.
+    auto retryBody = body;
     auto req = HttpRequest::newHttpJsonRequest(JsonValue(JsonValue::Type::Object));
     req->setMethod(Post);
     req->setPath(std::move(path));
-    req->setBody(std::move(body));
+    req->setBody(*body);
     if (gzipped)
         req->addHeader("Content-Encoding", "gzip");
     std::weak_ptr<OtlpExporter> weakPtr = weak_from_this();

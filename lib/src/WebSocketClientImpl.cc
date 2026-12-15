@@ -71,6 +71,15 @@ void WebSocketClientImpl::createTcpClient()
                 auto parser = std::make_shared<HttpResponseParser>(connPtr);
                 parser->setForHeadMethod();
                 parser->setMaxHeaderSize(64 * 1024);
+                // Bound handshake-response body buffering the same
+                // way HttpClientImpl does; without this the parser
+                // default (0 = unlimited) let a hostile server grow
+                // memory until connection close. A legitimate 101
+                // response completes at the headers, before any
+                // body state, so this changes nothing for valid
+                // handshakes.
+                parser->setMaxBodySize(
+                    HttpAppFrameworkImpl::instance().getClientMaxBodySize());
                 connPtr->setContext(std::move(parser));
                 LOG_TRACE << "Connection established!";
                 thisPtr->sendReq(connPtr);

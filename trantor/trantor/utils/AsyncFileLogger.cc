@@ -21,8 +21,14 @@
 namespace trantor
 {
 static constexpr std::chrono::seconds kLogFlushTimeout{1};
+// Largest single message accepted; also the fill level at which a
+// buffer is handed to the writer thread. Buffers only reserve the
+// smaller initial size and grow on demand (std::string append).
 static constexpr size_t kMemBufferSize{4 * 1024 * 1024};
+static constexpr size_t kInitialBufferSize{64 * 1024};
 static constexpr size_t kFreeBufferCap{4};
+// Total capacity retained in idle (next + free) buffers.
+static constexpr size_t kMaxRetainedFreeBytes{4 * 1024 * 1024};
 extern const char *strerror_tl(int savedErrno);
 }
 
@@ -31,8 +37,8 @@ using namespace trantor;
 AsyncFileLogger::AsyncFileLogger()
     : logBufferPtr_(new std::string), nextBufferPtr_(new std::string)
 {
-    logBufferPtr_->reserve(kMemBufferSize);
-    nextBufferPtr_->reserve(kMemBufferSize);
+    logBufferPtr_->reserve(kInitialBufferSize);
+    nextBufferPtr_->reserve(kInitialBufferSize);
 }
 
 AsyncFileLogger::~AsyncFileLogger()
@@ -75,7 +81,7 @@ void AsyncFileLogger::output(const char *msg, const uint64_t len)
     if (!logBufferPtr_)
     {
         logBufferPtr_ = std::make_shared<std::string>();
-        logBufferPtr_->reserve(kMemBufferSize);
+        logBufferPtr_->reserve(kInitialBufferSize);
     }
     if (logBufferPtr_->capacity() - logBufferPtr_->length() < len)
     {
@@ -176,14 +182,7 @@ void AsyncFileLogger::logThreadFunc()
             for (auto &buf : batch)
             {
                 buf->clear();
-                if (!nextBufferPtr_)
-                {
-                    nextBufferPtr_ = buf;
-                }
-                else if (freeBuffers_.size() < kFreeBufferCap)
-                {
-                    freeBuffers_.push_back(buf);
-                }
+                (void)recycleBufferLocked(buf);
             }
         }
         if (loggerFilePtr_)
@@ -523,6 +522,24 @@ void AsyncFileLogger::LoggerFile::deleteOldFiles()
     }
 }
 
+bool AsyncFileLogger::recycleBufferLocked(const StringPtr &buf)
+{
+    if (!nextBufferPtr_)
+    {
+        nextBufferPtr_ = buf;
+        return true;
+    }
+    if (freeBuffers_.size() >= kFreeBufferCap)
+        return false;
+    size_t retained = nextBufferPtr_->capacity();
+    for (const auto &freeBuf : freeBuffers_)
+        retained += freeBuf->capacity();
+    if (retained + buf->capacity() > kMaxRetainedFreeBytes)
+        return false;
+    freeBuffers_.push_back(buf);
+    return true;
+}
+
 void AsyncFileLogger::swapBuffer()
 {
     queuedBytes_ += logBufferPtr_->length();
@@ -535,10 +552,7 @@ void AsyncFileLogger::swapBuffer()
         droppedBytes_.fetch_add(dropped->length(),
                                 std::memory_order_relaxed);
         dropped->clear();
-        if (freeBuffers_.size() < kFreeBufferCap)
-        {
-            freeBuffers_.push_back(std::move(dropped));
-        }
+        (void)recycleBufferLocked(dropped);
     }
     if (nextBufferPtr_)
     {
@@ -555,6 +569,6 @@ void AsyncFileLogger::swapBuffer()
     else
     {
         logBufferPtr_ = std::make_shared<std::string>();
-        logBufferPtr_->reserve(kMemBufferSize);
+        logBufferPtr_->reserve(kInitialBufferSize);
     }
 }

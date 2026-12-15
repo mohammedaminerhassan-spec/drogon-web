@@ -6,6 +6,7 @@
 #include <drogon/nosql/RedisException.h>
 #include <drogon/nosql/RedisResult.h>
 #include <drogon/utils/Utilities.h>
+#include <trantor/utils/Logger.h>
 #include <trantor/utils/NonCopyable.h>
 #include <trantor/net/InetAddress.h>
 #include <trantor/net/EventLoop.h>
@@ -48,6 +49,15 @@ class RedisConnection : public trantor::NonCopyable,
     static constexpr size_t kMaxQueuedBytes = 1024 * 1024 * 1024;
     static constexpr size_t kMaxBufferedTasks = 100000;
     static constexpr size_t kMaxBufferedBytes = 1024 * 1024 * 1024;
+    // Sane initial defaults (behavior change, Phase-1): connections start
+    // with these flow-control limits instead of the hard ceilings above.
+    // setLimits()/setPendingLimits() may lower them further, or raise them
+    // back up to (never above) the hard caps; passing 0 there still selects
+    // the hard cap as an explicit opt-out.
+    static constexpr size_t kDefaultMaxPendingCommands = 10000;
+    static constexpr size_t kDefaultMaxQueuedBytes = 16 * 1024 * 1024;
+    static constexpr size_t kDefaultMaxCommandBytes = 64 * 1024 * 1024;
+    static constexpr size_t kDefaultMaxBufferedBytes = 16 * 1024 * 1024;
     RedisConnection(const trantor::InetAddress &serverAddress,
                     const std::string &hostname,
                     const std::string &username,
@@ -272,9 +282,9 @@ class RedisConnection : public trantor::NonCopyable,
     };
     std::deque<PendingCallback> pendingCallbacks_;
     size_t queuedBytes_{0};
-    std::atomic<size_t> maxPendingCommands_{kMaxPendingCommands};
-    std::atomic<size_t> maxQueuedBytes_{kMaxQueuedBytes};
-    std::atomic<size_t> maxCommandBytes_{kMaxFormattedCommandBytes};
+    std::atomic<size_t> maxPendingCommands_{kDefaultMaxPendingCommands};
+    std::atomic<size_t> maxQueuedBytes_{kDefaultMaxQueuedBytes};
+    std::atomic<size_t> maxCommandBytes_{kDefaultMaxCommandBytes};
     std::string formatScratch_;
     ConnectStatus status_{ConnectStatus::kNone};
     bool unhandledErrorLogged_{false};
@@ -418,16 +428,31 @@ struct RedisBatchState
     {
         for (const auto &action : actions)
         {
-            if (action.isError)
+            // Swallow user-callback exceptions here: this runs inside the
+            // RedisConnection result callback, and converting a throwing
+            // batch result callback into a batch error would deliver the
+            // same index twice. Log and continue with the next action.
+            try
             {
-                if (exceptionCb)
+                if (action.isError)
                 {
-                    exceptionCb(action.index, action.error);
+                    if (exceptionCb)
+                    {
+                        exceptionCb(action.index, action.error);
+                    }
+                }
+                else if (resultCb)
+                {
+                    resultCb(action.index, *action.resultPtr);
                 }
             }
-            else if (resultCb)
+            catch (const std::exception &e)
             {
-                resultCb(action.index, *action.resultPtr);
+                LOG_ERROR << "Redis batch callback threw: " << e.what();
+            }
+            catch (...)
+            {
+                LOG_ERROR << "Redis batch callback threw unknown exception";
             }
         }
     }

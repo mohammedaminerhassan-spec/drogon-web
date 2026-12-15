@@ -56,9 +56,9 @@
 
 ## Introduction
 
-**drogon-web** is a native **C++20/23 Linux-only backend framework** engineered by **Ghassan** and the **Ghassan AI Team**. Built by unifying and deeply hardening **Drogon**, **Trantor**, **simdjson**, and **`userver`-inspired** distributed systems primitives, it is designed from the ground up to replace garbage-collected runtimes and heavy microservice stacks with a single, deterministic, ultra-low-latency native engine.
+**drogon-web** is a native **C++20 (detection-gated) Linux-only backend framework** engineered by **Ghassan** and the **Ghassan AI Team**. Built by unifying and deeply hardening **Drogon**, **Trantor**, **simdjson**, and **`userver`-inspired** distributed systems primitives, it is designed from the ground up to replace garbage-collected runtimes and heavy microservice stacks with a single, deterministic, ultra-low-latency native engine.
 
-Rather than relying on per-request heap allocations or global locks, `drogon-web` runs on a **thread-per-core** architecture (`SO_REUSEPORT` + CPU affinity pinning) powered by **`io_uring`** (with automatic `epoll` fallback), **lazy zero-waste connection buffers**, **`MSG_ZEROCOPY`**, **AVX2-accelerated WebSockets & BLAKE3**, and **100% `simdjson` + zero-DOM `JsonSerialize`** (with `jsoncpp` completely eradicated).
+Rather than relying on per-request heap allocations or global locks, `drogon-web` runs on a **thread-per-core** architecture (`SO_REUSEPORT` + CPU affinity pinning) with **`io_uring`** available opt-in (`-DDROGON_USE_IO_URING=ON`; `epoll` is the default poller), **lazy zero-waste connection buffers**, **`MSG_ZEROCOPY`**, **AVX2-accelerated WebSockets & BLAKE3**, and **100% `simdjson` + zero-DOM `JsonSerialize`** (with `jsoncpp` completely eradicated).
 
 Whether you are building **infinite-scroll social feeds (Reels / Shorts)**, **live media streaming (LL-HLS / DASH)**, **real-time AI agent & LLM SSE pipelines**, or **financial-services APIs**, `drogon-web` provides the complete ecosystem out of the box.
 
@@ -107,7 +107,7 @@ Whether you are building **infinite-scroll social feeds (Reels / Shorts)**, **li
 ### Web, RPC & Streaming Protocols
 - **HTTP/1.1** — Zero-copy parser, keep-alive pooling, pipelining, `206 Partial Content` range serving.
 - **HTTP/2** — Full server & client multiplexing (`libnghttp2`), including non-blocking async **SSE** streaming (`NGHTTP2_ERR_DEFERRED`).
-- **HTTP/3 (QUIC)** — Modular `Transport.h` seam and `Http3Server` integration (`ngtcp2` / `nghttp3`).
+- **HTTP/3 (QUIC)** — Opt-in (`DROGON_USE_HTTP3`) `ngtcp2`/`nghttp3` transport seam with pooled client support; the HTTP/3 server is not yet wired into the framework listener manager.
 - **WebSockets** — Server & client with runtime-dispatched **AVX2** frame masking and `simdjson` UTF-8 validation.
 - **Server-Sent Events (SSE)** — Incremental zero-copy `SseParser` & backpressure-aware `SseEmitter` over HTTP/1.1 and HTTP/2.
 - **gRPC** — Native async `GrpcClient` and `GrpcServer` with deadline propagation and W3C `traceparent` metadata injection.
@@ -134,7 +134,7 @@ Whether you are building **infinite-scroll social feeds (Reels / Shorts)**, **li
 
 ## Usage Examples by Domain
 
-> The framework is split into **79 independent subsystems** across **12 domains** under `drogon/`. Include only the headers a service needs; optional subsystems are disabled by default. Click any domain below to expand its full table.
+> The framework is split into **79 independent subsystems** across **12 domains** under `drogon/`. Include only the headers a service needs; optional subsystems are enabled by default and can be opted out with the `DROGON_BUILD_*` options documented in [docs/build-options.md](docs/build-options.md). Click any domain below to expand its full table.
 
 <details open>
 <summary><strong>1. Core Transport &amp; HTTP</strong> — 8 modules (#1–#8)</summary>

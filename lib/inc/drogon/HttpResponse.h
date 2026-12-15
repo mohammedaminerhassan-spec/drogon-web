@@ -231,7 +231,9 @@ class DROGON_EXPORT HttpResponse
     void setBody(const char (&body)[N])
     {
         assert(strnlen(body, N) == N - 1);
-        setBody(body, N - 1);
+        // Owning copy: a view body would dangle if the caller buffer
+        // dies before the (possibly asynchronous) send.
+        setBody(std::string(body, static_cast<size_t>(N - 1)));
     }
     std::string_view body() const
     {

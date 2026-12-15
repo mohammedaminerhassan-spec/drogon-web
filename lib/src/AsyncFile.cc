@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -28,15 +29,19 @@ struct AsyncFile::Impl
     bool stopping{false};
     std::vector<std::thread> workers;
 
-    void enqueue(std::function<void()> job)
+    // Returns false (leaving `job` intact for the caller) when the
+    // pool is stopping, so callers can deliver an error to the
+    // callback instead of silently dropping it.
+    bool enqueue(std::function<void()> &job)
     {
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (stopping)
-                return;
-            jobs.push(std::move(job));
+                return false;
+            jobs.push(job);
         }
         cv.notify_one();
+        return true;
     }
 
     void workerLoop()
@@ -95,28 +100,47 @@ AsyncFile::~AsyncFile()
 
 void AsyncFile::readAll(std::string path, ReadCallback callback)
 {
-    impl_->enqueue([this, path = std::move(path),
-                    callback = std::move(callback)]() mutable {
-        std::string data;
-        std::string error;
-        std::ifstream in(path, std::ios::binary);
-        if (!in)
-        {
-            error = "cannot open file: " + path;
-        }
-        else
-        {
-            data.assign(std::istreambuf_iterator<char>(in),
-                        std::istreambuf_iterator<char>());
-            if (in.bad())
-                error = "read failed: " + path;
-        }
-        impl_->deliver(
-            [cb = std::move(callback), data = std::move(data),
-             error = std::move(error)]() mutable {
-                cb(std::string_view(data), std::move(error));
-            });
-    });
+    auto callbackCopy = callback;
+    std::function<void()> job =
+        [this, path = std::move(path),
+         callback = std::move(callback)]() mutable {
+            std::string data;
+            std::string error;
+            std::FILE *fp = std::fopen(path.c_str(), "rb");
+            if (fp == nullptr)
+            {
+                error = "cannot open file: " + path;
+            }
+            else
+            {
+                if (std::fseek(fp, 0, SEEK_END) == 0)
+                {
+                    const long size = std::ftell(fp);
+                    if (size > 0)
+                        data.reserve(static_cast<size_t>(size));
+                    std::rewind(fp);
+                }
+                char buffer[8192];
+                size_t n = 0;
+                while ((n = std::fread(buffer, 1, sizeof(buffer), fp)) > 0)
+                    data.append(buffer, n);
+                if (std::ferror(fp) != 0)
+                    error = "read failed: " + path;
+                std::fclose(fp);
+            }
+            impl_->deliver(
+                [cb = std::move(callback), data = std::move(data),
+                 error = std::move(error)]() mutable {
+                    cb(std::string_view(data), std::move(error));
+                });
+        };
+    if (!impl_->enqueue(job))
+    {
+        impl_->deliver([cb = std::move(callbackCopy)]() mutable {
+            if (cb)
+                cb("", "AsyncFile is stopping");
+        });
+    }
 }
 
 void AsyncFile::readRange(std::string path,
@@ -124,8 +148,10 @@ void AsyncFile::readRange(std::string path,
                           std::size_t length,
                           ReadCallback callback)
 {
-    impl_->enqueue([this, path = std::move(path), offset, length,
-                    callback = std::move(callback)]() mutable {
+    auto callbackCopy = callback;
+    std::function<void()> job =
+        [this, path = std::move(path), offset, length,
+         callback = std::move(callback)]() mutable {
         std::string data;
         std::string error;
         std::ifstream in(path, std::ios::binary);
@@ -147,13 +173,22 @@ void AsyncFile::readRange(std::string path,
              error = std::move(error)]() mutable {
                 cb(std::string_view(data), std::move(error));
             });
-    });
+        };
+    if (!impl_->enqueue(job))
+    {
+        impl_->deliver([cb = std::move(callbackCopy)]() mutable {
+            if (cb)
+                cb("", "AsyncFile is stopping");
+        });
+    }
 }
 
 void AsyncFile::stat(std::string path, StatCallback callback)
 {
-    impl_->enqueue([this, path = std::move(path),
-                    callback = std::move(callback)]() mutable {
+    auto callbackCopy = callback;
+    std::function<void()> job =
+        [this, path = std::move(path),
+         callback = std::move(callback)]() mutable {
         std::optional<AsyncFileStat> result;
         std::string error;
         std::error_code ec;
@@ -185,7 +220,14 @@ void AsyncFile::stat(std::string path, StatCallback callback)
              error = std::move(error)]() mutable {
                 cb(std::move(result), std::move(error));
             });
-    });
+        };
+    if (!impl_->enqueue(job))
+    {
+        impl_->deliver([cb = std::move(callbackCopy)]() mutable {
+            if (cb)
+                cb(std::nullopt, "AsyncFile is stopping");
+        });
+    }
 }
 
 #if defined(__cpp_impl_coroutine)

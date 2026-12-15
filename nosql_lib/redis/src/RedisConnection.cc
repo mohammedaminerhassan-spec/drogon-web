@@ -442,27 +442,21 @@ bool replyWithinLimits(const redisReply *reply)
     {
         return true;
     }
+    // Index-based traversal: the explicit stack holds at most one frame
+    // per depth level (the path from the root to the current node), never
+    // all siblings of a wide array. Depth is therefore bounded by
+    // kMaxReplyDepth entries regardless of reply width.
     struct Frame
     {
         const redisReply *node;
-        size_t depth;
+        size_t nextChild{0};
     };
-    std::vector<Frame> stack;
-    stack.push_back(Frame{reply, 0});
     size_t totalBytes = 0;
     size_t totalNodes = 0;
-    while (!stack.empty())
-    {
-        const Frame frame = stack.back();
-        stack.pop_back();
-        const redisReply *node = frame.node;
+    auto countReplyNode = [&](const redisReply *node) {
         if (!node)
         {
-            continue;
-        }
-        if (frame.depth > kMaxReplyDepth)
-        {
-            return false;
+            return true;
         }
         if (++totalNodes > kMaxReplyElements)
         {
@@ -490,8 +484,26 @@ bool replyWithinLimits(const redisReply *reply)
                     }
                     totalBytes += len;
                 }
-                break;
+                return true;
             }
+            default:
+                return true;
+        }
+    };
+    if (!countReplyNode(reply))
+    {
+        return false;
+    }
+    std::vector<Frame> stack;
+    stack.reserve(kMaxReplyDepth + 1);
+    stack.push_back(Frame{reply, 0});
+    while (!stack.empty())
+    {
+        Frame &frame = stack.back();
+        const redisReply *node = frame.node;
+        bool isArray = false;
+        switch (node->type)
+        {
             case REDIS_REPLY_ARRAY:
 #if defined(REDIS_REPLY_MAP)
             case REDIS_REPLY_MAP:
@@ -502,15 +514,28 @@ bool replyWithinLimits(const redisReply *reply)
 #if defined(REDIS_REPLY_PUSH)
             case REDIS_REPLY_PUSH:
 #endif
-            {
-                for (size_t i = 0; i < node->elements; ++i)
-                {
-                    stack.push_back(Frame{node->element[i], frame.depth + 1});
-                }
+                isArray = true;
                 break;
-            }
             default:
                 break;
+        }
+        if (!isArray || frame.nextChild >= node->elements)
+        {
+            stack.pop_back();
+            continue;
+        }
+        if (stack.size() > kMaxReplyDepth)
+        {
+            return false;
+        }
+        const redisReply *child = node->element[frame.nextChild++];
+        if (!countReplyNode(child))
+        {
+            return false;
+        }
+        if (child)
+        {
+            stack.push_back(Frame{child, 0});
         }
     }
     return true;
@@ -672,7 +697,9 @@ void RedisConnection::connectWithResolvedIp(const std::string &ip)
     redisContext_ = ::redisAsyncConnect(ip.c_str(), serverAddr_.toPort());
     status_ = ConnectStatus::kConnecting;
     // Bound hiredis reply allocation as early as the public reader struct
-    // allows: maxelements exists in every hiredis >= 1.0 (verified against
+    // allows: maxelements is capped at 100000 elements per reply (well
+    // above legitimate replies, far below the previous 4M element
+    // allocation allowance). maxelements exists in every hiredis >= 1.0 (verified against
     // the v1.2.0/v1.3.0 headers shipped by CI distros). There is no
     // redisReaderSetMaxBulkLen-style API in hiredis (checked v1.2.0, v1.3.0
     // and master public headers), so a single oversize bulk can still grow
@@ -681,7 +708,7 @@ void RedisConnection::connectWithResolvedIp(const std::string &ip)
     // exists in hiredis >= 1.5.0.
     if (redisContext_ && redisContext_->c.reader)
     {
-        redisContext_->c.reader->maxelements = 4000000;
+        redisContext_->c.reader->maxelements = 100000;
 #if defined(HIREDIS_MAJOR) && \
     (HIREDIS_MAJOR > 1 || (HIREDIS_MAJOR == 1 && HIREDIS_MINOR >= 5))
         redisContext_->c.reader->maxdepth = 128;
@@ -1080,6 +1107,52 @@ void RedisConnection::handleResult(redisReply *result)
                                                 : 0;
     auto &commandCallback = entry.resultCallback;
     auto &exceptionCallback = entry.exceptionCallback;
+    // Both callbacks are optional (every other invocation site in this
+    // file null-checks them) and neither may throw through the hiredis C
+    // callback into the event loop. A throwing result callback is
+    // converted into a failure delivery when an exception callback exists.
+    auto invokeException = [&exceptionCallback](RedisException error) {
+        if (!exceptionCallback)
+        {
+            return;
+        }
+        try
+        {
+            exceptionCallback(std::move(error));
+        }
+        catch (const std::exception &e)
+        {
+            LOG_ERROR << "Redis exception callback threw: " << e.what();
+        }
+        catch (...)
+        {
+            LOG_ERROR << "Redis exception callback threw unknown exception";
+        }
+    };
+    auto invokeResult = [&]() {
+        if (!commandCallback)
+        {
+            return;
+        }
+        try
+        {
+            commandCallback(RedisResult(result));
+        }
+        catch (const std::exception &e)
+        {
+            LOG_ERROR << "Redis result callback threw: " << e.what();
+            invokeException(RedisException(
+                RedisErrorCode::kInternalError,
+                std::string("redis result callback threw: ") + e.what()));
+        }
+        catch (...)
+        {
+            LOG_ERROR << "Redis result callback threw unknown exception";
+            invokeException(RedisException(
+                RedisErrorCode::kInternalError,
+                "redis result callback threw unknown exception"));
+        }
+    };
     bool withinLimits = true;
     try
     {
@@ -1091,26 +1164,26 @@ void RedisConnection::handleResult(redisReply *result)
     }
     if (!withinLimits)
     {
-        exceptionCallback(RedisException(
+        invokeException(RedisException(
             RedisErrorCode::kTooLarge,
             "redis reply exceeds maximum reply size"));
     }
     else if (result && result->type != REDIS_REPLY_ERROR)
     {
-        commandCallback(RedisResult(result));
+        invokeResult();
     }
     else
     {
         if (result)
         {
-            exceptionCallback(
-                RedisException(RedisErrorCode::kRedisError,
-                               std::string{result->str, result->len}));
+            invokeException(RedisException(
+                RedisErrorCode::kRedisError,
+                std::string{result->str, result->len}));
         }
         else
         {
-            exceptionCallback(RedisException(RedisErrorCode::kConnectionBroken,
-                                             "Network failure"));
+            invokeException(RedisException(RedisErrorCode::kConnectionBroken,
+                                           "Network failure"));
         }
     }
     if (pendingCallbacks_.empty())
@@ -1119,7 +1192,18 @@ void RedisConnection::handleResult(redisReply *result)
         {
             if (auto self = weak_from_this().lock())
             {
-                idleCallback_(std::move(self));
+                try
+                {
+                    idleCallback_(std::move(self));
+                }
+                catch (const std::exception &e)
+                {
+                    LOG_ERROR << "Redis idle callback threw: " << e.what();
+                }
+                catch (...)
+                {
+                    LOG_ERROR << "Redis idle callback threw unknown exception";
+                }
             }
         }
     }
@@ -1240,12 +1324,31 @@ void RedisConnection::handleSubscribeResult(redisReply *result,
         {
             if (auto self = weak_from_this().lock())
             {
-                idleCallback_(std::move(self));
+                try
+                {
+                    idleCallback_(std::move(self));
+                }
+                catch (const std::exception &e)
+                {
+                    LOG_ERROR << "Redis idle callback threw: " << e.what();
+                }
+                catch (...)
+                {
+                    LOG_ERROR << "Redis idle callback threw unknown exception";
+                }
             }
         }
         return;
     }
-    if (result && result->type == REDIS_REPLY_ARRAY && result->elements >= 3 &&
+    if (!subCtx)
+    {
+        LOG_ERROR << "Redis subscribe reply without a subscription context "
+                     "on "
+                  << hostname_ << ":" << serverAddr_.toPort()
+                  << " (dropped)";
+    }
+    else if (result && result->type == REDIS_REPLY_ARRAY &&
+             result->elements >= 3 &&
         result->element[0]->type == REDIS_REPLY_STRING)
     {
         const char *type = result->element[0]->str;
@@ -1266,7 +1369,23 @@ void RedisConnection::handleSubscribeResult(redisReply *result,
                                 result->element[1 + isPattern]->len);
             std::string message(result->element[2 + isPattern]->str,
                                 result->element[2 + isPattern]->len);
-            subCtx->onMessage(channel, message);
+            // onMessage restores its callback list then rethrows a throwing
+            // user callback; never let that unwind through hiredis.
+            try
+            {
+                subCtx->onMessage(channel, message);
+            }
+            catch (const std::exception &e)
+            {
+                LOG_ERROR << "Redis subscribe message callback threw: "
+                          << e.what();
+            }
+            catch (...)
+            {
+                LOG_ERROR
+                    << "Redis subscribe message callback threw unknown "
+                       "exception";
+            }
             return;
         }
 
@@ -1274,11 +1393,15 @@ void RedisConnection::handleSubscribeResult(redisReply *result,
         long long number = result->element[2]->integer;
         if (strcasecmp(type, "subscribe") == 0)
         {
+            subCtx->markSubscribed();
             subCtx->onSubscribe(channel, number);
         }
         else if (strcasecmp(type, "unsubscribe") == 0)
         {
             subCtx->onUnsubscribe(channel, number);
+            // Mark the context unsubscribed for dedup purposes (F18) in
+            // addition to dropping it from this connection's map.
+            subCtx->markUnsubscribed();
             subContexts_.erase(subCtx->contextId());
         }
         else
@@ -1303,7 +1426,18 @@ void RedisConnection::handleSubscribeResult(redisReply *result,
     {
         if (auto self = weak_from_this().lock())
         {
-            idleCallback_(std::move(self));
+            try
+            {
+                idleCallback_(std::move(self));
+            }
+            catch (const std::exception &e)
+            {
+                LOG_ERROR << "Redis idle callback threw: " << e.what();
+            }
+            catch (...)
+            {
+                LOG_ERROR << "Redis idle callback threw unknown exception";
+            }
         }
     }
 }

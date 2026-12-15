@@ -118,9 +118,23 @@ void RedisTransactionImpl::execCommandAsync(
     {
         if (exceptionCallback)
         {
-            exceptionCallback(
-                RedisException(RedisErrorCode::kTransactionCancelled,
-                               "Transaction was cancelled"));
+            // Propagate a failed initial MULTI (recorded by doBegin)
+            // instead of only the generic cancellation.
+            std::optional<RedisException> beginError;
+            {
+                std::lock_guard<std::mutex> lock(beginErrorMutex_);
+                beginError = beginError_;
+            }
+            if (beginError)
+            {
+                exceptionCallback(*beginError);
+            }
+            else
+            {
+                exceptionCallback(
+                    RedisException(RedisErrorCode::kTransactionCancelled,
+                                   "Transaction was cancelled"));
+            }
         }
         return;
     }
@@ -333,9 +347,24 @@ void RedisTransactionImpl::execCommandsBatch(
 void RedisTransactionImpl::doBegin()
 {
     assert(!isExecutedOrCancelled_.load());
-    execCommandAsync([](const RedisResult & ) {},
-                     [](const RedisException & ) {},
-                     "MULTI");
+    // Propagate a MULTI failure instead of swallowing it in an empty
+    // callback: handleCommandError (invoked by execCommandAsync's error
+    // wrapper before this callback) marks the transaction cancelled and
+    // releases the connection reservation; recording the error here makes
+    // the first user command fail with the real MULTI error. Capturing
+    // shared_from_this keeps the transaction alive until the MULTI reply
+    // (or connection failure) arrives, mirroring the per-command
+    // wrappers in execCommandAsync.
+    execCommandAsync(
+        [](const RedisResult & ) {},
+        [thisPtr = shared_from_this()](const RedisException &err) {
+            std::lock_guard<std::mutex> lock(thisPtr->beginErrorMutex_);
+            if (!thisPtr->beginError_)
+            {
+                thisPtr->beginError_ = err;
+            }
+        },
+        "MULTI");
 }
 
 RedisTransactionImpl::~RedisTransactionImpl()

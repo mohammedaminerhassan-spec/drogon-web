@@ -199,7 +199,10 @@ bool TcpConnectionImpl::drainMultishotStaged()
         total += outLen;
     }
     if (total > 0)
+    {
         bytesReceived_ += total;
+        noteReadBufferPeak();
+    }
     return total > 0;
 }
 
@@ -286,46 +289,64 @@ void TcpConnectionImpl::readCallback()
             tlsProviderPtr_->recvData(&readBuffer_);
             return;
         }
-        int ret = 0;
-        ssize_t n = readBuffer_.readFd(socketPtr_->fd(), &ret);
-        if (n == 0)
+        // Memory-BIO TLS (and pre-TLS buffering): decrypt-read in a
+        // bounded loop like the plain path below, instead of one
+        // read per readiness event (which re-enters poll/epoll_wait
+        // per chunk on large TLS transfers).
+        static constexpr int kMaxTlsReadsPerEvent = 8;
+        size_t tlsTotalReceived = 0;
+        for (int i = 0; i < kMaxTlsReadsPerEvent; ++i)
         {
-            handleClose();
-            return;
-        }
-        if (n < 0)
-        {
-            if (errno == EINTR)
-                return;
-#ifdef _WIN32
-            if (errno == EWOULDBLOCK)
-                return;
-#else
-            if (errno == EAGAIN || errno == EWOULDBLOCK)
-                return;
-#endif
-            if (errno == EPIPE || errno == ECONNRESET)
+            int ret = 0;
+            ssize_t n = readBuffer_.readFd(socketPtr_->fd(), &ret);
+            if (n == 0)
             {
                 handleClose();
                 return;
             }
-#ifdef _WIN32
-            if (errno == WSAECONNABORTED)
+            if (n < 0)
             {
+                if (errno == EINTR || errno == EWOULDBLOCK
+#ifndef _WIN32
+                    || errno == EAGAIN
+#endif
+                )
+                {
+                    if (tlsTotalReceived > 0)
+                        extendLife();
+                    if (readBuffer_.readableBytes() == 0)
+                        releaseReadBufferIfOversized();
+                    return;
+                }
+                if (errno == EPIPE || errno == ECONNRESET)
+                {
+                    handleClose();
+                    return;
+                }
+#ifdef _WIN32
+                if (errno == WSAECONNABORTED)
+                {
+                    handleClose();
+                    return;
+                }
+#endif
+                LOG_SYSERR << "read socket error";
                 handleClose();
                 return;
             }
-#endif
-            LOG_SYSERR << "read socket error";
-            handleClose();
-            return;
+            tlsTotalReceived += static_cast<size_t>(n);
+            extendLife();
+            bytesReceived_ += n;
+            noteReadBufferPeak();
+            if (tlsProviderPtr_)
+            {
+                tlsProviderPtr_->recvData(&readBuffer_);
+            }
+            if (status_ != ConnStatus::Connected || readPaused_)
+                break;
         }
-        extendLife();
-        bytesReceived_ += n;
-        if (tlsProviderPtr_)
-        {
-            tlsProviderPtr_->recvData(&readBuffer_);
-        }
+        if (tlsTotalReceived > 0)
+            extendLife();
         if (readBuffer_.readableBytes() == 0)
         {
             releaseReadBufferIfOversized();
@@ -375,6 +396,7 @@ void TcpConnectionImpl::readCallback()
         }
         totalReceived += static_cast<size_t>(n);
         bytesReceived_ += n;
+        noteReadBufferPeak();
         if (recvMsgCallback_)
         {
             recvMsgCallback_(shared_from_this(), &readBuffer_);
@@ -395,15 +417,33 @@ void TcpConnectionImpl::readCallback()
         releaseReadBufferIfOversized();
     }
 }
+void TcpConnectionImpl::noteReadBufferPeak()
+{
+    const size_t readable = readBuffer_.readableBytes();
+    if (readable > readBufferHighWater_)
+        readBufferHighWater_ = readable;
+}
 void TcpConnectionImpl::releaseReadBufferIfOversized()
 {
-    if (readBuffer_.capacityBytes() > 64 * 1024)
+    // Slow-decay retention: release only when capacity exceeds
+    // max(64KiB, 4x the last observed high-water of readable
+    // bytes). While retaining, halve the remembered high-water on
+    // each drained check so an oversized buffer eventually decays
+    // back into the release band instead of being kept forever,
+    // and a steadily large stream does not free/regrow each cycle.
+    const size_t capacity = readBuffer_.capacityBytes();
+    const size_t band = (std::max)(static_cast<size_t>(64 * 1024),
+                                   readBufferHighWater_ * 4);
+    if (capacity > band)
     {
         readBuffer_.releaseAll();
+        readBufferHighWater_ = 0;
     }
     else
     {
         readBuffer_.retrieveAll();
+        if (capacity > 64 * 1024)
+            readBufferHighWater_ /= 2;
     }
 }
 
@@ -485,15 +525,21 @@ void TcpConnectionImpl::writeCallback()
                         // here and is sent via sendNodeInLoop()
                         // below, exactly as a large single-span
                         // node did before multi-slice support.
-                        auto slices = candidate->getSlices();
-                        if (slices.empty())
+                        // writev() copies synchronously before
+                        // returning, so gathered slices need no
+                        // in-flight pin; retrieve() below may unlink
+                        // consumed slabs immediately.
+                        IoSlice candSlices[32];
+                        const size_t candCount = candidate->fillSlices(
+                            candSlices, 32 - iovcnt);
+                        if (candCount == 0)
                             break;
                         if (zeroCopyEnabled_ && !zeroCopyFailed_)
                         {
                             bool hasLargeSlice = false;
-                            for (const auto &slice : slices)
+                            for (size_t si = 0; si < candCount; ++si)
                             {
-                                if (slice.size >= kZeroCopyMinBytes)
+                                if (candSlices[si].size >= kZeroCopyMinBytes)
                                 {
                                     hasLargeSlice = true;
                                     break;
@@ -502,10 +548,9 @@ void TcpConnectionImpl::writeCallback()
                             if (hasLargeSlice)
                                 break;
                         }
-                        for (const auto &slice : slices)
+                        for (size_t si = 0; si < candCount; ++si)
                         {
-                            if (iovcnt >= 32)
-                                break;
+                            const IoSlice &slice = candSlices[si];
                             if (slice.data == nullptr || slice.size == 0)
                                 continue;
                             iovs[iovcnt].iov_base =
@@ -542,6 +587,10 @@ void TcpConnectionImpl::writeCallback()
                                 if (remainingWrite >= len)
                                 {
                                     remainingWrite -= len;
+                                    // Account the whole-node drain in
+                                    // the cached counter (no retrieve()
+                                    // happened on this path before).
+                                    retrieveQueued(frontNode.get(), len);
                                     auto drained =
                                         std::move(writeBufferList_.front());
                                     writeBufferList_.pop_front();
@@ -552,7 +601,8 @@ void TcpConnectionImpl::writeCallback()
                                 }
                                 else
                                 {
-                                    frontNode->retrieve(remainingWrite);
+                                    retrieveQueued(frontNode.get(),
+                                                     remainingWrite);
                                     remainingWrite = 0;
                                     partialNode = true;
                                 }
@@ -788,23 +838,54 @@ void TcpConnectionImpl::deferForceClose()
         thisPtr->forceClose();
     });
 }
+namespace
+{
+bool countsTowardQueuedMemBytes(const BufferNode *node)
+{
+    if (node->isFile())
+        return false;
+    if (node->isStream() && !node->isAsync())
+        return false;
+    return true;
+}
+} // namespace
+void TcpConnectionImpl::appendQueued(BufferNode *node,
+                                     const char *data,
+                                     size_t len)
+{
+    const long long before =
+        countsTowardQueuedMemBytes(node) ? node->remainingBytes() : 0;
+    node->append(data, len);
+    if (countsTowardQueuedMemBytes(node))
+    {
+        const long long after = node->remainingBytes();
+        if (after > before)
+            queuedMemBytesCache_ += static_cast<size_t>(after - before);
+    }
+}
+void TcpConnectionImpl::retrieveQueued(BufferNode *node, size_t len)
+{
+    const bool counting = countsTowardQueuedMemBytes(node);
+    const long long before = counting ? node->remainingBytes() : 0;
+    node->retrieve(len);
+    if (counting)
+    {
+        const long long after = node->remainingBytes();
+        if (before > after)
+        {
+            const size_t delta = static_cast<size_t>(before - after);
+            queuedMemBytesCache_ =
+                delta >= queuedMemBytesCache_
+                    ? 0
+                    : queuedMemBytesCache_ - delta;
+        }
+    }
+}
 size_t TcpConnectionImpl::queuedMemBytes() const
 {
-    size_t total = 0;
-    const auto addList = [&total](const auto &list) {
-        for (const auto &node : list)
-        {
-            if (node->isFile())
-                continue;
-            if (node->isStream() && !node->isAsync())
-                continue;
-            const long long remaining = node->remainingBytes();
-            if (remaining > 0)
-                total += static_cast<size_t>(remaining);
-        }
-    };
-    addList(writeBufferList_);
-    addList(pendingTlsWriteBufferList_);
+    // O(1): node-list bytes come from the maintained cache; the TLS
+    // provider's buffered bytes are a single readableBytes() call.
+    size_t total = queuedMemBytesCache_;
     if (tlsProviderPtr_)
     {
         total += tlsProviderPtr_->getBufferedData().readableBytes();
@@ -902,9 +983,9 @@ void TcpConnectionImpl::sendInLoop(const char *buffer, size_t length)
         {
             pendingTlsWriteBufferList_.push_back(acquireMemBufferNode());
         }
-        pendingTlsWriteBufferList_.back()->append(static_cast<const char *>(
-                                                      buffer),
-                                                  length);
+        appendQueued(pendingTlsWriteBufferList_.back().get(),
+                     static_cast<const char *>(buffer),
+                     length);
         checkQueuedWriteHardCap();
         return;
     }
@@ -928,9 +1009,9 @@ void TcpConnectionImpl::sendInLoop(const char *buffer, size_t length)
         {
             writeBufferList_.push_back(acquireMemBufferNode());
         }
-        writeBufferList_.back()->append(static_cast<const char *>(buffer) +
-                                            sendLen,
-                                        length);
+        appendQueued(writeBufferList_.back().get(),
+                     static_cast<const char *>(buffer) + sendLen,
+                     length);
         if (checkQueuedWriteHardCap())
             return;
     }
@@ -1083,8 +1164,9 @@ void TcpConnectionImpl::queueSlicesInLoop(const IoSlice *slices,
             {
                 pendingTlsWriteBufferList_.push_back(acquireMemBufferNode());
             }
-            pendingTlsWriteBufferList_.back()->append(
-                static_cast<const char *>(data), len);
+            appendQueued(pendingTlsWriteBufferList_.back().get(),
+                         static_cast<const char *>(data),
+                         len);
         }
         else
         {
@@ -1097,8 +1179,9 @@ void TcpConnectionImpl::queueSlicesInLoop(const IoSlice *slices,
             {
                 writeBufferList_.push_back(acquireMemBufferNode());
             }
-            writeBufferList_.back()->append(static_cast<const char *>(data),
-                                            len);
+            appendQueued(writeBufferList_.back().get(),
+                         static_cast<const char *>(data),
+                         len);
         }
     }
     checkQueuedWriteHardCap();
@@ -1142,24 +1225,22 @@ void TcpConnectionImpl::sendvInLoop(const IoSlice *slices, std::size_t count)
 #ifndef _WIN32
         struct iovec iovs[32];
         std::size_t iovcnt = 0;
-        if (!uringSendFailed_ && ioUringSendRequestedByEnvironment())
+        // Immediate gather via writev(). (A previous placeholder
+        // io_uring branch here did nothing; io_uring sends for
+        // large slices happen in sendNodeInLoop() when the slices
+        // are queued into memory nodes.)
+        for (std::size_t i = 0; i < count && iovcnt < 32; ++i)
         {
-        }
-        else
-        {
-            for (std::size_t i = 0; i < count && iovcnt < 32; ++i)
-            {
-                const void *data = slices[i].data;
-                const std::size_t len = slices[i].size;
-                if (data == nullptr || len == 0)
-                    continue;
-                if (zeroCopyEnabled_ && !zeroCopyFailed_ &&
-                    len >= kZeroCopyMinBytes)
-                    break;
-                iovs[iovcnt].iov_base = const_cast<void *>(data);
-                iovs[iovcnt].iov_len = len;
-                ++iovcnt;
-            }
+            const void *data = slices[i].data;
+            const std::size_t len = slices[i].size;
+            if (data == nullptr || len == 0)
+                continue;
+            if (zeroCopyEnabled_ && !zeroCopyFailed_ &&
+                len >= kZeroCopyMinBytes)
+                break;
+            iovs[iovcnt].iov_base = const_cast<void *>(data);
+            iovs[iovcnt].iov_len = len;
+            ++iovcnt;
         }
         if (iovcnt > 0)
         {
@@ -1210,26 +1291,54 @@ void TcpConnectionImpl::sendv(const IoSlice *slices, std::size_t count)
         return;
     }
     // Off the loop thread the slices are not valid after this call
-    // returns, so copy their contents once here and send the copy.
-    std::string owned;
-    std::size_t total = 0;
-    for (std::size_t i = 0; i < count; ++i)
-    {
-        if (slices[i].data != nullptr)
-            total += slices[i].size;
-    }
-    owned.reserve(total);
+    // returns, so their contents are copied exactly once, directly
+    // into an owning slab node on this thread. The node is not
+    // shared with anyone until it is handed to the loop thread
+    // below, so filling it here needs no loop-thread confinement.
+    // (Previously the slices were coalesced into a string -- copy
+    // one -- and sendvInLoop() then slab-copied that string again
+    // when the send queued -- copy two.)
+    auto node = acquireMemBufferNode();
     for (std::size_t i = 0; i < count; ++i)
     {
         if (slices[i].data == nullptr || slices[i].size == 0)
             continue;
-        owned.append(static_cast<const char *>(slices[i].data),
+        node->append(static_cast<const char *>(slices[i].data),
                      slices[i].size);
     }
+    if (node->remainingBytes() == 0)
+        return;
     loop_->queueInLoop([thisPtr = shared_from_this(),
-                        owned = std::move(owned)]() mutable {
-        const IoSlice slice{owned.data(), owned.size()};
-        thisPtr->sendvInLoop(&slice, 1);
+                        node = std::move(node)]() mutable {
+        if (thisPtr->status_ != ConnStatus::Connected)
+            return;
+        if (thisPtr->encryptionPending_ || thisPtr->tlsHandshakePending_)
+        {
+            thisPtr->queuedMemBytesCache_ +=
+                static_cast<size_t>(node->remainingBytes());
+            thisPtr->pendingTlsWriteBufferList_.push_back(std::move(node));
+            thisPtr->checkQueuedWriteHardCap();
+            return;
+        }
+        if (thisPtr->writeBufferList_.empty() &&
+            !thisPtr->ioChannelPtr_->isWriting())
+        {
+            auto n = thisPtr->sendNodeInLoop(node);
+            if (node->remainingBytes() > 0 && n >= 0)
+            {
+                thisPtr->queuedMemBytesCache_ +=
+                    static_cast<size_t>(node->remainingBytes());
+                thisPtr->writeBufferList_.push_back(std::move(node));
+                thisPtr->checkQueuedWriteHardCap();
+            }
+            return;
+        }
+        thisPtr->queuedMemBytesCache_ +=
+            static_cast<size_t>(node->remainingBytes());
+        thisPtr->writeBufferList_.push_back(std::move(node));
+        thisPtr->checkQueuedWriteHardCap();
+        if (!thisPtr->ioChannelPtr_->isWriting())
+            thisPtr->ioChannelPtr_->enableWriting();
     });
 }
 
@@ -1378,7 +1487,7 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr)
                 nodePtr->getFd(), static_cast<std::size_t>(toSend));
             if (n > 0)
             {
-                nodePtr->retrieve(static_cast<std::size_t>(n));
+                retrieveQueued(nodePtr.get(), static_cast<std::size_t>(n));
                 bytesSent_ += static_cast<std::size_t>(n);
                 extendLife();
                 if (n < toSend && !ioChannelPtr_->isWriting())
@@ -1430,7 +1539,7 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr)
         }
         if (bytesSent > 0)
         {
-            nodePtr->retrieve(bytesSent);
+            retrieveQueued(nodePtr.get(), static_cast<size_t>(bytesSent));
             bytesSent_ += bytesSent;
         }
         else if (!isEAGAIN())
@@ -1455,15 +1564,20 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr)
                 ioChannelPtr_->enableWriting();
             break;
         }
-        // Multi-slice consumption: memory nodes expose one slice
-        // per slab; every other node type exposes its single
-        // getData() span through the default getSlices(), so stream,
-        // async and file (read path) behavior is unchanged. TLS
-        // providers consume per slice through writeInLoop(), whose
+        // Multi-slice consumption into a stack array (no heap
+        // allocation): memory nodes expose one slice per slab;
+        // every other node type exposes its single getData() span
+        // through the default fillSlices(), so stream, async and
+        // file (read path) behavior is unchanged. TLS providers
+        // consume per slice through writeInLoop(), whose
         // partial-consumption return retrieve() below already
-        // handles, so no TLS API change is needed.
-        auto slices = nodePtr->getSlices();
-        if (slices.empty())
+        // handles, so no TLS API change is needed. Synchronous
+        // sends (writeInLoop) copy before returning and do not pin;
+        // the asynchronous MSG_ZEROCOPY and io_uring paths pin the
+        // slice until completion (below).
+        IoSlice slices[128];
+        const size_t sliceCount = nodePtr->fillSlices(slices, 128);
+        if (sliceCount == 0)
         {
             if (nodePtr->isPending())
             {
@@ -1488,8 +1602,9 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr)
             break;
         }
         bool stopAfterSlices = false;
-        for (const auto &slice : slices)
+        for (size_t sliceIdx = 0; sliceIdx < sliceCount; ++sliceIdx)
         {
+            const IoSlice &slice = slices[sliceIdx];
             const char *data = static_cast<const char *>(slice.data);
             const size_t len = slice.size;
             if (data == nullptr || len == 0)
@@ -1540,8 +1655,15 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr)
                         });
                     if (submitResult == Poller::IoUringSendStatus::kSubmitted)
                     {
+                        // Kernel reads this slice asynchronously
+                        // until the CQE; pin its slab until
+                        // onUringSendComplete() unpins it. No
+                        // retrieve()/unlink can interleave on this
+                        // thread before the pin lands.
+                        IoSlice pinned{data, len};
+                        nodePtr->pinSlices(&pinned, 1);
                         uringSendPending_.push_back(
-                            UringSendPending{nodePtr, len});
+                            UringSendPending{nodePtr, len, data, len});
                         if (!ioChannelPtr_->isWriting())
                             ioChannelPtr_->enableWriting();
                         stopAfterSlices = true;
@@ -1594,13 +1716,18 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr)
             }
             if (sentViaZeroCopy)
             {
+                // MSG_ZEROCOPY reads asynchronously until the
+                // errqueue completion; pin before retrieve() so a
+                // just-consumed slab cannot be unlinked early.
+                IoSlice pinned{data, len};
+                nodePtr->pinSlices(&pinned, 1);
                 zcPending_.push_back(ZeroCopyPending{
-                    nodePtr, std::chrono::steady_clock::now()});
+                    nodePtr, std::chrono::steady_clock::now(), data, len});
                 zcInFlightInc(nodePtr.get());
                 ensureZeroCopyTimer();
             }
             hasSent += nWritten;
-            nodePtr->retrieve(static_cast<size_t>(nWritten));
+            retrieveQueued(nodePtr.get(), static_cast<size_t>(nWritten));
             if (static_cast<size_t>(nWritten) < len)
             {
                 if (sentViaZeroCopy && !ioChannelPtr_->isWriting())
@@ -1613,7 +1740,7 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr)
             break;
         // Slices fully consumed: loop again. Memory nodes now
         // report no remaining bytes and exit; stream/file nodes
-        // refill through getSlices() on the next turn.
+        // refill through fillSlices() on the next turn.
     }
     return hasSent;
 }
@@ -1767,8 +1894,17 @@ void TcpConnectionImpl::drainZeroCopyCompletions()
 {
     if (zcPending_.empty())
         return;
-    const auto releaseOneInFlight = [this](BufferNode *node) {
-        zcInFlightDec(node);
+    const auto releaseOneInFlight = [this](const ZeroCopyPending &pending) {
+        // Kernel is done reading the pinned slice (errqueue
+        // completion, or force-complete timeout). Unpin first so
+        // consumed prefix slabs can unlink, then drop the
+        // node-level in-flight count used by the node pool.
+        if (pending.node && pending.data != nullptr && pending.len > 0)
+        {
+            IoSlice done{pending.data, pending.len};
+            pending.node->unpinSlices(&done, 1);
+        }
+        zcInFlightDec(pending.node.get());
     };
 #if defined(__linux__) && defined(MSG_ZEROCOPY)
     alignas(cmsghdr) char control[CMSG_SPACE(sizeof(sock_extended_err))];
@@ -1807,7 +1943,7 @@ void TcpConnectionImpl::drainZeroCopyCompletions()
             break;
         if (!zcPending_.empty())
         {
-            releaseOneInFlight(zcPending_.front().node.get());
+            releaseOneInFlight(zcPending_.front());
             zcPending_.pop_front();
         }
     }
@@ -1818,7 +1954,7 @@ void TcpConnectionImpl::drainZeroCopyCompletions()
                std::chrono::milliseconds(250))
     {
         LOG_TRACE << "zerocopy completion timeout; force-completing";
-        releaseOneInFlight(zcPending_.front().node.get());
+        releaseOneInFlight(zcPending_.front());
         zcPending_.pop_front();
     }
     if (!zcPending_.empty())
@@ -1831,10 +1967,17 @@ void TcpConnectionImpl::onUringSendComplete(BufferNodePtr node,
     loop_->assertInLoopThread();
     for (std::size_t i = 0; i < uringSendPending_.size(); ++i)
     {
-        if ((*(uringSendPending_.begin() +
-               static_cast<std::ptrdiff_t>(i)))
-                .node.get() == node.get())
+        auto &pending = (*(uringSendPending_.begin() +
+                         static_cast<std::ptrdiff_t>(i)));
+        if (pending.node.get() == node.get())
         {
+            // CQE received: kernel no longer reads the pinned
+            // slice on either success or error completion.
+            if (pending.data != nullptr && pending.len > 0)
+            {
+                IoSlice done{pending.data, pending.len};
+                pending.node->unpinSlices(&done, 1);
+            }
             uringSendPending_.eraseAt(i);
             break;
         }
@@ -1849,7 +1992,7 @@ void TcpConnectionImpl::onUringSendComplete(BufferNodePtr node,
         const std::size_t take = (std::min)(confirmed, remaining);
         if (take > 0)
         {
-            node->retrieve(take);
+            retrieveQueued(node.get(), take);
             bytesSent_ += take;
             extendLife();
         }
@@ -2077,6 +2220,11 @@ class AsyncStreamImpl : public AsyncStream
     AsyncStreamImpl() = delete;
     bool send(const char *data, size_t len) override
     {
+        // Guard against use after close(): close() nulls the
+        // callback below, and invoking an empty std::function
+        // would throw std::bad_function_call into the caller.
+        if (!callback_)
+            return false;
         return callback_(data, len);
     }
     std::size_t pendingBytes() const override
@@ -2085,6 +2233,8 @@ class AsyncStreamImpl : public AsyncStream
     }
     void close() override
     {
+        if (!callback_)
+            return;
         callback_(nullptr, 0);
         callback_ = nullptr;
     }
@@ -2231,13 +2381,13 @@ void TcpConnectionImpl::sendAsyncDataInLoop(const BufferNodePtr &node,
                 }
                 if (static_cast<size_t>(nWritten) < len)
                 {
-                    node->append(data + nWritten, len - nWritten);
+                    appendQueued(node.get(), data + nWritten, len - nWritten);
                     checkQueuedWriteHardCap();
                 }
             }
             else
             {
-                node->append(data, len);
+                appendQueued(node.get(), data, len);
                 checkQueuedWriteHardCap();
             }
         }

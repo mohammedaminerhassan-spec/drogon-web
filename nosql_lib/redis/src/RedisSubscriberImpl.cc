@@ -1,5 +1,7 @@
 #include "RedisSubscriberImpl.h"
 
+#include <vector>
+
 using namespace drogon::nosql;
 
 RedisSubscriberImpl::~RedisSubscriberImpl()
@@ -23,6 +25,7 @@ void RedisSubscriberImpl::subscribe(
 
     std::shared_ptr<SubscribeContext> subCtx;
     RedisConnectionPtr connPtr;
+    bool shouldSend = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto iter = subContexts_.find(channel);
@@ -37,11 +40,20 @@ void RedisSubscriberImpl::subscribe(
         }
         subCtx->addMessageCallback(std::move(messageCallback));
         connPtr = conn_;
+        // Dedup: only the first registration on this connection sends
+        // SUBSCRIBE; later callbacks for the same channel just join the
+        // existing context (F18).
+        shouldSend = connPtr && subCtx->tryBeginSubscribe();
     }
 
-    if (connPtr)
+    if (shouldSend)
     {
         connPtr->sendSubscribe(subCtx);
+    }
+    else if (connPtr)
+    {
+        LOG_TRACE << "already subscribed on this connection, skipping "
+                     "duplicate subscribe command";
     }
     else
     {
@@ -57,6 +69,7 @@ void RedisSubscriberImpl::psubscribe(
 
     std::shared_ptr<SubscribeContext> subCtx;
     RedisConnectionPtr connPtr;
+    bool shouldSend = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto iter = psubContexts_.find(pattern);
@@ -72,11 +85,17 @@ void RedisSubscriberImpl::psubscribe(
         }
         subCtx->addMessageCallback(std::move(messageCallback));
         connPtr = conn_;
+        shouldSend = connPtr && subCtx->tryBeginSubscribe();
     }
 
-    if (connPtr)
+    if (shouldSend)
     {
         connPtr->sendSubscribe(subCtx);
+    }
+    else if (connPtr)
+    {
+        LOG_TRACE << "already subscribed on this connection, skipping "
+                     "duplicate subscribe command";
     }
     else
     {
@@ -165,6 +184,16 @@ void RedisSubscriberImpl::clearConnection()
     {
         conn_ = nullptr;
         tasks_.clear();
+        // The new connection has none of these subscriptions; reset the
+        // dedup state so subscribeAll() resends each channel exactly once.
+        for (auto &item : subContexts_)
+        {
+            item.second->resetSubscriptionState();
+        }
+        for (auto &item : psubContexts_)
+        {
+            item.second->resetSubscriptionState();
+        }
     }
 }
 
@@ -187,28 +216,35 @@ void RedisSubscriberImpl::subscribeNext()
 
 void RedisSubscriberImpl::subscribeAll()
 {
+    // Pipelined resubscribe (Phase-1 F18): send every SUBSCRIBE on the
+    // fresh connection immediately instead of trickling one per ack via
+    // tasks_/subscribeNext(). The subscribe connection is a single ordered
+    // hiredis context, so pipelining is safe; tryBeginSubscribe dedups
+    // against any subscribe() that raced this resubscribe.
+    std::vector<std::shared_ptr<SubscribeContext>> contexts;
+    RedisConnectionPtr connPtr;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        connPtr = conn_;
+        if (!connPtr)
+        {
+            return;
+        }
+        contexts.reserve(subContexts_.size() + psubContexts_.size());
         for (auto &item : subContexts_)
         {
-            auto subCtx = item.second;
-            tasks_.emplace_back(
-                std::make_shared<
-                    std::function<void(const RedisConnectionPtr &)>>(
-                    [subCtx](const RedisConnectionPtr &connPtr) mutable {
-                        connPtr->sendSubscribe(subCtx);
-                    }));
+            contexts.push_back(item.second);
         }
         for (auto &item : psubContexts_)
         {
-            auto subCtx = item.second;
-            tasks_.emplace_back(
-                std::make_shared<
-                    std::function<void(const RedisConnectionPtr &)>>(
-                    [subCtx](const RedisConnectionPtr &connPtr) mutable {
-                        connPtr->sendSubscribe(subCtx);
-                    }));
+            contexts.push_back(item.second);
         }
     }
-    subscribeNext();
+    for (auto &subCtx : contexts)
+    {
+        if (subCtx->tryBeginSubscribe())
+        {
+            connPtr->sendSubscribe(subCtx);
+        }
+    }
 }

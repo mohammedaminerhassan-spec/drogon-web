@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <random>
+#include <thread>
 #include <utility>
 
 namespace drogon
@@ -161,6 +163,26 @@ std::string formatSeconds(double value)
     if (!(value > 0.0) || !std::isfinite(value))
         value = 0.0;
     return std::to_string(static_cast<long long>(value)) + "s";
+}
+
+// Watch retry delay: exponential backoff base with +-25% jitter so
+// many watches against a recovering backend do not retry in phase.
+double jitteredBackoffSeconds(double baseSeconds)
+{
+    if (!(baseSeconds > 0.0) || !std::isfinite(baseSeconds))
+        return 0.0;
+    thread_local std::mt19937_64 rng(
+        std::random_device{}() ^
+        (std::hash<std::thread::id>{}(std::this_thread::get_id()) << 32));
+    std::uniform_real_distribution<double> dist(0.75, 1.25);
+    return baseSeconds * dist(rng);
+}
+
+double nextBackoffSeconds(double currentSeconds)
+{
+    if (!(currentSeconds > 0.0))
+        return 1.0;
+    return (std::min)(currentSeconds * 2.0, 30.0);
 }
 
 }
@@ -361,7 +383,7 @@ WatchHandlePtr ConsulClient::watchServices(
     auto handle = std::make_shared<WatchHandle>();
     handle->active_.store(true, std::memory_order_release);
     watchStep(serviceName, passingOnly, 0, handle,
-              std::move(onChange));
+              std::move(onChange), 0.0);
     return handle;
 }
 
@@ -372,7 +394,8 @@ void ConsulClient::watchStep(
     const WatchHandlePtr &handle,
     const std::function<void(const DiscoveryResult &,
                              const std::vector<ServiceInstance> &,
-                             uint64_t)> &onChange)
+                             uint64_t)> &onChange,
+    double backoffSeconds)
 {
     if (!handle || handle->cancelled())
         return;
@@ -418,8 +441,9 @@ void ConsulClient::watchStep(
     std::weak_ptr<WatchHandle> weakHandle = handle;
     client_->sendRequest(
         request,
-        [this, serviceName, passingOnly, handle, weakHandle, onChange](
-            ReqResult reqResult, const HttpResponsePtr &resp) mutable {
+        [this, serviceName, passingOnly, handle, weakHandle, onChange,
+         backoffSeconds](ReqResult reqResult,
+                         const HttpResponsePtr &resp) mutable {
             auto live = weakHandle.lock();
             if (!live || live->cancelled())
                 return;
@@ -441,19 +465,40 @@ void ConsulClient::watchStep(
             }
             if (onChange)
                 onChange(result, instances, nextIndex);
-            if (!result.ok)
-            {
-                live->active_.store(false, std::memory_order_release);
-                return;
-            }
-            if (!live->cancelled())
+            if (!live->cancelled() && result.ok)
             {
                 watchStep(serviceName,
                           passingOnly,
                           nextIndex,
                           live,
-                          onChange);
+                          onChange,
+                          0.0);
+                return;
             }
+            if (live->cancelled())
+                return;
+            // Transient failure: retry with jittered exponential
+            // backoff instead of deactivating the watch permanently.
+            const double nextBackoff = nextBackoffSeconds(backoffSeconds);
+            auto *loop = client_ ? client_->getLoop() : nullptr;
+            if (!loop)
+            {
+                live->active_.store(false, std::memory_order_release);
+                return;
+            }
+            loop->runAfter(
+                jitteredBackoffSeconds(nextBackoff),
+                [this, serviceName, passingOnly, live, nextIndex, onChange,
+                 nextBackoff]() mutable {
+                    if (!live || live->cancelled())
+                        return;
+                    watchStep(serviceName,
+                              passingOnly,
+                              nextIndex,
+                              live,
+                              onChange,
+                              nextBackoff);
+                });
         },
         timeout);
 }
@@ -606,7 +651,8 @@ WatchHandlePtr EtcdClient::watchKey(
               handle,
               -1,
               deadline,
-              std::move(onChange));
+              std::move(onChange),
+              0.0);
     return handle;
 }
 
@@ -617,7 +663,8 @@ void EtcdClient::watchStep(
     const std::chrono::steady_clock::time_point &deadline,
     const std::function<void(const DiscoveryResult &,
                              const std::string &,
-                             int64_t)> &onChange)
+                             int64_t)> &onChange,
+    double backoffSeconds)
 {
     if (!handle || handle->cancelled())
         return;
@@ -626,8 +673,9 @@ void EtcdClient::watchStep(
     postJson(
         "/v3/kv/get",
         body,
-        [this, key, handle, knownRevision, deadline, onChange](
-            const DiscoveryResult &result, const JsonValue &parsed) mutable {
+        [this, key, handle, knownRevision, deadline, onChange,
+         backoffSeconds](const DiscoveryResult &result,
+                         const JsonValue &parsed) mutable {
             if (!handle || handle->cancelled())
                 return;
             const bool first = knownRevision < 0;
@@ -650,7 +698,31 @@ void EtcdClient::watchStep(
             {
                 if (onChange)
                     onChange(result, {}, revision);
-                handle->active_.store(false, std::memory_order_release);
+                if (handle->cancelled())
+                    return;
+                // Transient failure: retry with jittered backoff and
+                // a reset revision (re-notify current value on
+                // recovery) instead of terminating the watch.
+                const double nextBackoff =
+                    nextBackoffSeconds(backoffSeconds);
+                auto *loop = client_ ? client_->getLoop() : nullptr;
+                if (!loop)
+                {
+                    handle->active_.store(false,
+                                          std::memory_order_release);
+                    return;
+                }
+                loop->runAfter(
+                    jitteredBackoffSeconds(nextBackoff),
+                    [this, key, handle, deadline, onChange,
+                     nextBackoff]() mutable {
+                        watchStep(key,
+                                  handle,
+                                  -1,
+                                  deadline,
+                                  onChange,
+                                  nextBackoff);
+                    });
                 return;
             }
             const bool changed =
@@ -665,13 +737,17 @@ void EtcdClient::watchStep(
                 return;
             if (std::chrono::steady_clock::now() >= deadline)
             {
-                DiscoveryResult timedOut;
-                timedOut.error = "etcd watch bound elapsed without a "
-                                 "further change";
-                if (onChange)
-                    onChange(timedOut, value, revision);
-                handle->active_.store(false, std::memory_order_release);
-                return;
+                // Re-arm a fresh watch window and keep polling
+                // instead of terminating the watch at the bound.
+                const double windowSeconds =
+                    config_.watchPollSeconds > 0.0
+                        ? config_.watchPollSeconds
+                        : 30.0;
+                deadline =
+                    std::chrono::steady_clock::now() +
+                    std::chrono::duration_cast<
+                        std::chrono::steady_clock::duration>(
+                        std::chrono::duration<double>(windowSeconds));
             }
             const int64_t nextKnown =
                 changed ? revision : knownRevision;
@@ -690,7 +766,7 @@ void EtcdClient::watchStep(
                 interval = 1.0;
             loop->runAfter(interval, [this, key, handle, nextKnown, deadline,
                                       onChange]() mutable {
-                watchStep(key, handle, nextKnown, deadline, onChange);
+                watchStep(key, handle, nextKnown, deadline, onChange, 0.0);
             });
         });
 }
@@ -701,7 +777,9 @@ void ServiceRegistryCache::put(const std::string &service,
 {
     std::lock_guard<std::mutex> lock(mutex_);
     Entry entry;
-    entry.instances = std::move(instances);
+    entry.instances =
+        std::make_shared<const std::vector<ServiceInstance>>(
+            std::move(instances));
     entry.expiresAt = std::chrono::steady_clock::now() + ttl;
     entry.stale = false;
     entries_[service] = std::move(entry);
@@ -723,14 +801,31 @@ std::optional<std::vector<ServiceInstance>> ServiceRegistryCache::get(
     const std::string &service,
     bool includeStale) const
 {
+    auto snapshot = getSnapshot(service, includeStale);
+    if (!snapshot)
+        return std::nullopt;
+    return *snapshot;
+}
+
+std::shared_ptr<const std::vector<ServiceInstance>>
+ServiceRegistryCache::getSnapshot(const std::string &service,
+                                  bool includeStale) const
+{
     std::lock_guard<std::mutex> lock(mutex_);
     const auto it = entries_.find(service);
     if (it == entries_.end())
-        return std::nullopt;
+        return nullptr;
     const bool expired =
         std::chrono::steady_clock::now() >= it->second.expiresAt;
+    if (expired && !includeStale)
+    {
+        // Evict expired entries on access so the cache cannot grow
+        // monotonically with one-off service names.
+        entries_.erase(it);
+        return nullptr;
+    }
     if ((expired || it->second.stale) && !includeStale)
-        return std::nullopt;
+        return nullptr;
     return it->second.instances;
 }
 

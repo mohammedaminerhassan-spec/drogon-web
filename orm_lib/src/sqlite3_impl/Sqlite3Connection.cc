@@ -221,14 +221,16 @@ void Sqlite3Connection::execSqlInQueue(
         return;
     }
     std::shared_ptr<sqlite3_stmt> stmtPtr;
+    std::shared_ptr<const Sqlite3ResultImpl::PreparedMeta> cachedMeta;
     bool newStmt = false;
     if (paraNum > 0)
     {
         auto iter = stmtsMap_.find(sql);
         if (iter != stmtsMap_.end())
         {
-            stmtPtr = iter->second.first;
-            stmtsLru_.splice(stmtsLru_.begin(), stmtsLru_, iter->second.second);
+            stmtPtr = iter->second.stmt;
+            cachedMeta = iter->second.meta;
+            stmtsLru_.splice(stmtsLru_.begin(), stmtsLru_, iter->second.lruIt);
         }
     }
     if (!stmtPtr)
@@ -347,19 +349,27 @@ void Sqlite3Connection::execSqlInQueue(
     int columnNum = sqlite3_column_count(stmt);
     auto resultPtr = std::make_shared<Sqlite3ResultImpl>();
     resultPtr->setColumnCount(static_cast<size_t>(columnNum));
-    resultPtr->columnNames_.reserve(static_cast<size_t>(columnNum));
-    resultPtr->columnNamesMap_.reserve(static_cast<size_t>(columnNum) * 2);
-    for (int i = 0; i < columnNum; ++i)
+    std::shared_ptr<const Sqlite3ResultImpl::PreparedMeta> activeMeta =
+        cachedMeta;
+    if (!activeMeta)
     {
-        auto name = std::string(sqlite3_column_name(stmt, i));
-        std::transform(name.begin(),
-                       name.end(),
-                       name.begin(),
-                       [](unsigned char c) { return tolower(c); });
-        LOG_TRACE << "column name:" << name;
-        resultPtr->columnNames_.push_back(name);
-        resultPtr->columnNamesMap_.insert({name, i});
+        auto built = std::make_shared<Sqlite3ResultImpl::PreparedMeta>();
+        built->columnNames.reserve(static_cast<size_t>(columnNum));
+        built->columnNamesMap.reserve(static_cast<size_t>(columnNum) * 2);
+        for (int i = 0; i < columnNum; ++i)
+        {
+            auto name = std::string(sqlite3_column_name(stmt, i));
+            std::transform(name.begin(),
+                           name.end(),
+                           name.begin(),
+                           [](unsigned char c) { return tolower(c); });
+            LOG_TRACE << "column name:" << name;
+            built->columnNamesMap.insert({name, i});
+            built->columnNames.push_back(std::move(name));
+        }
+        activeMeta = std::move(built);
     }
+    resultPtr->meta_ = activeMeta;
     const bool hasDeadline = !deadline.isNone();
     if (hasDeadline)
     {
@@ -443,7 +453,8 @@ void Sqlite3Connection::execSqlInQueue(
         if (r.second)
         {
             stmtsLru_.push_front(key);
-            stmtsMap_.emplace(key, StmtCacheEntry{stmtPtr, stmtsLru_.begin()});
+            stmtsMap_.emplace(
+                key, StmtCacheEntry{stmtPtr, stmtsLru_.begin(), activeMeta});
         }
         else
         {
@@ -452,7 +463,8 @@ void Sqlite3Connection::execSqlInQueue(
             {
                 stmtsLru_.push_front(key);
                 stmtsMap_.emplace(
-                    key, StmtCacheEntry{stmtPtr, stmtsLru_.begin()});
+                    key,
+                    StmtCacheEntry{stmtPtr, stmtsLru_.begin(), activeMeta});
             }
         }
     }

@@ -152,8 +152,7 @@ class DROGON_EXPORT DbClient : public trantor::NonCopyable
     {
         Result r(nullptr);
         {
-            auto binder =
-                *this << std::string_view(sql.data(), sql.size());
+            auto binder = *this << sql;
             binder.reserveParameters(sizeof...(Arguments));
             (void)std::initializer_list<int>{
                 (binder << std::forward<Arguments>(args), 0)...};
@@ -268,12 +267,13 @@ class DROGON_EXPORT DbClient : public trantor::NonCopyable
     template <int N>
     internal::SqlBinder operator<<(const char (&sql)[N])
     {
-        return internal::SqlBinder(sql, N - 1, *this, type_);
+        // Own the SQL text: async execution outlives the caller frame.
+        return internal::SqlBinder(std::string(sql, N - 1), *this, type_);
     }
 
     internal::SqlBinder operator<<(const std::string_view &sql)
     {
-        return internal::SqlBinder(sql.data(), sql.length(), *this, type_);
+        return internal::SqlBinder(std::string(sql), *this, type_);
     }
     virtual std::shared_ptr<Transaction> newTransaction(
         const std::function<void(bool)> &commitCallback =

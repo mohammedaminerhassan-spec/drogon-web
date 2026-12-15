@@ -275,6 +275,31 @@ EvpPkeySharedPtr loadEvpKeyCached(const JwtKey &key, bool wantPrivate)
     return shared;
 }
 
+// Per-key slot in front of the global content cache. The slot is
+// filled (once, under the key's own mutex) through
+// loadEvpKeyCached, so the SHA-256 fingerprint over the key
+// material is computed only for the first use of each distinct
+// JwtKey object; steady-state calls return the slot directly.
+// Lock ordering is per-key mutex before the global cache mutex,
+// and invalidateJwtKeyEvpCache follows the same order.
+EvpPkeySharedPtr loadEvpKeyForKey(const JwtKey &key, bool wantPrivate)
+{
+    auto &slot = wantPrivate ? key.cachedEvpPrivate_ : key.cachedEvpPublic_;
+    const auto mutexPtr = key.evpCacheMutex_;
+    if (!mutexPtr)
+    {
+        // Moved-from key object: no shared slot to fill.
+        return loadEvpKeyCached(key, wantPrivate);
+    }
+    std::lock_guard<std::mutex> lock(*mutexPtr);
+    if (slot)
+        return std::static_pointer_cast<EVP_PKEY>(slot);
+    EvpPkeySharedPtr parsed = loadEvpKeyCached(key, wantPrivate);
+    if (parsed)
+        slot = parsed;
+    return parsed;
+}
+
 bool evpKeyMatchesAlgorithm(const EVP_PKEY *pkey, JwtAlgorithm algorithm)
 {
     if (pkey == nullptr)
@@ -775,6 +800,16 @@ void invalidateJwtKeyEvpCache(const JwtKey &key) noexcept
 {
     try
     {
+        // Per-key mutex before global cache mutex (same order as
+        // loadEvpKeyForKey): drop this object's slots and the global
+        // entries for its material atomically w.r.t. loaders
+        // through this object.
+        const auto mutexPtr = key.evpCacheMutex_;
+        std::unique_lock<std::mutex> keyLock;
+        if (mutexPtr)
+            keyLock = std::unique_lock<std::mutex>(*mutexPtr);
+        key.cachedEvpPublic_.reset();
+        key.cachedEvpPrivate_.reset();
         for (const bool wantPrivate : {false, true})
         {
             const std::optional<std::string> cacheKey =
@@ -875,7 +910,7 @@ JwtEncodeResult encode(const JsonValue &claims,
                 result.error = "asymmetric signing requires a private key";
                 return result;
             }
-            EvpPkeySharedPtr pkey = loadEvpKeyCached(key, true);
+            EvpPkeySharedPtr pkey = loadEvpKeyForKey(key, true);
             if (!pkey)
             {
                 result.error = "failed to load private key";
@@ -1055,7 +1090,7 @@ JwtVerifyResult decodeAndVerifyCore(std::string_view token,
                 result.error = "key type does not match algorithm";
                 return result;
             }
-            EvpPkeySharedPtr pkey = loadEvpKeyCached(*key, false);
+            EvpPkeySharedPtr pkey = loadEvpKeyForKey(*key, false);
             if (!pkey)
             {
                 result.error = "failed to load public key";

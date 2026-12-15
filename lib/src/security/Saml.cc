@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <limits>
 #include <map>
+#include <memory>
 #include <set>
 #include <utility>
 #include <vector>
@@ -618,6 +619,7 @@ struct EcdsaSigDeleter
     }
 };
 using EvpPkeyPtr = std::unique_ptr<EVP_PKEY, EvpPkeyDeleter>;
+using EvpPkeySharedPtr = std::shared_ptr<EVP_PKEY>;
 using EvpMdCtxPtr = std::unique_ptr<EVP_MD_CTX, EvpMdCtxDeleter>;
 using BioPtr = std::unique_ptr<BIO, BioDeleter>;
 using BnPtr = std::unique_ptr<BIGNUM, BnDeleter>;
@@ -1273,7 +1275,7 @@ bool ecGroupMatchesDigest(const EVP_PKEY *pkey,
 #endif
 }
 
-bool verifyPinnedSignature(const std::string &pinnedPem,
+bool verifyPinnedSignature(const std::shared_ptr<EVP_PKEY> &pinnedKey,
                            const SamlSignatureContext &context)
 {
     try
@@ -1372,13 +1374,9 @@ bool verifyPinnedSignature(const std::string &pinnedPem,
         if (!signatureBytes)
             return false;
 
-        BioPtr bio(BIO_new_mem_buf(pinnedPem.data(),
-                                   static_cast<int>(pinnedPem.size())));
-        if (!bio)
-            return false;
-        EvpPkeyPtr pkey(PEM_read_bio_PUBKEY(bio.get(), nullptr, nullptr,
-                                            nullptr));
-        ERR_clear_error();
+        // The pinned key was parsed once when the verifier was
+        // created; verification must not re-parse PEM per assertion.
+        EvpPkeySharedPtr pkey = pinnedKey;
         if (!pkey)
             return false;
         const int baseId = EVP_PKEY_base_id(pkey.get());
@@ -1491,10 +1489,13 @@ std::optional<SamlSignatureVerifier> makePinnedSamlSignatureVerifier(
     ERR_clear_error();
     if (!probe)
         return std::nullopt;
-    std::string pinned(pinnedPublicKeyPem);
+    // Capture the already-parsed key (shared, read-only at verify
+    // time) instead of the PEM text, so each verification reuses
+    // this parse rather than running PEM_read_bio_PUBKEY again.
+    EvpPkeySharedPtr pinnedKey(probe.release(), EvpPkeyDeleter{});
     return SamlSignatureVerifier{
-        [pinned](const SamlSignatureContext &context) {
-            return verifyPinnedSignature(pinned, context);
+        [pinnedKey](const SamlSignatureContext &context) {
+            return verifyPinnedSignature(pinnedKey, context);
         }};
 }
 

@@ -37,6 +37,7 @@ class TimerQueue : NonCopyable
     void invalidateTimer(TimerId id);
 #ifdef __linux__
     void reset();
+    void resetAfterFork();
 #else
     int64_t getTimeout() const;
     void processTimers();

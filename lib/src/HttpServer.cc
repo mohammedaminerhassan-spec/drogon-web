@@ -4,6 +4,7 @@
 #include <trantor/utils/Logger.h>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #ifndef _WIN32
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -108,7 +109,9 @@ static inline bool passSyncAdvices(
     const HttpRequestImplPtr &req,
     const std::shared_ptr<HttpRequestParser> &requestParser,
     bool shouldBePipelined,
-    bool isHeadMethod);
+    bool isHeadMethod,
+    uint64_t pipeliningSeq = 0,
+    bool hasPipeliningSeq = false);
 static inline HttpResponsePtr getCompressedResponse(
     const HttpRequestImplPtr &req,
     const HttpResponsePtr &response,
@@ -664,7 +667,16 @@ struct CallbackParamPack
     std::shared_ptr<HttpRequestParser> requestParser_;
     bool isHeadMethod_;
     PendingResponse response_;
-    bool *respReadyPtr_{nullptr};
+    // Set by handleResponse() when the response completes during the
+    // synchronous onRequests dispatch window. Lives in the heap pack
+    // (replacing a raw pointer to a stack bool) so asynchronous
+    // completions can never dereference a returned frame.
+    bool respondedSync_{false};
+    // Pipelining slot sequence assigned at push time; stable across
+    // deque pops. hasPipeliningSeq_ is false until the request has
+    // actually been queued.
+    uint64_t pipeliningSeq_{0};
+    bool hasPipeliningSeq_{false};
 };
 
 void HttpServer::onRequests(
@@ -682,10 +694,7 @@ void HttpServer::onRequests(
     {
         auto &req = requests[0];
         req->startProcessing();
-        if (passSyncAdvices(req,
-                            requestParser,
-                            false ,
-                            false ))
+        if (passSyncAdvices(req, requestParser, false, false))
         {
             auto wsConn = std::make_shared<WebSocketConnectionImpl>(conn);
             wsConn->setPingMessage("", std::chrono::seconds{30});
@@ -760,16 +769,24 @@ void HttpServer::onRequests(
             req->setMethod(Get);
         }
         bool reqPipelined = false;
+        uint64_t pipeliningSeq = 0;
+        bool hasPipeliningSeq = false;
         if (!requestParser->emptyPipelining())
         {
-            requestParser->pushRequestToPipelining(req, isHeadMethod);
+            pipeliningSeq =
+                requestParser->pushRequestToPipelining(req, isHeadMethod);
+            hasPipeliningSeq = true;
             reqPipelined = true;
         }
-        if (!passSyncAdvices(req, requestParser, reqPipelined, isHeadMethod))
+        if (!passSyncAdvices(req,
+                             requestParser,
+                             reqPipelined,
+                             isHeadMethod,
+                             pipeliningSeq,
+                             hasPipeliningSeq))
         {
             continue;
         }
-        bool respReady{false};
         auto paramPack = std::allocate_shared<CallbackParamPack>(
             ThreadLocalPoolAllocator<CallbackParamPack>{},
             conn,
@@ -777,7 +794,11 @@ void HttpServer::onRequests(
             loopFlagPtr,
             requestParser,
             isHeadMethod);
-        paramPack->respReadyPtr_ = &respReady;
+        paramPack->pipeliningSeq_ = pipeliningSeq;
+        paramPack->hasPipeliningSeq_ = hasPipeliningSeq;
+        // Kept alive locally so the synchronous-completion flag can
+        // be read after paramPack is moved into the callback below.
+        auto packKeepAlive = paramPack;
 
         if (req == requestParser->requestImpl() &&
             req->streamStatus() == ReqStreamStatus::Open)
@@ -790,7 +811,8 @@ void HttpServer::onRequests(
         {
             // Decompression continues on a bounded worker; routing
             // resumes on this loop from the completion callback. The
-            // request is queued into pipelining below (!respReady).
+            // request is queued into pipelining below (not yet
+            // respondedSync_).
         }
         else
         {
@@ -809,9 +831,11 @@ void HttpServer::onRequests(
                     });
             }
         }
-        if (!reqPipelined && !respReady)
+        if (!reqPipelined && !packKeepAlive->respondedSync_)
         {
-            requestParser->pushRequestToPipelining(req, isHeadMethod);
+            packKeepAlive->pipeliningSeq_ =
+                requestParser->pushRequestToPipelining(req, isHeadMethod);
+            packKeepAlive->hasPipeliningSeq_ = true;
         }
     }
     *loopFlagPtr = false;
@@ -1173,6 +1197,14 @@ void HttpServer::websocketRequestRouting(
         return;
     }
     auto resp = drogon::HttpResponse::newNotFoundResponse(req);
+    if (resp.use_count() == 1)
+    {
+        auto respImpl = static_cast<HttpResponseImpl *>(resp.get());
+        respImpl->setExpiredTime(-1);
+        respImpl->setCloseConnection(true);
+        callback(resp);
+        return;
+    }
     auto respImpl = std::make_shared<HttpResponseImpl>(
         *static_cast<HttpResponseImpl *>(resp.get()));
     respImpl->setExpiredTime(-1);
@@ -1241,8 +1273,15 @@ void HttpServer::finishResponseOnLoop(
     if (!conn->connected())
         return;
     auto &requestParser = paramPack->requestParser_;
-    if (requestParser->pushResponseToPipelining(paramPack->req_,
-                                                std::move(newResp)))
+    const bool pushed =
+        paramPack->hasPipeliningSeq_
+            ? requestParser->pushResponseToPipeliningAt(
+                  paramPack->pipeliningSeq_,
+                  paramPack->req_,
+                  std::move(newResp))
+            : requestParser->pushResponseToPipelining(paramPack->req_,
+                                                      std::move(newResp));
+    if (pushed)
     {
         auto &responseBuffer = requestParser->getResponseBuffer();
         requestParser->popReadyResponses(responseBuffer);
@@ -1314,13 +1353,18 @@ void HttpServer::handleResponse(
         if (requestParser->emptyPipelining())
         {
             assert(*loopFlagPtr);
-            if (paramPack->respReadyPtr_)
-                *paramPack->respReadyPtr_ = true;
+            paramPack->respondedSync_ = true;
             requestParser->getResponseBuffer().emplace_back(std::move(newResp),
                                                             isHeadMethod);
             return;
         }
-        if (requestParser->pushResponseToPipelining(req, std::move(newResp)))
+        const bool pushed =
+            paramPack->hasPipeliningSeq_
+                ? requestParser->pushResponseToPipeliningAt(
+                      paramPack->pipeliningSeq_, req, std::move(newResp))
+                : requestParser->pushResponseToPipelining(req,
+                                                          std::move(newResp));
+        if (pushed)
         {
             auto &responseBuffer = requestParser->getResponseBuffer();
             requestParser->popReadyResponses(responseBuffer);
@@ -1406,13 +1450,17 @@ static std::size_t chunkingCallback(
     }
     pBuffer[nHeaderSize + nDataSize] = '\r';
     pBuffer[nHeaderSize + nDataSize + 1] = '\n';
-#ifdef _WIN32
-    char pszFormat[]{"%04llx\r"};
-#else
-    char pszFormat[]{"%04lx\r"};
-#endif
-    pszFormat[2] = '0' + char(nHeaderSize - 2);
-    snprintf(pBuffer, nHeaderSize, pszFormat, nDataSize);
+    // Zero-padded hex chunk size, written least-significant digit
+    // first into the reserved header field (width was sized by
+    // neededDigits above). No snprintf format parsing per chunk.
+    static constexpr char hexDigits[] = "0123456789abcdef";
+    size_t hexValue = nDataSize;
+    for (size_t i = nHeaderSize - 2; i-- > 0;)
+    {
+        pBuffer[i] = hexDigits[hexValue & 0xF];
+        hexValue >>= 4;
+    }
+    pBuffer[nHeaderSize - 2] = '\r';
     pBuffer[nHeaderSize - 1] = '\n';
     LOG_TRACE << "Chunking callback: return chunk of size " << nDataSize;
 #ifndef NDEBUG
@@ -1648,16 +1696,15 @@ static inline bool isWebSocket(const HttpRequestImplPtr &req)
     if (req->method() != Get)
         return false;
 
-    auto &headers = req->headers();
-    const auto connectionIt = headers.find("connection");
-    if (connectionIt == headers.end())
+    const auto connection = req->findHeaderView("connection");
+    if (connection.empty())
         return false;
-    const auto upgradeIt = headers.find("upgrade");
-    if (upgradeIt == headers.end())
+    const auto upgrade = req->findHeaderView("upgrade");
+    if (upgrade.empty())
         return false;
 
-    if (containsHttpToken(connectionIt->second, "upgrade") &&
-        drogon::utils::ci_equals(upgradeIt->second, "websocket"))
+    if (containsHttpToken(connection, "upgrade") &&
+        drogon::utils::ci_equals(upgrade, "websocket"))
     {
         LOG_TRACE << "new websocket request";
         return true;
@@ -1720,9 +1767,8 @@ bool HttpServer::tryDecompressRequestOffloop(
         [paramPack, loop]() mutable {
             const auto status = paramPack->req_->decompressBody();
             loop->queueInLoop([paramPack, status]() mutable {
-                // The synchronous onRequests window that owns
-                // respReadyPtr_ may already have returned.
-                paramPack->respReadyPtr_ = nullptr;
+                // Completion state lives in the heap pack; there is
+                // no stack pointer to clear after onRequests returns.
                 if (status == StreamDecompressStatus::Ok)
                 {
                     onHttpRequest(
@@ -1776,7 +1822,9 @@ static inline bool passSyncAdvices(
     const HttpRequestImplPtr &req,
     const std::shared_ptr<HttpRequestParser> &requestParser,
     bool shouldBePipelined,
-    bool isHeadMethod)
+    bool isHeadMethod,
+    uint64_t pipeliningSeq,
+    bool hasPipeliningSeq)
 {
     auto resp = canonicalizeRequestPath(req);
     if (!resp)
@@ -1791,8 +1839,17 @@ static inline bool passSyncAdvices(
         }
         else
         {
-            requestParser->pushResponseToPipelining(
-                req, getCompressedResponse(req, resp, isHeadMethod));
+            auto syncResp = getCompressedResponse(req, resp, isHeadMethod);
+            if (hasPipeliningSeq)
+            {
+                requestParser->pushResponseToPipeliningAt(
+                    pipeliningSeq, req, std::move(syncResp));
+            }
+            else
+            {
+                requestParser->pushResponseToPipelining(req,
+                                                        std::move(syncResp));
+            }
         }
         return false;
     }
@@ -1809,10 +1866,20 @@ static inline void applyConnectionDecision(const HttpRequestImplPtr &req,
         (implPtr->version() != req->getVersion() ||
          implPtr->ifCloseConnection() != closeConnection))
     {
-        auto newResp = std::make_shared<HttpResponseImpl>(*implPtr);
-        newResp->setExpiredTime(-1);
-        resp = newResp;
-        implPtr = newResp.get();
+        if (resp.use_count() == 1)
+        {
+            // Sole owner: adapt in place instead of deep-copying the
+            // header/cookie maps. Cache-held responses have a second
+            // reference and still take the copy path below.
+            implPtr->setExpiredTime(-1);
+        }
+        else
+        {
+            auto newResp = std::make_shared<HttpResponseImpl>(*implPtr);
+            newResp->setExpiredTime(-1);
+            resp = newResp;
+            implPtr = newResp.get();
+        }
     }
     implPtr->setVersion(req->getVersion());
     if (!implPtr->closeConnectionSetByUser())
@@ -1834,13 +1901,14 @@ static inline HttpResponsePtr getCompressedResponse(
     if (app().isBrotliEnabled() &&
         acceptEncoding.find("br") != std::string::npos)
     {
+        const bool uniquelyOwned = response.use_count() == 1;
         auto newResp = response;
         auto strCompress =
             drogon::utils::brotliCompress(response->getBody().data(),
                                           response->getBody().length());
         if (!strCompress.empty())
         {
-            if (response->expiredTime() >= 0)
+            if (response->expiredTime() >= 0 && !uniquelyOwned)
             {
                 newResp = std::make_shared<HttpResponseImpl>(
                     *static_cast<HttpResponseImpl *>(response.get()));
@@ -1848,6 +1916,8 @@ static inline HttpResponsePtr getCompressedResponse(
             }
             newResp->setBody(std::move(strCompress));
             newResp->addHeader("Content-Encoding", "br");
+            if (uniquelyOwned && response->expiredTime() >= 0)
+                newResp->setExpiredTime(-1);
         }
         else
         {
@@ -1860,13 +1930,14 @@ static inline HttpResponsePtr getCompressedResponse(
     if (app().isZstdEnabled() &&
         acceptEncoding.find("zstd") != std::string::npos)
     {
+        const bool uniquelyOwned = response.use_count() == 1;
         auto newResp = response;
         auto strCompress =
             drogon::utils::zstdCompress(response->getBody().data(),
                                         response->getBody().length());
         if (!strCompress.empty())
         {
-            if (response->expiredTime() >= 0)
+            if (response->expiredTime() >= 0 && !uniquelyOwned)
             {
                 newResp = std::make_shared<HttpResponseImpl>(
                     *static_cast<HttpResponseImpl *>(response.get()));
@@ -1874,6 +1945,8 @@ static inline HttpResponsePtr getCompressedResponse(
             }
             newResp->setBody(std::move(strCompress));
             newResp->addHeader("Content-Encoding", "zstd");
+            if (uniquelyOwned && response->expiredTime() >= 0)
+                newResp->setExpiredTime(-1);
         }
         else
         {
@@ -1885,6 +1958,7 @@ static inline HttpResponsePtr getCompressedResponse(
     if (app().isGzipEnabled() &&
         acceptEncoding.find("gzip") != std::string::npos)
     {
+        const bool uniquelyOwned = response.use_count() == 1;
         auto newResp = response;
         auto strCompress =
             response->getBody().length() >= kLargeBodyForStreamingCompress
@@ -1895,7 +1969,7 @@ static inline HttpResponsePtr getCompressedResponse(
                                               response->getBody().length());
         if (!strCompress.empty())
         {
-            if (response->expiredTime() >= 0)
+            if (response->expiredTime() >= 0 && !uniquelyOwned)
             {
                 newResp = std::make_shared<HttpResponseImpl>(
                     *static_cast<HttpResponseImpl *>(response.get()));
@@ -1903,6 +1977,8 @@ static inline HttpResponsePtr getCompressedResponse(
             }
             newResp->setBody(std::move(strCompress));
             newResp->addHeader("Content-Encoding", "gzip");
+            if (uniquelyOwned && response->expiredTime() >= 0)
+                newResp->setExpiredTime(-1);
         }
         else
         {

@@ -4,6 +4,10 @@
 #include <fcntl.h>
 #include <algorithm>
 
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+
 namespace trantor
 {
 static const size_t kMaxSendFileBufferSize = 16 * 1024;
@@ -19,7 +23,7 @@ class FileBufferNode : public BufferNode
             isDone_ = true;
             return;
         }
-        sendFd_ = open(fileName, O_RDONLY);
+        sendFd_ = open(fileName, O_RDONLY | O_CLOEXEC);
 
         if (sendFd_ < 0)
         {
@@ -82,9 +86,13 @@ class FileBufferNode : public BufferNode
             }
             fileBytesToSend_ = length;
         }
-        lseek(sendFd_, offset, SEEK_SET);
+        // Do not lseek here: the sendfile() path passes the offset
+        // explicitly and never needs the file position, so seeking
+        // would be a wasted syscall per sendFile. readPos_ = -1
+        // forces the lazy resync in getData() (used only by the
+        // read() fallback path) to seek on first use.
         currentOffset_ = offset;
-        readPos_ = offset;
+        readPos_ = -1;
     }
 
   public:

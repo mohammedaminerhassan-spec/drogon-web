@@ -128,6 +128,8 @@ class DROGON_EXPORT RedisJobStore : public JobStore
 
     nosql::RedisClientPtr client_;
     std::string keyPrefix_;
+    std::string seqKey_;
+    std::string memberKey_;
     std::chrono::seconds visibilityTimeout_;
     mutable std::mutex keysMutex_;
     std::unordered_map<std::string, TypeKeys> keysCache_;
@@ -158,54 +160,20 @@ class DROGON_EXPORT JobQueue
     void registerHandler(std::string type, JobHandler handler);
     void start();
     void stop();
-    bool running() const
-    {
-        return running_.load(std::memory_order_relaxed);
-    }
+    bool running() const;
     Task<void> enqueue(Job job);
 
-    uint64_t enqueuedCount() const
-    {
-        return enqueued_.load(std::memory_order_relaxed);
-    }
-    uint64_t completedCount() const
-    {
-        return completed_.load(std::memory_order_relaxed);
-    }
-    uint64_t failedCount() const
-    {
-        return failed_.load(std::memory_order_relaxed);
-    }
-    uint64_t deadLetteredCount() const
-    {
-        return deadLettered_.load(std::memory_order_relaxed);
-    }
+    uint64_t enqueuedCount() const;
+    uint64_t completedCount() const;
+    uint64_t failedCount() const;
+    uint64_t deadLetteredCount() const;
 
   private:
-    Task<void> runWorker();
-    Task<void> processJob(Job &job);
-    Task<void> failJob(Job &job, std::string reason);
-    Task<void> deadLetterJob(Job &job, const std::string &reason);
-    std::chrono::milliseconds backoffDelay(int attempts);
-
-    std::shared_ptr<JobStore> store_;
-    JobQueueConfig config_;
-    trantor::EventLoop *loop_{nullptr};
-    std::vector<std::string> claimTypes_;
-
-    using Registry =
-        std::unordered_map<std::string, JobHandler, std::hash<std::string>,
-                           std::equal_to<std::string>>;
-    mutable std::mutex registryMutex_;
-    std::atomic<std::shared_ptr<const Registry>> registry_{
-        std::make_shared<const Registry>()};
-    std::mt19937_64 jitterRng_;
-    std::atomic<bool> running_{false};
-    alignas(64) std::atomic<bool> stopping_{false};
-    alignas(64) std::atomic<uint64_t> enqueued_{0};
-    alignas(64) std::atomic<uint64_t> completed_{0};
-    alignas(64) std::atomic<uint64_t> failed_{0};
-    alignas(64) std::atomic<uint64_t> deadLettered_{0};
+    // All mutable queue state lives in Impl. Worker coroutines hold a
+    // shared_ptr<Impl> for their whole lifetime, so destroying the
+    // JobQueue owner can never leave a worker touching freed state.
+    struct Impl;
+    std::shared_ptr<Impl> impl_;
 };
 
 using JobQueuePtr = std::shared_ptr<JobQueue>;

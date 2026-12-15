@@ -1,3 +1,5 @@
+#pragma once
+
 void trantor_blake2b(void* output,
                      size_t outlen,
                      const void* input,

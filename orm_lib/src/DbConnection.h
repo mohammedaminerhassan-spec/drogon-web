@@ -42,6 +42,7 @@ struct SqlCmd
     QueryCallback callback_;
     ExceptPtrCallback exceptionCallback_;
     Deadline deadline_;
+    bool completed_{false};
     std::string preparingStatement_;
 #if LIBPQ_SUPPORTS_BATCH_MODE
     bool isChanging_{false};
@@ -72,7 +73,13 @@ inline constexpr size_t kMaxQueuedTransactions = 10000;
 inline size_t sqlCmdApproxBytes(std::string_view sql,
                                 const std::vector<int> &lengths) noexcept
 {
-    size_t bytes = sql.size() + 256;
+    // Fixed per-command cost: SqlCmd object, two std::function callbacks
+    // and vector bookkeeping. Per parameter: 32B slack covers typed
+    // numeric payloads whose length is recorded as 0 (MySQL/SQLite/ODBC
+    // binders) plus per-parameter bookkeeping; format tags in SqlCmd are
+    // backend-specific, so a flat allowance is used instead of decoding
+    // them. Positive lengths are the actual text/blob payload sizes.
+    size_t bytes = sql.size() + 512 + lengths.size() * 32;
     for (const int len : lengths)
     {
         if (len > 0)
@@ -85,7 +92,15 @@ inline size_t sqlCmdApproxBytes(std::string_view sql,
 
 inline size_t sqlCmdApproxBytes(const SqlCmd &cmd) noexcept
 {
-    return sqlCmdApproxBytes(cmd.sql_, cmd.lengths_);
+    size_t bytes = sqlCmdApproxBytes(cmd.sql_, cmd.lengths_);
+    bytes += cmd.parameters_.capacity() * sizeof(const char *);
+    bytes += cmd.lengths_.capacity() * sizeof(int);
+    bytes += cmd.formats_.capacity() * sizeof(int);
+    bytes += cmd.preparingStatement_.capacity();
+#if LIBPQ_SUPPORTS_BATCH_MODE
+    bytes += cmd.maintenanceSql_.capacity();
+#endif
+    return bytes;
 }
 
 class DbConnection;

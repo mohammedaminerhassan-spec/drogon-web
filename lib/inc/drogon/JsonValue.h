@@ -30,11 +30,12 @@ DROGON_EXPORT std::size_t defaultJsonMaxRetainedBytes() noexcept;
 struct JsonValueParseOptions
 {
     // simdjson allocates depth-proportional stack buffers from this
-    // value, capped at 1024 inside the bridge. Raising that cap would
-    // let a caller force large allocations through options alone, so
-    // it is a deliberate denial-of-service decision, not a constant to
-    // tune casually. Documents nested deeper than the cap fail inside
-    // simdjson even when maxDepth allows more.
+    // value, capped at 65536 inside the bridge (its own hard limit is
+    // far higher). Raising that cap would let a caller force large
+    // allocations through options alone, so it is a deliberate
+    // denial-of-service decision, not a constant to tune casually.
+    // Documents nested deeper than the cap fail inside simdjson even
+    // when maxDepth allows more.
     std::size_t maxDepth = 512;
     std::size_t maxElements = 1000000;
     std::size_t maxBytes = 64 * 1024 * 1024;
@@ -154,6 +155,14 @@ class DROGON_EXPORT JsonValue
     bool isArray() const noexcept;
     bool isObject() const noexcept;
     bool isMember(std::string_view key) const;
+    // Zero-copy member lookup: nullptr when this is not an object or
+    // the key is absent. Prefer this over get(key, default) +
+    // asString() on hot paths to avoid deep copies.
+    const JsonValue *find(std::string_view key) const noexcept;
+    // Mutable counterpart of operator[](key): a null value becomes
+    // an object and a missing member is default-inserted; throws
+    // std::runtime_error for other non-object values.
+    JsonValue &find(std::string_view key);
     bool asBool() const;
     int asInt() const;
     int64_t asInt64() const;

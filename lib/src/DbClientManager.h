@@ -9,6 +9,7 @@
 #include <trantor/net/EventLoop.h>
 #include <string>
 #include <memory>
+#include <cstdlib>
 
 namespace drogon
 {
@@ -21,8 +22,14 @@ class DbClientManager : public trantor::NonCopyable
 
     DbClientPtr getDbClient(const std::string &name)
     {
-        assert(dbClientsMap_.find(name) != dbClientsMap_.end());
-        return dbClientsMap_[name];
+        auto iter = dbClientsMap_.find(name);
+        if (iter == dbClientsMap_.end())
+        {
+            LOG_FATAL << "DbClientManager: no db client named '" << name
+                      << "'";
+            std::abort();
+        }
+        return iter->second;
     }
 
     ~DbClientManager();
@@ -30,7 +37,12 @@ class DbClientManager : public trantor::NonCopyable
     DbClientPtr getFastDbClient(const std::string &name)
     {
         auto iter = dbFastClientsMap_.find(name);
-        assert(iter != dbFastClientsMap_.end());
+        if (iter == dbFastClientsMap_.end())
+        {
+            LOG_FATAL << "DbClientManager: no fast db client named '" << name
+                      << "'";
+            std::abort();
+        }
         return iter->second.getThreadData();
     }
 

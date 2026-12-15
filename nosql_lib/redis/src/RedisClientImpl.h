@@ -115,10 +115,12 @@ class RedisClientImpl final
     };
     std::list<BufferedTask> tasks_;
     size_t bufferedBytes_{0};
-    std::atomic<size_t> limitPending_{RedisConnection::kMaxPendingCommands};
-    std::atomic<size_t> limitBufferedBytes_{RedisConnection::kMaxBufferedBytes};
+    std::atomic<size_t> limitPending_{
+        RedisConnection::kDefaultMaxPendingCommands};
+    std::atomic<size_t> limitBufferedBytes_{
+        RedisConnection::kDefaultMaxBufferedBytes};
     std::atomic<size_t> limitCommandBytes_{
-        RedisConnection::kMaxFormattedCommandBytes};
+        RedisConnection::kDefaultMaxCommandBytes};
 
     RedisConnectionPtr newConnection(trantor::EventLoop *loop);
     RedisConnectionPtr newSubscribeConnection(

@@ -1346,7 +1346,10 @@ RouteResult HttpControllersRouter::route(const HttpRequestImplPtr &req)
     {
         return {RouteResult::MethodNotAllowed, nullptr};
     }
-    std::vector<std::string> params;
+    // Captures stay as views into the request path/query storage;
+    // the binder converts each view exactly once at handler-arg
+    // conversion. No per-param string copies happen in routing.
+    std::vector<std::string_view> paramViews;
     bool radixParamsDone = false;
     if (radixSelected && radixWinnerRoute >= 0)
     {
@@ -1359,51 +1362,74 @@ RouteResult HttpControllersRouter::route(const HttpRequestImplPtr &req)
                 ++paramCount;
         }
         std::vector<std::string_view> captures(paramCount);
-        uint64_t steps = 0;
-        const uint64_t stepBudget = 100000;
-        std::function<bool(size_t, size_t, size_t)> matchFrom =
-            [&](size_t tokIdx, size_t pos, size_t paramOrd) -> bool {
-            if (++steps > stepBudget)
-                return false;
-            if (tokIdx >= routeRec.tokens_.size())
-                return pos == path.size();
-            const RadixToken &tok = routeRec.tokens_[tokIdx];
-            if (!tok.isParam)
+        // Plain recursive functor instead of std::function: identical
+        // greedy/backtracking semantics, no type-erasure allocation
+        // per parameterized request.
+        struct RadixCaptureMatcher
+        {
+            const RadixRoute *route{nullptr};
+            std::string_view path;
+            std::vector<std::string_view> *captures{nullptr};
+            uint64_t steps{0};
+            // Local classes cannot have static data members; an
+            // enumerator gives the same compile-time constant.
+            enum : uint64_t
             {
-                return radixLiteralMatches(tok.text, path, pos) &&
-                       matchFrom(tokIdx + 1, pos + tok.text.size(), paramOrd);
-            }
-            size_t maxRun = 0;
-            while (pos + maxRun < path.size() && path[pos + maxRun] != '/')
-                ++maxRun;
-            const RadixToken *nextLiteral = nullptr;
-            if (tokIdx + 1 < routeRec.tokens_.size() &&
-                !routeRec.tokens_[tokIdx + 1].isParam)
-                nextLiteral = &routeRec.tokens_[tokIdx + 1];
-            for (size_t split = maxRun + 1; split-- > 0;)
+                stepBudget = 100000
+            };
+
+            bool matchFrom(size_t tokIdx, size_t pos, size_t paramOrd)
             {
-                if (nextLiteral &&
-                    !radixLiteralMatches(nextLiteral->text, path, pos + split))
-                    continue;
-                captures[paramOrd] =
-                    std::string_view(path.data() + pos, split);
-                if (matchFrom(tokIdx + 1, pos + split, paramOrd + 1))
-                    return true;
-                if (steps > stepBudget)
+                if (++steps > stepBudget)
                     return false;
+                if (tokIdx >= route->tokens_.size())
+                    return pos == path.size();
+                const RadixToken &tok = route->tokens_[tokIdx];
+                if (!tok.isParam)
+                {
+                    return radixLiteralMatches(tok.text, path, pos) &&
+                           matchFrom(tokIdx + 1,
+                                     pos + tok.text.size(),
+                                     paramOrd);
+                }
+                size_t maxRun = 0;
+                while (pos + maxRun < path.size() && path[pos + maxRun] != '/')
+                    ++maxRun;
+                const RadixToken *nextLiteral = nullptr;
+                if (tokIdx + 1 < route->tokens_.size() &&
+                    !route->tokens_[tokIdx + 1].isParam)
+                    nextLiteral = &route->tokens_[tokIdx + 1];
+                for (size_t split = maxRun + 1; split-- > 0;)
+                {
+                    if (nextLiteral &&
+                        !radixLiteralMatches(nextLiteral->text,
+                                             path,
+                                             pos + split))
+                        continue;
+                    (*captures)[paramOrd] =
+                        std::string_view(path.data() + pos, split);
+                    if (matchFrom(tokIdx + 1, pos + split, paramOrd + 1))
+                        return true;
+                    if (steps > stepBudget)
+                        return false;
+                }
+                return false;
             }
-            return false;
         };
-        if (matchFrom(0, 0, 0))
+        RadixCaptureMatcher matcher;
+        matcher.route = &routeRec;
+        matcher.path = path;
+        matcher.captures = &captures;
+        if (matcher.matchFrom(0, 0, 0))
         {
             for (size_t c = 0; c < captures.size(); ++c)
             {
                 size_t place = c + 1;
                 if (c < binder->parameterPlaces_.size())
                     place = binder->parameterPlaces_[c];
-                if (place > params.size())
-                    params.resize(place);
-                params[place - 1] = std::string(captures[c]);
+                if (place > paramViews.size())
+                    paramViews.resize(place);
+                paramViews[place - 1] = captures[c];
             }
             radixParamsDone = true;
         }
@@ -1422,10 +1448,14 @@ RouteResult HttpControllersRouter::route(const HttpRequestImplPtr &req)
         {
             place = binder->parameterPlaces_[j - 1];
         }
-        if (place > params.size())
-            params.resize(place);
-        params[place - 1] = result[j].str();
-        LOG_TRACE << "place=" << place << " para:" << params[place - 1];
+        if (place > paramViews.size())
+            paramViews.resize(place);
+        // View into the path string (smatch iterators reference it);
+        // avoids the allocating .str() copy per capture.
+        paramViews[place - 1] =
+            std::string_view(&*result[j].first,
+                             static_cast<size_t>(result[j].length()));
+        LOG_TRACE << "place=" << place << " para:" << paramViews[place - 1];
     }
 
     if (!binder->queryParametersPlaces_.empty())
@@ -1434,20 +1464,20 @@ RouteResult HttpControllersRouter::route(const HttpRequestImplPtr &req)
         for (const auto &paraPlace : binder->queryParametersPlaces_)
         {
             auto place = paraPlace.second;
-            if (place > params.size())
-                params.resize(place);
+            if (place > paramViews.size())
+                paramViews.resize(place);
             auto iter = queryPara.find(paraPlace.first);
             if (iter != queryPara.end())
             {
-                params[place - 1] = iter->second;
+                paramViews[place - 1] = std::string_view(iter->second);
             }
             else
             {
-                params[place - 1] = std::string{};
+                paramViews[place - 1] = std::string_view{};
             }
         }
     }
-    req->setRoutingParameters(std::move(params));
+    req->setRoutingParameterViews(std::move(paramViews));
     return {RouteResult::Success, binder};
 }
 

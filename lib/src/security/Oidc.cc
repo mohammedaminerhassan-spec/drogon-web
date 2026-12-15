@@ -21,6 +21,12 @@ constexpr int64_t kMinTtlSeconds = 60;
 constexpr int64_t kMaxTtlSeconds = 86400;
 constexpr int64_t kDiscoveryRetryCooldownSeconds = 10;
 constexpr std::size_t kMaxJwksHardKeys = 1024;
+// Hard caps on queued async waiters while a discovery/JWKS fetch is in
+// flight. Beyond the cap, callers fail fast with a rate-limited error
+// instead of growing process memory without bound (an unknown-kid
+// flood could otherwise queue callbacks for the whole fetch timeout).
+constexpr std::size_t kMaxDiscoveryWaiters = 1024;
+constexpr std::size_t kMaxKeyWaiters = 1024;
 
 std::string stringMember(const JsonValue &document, const char *name)
 {
@@ -812,6 +818,13 @@ void OidcClient::fetchDiscoveryAsync(bool forceRefresh,
         }
         if (discoveryInFlight_)
         {
+            if (discoveryWaiters_.size() >= kMaxDiscoveryWaiters)
+            {
+                lock.unlock();
+                callback(std::nullopt,
+                         std::string("discovery refetch rate limited"));
+                return;
+            }
             discoveryWaiters_.push_back(std::move(callback));
             return;
         }
@@ -1047,12 +1060,36 @@ void OidcClient::resolveKeyAsync(std::string_view kid,
     }
     bool leader = false;
     {
-        std::lock_guard<std::mutex> lock(keyWaitersMutex_);
+        std::unique_lock<std::mutex> lock(keyWaitersMutex_);
         leader = jwks_->tryBeginRefetch();
         if (!leader)
         {
-            keyWaiters_.emplace_back(std::string(kid), algorithm,
-                                     std::move(callback));
+            // Cap total queued callbacks across all groups (a same-kid
+            // flood must not bypass the cap via coalescing), then
+            // coalesce by (kid, algorithm).
+            std::size_t totalWaiters = 0;
+            for (const auto &group : keyWaiters_)
+                totalWaiters += group.callbacks.size();
+            if (totalWaiters >= kMaxKeyWaiters)
+            {
+                lock.unlock();
+                callback(std::nullopt,
+                         std::string("jwks refetch rate limited"));
+                return;
+            }
+            for (auto &group : keyWaiters_)
+            {
+                if (group.kid == kid && group.algorithm == algorithm)
+                {
+                    group.callbacks.push_back(std::move(callback));
+                    return;
+                }
+            }
+            KeyWaiterGroup group;
+            group.kid = std::string(kid);
+            group.algorithm = algorithm;
+            group.callbacks.push_back(std::move(callback));
+            keyWaiters_.push_back(std::move(group));
             return;
         }
     }
@@ -1061,9 +1098,7 @@ void OidcClient::resolveKeyAsync(std::string_view kid,
         [this, kidText, algorithm,
          callback = std::move(callback)](bool ok,
                                           std::string error) mutable {
-            std::vector<std::tuple<std::string, JwtAlgorithm,
-                                   OidcKeyCallback>>
-                waiters;
+            std::vector<KeyWaiterGroup> waiters;
             {
                 std::lock_guard<std::mutex> lock(keyWaitersMutex_);
                 waiters = std::move(keyWaiters_);
@@ -1083,10 +1118,13 @@ void OidcClient::resolveKeyAsync(std::string_view kid,
                                fetchOk ? std::string("unknown kid")
                                        : fetchError);
             };
-            for (auto &waiter : waiters)
+            for (auto &group : waiters)
             {
-                answer(std::get<0>(waiter), std::get<1>(waiter),
-                       std::get<2>(waiter), ok, error);
+                for (auto &waiterCallback : group.callbacks)
+                {
+                    answer(group.kid, group.algorithm, waiterCallback, ok,
+                           error);
+                }
             }
             answer(kidText, algorithm, callback, ok, error);
         });

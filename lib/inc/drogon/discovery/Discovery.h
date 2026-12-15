@@ -107,7 +107,8 @@ class DROGON_EXPORT ConsulClient
                    const WatchHandlePtr &handle,
                    const std::function<void(const DiscoveryResult &,
                                             const std::vector<ServiceInstance> &,
-                                            uint64_t)> &onChange);
+                                            uint64_t)> &onChange,
+                   double backoffSeconds);
     HttpRequestPtr makeRequest(HttpMethod method, const std::string &path);
 
     ConsulConfig config_;
@@ -147,7 +148,8 @@ class DROGON_EXPORT EtcdClient
                    const std::chrono::steady_clock::time_point &deadline,
                    const std::function<void(const DiscoveryResult &,
                                             const std::string &,
-                                            int64_t)> &onChange);
+                                            int64_t)> &onChange,
+                   double backoffSeconds);
     void postJson(const std::string &path,
                   const JsonValue &body,
                   const std::function<void(const DiscoveryResult &,
@@ -167,7 +169,15 @@ class DROGON_EXPORT ServiceRegistryCache
              std::chrono::milliseconds ttl);
     bool erase(const std::string &service);
     void clear();
+    // Copies the cached instances (kept for compatibility). Prefer
+    // getSnapshot() on hot paths: it shares the immutable vector.
     std::optional<std::vector<ServiceInstance>> get(
+        const std::string &service,
+        bool includeStale = false) const;
+    // Shared immutable snapshot of the cached instances, or
+    // nullopt. Expired entries are evicted by this call (unless
+    // includeStale is set, which returns them as before).
+    std::shared_ptr<const std::vector<ServiceInstance>> getSnapshot(
         const std::string &service,
         bool includeStale = false) const;
     std::vector<std::string> services() const;
@@ -178,7 +188,7 @@ class DROGON_EXPORT ServiceRegistryCache
   private:
     struct Entry
     {
-        std::vector<ServiceInstance> instances;
+        std::shared_ptr<const std::vector<ServiceInstance>> instances;
         std::chrono::steady_clock::time_point expiresAt;
         bool stale{false};
     };

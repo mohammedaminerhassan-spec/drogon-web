@@ -3,12 +3,14 @@
 #include <drogon/HttpClient.h>
 #include <drogon/Sse.h>
 #include <drogon/utils/Utilities.h>
+#include <trantor/utils/ConcurrentTaskQueue.h>
 #include <trantor/utils/Logger.h>
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <random>
 #include <thread>
 #include <utility>
@@ -228,6 +230,27 @@ struct BuiltRequest
     std::vector<std::pair<std::string, std::string>> query;
 };
 
+// Per-call streaming accumulation state. One instance lives in a
+// heap object captured by the stream callback for exactly one
+// chatStream call, so concurrent streams on the same client can
+// never share or race on it (previously these fields lived on the
+// provider client object itself).
+struct StreamAccum
+{
+    std::string content;
+    std::map<int, ToolCall> tools;
+    std::vector<ToolCall> toolList;
+    std::map<int, size_t> blockToTool;
+    std::map<int, std::string> fragments;
+    std::string finish;
+    LlmUsage usage;
+    std::string id;
+    std::string model;
+    ChatResponse geminiResponse;
+    size_t accumulatedBytes{0};
+    bool overCap{false};
+};
+
 class ProviderBase : public LlmClient,
                      public std::enable_shared_from_this<ProviderBase>
 {
@@ -333,6 +356,15 @@ class ProviderBase : public LlmClient,
         {
             http_->setMaxResponseBodySize(options_.maxResponseBytes);
         }
+        taskQueue_ = std::make_shared<trantor::ConcurrentTaskQueue>(
+            4, "llm-client");
+    }
+
+    void setTaskQueue(
+        std::shared_ptr<trantor::ConcurrentTaskQueue> queue) override
+    {
+        if (queue)
+            taskQueue_ = std::move(queue);
     }
 
     LlmProvider provider() const noexcept override
@@ -367,17 +399,41 @@ class ProviderBase : public LlmClient,
     virtual ChatResponse parseResponse(const JsonValue &root,
                                        int httpStatus) = 0;
     virtual void applyAuth(HttpRequestPtr &req) = 0;
-    virtual void resetStream() = 0;
     virtual void onStreamEvent(const std::string &eventName,
                                const JsonValue &data,
-                               const StreamTokenCallback &tokenCallback) = 0;
-    virtual ChatResponse finishStream(int httpStatus) = 0;
+                               const StreamTokenCallback &tokenCallback,
+                               StreamAccum &accum) = 0;
+    virtual ChatResponse finishStream(int httpStatus,
+                                      StreamAccum &accum) = 0;
+
+    // Append streaming text/fragment bytes under the response cap.
+    // Throws LlmException once accumulated content would exceed
+    // maxResponseBytes (0 means unbounded, matching the option).
+    void accumAppend(StreamAccum &accum,
+                     std::string &target,
+                     std::string_view piece)
+    {
+        const size_t cap = options_.maxResponseBytes;
+        if (cap > 0 &&
+            (piece.size() > cap || accum.accumulatedBytes > cap - piece.size()))
+        {
+            accum.overCap = true;
+            throw llmError(LlmErrorCode::kConversionError,
+                           provider_,
+                           "stream exceeds maxResponseBytes");
+        }
+        accum.accumulatedBytes += piece.size();
+        target.append(piece);
+    }
 
     LlmProvider provider_;
     LlmClientOptions options_;
     std::string origin_;
     std::string prefix_;
     HttpClientPtr http_;
+    HttpClientPtr streamHttp_;
+    std::mutex streamMutex_;
+    std::shared_ptr<trantor::ConcurrentTaskQueue> taskQueue_;
     CircuitBreaker breaker_;
 
     void requireModel(const ChatRequest &request)
@@ -395,11 +451,23 @@ class ProviderBase : public LlmClient,
                 LlmExceptionCallback &&exceptionCallback)
     {
         auto self = shared_from_this();
+        // Bounded worker pool instead of one detached thread per
+        // call. The queued task captures the queue itself so the
+        // queue (and its workers) cannot die while tasks are queued.
+        auto queue = taskQueue_;
         try
         {
-            std::thread(
-                [self, operation, resultCallback = std::move(resultCallback),
-                 exceptionCallback = std::move(exceptionCallback)]() mutable {
+            if (!queue)
+            {
+                throw llmError(LlmErrorCode::kInternalError,
+                               provider_,
+                               "no task queue available");
+            }
+            std::function<void()> task =
+                [self, queue, operation,
+                 resultCallback = std::move(resultCallback),
+                 exceptionCallback =
+                     std::move(exceptionCallback)]() mutable {
                     try
                     {
                         ChatResponse response = operation();
@@ -423,25 +491,27 @@ class ProviderBase : public LlmClient,
                             llmError(LlmErrorCode::kInternalError,
                                      self->provider(), "unknown error"));
                     }
-                }).detach();
+                };
+            queue->runTaskInQueue(std::move(task));
         }
         catch (const std::exception &e)
         {
             invokeLlmError(exceptionCallback,
                            llmError(LlmErrorCode::kInternalError, provider_,
-                                    std::string("failed to start worker "
-                                                "thread: ") +
+                                    std::string("failed to queue worker "
+                                                "task: ") +
                                         e.what()));
         }
         catch (...)
         {
             invokeLlmError(exceptionCallback,
                            llmError(LlmErrorCode::kInternalError, provider_,
-                                    "failed to start worker thread"));
+                                    "failed to queue worker task"));
         }
     }
 
-    HttpRequestPtr makeHttpRequest(const BuiltRequest &built)
+    HttpRequestPtr makeHttpRequest(const BuiltRequest &built,
+                                   const std::string &serializedBody)
     {
         auto req = HttpRequest::newHttpRequest();
         req->setMethod(Post);
@@ -450,7 +520,7 @@ class ProviderBase : public LlmClient,
         {
             req->setQueryParameter(key, value);
         }
-        req->setBody(jsonText(built.body));
+        req->setBody(serializedBody);
         req->setContentTypeString(std::string_view("application/json"));
         applyAuth(req);
         return req;
@@ -483,11 +553,15 @@ class ProviderBase : public LlmClient,
                            "circuit breaker is open");
         }
         const int attempts = options_.maxRetries + 1;
+        // Build and serialize once; retries reuse the same body text
+        // (previously the whole JsonValue tree was rebuilt and
+        // re-serialized on every attempt).
+        BuiltRequest built = buildRequest(request, false);
+        const std::string serializedBody = jsonText(built.body);
         for (int attempt = 0; attempt < attempts; ++attempt)
         {
             const bool lastAttempt = attempt + 1 == attempts;
-            BuiltRequest built = buildRequest(request, false);
-            auto req = makeHttpRequest(built);
+            auto req = makeHttpRequest(built, serializedBody);
             auto [res, resp] = http_->sendRequest(req, options_.timeout);
             if (res != ReqResult::Ok || !resp)
             {
@@ -559,36 +633,47 @@ class ProviderBase : public LlmClient,
             throw llmError(LlmErrorCode::kCircuitOpen, provider_,
                            "circuit breaker is open");
         }
+        // Streams on this client are serialized: they share the one
+        // reusable streaming HttpClient below, whose stream callback
+        // is per-client state. Accumulation state itself is per-call
+        // (StreamAccum), so serialization only guards the callback
+        // slot, never shared content.
+        std::lock_guard<std::mutex> streamLock(streamMutex_);
         BuiltRequest built = buildRequest(request, true);
-        resetStream();
-        HttpClientPtr client;
-        try
+        const std::string serializedBody = jsonText(built.body);
+        if (!streamHttp_)
         {
-            client = HttpClient::newHttpClient(origin_,
-                                               options_.loop,
-                                               options_.validateCert);
+            try
+            {
+                streamHttp_ = HttpClient::newHttpClient(origin_,
+                                                        options_.loop,
+                                                        options_.validateCert);
+            }
+            catch (const std::exception &e)
+            {
+                breakerFailure();
+                throw llmError(LlmErrorCode::kConnection, provider_,
+                               std::string("failed to create streaming HTTP "
+                                           "client: ") +
+                                   e.what());
+            }
+            for (const auto &[field, value] : options_.headers)
+            {
+                streamHttp_->addHeader(field, value);
+            }
+            if (options_.maxResponseBytes > 0)
+            {
+                streamHttp_->setMaxResponseBodySize(
+                    options_.maxResponseBytes);
+            }
         }
-        catch (const std::exception &e)
-        {
-            breakerFailure();
-            throw llmError(LlmErrorCode::kConnection, provider_,
-                           std::string("failed to create streaming HTTP "
-                                       "client: ") +
-                               e.what());
-        }
-        for (const auto &[field, value] : options_.headers)
-        {
-            client->addHeader(field, value);
-        }
-        if (options_.maxResponseBytes > 0)
-        {
-            client->setMaxResponseBodySize(options_.maxResponseBytes);
-        }
+        HttpClientPtr client = streamHttp_;
+        auto accum = std::make_shared<StreamAccum>();
         auto state = std::make_shared<StreamState>();
         state->tokenCallback = tokenCallback;
         ProviderBase *self = this;
         client->setStreamCallback(
-            [state, self](const char *data, size_t length) {
+            [state, self, accum](const char *data, size_t length) {
                 if (state->error)
                 {
                     return;
@@ -603,7 +688,7 @@ class ProviderBase : public LlmClient,
                 {
                     state->parser.feed(
                         std::string_view(data, length),
-                        [state, self](const SseEventView &event) {
+                        [state, self, accum](const SseEventView &event) {
                             if (state->error)
                             {
                                 return;
@@ -623,7 +708,9 @@ class ProviderBase : public LlmClient,
                                 return;
                             }
                             self->onStreamEvent(std::string(event.event),
-                                                parsed, state->tokenCallback);
+                                                parsed,
+                                                state->tokenCallback,
+                                                *accum);
                         });
                 }
                 catch (const LlmException &e)
@@ -642,7 +729,7 @@ class ProviderBase : public LlmClient,
                                             "unknown streaming error");
                 }
             });
-        auto req = makeHttpRequest(built);
+        auto req = makeHttpRequest(built, serializedBody);
         req->addHeader("Accept", "text/event-stream");
         auto [res, resp] = client->sendRequest(req, options_.timeout);
         if (state->error)
@@ -676,7 +763,7 @@ class ProviderBase : public LlmClient,
                            status);
         }
         breakerSuccess();
-        ChatResponse response = finishStream(status);
+        ChatResponse response = finishStream(status, *accum);
         response.httpStatus = status;
         response.ok = true;
         return response;
@@ -830,41 +917,31 @@ class OpenAiClient final : public ProviderBase
         return response;
     }
 
-    void resetStream() override
-    {
-        streamContent_.clear();
-        streamTools_.clear();
-        streamFragments_.clear();
-        streamFinish_.clear();
-        streamUsage_ = LlmUsage{};
-        streamId_.clear();
-        streamModel_.clear();
-    }
-
     void onStreamEvent(const std::string & ,
                        const JsonValue &data,
-                       const StreamTokenCallback &tokenCallback) override
+                       const StreamTokenCallback &tokenCallback,
+                       StreamAccum &accum) override
     {
         if (!data.isObject())
         {
             return;
         }
-        if (streamId_.empty())
+        if (accum.id.empty())
         {
-            streamId_ = stringField(data, "id");
+            accum.id = stringField(data, "id");
         }
         const std::string model = stringField(data, "model");
         if (!model.empty())
         {
-            streamModel_ = model;
+            accum.model = model;
         }
         if (data.isMember("usage"))
         {
             const JsonValue &usage = data["usage"];
-            streamUsage_.promptTokens = intField(usage, "prompt_tokens");
-            streamUsage_.completionTokens =
+            accum.usage.promptTokens = intField(usage, "prompt_tokens");
+            accum.usage.completionTokens =
                 intField(usage, "completion_tokens");
-            streamUsage_.totalTokens = intField(usage, "total_tokens");
+            accum.usage.totalTokens = intField(usage, "total_tokens");
         }
         if (!data.isMember("choices") || !data["choices"].isArray() ||
             data["choices"].empty())
@@ -875,7 +952,7 @@ class OpenAiClient final : public ProviderBase
         const std::string finish = stringField(choice, "finish_reason");
         if (!finish.empty())
         {
-            streamFinish_ = finish;
+            accum.finish = finish;
         }
         if (!choice.isMember("delta"))
         {
@@ -885,7 +962,7 @@ class OpenAiClient final : public ProviderBase
         const std::string text = stringField(delta, "content");
         if (!text.empty())
         {
-            streamContent_ += text;
+            accumAppend(accum, accum.content, text);
             if (tokenCallback)
             {
                 tokenCallback(std::string_view(text));
@@ -897,7 +974,7 @@ class OpenAiClient final : public ProviderBase
             {
                 const int64_t index = intField(item, "index");
                 const int key = static_cast<int>(index);
-                ToolCall &call = streamTools_[key];
+                ToolCall &call = accum.tools[key];
                 const std::string id = stringField(item, "id");
                 if (!id.empty())
                 {
@@ -911,37 +988,30 @@ class OpenAiClient final : public ProviderBase
                     {
                         call.name = name;
                     }
-                    streamFragments_[key] +=
-                        stringField(function, "arguments");
+                    accumAppend(accum,
+                                accum.fragments[key],
+                                stringField(function, "arguments"));
                 }
             }
         }
     }
 
-    ChatResponse finishStream(int ) override
+    ChatResponse finishStream(int, StreamAccum &accum) override
     {
         ChatResponse response;
-        response.content = streamContent_;
-        response.finishReason = streamFinish_;
-        response.id = streamId_;
-        response.model = streamModel_;
-        response.usage = streamUsage_;
-        for (auto &[index, call] : streamTools_)
+        response.content = accum.content;
+        response.finishReason = accum.finish;
+        response.id = accum.id;
+        response.model = accum.model;
+        response.usage = accum.usage;
+        for (auto &[index, call] : accum.tools)
         {
-            call.arguments = parseJsonOrString(streamFragments_[index]);
+            call.arguments = parseJsonOrString(accum.fragments[index]);
             response.toolCalls.push_back(std::move(call));
         }
         return response;
     }
 
-  private:
-    std::string streamContent_;
-    std::map<int, ToolCall> streamTools_;
-    std::map<int, std::string> streamFragments_;
-    std::string streamFinish_;
-    LlmUsage streamUsage_;
-    std::string streamId_;
-    std::string streamModel_;
 };
 
 class AnthropicClient final : public ProviderBase
@@ -1115,21 +1185,10 @@ class AnthropicClient final : public ProviderBase
         return response;
     }
 
-    void resetStream() override
-    {
-        streamContent_.clear();
-        streamTools_.clear();
-        streamBlockToTool_.clear();
-        streamFragments_.clear();
-        streamFinish_.clear();
-        streamUsage_ = LlmUsage{};
-        streamId_.clear();
-        streamModel_.clear();
-    }
-
     void onStreamEvent(const std::string &eventName,
                        const JsonValue &data,
-                       const StreamTokenCallback &tokenCallback) override
+                       const StreamTokenCallback &tokenCallback,
+                       StreamAccum &accum) override
     {
         if (!data.isObject())
         {
@@ -1138,11 +1197,11 @@ class AnthropicClient final : public ProviderBase
         if (eventName == "message_start" && data.isMember("message"))
         {
             const JsonValue &message = data["message"];
-            streamId_ = stringField(message, "id");
-            streamModel_ = stringField(message, "model");
+            accum.id = stringField(message, "id");
+            accum.model = stringField(message, "model");
             if (message.isMember("usage"))
             {
-                streamUsage_.promptTokens =
+                accum.usage.promptTokens =
                     intField(message["usage"], "input_tokens");
             }
             return;
@@ -1156,9 +1215,9 @@ class AnthropicClient final : public ProviderBase
                 call.id = stringField(block, "id");
                 call.name = stringField(block, "name");
                 call.arguments = JsonValue(JsonValue::Type::Object);
-                streamBlockToTool_[static_cast<int>(intField(data, "index"))] =
-                    streamTools_.size();
-                streamTools_.push_back(std::move(call));
+                accum.blockToTool[static_cast<int>(intField(data, "index"))] =
+                    accum.toolList.size();
+                accum.toolList.push_back(std::move(call));
             }
             return;
         }
@@ -1169,7 +1228,7 @@ class AnthropicClient final : public ProviderBase
             if (type == "text_delta")
             {
                 const std::string text = stringField(delta, "text");
-                streamContent_ += text;
+                accumAppend(accum, accum.content, text);
                 if (tokenCallback && !text.empty())
                 {
                     tokenCallback(std::string_view(text));
@@ -1177,8 +1236,10 @@ class AnthropicClient final : public ProviderBase
             }
             else if (type == "input_json_delta")
             {
-                streamFragments_[static_cast<int>(intField(data, "index"))] +=
-                    stringField(delta, "partial_json");
+                accumAppend(accum,
+                            accum.fragments[static_cast<int>(
+                                intField(data, "index"))],
+                            stringField(delta, "partial_json"));
             }
             return;
         }
@@ -1190,31 +1251,31 @@ class AnthropicClient final : public ProviderBase
                     stringField(data["delta"], "stop_reason");
                 if (!stop.empty())
                 {
-                    streamFinish_ = stop;
+                    accum.finish = stop;
                 }
             }
             if (data.isMember("usage"))
             {
-                streamUsage_.completionTokens =
+                accum.usage.completionTokens =
                     intField(data["usage"], "output_tokens");
             }
         }
     }
 
-    ChatResponse finishStream(int ) override
+    ChatResponse finishStream(int, StreamAccum &accum) override
     {
         ChatResponse response;
-        response.content = streamContent_;
-        response.finishReason = streamFinish_;
-        response.id = streamId_;
-        response.model = streamModel_;
-        response.usage = streamUsage_;
+        response.content = accum.content;
+        response.finishReason = accum.finish;
+        response.id = accum.id;
+        response.model = accum.model;
+        response.usage = accum.usage;
         response.usage.totalTokens = response.usage.promptTokens +
                                      response.usage.completionTokens;
-        response.toolCalls = streamTools_;
-        for (auto &[blockIndex, toolIndex] : streamBlockToTool_)
+        response.toolCalls = accum.toolList;
+        for (auto &[blockIndex, toolIndex] : accum.blockToTool)
         {
-            const std::string &fragment = streamFragments_[blockIndex];
+            const std::string &fragment = accum.fragments[blockIndex];
             if (!fragment.empty() && toolIndex < response.toolCalls.size())
             {
                 response.toolCalls[toolIndex].arguments =
@@ -1224,15 +1285,6 @@ class AnthropicClient final : public ProviderBase
         return response;
     }
 
-  private:
-    std::string streamContent_;
-    std::vector<ToolCall> streamTools_;
-    std::map<int, size_t> streamBlockToTool_;
-    std::map<int, std::string> streamFragments_;
-    std::string streamFinish_;
-    LlmUsage streamUsage_;
-    std::string streamId_;
-    std::string streamModel_;
 };
 
 class GeminiClient final : public ProviderBase
@@ -1401,7 +1453,8 @@ class GeminiClient final : public ProviderBase
 
     void applyCandidate(const JsonValue &candidate,
                         ChatResponse &response,
-                        const StreamTokenCallback *tokenCallback)
+                        const StreamTokenCallback *tokenCallback,
+                        StreamAccum *accum = nullptr)
     {
         if (!candidate.isObject() || !candidate.isMember("content"))
         {
@@ -1417,7 +1470,14 @@ class GeminiClient final : public ProviderBase
             if (part.isMember("text") && part["text"].isString())
             {
                 const std::string text = part["text"].asString();
-                response.content += text;
+                if (accum != nullptr)
+                {
+                    accumAppend(*accum, response.content, text);
+                }
+                else
+                {
+                    response.content += text;
+                }
                 if (tokenCallback && *tokenCallback && !text.empty())
                 {
                     (*tokenCallback)(std::string_view(text));
@@ -1474,14 +1534,10 @@ class GeminiClient final : public ProviderBase
         return response;
     }
 
-    void resetStream() override
-    {
-        streamResponse_ = ChatResponse{};
-    }
-
     void onStreamEvent(const std::string & ,
                        const JsonValue &data,
-                       const StreamTokenCallback &tokenCallback) override
+                       const StreamTokenCallback &tokenCallback,
+                       StreamAccum &accum) override
     {
         if (!data.isObject())
         {
@@ -1490,19 +1546,18 @@ class GeminiClient final : public ProviderBase
         if (data.isMember("candidates") && data["candidates"].isArray() &&
             !data["candidates"].empty())
         {
-            applyCandidate(data["candidates"][0], streamResponse_,
-                           &tokenCallback);
+            applyCandidate(data["candidates"][0],
+                           accum.geminiResponse,
+                           &tokenCallback,
+                           &accum);
         }
-        applyUsage(data, streamResponse_.usage);
+        applyUsage(data, accum.geminiResponse.usage);
     }
 
-    ChatResponse finishStream(int ) override
+    ChatResponse finishStream(int, StreamAccum &accum) override
     {
-        return streamResponse_;
+        return accum.geminiResponse;
     }
-
-  private:
-    ChatResponse streamResponse_;
 };
 
 }
@@ -1527,6 +1582,9 @@ struct LlmGateway::Impl
 {
     mutable std::mutex mutex;
     std::map<LlmProvider, std::shared_ptr<LlmClient>> clients;
+    // One bounded queue (4 workers) shared by every client this
+    // gateway registers; replaces thread-per-request dispatch.
+    std::shared_ptr<trantor::ConcurrentTaskQueue> taskQueue;
     std::atomic<int64_t> promptTokens{0};
     std::atomic<int64_t> completionTokens{0};
     std::atomic<int64_t> totalTokens{0};
@@ -1715,6 +1773,16 @@ void LlmGateway::addClient(LlmProvider provider,
                            std::shared_ptr<LlmClient> client)
 {
     std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (client)
+    {
+        if (!impl_->taskQueue)
+        {
+            impl_->taskQueue =
+                std::make_shared<trantor::ConcurrentTaskQueue>(
+                    4, "llm-gateway");
+        }
+        client->setTaskQueue(impl_->taskQueue);
+    }
     impl_->clients[provider] = std::move(client);
 }
 

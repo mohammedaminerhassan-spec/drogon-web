@@ -30,6 +30,7 @@ class LruCache
     using key_equal = KeyEq;
     using Clock = std::chrono::steady_clock;
     using CostFn = std::function<std::size_t(const Key &, const Value &)>;
+    using EvictionFn = std::function<void(const Key &, const Value &)>;
     struct Bounds
     {
         std::size_t maxEntries{0};
@@ -84,7 +85,10 @@ class LruCache
         if (bounds_.maxEntries != unlimitedBound() &&
             bounds_.maxEntries <= (std::size_t{1} << 20))
         {
-            index_.reserve(bounds_.maxEntries);
+            // Seed growth only; reserving the full bound up front
+            // allocates a bucket array for entries never inserted.
+            index_.reserve(bounds_.maxEntries < 1024 ? bounds_.maxEntries
+                                                     : 1024);
         }
     }
 
@@ -221,6 +225,7 @@ class LruCache
         if (bounds_.maxBytes != unlimitedBound() &&
             charged > bounds_.maxBytes)
         {
+            notifyEvictedLocked(*it);
             bytesUsed_ -= charged;
             index_.erase(it->key);
             lru_.erase(it);
@@ -266,10 +271,28 @@ class LruCache
     void clear()
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto &entry : lru_)
+            notifyEvictedLocked(entry);
         lru_.clear();
         index_.clear();
         bytesUsed_ = 0;
         earliestExpiryHint_.reset();
+    }
+    // Invoked (under the cache lock) for every entry removed without
+    // being overwritten in place: LRU/byte eviction, expiry, erase(),
+    // clear(), and oversized rejection. The callback must not call
+    // back into this cache. Exceptions from it are swallowed so a
+    // faulty observer cannot corrupt cache operations. Unset (the
+    // default) costs one null check per removal.
+    void setEvictionCallback(EvictionFn fn)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        evictCb_ = std::move(fn);
+    }
+    EvictionFn evictionCallback() const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return evictCb_;
     }
     void resize(std::size_t maxEntries, std::size_t maxBytes)
     {
@@ -478,8 +501,21 @@ class LruCache
             lru_.splice(lru_.begin(), lru_, it);
         }
     }
+    void notifyEvictedLocked(const Entry &entry) const
+    {
+        if (!evictCb_)
+            return;
+        try
+        {
+            evictCb_(entry.key, entry.value);
+        }
+        catch (...)
+        {
+        }
+    }
     void eraseEntryLocked(LruIterator it) const
     {
+        notifyEvictedLocked(*it);
         bytesUsed_ -= it->cost;
         index_.erase(it->key);
         lru_.erase(it);
@@ -512,6 +548,7 @@ class LruCache
         {
             if (isExpired(*it, now))
             {
+                notifyEvictedLocked(*it);
                 bytesUsed_ -= it->cost;
                 index_.erase(it->key);
                 it = lru_.erase(it);
@@ -598,6 +635,7 @@ class LruCache
             if (bounds_.maxBytes != unlimitedBound() &&
                 charged > bounds_.maxBytes)
             {
+                notifyEvictedLocked(*it);
                 bytesUsed_ -= charged;
                 index_.erase(it->key);
                 lru_.erase(it);
@@ -652,6 +690,7 @@ class LruCache
     std::chrono::milliseconds defaultTTL_{0};
     std::atomic<bool> touchOnGet_{true};
     CostFn costFn_{};
+    mutable EvictionFn evictCb_{};
 
     mutable std::atomic<std::uint64_t> hits_{0};
     mutable std::atomic<std::uint64_t> misses_{0};
@@ -673,6 +712,7 @@ class LruCacheSharded
     using hasher = Hash;
     using key_equal = KeyEq;
     using CostFn = typename Cache::CostFn;
+    using EvictionFn = typename Cache::EvictionFn;
     using Bounds = typename Cache::Bounds;
     using Stats = typename Cache::Stats;
 
@@ -845,6 +885,12 @@ class LruCacheSharded
         {
             shard->setTouchOnGet(touch);
         }
+    }
+
+    void setEvictionCallback(EvictionFn fn)
+    {
+        for (auto &shard : shards_)
+            shard->setEvictionCallback(fn);
     }
 
     bool touchOnGet() const

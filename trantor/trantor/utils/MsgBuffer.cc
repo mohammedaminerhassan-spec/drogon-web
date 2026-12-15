@@ -36,7 +36,11 @@ MsgBuffer::MsgBuffer(const MsgBuffer &other)
     if (capacity_ > 0)
     {
         bufferData_ = new char[capacity_];
-        std::memcpy(bufferData_, other.bufferData_, capacity_);
+        const size_t readable = other.readableBytes();
+        if (readable > 0)
+        {
+            std::memcpy(bufferData_ + head_, other.peek(), readable);
+        }
     }
 }
 
@@ -48,7 +52,11 @@ MsgBuffer &MsgBuffer::operator=(const MsgBuffer &other)
     if (other.capacity_ > 0)
     {
         fresh = new char[other.capacity_];
-        std::memcpy(fresh, other.bufferData_, other.capacity_);
+        const size_t readable = other.readableBytes();
+        if (readable > 0)
+        {
+            std::memcpy(fresh + other.head_, other.peek(), readable);
+        }
     }
     delete[] bufferData_;
     bufferData_ = fresh;
@@ -121,6 +129,7 @@ void MsgBuffer::swap(MsgBuffer &buf) noexcept
     std::swap(capacity_, buf.capacity_);
     std::swap(head_, buf.head_);
     std::swap(tail_, buf.tail_);
+    std::swap(initCap_, buf.initCap_);
 }
 void MsgBuffer::append(const MsgBuffer &buf)
 {

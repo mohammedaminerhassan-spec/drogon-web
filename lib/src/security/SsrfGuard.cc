@@ -246,15 +246,14 @@ const char *reasonForIpString(std::string_view ip, const SsrfPolicy &policy)
 
 SsrfPolicy SsrfGuard::tieredDefaultPolicy()
 {
-    SsrfPolicy policy;
-    policy.blockPrivate = false;
-    policy.blockLoopback = false;
-    policy.blockLinkLocal = true;
-    policy.blockMetadata = true;
-    policy.blockUnspecified = true;
-    policy.blockMulticastReserved = true;
-    policy.blockCgnat = false;
-    return policy;
+    // Fail-closed baseline (Phase-1): identical to the strict
+    // SsrfPolicy{} defaults, so private and loopback destinations are
+    // blocked unless the application explicitly constructs a
+    // permissive policy. The historical tiered behavior (allow
+    // loopback/private, block only metadata/link-local/unspecified/
+    // multicast) is still available by explicitly building an
+    // SsrfPolicy with blockPrivate/blockLoopback set to false.
+    return SsrfPolicy{};
 }
 
 bool SsrfGuard::isBlocked(const trantor::InetAddress &address,

@@ -66,7 +66,8 @@ class MeilisearchClientImpl final
                const Operation &operation);
     void launch(MeilisearchResultCallback &&resultCallback,
                 MeilisearchExceptionCallback &&exceptionCallback,
-                Operation operation);
+                Operation operation,
+                size_t payloadBytes = 0);
     MeilisearchResult doRequest(HttpMethod method,
                                 const std::string &path,
                                 const std::string &body);

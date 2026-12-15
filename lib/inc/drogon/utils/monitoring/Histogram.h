@@ -20,6 +20,12 @@ class DROGON_EXPORT Histogram : public Metric
         double sum{0};
     };
 
+    // loop must belong to a long-lived EventLoop in multi-series
+    // use (for example one shared loop for every Histogram a
+    // Collector creates). Passing nullptr spawns a dedicated
+    // EventLoopThread (thread plus poller) per Histogram instance,
+    // retained for the instance lifetime -- acceptable for a single
+    // histogram, a thread explosion when done per label series.
     Histogram(const std::string &name,
               const std::vector<std::string> &labelNames,
               const std::vector<std::string> &labelValues,

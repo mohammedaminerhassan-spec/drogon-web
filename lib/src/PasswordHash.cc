@@ -3,9 +3,11 @@
 #include <argon2.h>
 #include <openssl/crypto.h>
 #include <array>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -28,14 +30,76 @@ constexpr uint32_t kMaxSaltLength = 64;
 constexpr uint32_t kMinHashLength = 16;
 constexpr uint32_t kMaxHashLength = 64;
 constexpr uint64_t kMaxWorkKiB = 1048576;
+// Verify-path ceilings, independent of the hash-path ceilings above.
+// A stored PHC string may come from a compromised or
+// attacker-influenced row, so a single verify attempt must stay
+// bounded no matter what parameters the stored string claims:
+// at most 128 MiB of memory and 256 MiB of memory-times-iterations
+// work per attempt. 128 MiB is ~6.7x the current default policy
+// (19 MiB), leaving headroom for stronger operator policies while
+// capping worst-case allocation per verify. Hashes created with
+// parameters above this ceiling will fail verification (fail
+// closed) and report needsRehash() == true.
+// Process-wide Argon2 memory budget: the sum of memoryKiB over all
+// concurrently running hash/verify/dummy operations is capped at
+// 512 MiB. Excess callers block on a condition variable (see
+// Argon2Ticket) instead of multiplying Argon2 memory allocations
+// without bound under a login flood.
+constexpr uint32_t kVerifyMaxMemoryKiB = 131072;
+constexpr uint64_t kVerifyMaxWorkKiB = 262144;
+constexpr uint64_t kArgon2MemoryBudgetKiB = 524288;
 constexpr size_t kMaxPhcLength = 1024;
 constexpr size_t kMinStoredSaltLength = 8;
 constexpr size_t kMaxStoredSaltLength = 256;
 constexpr size_t kMinStoredHashLength = 4;
 constexpr size_t kMaxStoredHashLength = 128;
-constexpr uint32_t kDefaultMemoryKiB = 19456;
-constexpr uint32_t kDefaultIterations = 2;
-constexpr uint32_t kDefaultParallelism = 1;
+
+// RAII ticket against the process-wide Argon2 memory budget.
+// Construction blocks until memoryKiB fits within the remaining
+// budget (or the budget is completely idle, so a single request
+// larger than the budget can still proceed alone rather than
+// deadlock); destruction returns the ticket and wakes waiters.
+class Argon2Ticket
+{
+  public:
+    explicit Argon2Ticket(uint32_t memoryKiB) : memoryKiB_(memoryKiB)
+    {
+        auto &state = budgetState();
+        std::unique_lock<std::mutex> lock(state.mutex);
+        state.cv.wait(lock, [this, &state]() {
+            return state.inUseKiB == 0 ||
+                   state.inUseKiB + memoryKiB_ <= kArgon2MemoryBudgetKiB;
+        });
+        state.inUseKiB += memoryKiB_;
+    }
+    ~Argon2Ticket()
+    {
+        auto &state = budgetState();
+        {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            state.inUseKiB -= memoryKiB_;
+        }
+        state.cv.notify_all();
+    }
+    Argon2Ticket(const Argon2Ticket &) = delete;
+    Argon2Ticket &operator=(const Argon2Ticket &) = delete;
+    Argon2Ticket(Argon2Ticket &&) = delete;
+    Argon2Ticket &operator=(Argon2Ticket &&) = delete;
+
+  private:
+    struct BudgetState
+    {
+        std::mutex mutex;
+        std::condition_variable cv;
+        uint64_t inUseKiB{0};
+    };
+    static BudgetState &budgetState()
+    {
+        static BudgetState state;
+        return state;
+    }
+    uint32_t memoryKiB_;
+};
 
 void validateOptions(const PasswordHashOptions &options,
                      bool requireParallelismWithinHardware)
@@ -383,40 +447,106 @@ bool parsePhc(std::string_view phc, ParsedPhc &parsed)
 
 bool withinArgon2Limits(const ParsedPhc &parsed)
 {
-    if (parsed.memoryKiB > kMaxMemoryKiB)
+    // Verify-path ceilings (see kVerifyMaxMemoryKiB rationale), not
+    // the hash-path kMaxMemoryKiB/kMaxWorkKiB ceilings.
+    if (parsed.memoryKiB > kVerifyMaxMemoryKiB)
         return false;
     if (parsed.iterations > kMaxIterations)
         return false;
     if (parsed.parallelism > kMaxParallelism)
         return false;
     if (static_cast<uint64_t>(parsed.memoryKiB) * parsed.iterations >
-        kMaxWorkKiB)
+        kVerifyMaxWorkKiB)
         return false;
     return true;
 }
-void runDummyArgon2() noexcept
+void runDummyArgon2(const PasswordHashOptions &dummyOptions) noexcept
 {
-    unsigned char dummySalt[16] = {};
-    unsigned char dummyHash[32] = {};
-    const char dummyPassword[] = "drogon password-hash dummy";
-    (void)argon2id_hash_raw(kDefaultIterations,
-                            kDefaultMemoryKiB,
-                            kDefaultParallelism,
-                            dummyPassword,
-                            sizeof(dummyPassword) - 1,
-                            dummySalt,
-                            sizeof(dummySalt),
-                            dummyHash,
-                            sizeof(dummyHash));
-    const unsigned char zeros[sizeof(dummyHash)] = {};
-    (void)CRYPTO_memcmp(dummyHash, zeros, sizeof(dummyHash));
-    OPENSSL_cleanse(dummySalt, sizeof(dummySalt));
-    OPENSSL_cleanse(dummyHash, sizeof(dummyHash));
+    // Dummy work runs at the current policy parameters so a failed
+    // parse is timing-indistinguishable from a real verify under the
+    // same policy. The ticket bounds concurrent dummy memory too.
+    try
+    {
+        const Argon2Ticket ticket(dummyOptions.memoryKiB);
+        unsigned char dummySalt[16] = {};
+        unsigned char dummyHash[32] = {};
+        const char dummyPassword[] = "drogon password-hash dummy";
+        (void)argon2id_hash_raw(dummyOptions.iterations,
+                                dummyOptions.memoryKiB,
+                                dummyOptions.parallelism,
+                                dummyPassword,
+                                sizeof(dummyPassword) - 1,
+                                dummySalt,
+                                sizeof(dummySalt),
+                                dummyHash,
+                                sizeof(dummyHash));
+        const unsigned char zeros[sizeof(dummyHash)] = {};
+        (void)CRYPTO_memcmp(dummyHash, zeros, sizeof(dummyHash));
+        OPENSSL_cleanse(dummySalt, sizeof(dummySalt));
+        OPENSSL_cleanse(dummyHash, sizeof(dummyHash));
+    }
+    catch (...)
+    {
+        // Dummy timing work must never propagate; a ticket failure
+        // here only weakens the timing bound, never correctness.
+    }
 }
 
 const char *nonNullData(std::string_view password)
 {
     return password.empty() ? "" : password.data();
+}
+
+// Shared verify core. dummyPolicy supplies the parameters for the
+// dummy Argon2 run on parse/limit failure (the current policy, so
+// failure timing matches a real verify under that policy); an
+// invalid dummyPolicy falls back to the compiled-in defaults rather
+// than throwing, because verifyPassword is noexcept. Callers that
+// validate the policy themselves (verifyPasswordAndRehash via
+// needsRehash) still surface policy errors from that check.
+bool verifyPasswordImpl(std::string_view password,
+                        std::string_view phcString,
+                        const PasswordHashOptions &dummyPolicy) noexcept
+{
+    try
+    {
+        PasswordHashOptions effectiveDummy = dummyPolicy;
+        try
+        {
+            validateOptions(effectiveDummy, false);
+        }
+        catch (...)
+        {
+            effectiveDummy = PasswordHashOptions{};
+        }
+        ParsedPhc parsed;
+        if (!parsePhc(phcString, parsed) || !withinArgon2Limits(parsed))
+        {
+            runDummyArgon2(effectiveDummy);
+            return false;
+        }
+        ScrubbedBytes computed(parsed.hash.size());
+        const Argon2Ticket ticket(parsed.memoryKiB);
+        const int rc = argon2id_hash_raw(parsed.iterations,
+                                         parsed.memoryKiB,
+                                         parsed.parallelism,
+                                         nonNullData(password),
+                                         password.size(),
+                                         parsed.salt.data(),
+                                         parsed.salt.size(),
+                                         computed.data(),
+                                         computed.size());
+        if (rc != ARGON2_OK)
+        {
+            return false;
+        }
+        return CRYPTO_memcmp(computed.data(), parsed.hash.data(),
+                             computed.size()) == 0;
+    }
+    catch (...)
+    {
+        return false;
+    }
 }
 
 }
@@ -434,15 +564,21 @@ std::string hashPassword(std::string_view password,
     }
 
     ScrubbedBytes hash(options.hashLength);
-    const int rc = argon2id_hash_raw(options.iterations,
-                                     options.memoryKiB,
-                                     options.parallelism,
-                                     nonNullData(password),
-                                     password.size(),
-                                     salt.data(),
-                                     salt.size(),
-                                     hash.data(),
-                                     hash.size());
+    int rc = ARGON2_OK;
+    {
+        // Hold a budget ticket only for the Argon2 computation
+        // itself; PHC formatting below needs no ticket.
+        const Argon2Ticket ticket(options.memoryKiB);
+        rc = argon2id_hash_raw(options.iterations,
+                               options.memoryKiB,
+                               options.parallelism,
+                               nonNullData(password),
+                               password.size(),
+                               salt.data(),
+                               salt.size(),
+                               hash.data(),
+                               hash.size());
+    }
     if (rc != ARGON2_OK)
     {
         const char *message = argon2_error_message(rc);
@@ -471,35 +607,10 @@ std::string hashPassword(std::string_view password,
 bool verifyPassword(std::string_view password,
                     std::string_view phcString) noexcept
 {
-    try
-    {
-        ParsedPhc parsed;
-        if (!parsePhc(phcString, parsed) || !withinArgon2Limits(parsed))
-        {
-            runDummyArgon2();
-            return false;
-        }
-        ScrubbedBytes computed(parsed.hash.size());
-        const int rc = argon2id_hash_raw(parsed.iterations,
-                                         parsed.memoryKiB,
-                                         parsed.parallelism,
-                                         nonNullData(password),
-                                         password.size(),
-                                         parsed.salt.data(),
-                                         parsed.salt.size(),
-                                         computed.data(),
-                                         computed.size());
-        if (rc != ARGON2_OK)
-        {
-            return false;
-        }
-        return CRYPTO_memcmp(computed.data(), parsed.hash.data(),
-                             computed.size()) == 0;
-    }
-    catch (...)
-    {
-        return false;
-    }
+    // No caller policy is available here, so dummy timing work runs
+    // at the compiled-in default policy parameters.
+    return verifyPasswordImpl(password, phcString,
+                                PasswordHashOptions{});
 }
 
 bool needsRehash(std::string_view phcString,
@@ -529,7 +640,8 @@ bool verifyPasswordAndRehash(std::string_view password,
                              const PasswordHashOptions &policy)
 {
     rehashOut.clear();
-    if (!verifyPassword(password, phcString))
+    // Dummy timing work uses the caller's current policy.
+    if (!verifyPasswordImpl(password, phcString, policy))
     {
         return false;
     }

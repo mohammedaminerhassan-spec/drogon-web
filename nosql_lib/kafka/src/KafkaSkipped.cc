@@ -1,7 +1,5 @@
 #include <drogon/nosql/KafkaConsumer.h>
 #include <drogon/nosql/KafkaProducer.h>
-#include "../../BoundedExecutor.h"
-#include <limits>
 #include <trantor/utils/Logger.h>
 
 namespace drogon
@@ -18,19 +16,14 @@ std::shared_ptr<KafkaProducer> KafkaProducer::newKafkaProducer(
 
 void KafkaProducer::flushAsync(KafkaFlushCallback callback)
 {
-    if (!sharedBoundedExecutor().trySubmit([this, callback]() {
-            const int remaining =
-                flush((std::numeric_limits<int>::max)());
-            if (callback)
-            {
-                callback(remaining);
-            }
-        }))
+    // Skipped build: the factory above aborts, so no KafkaProducerImpl
+    // exists to provide the shared-ownership bounded flush. KafkaProducer
+    // has no enable_shared_from_this, so submitting a task capturing raw
+    // this could outlive the producer. Report -1 (could not be queued),
+    // the documented flushAsync failure result, instead.
+    if (callback)
     {
-        if (callback)
-        {
-            callback(-1);
-        }
+        callback(-1);
     }
 }
 

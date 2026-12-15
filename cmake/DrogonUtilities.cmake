@@ -73,3 +73,39 @@ function(drogon_create_views arg)
   endforeach()
   target_sources(${ARGV0} PRIVATE ${VIEWSRC})
 endfunction(drogon_create_views)
+
+# ParseAndAddDrogonTests(<target_name>)
+#
+# Glob the test sources (*.cc/*.cpp/*.cxx) in the current source
+# directory -- the same directory whose test_main.<ext> the generated
+# test/CMakeLists.txt already builds into <target_name> -- and build
+# them (including test_main, which provides main()) into an executable
+# named <target_name>_tests linked against Drogon::Drogon, registered
+# with CTest. With no test sources present this only warns.
+function(ParseAndAddDrogonTests target_name)
+  file(GLOB _drogon_test_sources CONFIGURE_DEPENDS
+       ${CMAKE_CURRENT_SOURCE_DIR}/*.cc
+       ${CMAKE_CURRENT_SOURCE_DIR}/*.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/*.cxx)
+  if(NOT _drogon_test_sources)
+    message(WARNING
+      "ParseAndAddDrogonTests(${target_name}): no test sources found in "
+      "${CMAKE_CURRENT_SOURCE_DIR}; no test executable created")
+    return()
+  endif()
+  set(_drogon_test_exe "${target_name}_tests")
+  if(NOT TARGET ${_drogon_test_exe})
+    add_executable(${_drogon_test_exe} ${_drogon_test_sources})
+    if(TARGET Drogon::Drogon)
+      target_link_libraries(${_drogon_test_exe} PRIVATE Drogon::Drogon)
+    elseif(TARGET drogon)
+      target_link_libraries(${_drogon_test_exe} PRIVATE drogon)
+    else()
+      message(WARNING
+        "ParseAndAddDrogonTests(${target_name}): neither Drogon::Drogon "
+        "nor drogon target found; ${_drogon_test_exe} created unlinked")
+    endif()
+  endif()
+  enable_testing()
+  add_test(NAME ${_drogon_test_exe} COMMAND ${_drogon_test_exe})
+endfunction(ParseAndAddDrogonTests)

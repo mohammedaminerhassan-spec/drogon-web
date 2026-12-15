@@ -110,6 +110,8 @@ static bool existingPathEscapesRoot(const std::filesystem::path &root,
     }
     return !isUnderCanonicalRoot(root, fsPath);
 }
+#ifdef _WIN32
+// Only referenced by the Windows canonical escape checks in route().
 static bool existingPathEscapesCanonicalRoot(
     const std::filesystem::path &canonicalRoot,
     const std::string &candidate)
@@ -127,6 +129,7 @@ static bool existingPathEscapesCanonicalRoot(
     }
     return !hasPathPrefix(canonicalRoot, canonicalCandidate);
 }
+#endif
 
 static bool isInSubdirectory(const std::string &relativePath)
 {
@@ -166,315 +169,6 @@ static std::shared_ptr<int> openRootDirFd(const std::filesystem::path &p)
 #endif
 }
 
-void StaticFileRouter::init(const std::vector<trantor::EventLoop *> &ioLoops)
-{
-    documentRootPath_ =
-        normalizedRoot(HttpAppFrameworkImpl::instance().getDocumentRoot());
-    documentRootCanonicalPath_ = canonicalOrSelf(documentRootPath_);
-    documentRootFd_ = openRootDirFd(documentRootCanonicalPath_);
-    staticFilesCacheMap_ = std::make_unique<
-        IOThreadStorage<std::unique_ptr<CacheMap<std::string, char>>>>();
-    staticFilesCacheMap_->init(
-        [&ioLoops](std::unique_ptr<CacheMap<std::string, char>> &mapPtr,
-                   size_t i) {
-            assert(i == ioLoops[i]->index());
-            mapPtr = std::make_unique<CacheMap<std::string, char>>(ioLoops[i],
-                                                                   1.0f,
-                                                                   4,
-                                                                   50);
-        });
-    staticFilesCache_ = std::make_unique<IOThreadStorage<
-        std::unordered_map<std::string, CachedStaticResponse>>>();
-    ioLocationsPtr_ =
-        std::make_shared<IOThreadStorage<std::vector<Location>>>();
-    for (auto *loop : ioLoops)
-    {
-        loop->queueInLoop(
-            [ioLocationsPtr = ioLocationsPtr_, locations = locations_] {
-                **ioLocationsPtr = locations;
-            });
-    }
-}
-
-void StaticFileRouter::reset()
-{
-    staticFilesCacheMap_.reset();
-    staticFilesCache_.reset();
-    ioLocationsPtr_.reset();
-    locations_.clear();
-    documentRootPath_.clear();
-    documentRootCanonicalPath_.clear();
-    documentRootFd_.reset();
-}
-
-void StaticFileRouter::route(
-    const HttpRequestImplPtr &req,
-    std::function<void(const HttpResponsePtr &)> &&callback)
-{
-    const std::string &path = req->path();
-    if (path.find('\0') != std::string::npos)
-    {
-        callback(app().getCustomErrorHandler()(k403Forbidden, req));
-        return;
-    }
-
-    std::string lPath;
-    bool lPathReady = false;
-    const auto ensureLPath = [&]() -> const std::string & {
-        if (!lPathReady)
-        {
-            lPath = path;
-            std::transform(lPath.begin(),
-                           lPath.end(),
-                           lPath.begin(),
-                           [](unsigned char c) { return tolower(c); });
-            lPathReady = true;
-        }
-        return lPath;
-    };
-    const auto escapesStoredRoot =
-        [](const std::filesystem::path &canonicalRoot,
-           const std::filesystem::path &lexicalRoot,
-           const std::string &candidate) {
-            return canonicalRoot.empty()
-                       ? existingPathEscapesRoot(lexicalRoot, candidate)
-                       : existingPathEscapesCanonicalRoot(canonicalRoot,
-                                                          candidate);
-        };
-
-    for (auto &location : **ioLocationsPtr_)
-    {
-        auto &URI = location.uriPrefix_;
-        if (location.realLocation_.empty())
-        {
-            if (!location.alias_.empty())
-            {
-                if (location.alias_[0] == '/')
-                {
-                    location.realLocation_ = location.alias_;
-                }
-                else
-                {
-                    location.realLocation_ =
-                        HttpAppFrameworkImpl::instance().getDocumentRoot() +
-                        location.alias_;
-                }
-            }
-            else
-            {
-                location.realLocation_ =
-                    HttpAppFrameworkImpl::instance().getDocumentRoot() +
-                    location.uriPrefix_;
-            }
-            if (location.realLocation_[location.realLocation_.length() - 1] !=
-                '/')
-            {
-                location.realLocation_.append(1, '/');
-            }
-            location.rootPath_ = normalizedRoot(location.realLocation_);
-            location.canonicalRootPath_ =
-                canonicalOrSelf(location.rootPath_);
-            location.rootFd_ = openRootDirFd(location.canonicalRootPath_);
-            if (!location.isCaseSensitive_)
-            {
-                std::transform(URI.begin(),
-                               URI.end(),
-                               URI.begin(),
-                               [](unsigned char c) { return tolower(c); });
-            }
-        }
-        auto &tmpPath = location.isCaseSensitive_ ? path : ensureLPath();
-        if (tmpPath.length() >= URI.length() &&
-            std::equal(tmpPath.begin(),
-                       tmpPath.begin() + URI.length(),
-                       URI.begin()))
-        {
-            std::string_view restOfThePath{path.data() + URI.length(),
-                                           path.length() - URI.length()};
-            std::string filePath = location.realLocation_;
-            filePath.append(restOfThePath.data(), restOfThePath.length());
-            if (!isUnderRoot(location.rootPath_, filePath))
-            {
-                callback(app().getCustomErrorHandler()(k403Forbidden, req));
-                return;
-            }
-            if (!location.isRecursive_ &&
-                isInSubdirectory(std::string{restOfThePath.data(),
-                                             restOfThePath.length()}))
-            {
-                callback(app().getCustomErrorHandler()(k403Forbidden, req));
-                return;
-            }
-            std::filesystem::path fsFilePath(utils::toNativePath(filePath));
-            std::error_code err;
-            const auto fileStatus =
-                std::filesystem::status(fsFilePath, err);
-            if (err ||
-                fileStatus.type() == std::filesystem::file_type::not_found)
-            {
-                defaultHandler_(req, std::move(callback));
-                return;
-            }
-            if (std::filesystem::is_directory(fileStatus))
-            {
-                if (implicitPageEnable_)
-                {
-                    filePath = filePath + "/" + implicitPage_;
-                }
-                else
-                {
-                    callback(app().getCustomErrorHandler()(k403Forbidden, req));
-                    return;
-                }
-            }
-            else
-            {
-                if (!location.allowAll_)
-                {
-                    auto pos = restOfThePath.rfind('.');
-                    if (pos == std::string_view::npos)
-                    {
-                        callback(
-                            app().getCustomErrorHandler()(k403Forbidden, req));
-                        return;
-                    }
-                    std::string extension{restOfThePath.data() + pos + 1,
-                                          restOfThePath.length() - pos - 1};
-                    std::transform(extension.begin(),
-                                   extension.end(),
-                                   extension.begin(),
-                                   [](unsigned char c) { return tolower(c); });
-                    if (fileTypeSet_.find(extension) == fileTypeSet_.end())
-                    {
-                        callback(
-                            app().getCustomErrorHandler()(k403Forbidden, req));
-                        return;
-                    }
-                }
-            }
-            if (escapesStoredRoot(location.canonicalRootPath_,
-                                  location.rootPath_,
-                                  filePath))
-            {
-                callback(app().getCustomErrorHandler()(k403Forbidden, req));
-                return;
-            }
-
-            if (location.middlewares_.empty())
-            {
-                sendStaticFileResponse(location.rootPath_,
-                                       filePath,
-                                       req,
-                                       std::move(callback),
-                                       std::string_view{
-                                           location.defaultContentType_});
-            }
-            else
-            {
-                middlewares_function::passMiddlewares(
-                    location.middlewares_,
-                    req,
-                    std::move(callback),
-                    [this,
-                     req,
-                     rootPath = location.rootPath_,
-                     filePath = std::move(filePath),
-                     contentType =
-                         std::string_view{location.defaultContentType_}](
-                        std::function<void(const HttpResponsePtr &)>
-                            &&middlewarePostCb) mutable {
-                        sendStaticFileResponse(rootPath,
-                                               filePath,
-                                               req,
-                                               std::move(middlewarePostCb),
-                                               contentType);
-                    });
-            }
-            return;
-        }
-    }
-    std::string directoryPath =
-        HttpAppFrameworkImpl::instance().getDocumentRoot() + path;
-    if (!isUnderRoot(documentRootPath_, directoryPath))
-    {
-        callback(app().getCustomErrorHandler()(k403Forbidden, req));
-        return;
-    }
-    std::filesystem::path fsDirectoryPath(utils::toNativePath(directoryPath));
-    std::error_code err;
-    const auto directoryStatus =
-        std::filesystem::status(fsDirectoryPath, err);
-    if (!err &&
-        directoryStatus.type() != std::filesystem::file_type::not_found)
-    {
-        if (std::filesystem::is_directory(directoryStatus))
-        {
-            if (implicitPageEnable_)
-            {
-                std::string filePath = directoryPath + "/" + implicitPage_;
-                if (escapesStoredRoot(documentRootCanonicalPath_,
-                                      documentRootPath_,
-                                      filePath))
-                {
-                    callback(
-                        app().getCustomErrorHandler()(k403Forbidden, req));
-                    return;
-                }
-                sendStaticFileResponse(documentRootPath_,
-                                       filePath,
-                                       req,
-                                       std::move(callback),
-                                       "");
-                return;
-            }
-            else
-            {
-                callback(app().getCustomErrorHandler()(k403Forbidden, req));
-                return;
-            }
-        }
-        else
-        {
-            auto pos = path.rfind('.');
-            if (pos == std::string::npos)
-            {
-                callback(app().getCustomErrorHandler()(k403Forbidden, req));
-                return;
-            }
-            std::string filetype = ensureLPath().substr(pos + 1);
-            if (fileTypeSet_.find(filetype) != fileTypeSet_.end())
-            {
-                std::string filePath = directoryPath;
-                if (escapesStoredRoot(documentRootCanonicalPath_,
-                                      documentRootPath_,
-                                      filePath))
-                {
-                    callback(
-                        app().getCustomErrorHandler()(k403Forbidden, req));
-                    return;
-                }
-                sendStaticFileResponse(documentRootPath_,
-                                       filePath,
-                                       req,
-                                       std::move(callback),
-                                       "");
-                return;
-            }
-        }
-    }
-    defaultHandler_(req, std::move(callback));
-}
-struct FileStat
-{
-    size_t fileSize_{0};
-    struct tm modifiedTime_{};
-    std::string modifiedTimeStr_;
-    bool timeStrFormatted_{false};
-    std::int64_t mtimeSec_{0};
-    std::int64_t mtimeNsec_{0};
-    std::uint64_t ino_{0};
-    std::uint64_t dev_{0};
-};
 static void formatModifiedTimeStr(FileStat &myStat)
 {
     if (myStat.timeStrFormatted_)
@@ -524,6 +218,364 @@ static bool getFileStat(const std::string &filePath, FileStat &myStat)
     }
 
     return false;
+}
+
+// Single stat for route(): fills the FileStat that is threaded into
+// sendStaticFileResponse so lower layers do not re-probe existence.
+// Returns false for missing paths and non-regular/non-directory
+// targets; isDirectory distinguishes the implicit-page case.
+static bool statPathForRoute(const std::string &filePath,
+                             FileStat &out,
+                             bool &isDirectory)
+{
+    isDirectory = false;
+#ifndef _WIN32
+    struct stat st {};
+    if (::stat(utils::toNativePath(filePath).c_str(), &st) != 0)
+        return false;
+    if (S_ISDIR(st.st_mode))
+    {
+        fillFileStat(st, out);
+        isDirectory = true;
+        return true;
+    }
+    if (!S_ISREG(st.st_mode))
+        return false;
+    fillFileStat(st, out);
+    return true;
+#else
+    std::error_code err;
+    const auto fsPath =
+        std::filesystem::path(utils::toNativePath(filePath));
+    const auto status = std::filesystem::status(fsPath, err);
+    if (err || status.type() == std::filesystem::file_type::not_found)
+        return false;
+    if (std::filesystem::is_directory(status))
+    {
+        isDirectory = true;
+        return true;
+    }
+    return getFileStat(filePath, out);
+#endif
+}
+
+void StaticFileRouter::ensureLocationResolved(Location &location)
+{
+    if (!location.realLocation_.empty())
+        return;
+    if (!location.alias_.empty())
+    {
+        if (location.alias_[0] == '/')
+        {
+            location.realLocation_ = location.alias_;
+        }
+        else
+        {
+            location.realLocation_ =
+                HttpAppFrameworkImpl::instance().getDocumentRoot() +
+                location.alias_;
+        }
+    }
+    else
+    {
+        location.realLocation_ =
+            HttpAppFrameworkImpl::instance().getDocumentRoot() +
+            location.uriPrefix_;
+    }
+    if (location.realLocation_[location.realLocation_.length() - 1] != '/')
+    {
+        location.realLocation_.append(1, '/');
+    }
+    location.rootPath_ = normalizedRoot(location.realLocation_);
+    location.canonicalRootPath_ = canonicalOrSelf(location.rootPath_);
+    location.rootFd_ = openRootDirFd(location.canonicalRootPath_);
+    if (!location.isCaseSensitive_)
+    {
+        std::transform(location.uriPrefix_.begin(),
+                       location.uriPrefix_.end(),
+                       location.uriPrefix_.begin(),
+                       [](unsigned char c) { return tolower(c); });
+    }
+}
+
+void StaticFileRouter::init(const std::vector<trantor::EventLoop *> &ioLoops)
+{
+    documentRootPath_ =
+        normalizedRoot(HttpAppFrameworkImpl::instance().getDocumentRoot());
+    documentRootCanonicalPath_ = canonicalOrSelf(documentRootPath_);
+    documentRootFd_ = openRootDirFd(documentRootCanonicalPath_);
+    staticFilesCacheMap_ = std::make_unique<
+        IOThreadStorage<std::unique_ptr<CacheMap<std::string, char>>>>();
+    staticFilesCacheMap_->init(
+        [&ioLoops](std::unique_ptr<CacheMap<std::string, char>> &mapPtr,
+                   size_t i) {
+            assert(i == ioLoops[i]->index());
+            mapPtr = std::make_unique<CacheMap<std::string, char>>(ioLoops[i],
+                                                                   1.0f,
+                                                                   4,
+                                                                   50);
+        });
+    staticFilesCache_ = std::make_unique<IOThreadStorage<
+        std::unordered_map<std::string, CachedStaticResponse>>>();
+    // Resolve every Location's real/canonical roots and root fd once
+    // here, so per-thread copies (and route()) never pay for it.
+    for (auto &location : locations_)
+        ensureLocationResolved(location);
+    ioLocationsPtr_ =
+        std::make_shared<IOThreadStorage<std::vector<Location>>>();
+    for (auto *loop : ioLoops)
+    {
+        loop->queueInLoop(
+            [ioLocationsPtr = ioLocationsPtr_, locations = locations_] {
+                **ioLocationsPtr = locations;
+            });
+    }
+}
+
+void StaticFileRouter::reset()
+{
+    staticFilesCacheMap_.reset();
+    staticFilesCache_.reset();
+    ioLocationsPtr_.reset();
+    locations_.clear();
+    documentRootPath_.clear();
+    documentRootCanonicalPath_.clear();
+    documentRootFd_.reset();
+}
+
+void StaticFileRouter::route(
+    const HttpRequestImplPtr &req,
+    std::function<void(const HttpResponsePtr &)> &&callback)
+{
+    const std::string &path = req->path();
+    if (path.find('\0') != std::string::npos)
+    {
+        callback(app().getCustomErrorHandler()(k403Forbidden, req));
+        return;
+    }
+
+    std::string lPath;
+    bool lPathReady = false;
+    const auto ensureLPath = [&]() -> const std::string & {
+        if (!lPathReady)
+        {
+            lPath = path;
+            std::transform(lPath.begin(),
+                           lPath.end(),
+                           lPath.begin(),
+                           [](unsigned char c) { return tolower(c); });
+            lPathReady = true;
+        }
+        return lPath;
+    };
+#ifdef _WIN32
+    // Windows has no pinned-open proof, so it keeps the canonical
+    // escape check. On POSIX the openat2 RESOLVE_BENEATH / O_NOFOLLOW
+    // walk in sendStaticFileResponse is the authoritative proof and
+    // the per-request canonical() calls are skipped.
+    const auto escapesStoredRoot =
+        [](const std::filesystem::path &canonicalRoot,
+           const std::filesystem::path &lexicalRoot,
+           const std::string &candidate) {
+            return canonicalRoot.empty()
+                       ? existingPathEscapesRoot(lexicalRoot, candidate)
+                       : existingPathEscapesCanonicalRoot(canonicalRoot,
+                                                          candidate);
+        };
+#endif
+
+    for (auto &location : **ioLocationsPtr_)
+    {
+        auto &URI = location.uriPrefix_;
+        // No-op after init-time resolution; retained for locations
+        // registered after init().
+        ensureLocationResolved(location);
+        auto &tmpPath = location.isCaseSensitive_ ? path : ensureLPath();
+        if (tmpPath.length() >= URI.length() &&
+            std::equal(tmpPath.begin(),
+                       tmpPath.begin() + URI.length(),
+                       URI.begin()))
+        {
+            std::string_view restOfThePath{path.data() + URI.length(),
+                                           path.length() - URI.length()};
+            std::string filePath = location.realLocation_;
+            filePath.append(restOfThePath.data(), restOfThePath.length());
+            if (!isUnderRoot(location.rootPath_, filePath))
+            {
+                callback(app().getCustomErrorHandler()(k403Forbidden, req));
+                return;
+            }
+            if (!location.isRecursive_ &&
+                isInSubdirectory(std::string{restOfThePath.data(),
+                                             restOfThePath.length()}))
+            {
+                callback(app().getCustomErrorHandler()(k403Forbidden, req));
+                return;
+            }
+            // One stat for the whole request: its FileStat is threaded
+            // into sendStaticFileResponse instead of re-probing here,
+            // in the escape checks, and at cache validation.
+            FileStat routeStat;
+            bool routeIsDirectory = false;
+            if (!statPathForRoute(filePath, routeStat, routeIsDirectory))
+            {
+                defaultHandler_(req, std::move(callback));
+                return;
+            }
+            std::optional<FileStat> preStat;
+            if (routeIsDirectory)
+            {
+                if (implicitPageEnable_)
+                {
+                    filePath = filePath + "/" + implicitPage_;
+                }
+                else
+                {
+                    callback(app().getCustomErrorHandler()(k403Forbidden, req));
+                    return;
+                }
+            }
+            else
+            {
+                preStat = routeStat;
+                if (!location.allowAll_)
+                {
+                    auto pos = restOfThePath.rfind('.');
+                    if (pos == std::string_view::npos)
+                    {
+                        callback(
+                            app().getCustomErrorHandler()(k403Forbidden, req));
+                        return;
+                    }
+                    std::string extension{restOfThePath.data() + pos + 1,
+                                          restOfThePath.length() - pos - 1};
+                    std::transform(extension.begin(),
+                                   extension.end(),
+                                   extension.begin(),
+                                   [](unsigned char c) { return tolower(c); });
+                    if (fileTypeSet_.find(extension) == fileTypeSet_.end())
+                    {
+                        callback(
+                            app().getCustomErrorHandler()(k403Forbidden, req));
+                        return;
+                    }
+                }
+            }
+#ifdef _WIN32
+            if (escapesStoredRoot(location.canonicalRootPath_,
+                                  location.rootPath_,
+                                  filePath))
+            {
+                callback(app().getCustomErrorHandler()(k403Forbidden, req));
+                return;
+            }
+#endif
+
+            if (location.middlewares_.empty())
+            {
+                sendStaticFileResponse(location.rootPath_,
+                                       filePath,
+                                       req,
+                                       std::move(callback),
+                                       std::string_view{
+                                           location.defaultContentType_},
+                                       std::move(preStat));
+            }
+            else
+            {
+                middlewares_function::passMiddlewares(
+                    location.middlewares_,
+                    req,
+                    std::move(callback),
+                    [this,
+                     req,
+                     rootPath = location.rootPath_,
+                     filePath = std::move(filePath),
+                     contentType =
+                         std::string_view{location.defaultContentType_},
+                      preStat = std::move(preStat)](
+                        std::function<void(const HttpResponsePtr &)>
+                            &&middlewarePostCb) mutable {
+                        sendStaticFileResponse(rootPath,
+                                               filePath,
+                                               req,
+                                               std::move(middlewarePostCb),
+                                               contentType,
+                                               std::move(preStat));
+                    });
+            }
+            return;
+        }
+    }
+    std::string directoryPath =
+        HttpAppFrameworkImpl::instance().getDocumentRoot() + path;
+    if (!isUnderRoot(documentRootPath_, directoryPath))
+    {
+        callback(app().getCustomErrorHandler()(k403Forbidden, req));
+        return;
+    }
+    FileStat preferredStat;
+    bool preferredIsDirectory = false;
+    const bool preferredStatOk =
+        statPathForRoute(directoryPath, preferredStat, preferredIsDirectory);
+    if (preferredStatOk && preferredIsDirectory)
+    {
+        if (implicitPageEnable_)
+        {
+            std::string filePath = directoryPath + "/" + implicitPage_;
+#ifdef _WIN32
+            if (escapesStoredRoot(documentRootCanonicalPath_,
+                                  documentRootPath_,
+                                  filePath))
+            {
+                callback(app().getCustomErrorHandler()(k403Forbidden, req));
+                return;
+            }
+#endif
+            sendStaticFileResponse(documentRootPath_,
+                                   filePath,
+                                   req,
+                                   std::move(callback),
+                                   "");
+            return;
+        }
+        else
+        {
+            callback(app().getCustomErrorHandler()(k403Forbidden, req));
+            return;
+        }
+    }
+    else if (preferredStatOk)
+    {
+        auto pos = path.rfind('.');
+        if (pos == std::string::npos)
+        {
+            callback(app().getCustomErrorHandler()(k403Forbidden, req));
+            return;
+        }
+        std::string filetype = ensureLPath().substr(pos + 1);
+        if (fileTypeSet_.find(filetype) != fileTypeSet_.end())
+        {
+            std::string filePath = directoryPath;
+#ifdef _WIN32
+            if (escapesStoredRoot(documentRootCanonicalPath_,
+                                  documentRootPath_,
+                                  filePath))
+            {
+                callback(app().getCustomErrorHandler()(k403Forbidden, req));
+                return;
+            }
+#endif
+            sendStaticFileResponse(documentRootPath_,
+                                   filePath,
+                                   req,
+                                   std::move(callback),
+                                   "",
+                                   std::move(preferredStat));
+            return;
+        }
+    }
+    defaultHandler_(req, std::move(callback));
 }
 struct RootInfo
 {
@@ -977,7 +1029,8 @@ void StaticFileRouter::sendStaticFileResponse(
     const std::string &filePath,
     const HttpRequestImplPtr &req,
     std::function<void(const HttpResponsePtr &)> &&callback,
-    const std::string_view &defaultContentType)
+    const std::string_view &defaultContentType,
+    std::optional<FileStat> preStat)
 {
     if (req->method() != Get)
     {
@@ -1047,11 +1100,11 @@ void StaticFileRouter::sendStaticFileResponse(
         }
         return true;
     };
-    if (escapesRoot(filePath))
-    {
-        callback(app().getCustomErrorHandler()(k403Forbidden, req));
-        return;
-    }
+    // The second exists()+canonical() escape proof used to run here
+    // on every request. When a pinned root fd is usable, the
+    // openat2 RESOLVE_BENEATH / O_NOFOLLOW walk below is the
+    // authoritative containment proof; the canonical check is kept
+    // only for the non-walkable fallback (see walkUsable below).
     const auto fingerprintOf = [](const FileStat &st) {
         CachedFileStat fingerprint;
         fingerprint.valid_ = true;
@@ -1196,6 +1249,12 @@ void StaticFileRouter::sendStaticFileResponse(
     if (!walkUsable)
     {
         defaultHandler_(req, std::move(callback));
+        return;
+    }
+#else
+    if (escapesRoot(filePath))
+    {
+        callback(app().getCustomErrorHandler()(k403Forbidden, req));
         return;
     }
 #endif
@@ -1435,7 +1494,9 @@ void StaticFileRouter::sendStaticFileResponse(
     {
         if (findCachedResponse(""))
         {
-            auto servedStat = statForServing(filePath);
+            // Reuse the route() stat for the plain file instead of a
+            // fresh fstatat per cache hit.
+            auto servedStat = preStat ? preStat : statForServing(filePath);
             if (!servedStat ||
                 !fingerprintMatches(*servedStat, cachedFingerprint))
             {
@@ -1444,7 +1505,8 @@ void StaticFileRouter::sendStaticFileResponse(
         }
     }
     buildCacheKey(contentEncoding);
-    if (selectedFilePath != filePath && escapesRoot(selectedFilePath))
+    if (selectedFilePath != filePath && !walkUsable &&
+        escapesRoot(selectedFilePath))
     {
         if (cachedResp)
         {
@@ -1476,7 +1538,7 @@ void StaticFileRouter::sendStaticFileResponse(
             LOG_TRACE << "enabled LastModify";
             if (!fileExists)
             {
-                auto st = statForServing(filePath);
+                auto st = preStat ? preStat : statForServing(filePath);
                 if (!st)
                 {
                     defaultHandler_(req, std::move(callback));

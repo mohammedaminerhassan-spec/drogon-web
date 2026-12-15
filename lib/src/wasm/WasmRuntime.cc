@@ -150,6 +150,11 @@ struct WasmtimeModuleState
     WasmHostCallbacks callbacks;
     WasmCapability capabilities{WasmCapability::None};
     WasmLimits limits;
+    // Base offset of the host string-argument scratch region in
+    // guest memory (recorded on first use, reused every invoke so
+    // string arguments stop growing guest memory monotonically).
+    uint64_t scratchBase{0};
+    bool scratchBaseSet{false};
 };
 
 void deleteModuleStateResources(WasmtimeModuleState *state)
@@ -702,7 +707,16 @@ struct MemoryScratch
             return false;
         if (!cursorReady)
         {
-            cursor = wasmtime_memory_data_size(context, &memory);
+            // Reset to the per-module scratch base recorded on the
+            // first invoke: each invoke overwrites the same region
+            // instead of appending past all previous invokes.
+            if (!state->scratchBaseSet)
+            {
+                state->scratchBase =
+                    wasmtime_memory_data_size(context, &memory);
+                state->scratchBaseSet = true;
+            }
+            cursor = state->scratchBase;
             cursorReady = true;
         }
         size_t size = wasmtime_memory_data_size(context, &memory);
@@ -777,6 +791,7 @@ int64_t limiterMemoryBytes(const WasmLimits &limits)
 
 struct WasmtimeWasmRuntime::Impl
 {
+    std::mutex mutex;
     wasm_engine_t *engine{nullptr};
     wasmtime_store_t *store{nullptr};
     wasmtime_context_t *context{nullptr};
@@ -871,6 +886,7 @@ WasmStatus WasmtimeWasmRuntime::loadModule(std::string_view moduleBytes,
                           "wasmtime runtime is not initialized: " +
                               detail);
     }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
     if (!hasWasmMagic(moduleBytes))
     {
         return makeStatus(
@@ -1006,6 +1022,7 @@ WasmStatus WasmtimeWasmRuntime::invoke(ModuleId moduleId,
                           "wasmtime runtime is not initialized: " +
                               detail);
     }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
     auto found = impl_->modules.find(moduleId);
     if (found == impl_->modules.end())
     {
@@ -1436,6 +1453,7 @@ WasmStatus WasmtimeWasmRuntime::unload(ModuleId moduleId)
                           "unknown wasmtime module id " +
                               std::to_string(moduleId));
     }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
     auto found = impl_->modules.find(moduleId);
     if (found == impl_->modules.end())
     {

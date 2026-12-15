@@ -271,73 +271,83 @@ bool startsWithKeyword(std::string_view sql, std::string_view keyword)
 
 bool containsWriteKeyword(std::string_view sql)
 {
-    static constexpr const char *kWrites[] = {
+    static constexpr std::string_view kWrites[] = {
         "insert", "update", "delete", "merge",   "replace", "drop",
         "alter",  "truncate", "grant", "revoke",
     };
-    std::string lowered;
-    lowered.reserve(sql.size());
     bool inSingle = false;
     bool inDouble = false;
-    for (size_t i = 0; i < sql.size(); ++i)
+    for (size_t i = 0; i < sql.size();)
     {
         const char c = sql[i];
         if (inSingle)
         {
-            lowered.push_back(' ');
             if (c == '\'')
             {
                 if (i + 1 < sql.size() && sql[i + 1] == '\'')
                 {
-                    ++i;
+                    i += 2;
+                    continue;
                 }
-                else
-                {
-                    inSingle = false;
-                }
+                inSingle = false;
             }
+            ++i;
             continue;
         }
         if (inDouble)
         {
-            lowered.push_back(' ');
             if (c == '"')
             {
                 inDouble = false;
             }
+            ++i;
             continue;
         }
         if (c == '\'')
         {
             inSingle = true;
-            lowered.push_back(' ');
+            ++i;
             continue;
         }
         if (c == '"')
         {
             inDouble = true;
-            lowered.push_back(' ');
+            ++i;
             continue;
         }
-        lowered.push_back(
-            static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-    }
-    for (const char *keyword : kWrites)
-    {
-        const std::string_view word(keyword);
-        size_t pos = 0;
-        while ((pos = lowered.find(word, pos)) != std::string::npos)
+        if (isIdentChar(c))
         {
-            const bool leftOk = pos == 0 || !isIdentChar(lowered[pos - 1]);
-            const size_t after = pos + word.size();
-            const bool rightOk = after >= lowered.size() ||
-                                 !isIdentChar(lowered[after]);
-            if (leftOk && rightOk)
+            size_t j = i + 1;
+            while (j < sql.size() && isIdentChar(sql[j]))
             {
-                return true;
+                ++j;
             }
-            pos += word.size();
+            const std::string_view word = sql.substr(i, j - i);
+            for (const std::string_view keyword : kWrites)
+            {
+                if (keyword.size() != word.size())
+                {
+                    continue;
+                }
+                bool equal = true;
+                for (size_t k = 0; k < word.size(); ++k)
+                {
+                    if (std::tolower(static_cast<unsigned char>(word[k])) !=
+                        keyword[k])
+                    {
+                        equal = false;
+                        break;
+                    }
+                }
+                if (equal)
+                {
+                    return true;
+                }
+            }
+            i = j;
+            continue;
         }
+        ++i;
     }
     return false;
 }
@@ -420,21 +430,21 @@ JsonValue CachedQueryResult::toJson() const
 
 struct QueryCache::Impl
 {
+    using CachedPtr = std::shared_ptr<const CachedQueryResult>;
     explicit Impl(QueryCacheOptions opts)
         : options(std::move(opts)),
-          l1(typename utils::LruCache<std::string,
-                                      CachedQueryResult>::Options{
+          l1(typename utils::LruCache<std::string, CachedPtr>::Options{
               options.maxEntries,
               options.maxBytes,
               options.defaultTtl,
               true,
-              [](const std::string &key, const CachedQueryResult &value) {
+              [](const std::string &key, const CachedPtr &value) {
                   size_t bytes = key.size() + sizeof(CachedQueryResult);
-                  for (const auto &column : value.columns)
+                  for (const auto &column : value->columns)
                   {
                       bytes += column.size();
                   }
-                  for (const auto &row : value.rows)
+                  for (const auto &row : value->rows)
                   {
                       for (const auto &cell : row)
                       {
@@ -447,10 +457,35 @@ struct QueryCache::Impl
                   return bytes == 0 ? size_t{1} : bytes;
               }})
     {
+        // Keep the tag index bounded by L1 membership: erase the reverse
+        // index when an entry leaves the cache. Lock order is L1 -> mutex;
+        // no path holds mutex while calling into L1.
+        l1.setEvictionCallback(
+            [this](const std::string &key, const CachedPtr &) {
+                std::lock_guard<std::mutex> lock(mutex);
+                auto keyIt = keyToTags.find(key);
+                if (keyIt == keyToTags.end())
+                {
+                    return;
+                }
+                for (const auto &tag : keyIt->second)
+                {
+                    auto tagIt = tagToKeys.find(tag);
+                    if (tagIt != tagToKeys.end())
+                    {
+                        tagIt->second.erase(key);
+                        if (tagIt->second.empty())
+                        {
+                            tagToKeys.erase(tagIt);
+                        }
+                    }
+                }
+                keyToTags.erase(keyIt);
+            });
     }
 
     QueryCacheOptions options;
-    utils::LruCache<std::string, CachedQueryResult> l1;
+    utils::LruCache<std::string, CachedPtr> l1;
     nosql::RedisClientPtr redis;
     mutable std::mutex mutex;
     std::unordered_map<std::string, std::unordered_set<std::string>> tagToKeys;
@@ -621,7 +656,7 @@ void redisInvalidateTagAsync(const std::shared_ptr<QueryCache::Impl> &impl,
 
 void storeEntry(const std::shared_ptr<QueryCache::Impl> &impl,
                 const std::string &key,
-                const CachedQueryResult &result,
+                const Impl::CachedPtr &result,
                 const std::vector<std::string> &tags,
                 std::chrono::milliseconds ttl)
 {
@@ -644,7 +679,7 @@ void storeEntry(const std::shared_ptr<QueryCache::Impl> &impl,
         {
             ttlSeconds = 1;
         }
-        redisSetEntryAsync(impl, redis, key, serializeResult(result), tags,
+        redisSetEntryAsync(impl, redis, key, serializeResult(*result), tags,
                            ttlSeconds);
     }
 }
@@ -786,9 +821,9 @@ void QueryCache::execSelectAsyncImpl(
     if (auto hit = impl->l1.get(key))
     {
         impl->l1Hits.fetch_add(1, std::memory_order_relaxed);
-        hit->fromCache = true;
-        hit->source = "l1";
-        invokeResultSafely(resultCallback, *hit);
+        // Zero-copy hit: shared entry is immutable, so fromCache/source
+        // keep their store-time values on this path.
+        invokeResultSafely(resultCallback, **hit);
         return;
     }
     auto resultCallbackHolder = std::make_shared<QueryCacheCallback>(
@@ -810,8 +845,10 @@ void QueryCache::execSelectAsyncImpl(
             CachedQueryResult cached = materializeResult(result);
             cached.fromCache = false;
             cached.source = "db";
-            storeEntry(impl, key, cached, tags, ttlValue);
-            invokeResultSafely(*resultCallbackHolder, cached);
+            auto shared =
+                std::make_shared<const CachedQueryResult>(std::move(cached));
+            storeEntry(impl, key, shared, tags, ttlValue);
+            invokeResultSafely(*resultCallbackHolder, *shared);
         };
         binder >> [exceptionCallback](const std::exception_ptr &error) {
             invokeExceptionSafely(exceptionCallback, error);
@@ -840,9 +877,11 @@ void QueryCache::execSelectAsyncImpl(
                     impl->l2Hits.fetch_add(1, std::memory_order_relaxed);
                     parsed->fromCache = true;
                     parsed->source = "l2";
-                    impl->l1.put(key, *parsed, ttlValue);
+                    auto shared = std::make_shared<const CachedQueryResult>(
+                        std::move(*parsed));
+                    impl->l1.put(key, shared, ttlValue);
                     recordEntryTags(impl, key, tags);
-                    invokeResultSafely(*resultCallbackHolder, *parsed);
+                    invokeResultSafely(*resultCallbackHolder, *shared);
                     return;
                 }
             }
@@ -871,9 +910,10 @@ CachedQueryResult QueryCache::execSelectSync(
     if (auto hit = impl->l1.get(key))
     {
         impl->l1Hits.fetch_add(1, std::memory_order_relaxed);
-        hit->fromCache = true;
-        hit->source = "l1";
-        return *hit;
+        CachedQueryResult out = **hit;
+        out.fromCache = true;
+        out.source = "l1";
+        return out;
     }
     nosql::RedisClientPtr redis;
     {
@@ -903,9 +943,11 @@ CachedQueryResult QueryCache::execSelectSync(
                     impl->l2Hits.fetch_add(1, std::memory_order_relaxed);
                     parsed->fromCache = true;
                     parsed->source = "l2";
-                    impl->l1.put(key, *parsed, ttlValue);
+                    auto shared = std::make_shared<const CachedQueryResult>(
+                        std::move(*parsed));
+                    impl->l1.put(key, shared, ttlValue);
                     recordEntryTags(impl, key, tags);
-                    return *parsed;
+                    return *shared;
                 }
             }
         }
@@ -939,8 +981,10 @@ CachedQueryResult QueryCache::execSelectSync(
     CachedQueryResult cached = materializeResult(result);
     cached.fromCache = false;
     cached.source = "db";
-    storeEntry(impl, key, cached, tags, ttlValue);
-    return cached;
+    auto shared =
+        std::make_shared<const CachedQueryResult>(std::move(cached));
+    storeEntry(impl, key, shared, tags, ttlValue);
+    return *shared;
 }
 
 size_t QueryCache::invalidateTag(const std::string &tag)

@@ -60,8 +60,14 @@ class HttpRequestParser : public trantor::NonCopyable,
     {
         websockConnPtr_ = conn;
     }
-    void pushRequestToPipelining(const HttpRequestPtr &, bool isHeadMethod);
+    // Returns a stable sequence number for the new slot; completion
+    // via pushResponseToPipeliningAt(seq, ...) is O(1) (indices into
+    // the deque shift as fronts pop, sequences do not).
+    uint64_t pushRequestToPipelining(const HttpRequestPtr &, bool isHeadMethod);
     bool pushResponseToPipelining(const HttpRequestPtr &, HttpResponsePtr);
+    bool pushResponseToPipeliningAt(uint64_t seq,
+                                    const HttpRequestPtr &,
+                                    HttpResponsePtr);
     void popReadyResponses(std::vector<std::pair<HttpResponsePtr, bool>> &);
 
     size_t numberOfRequestsInPipelining() const
@@ -131,6 +137,9 @@ class HttpRequestParser : public trantor::NonCopyable,
     WebSocketConnectionImplPtr websockConnPtr_;
     std::deque<std::pair<HttpRequestPtr, std::pair<HttpResponsePtr, bool>>>
         requestPipelining_;
+    // Sequence of requestPipelining_.front(); incremented on every
+    // pop so slot sequences stay valid across deque size changes.
+    uint64_t pipeliningBase_{0};
     size_t requestsCounter_{0};
     std::weak_ptr<trantor::TcpConnection> conn_;
     bool stopWorking_{false};
@@ -143,6 +152,12 @@ class HttpRequestParser : public trantor::NonCopyable,
     size_t remainContentLength_{0};
     size_t headerSectionSize_{0};
     size_t headerCount_{0};
+    // Offset (from the current line start) up to which the fused
+    // CRLF/bare-LF scan has already progressed. Lines that arrive in
+    // fragments resume here instead of rescanning from the line
+    // start on every segment (which was quadratic in fragment
+    // count). Reset to 0 whenever a line is consumed.
+    size_t scanResume_{0};
     uint64_t requestGeneration_{0};
     bool requestDeadlineArmed_{false};
     trantor::TimerId requestDeadlineTimer_{0};

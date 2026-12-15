@@ -18,6 +18,59 @@ namespace nosql
 namespace
 {
 constexpr size_t kMaxErrorExcerpt = 512;
+// Payload byte estimate for BoundedExecutor byte admission. Estimate
+// only: ~64 bytes per JsonValue node plus string/key bytes, explicit
+// stack (no recursion), saturated above the executor limit.
+size_t estimateJsonPayloadBytes(const JsonValue &value)
+{
+    constexpr size_t kSaturation = 256 * 1024 * 1024;
+    size_t total = 0;
+    std::vector<const JsonValue *> stack;
+    stack.push_back(&value);
+    while (!stack.empty())
+    {
+        const JsonValue *node = stack.back();
+        stack.pop_back();
+        total += 64;
+        if (total >= kSaturation)
+        {
+            return total;
+        }
+        if (node->isString())
+        {
+            total += node->asStringView().size();
+        }
+        else if (node->isObject())
+        {
+            for (const auto &member : node->members())
+            {
+                total += member.first.size();
+                stack.push_back(&member.second);
+            }
+        }
+        else if (node->isArray())
+        {
+            for (const auto &element : node->elements())
+            {
+                stack.push_back(&element);
+            }
+        }
+    }
+    return total;
+}
+size_t estimateJsonPayloadBytes(const std::vector<JsonValue> &values)
+{
+    size_t total = 0;
+    for (const auto &value : values)
+    {
+        total += estimateJsonPayloadBytes(value);
+        if (total >= 256 * 1024 * 1024)
+        {
+            break;
+        }
+    }
+    return total;
+}
 constexpr size_t kMaxStreamLineBytes = 16 * 1024 * 1024;
 void invokeCallbackSafely(const std::function<void()> &fn, const char *what)
 {
@@ -453,7 +506,8 @@ void ClickHouseClientImpl::runOp(ClickHouseResultCallback &&resultCallback,
 void ClickHouseClientImpl::launch(
     ClickHouseResultCallback &&resultCallback,
     ClickHouseExceptionCallback &&exceptionCallback,
-    Operation operation)
+    Operation operation,
+    size_t payloadBytes)
 {
     const bool counted = options_.maxInFlight > 0;
     if (counted && inFlightOps_.fetch_add(1) >= options_.maxInFlight)
@@ -488,7 +542,8 @@ void ClickHouseClientImpl::launch(
             {
                 self->inFlightOps_.fetch_sub(1);
             }
-        });
+        },
+        payloadBytes);
     if (!submitted)
     {
         if (counted)
@@ -772,7 +827,8 @@ void ClickHouseClientImpl::insertRows(
 {
     launch(std::move(resultCallback),
            std::move(exceptionCallback),
-           [this, table, rows]() { return doInsertRows(table, rows); });
+           [this, table, rows]() { return doInsertRows(table, rows); },
+           estimateJsonPayloadBytes(rows) + table.size());
 }
 
 void ClickHouseClientImpl::select(const std::string &query,
@@ -784,7 +840,8 @@ void ClickHouseClientImpl::select(const std::string &query,
            std::move(exceptionCallback),
            [this, query, maxRows]() mutable {
                return doSelect(std::move(query), maxRows);
-           });
+           },
+           query.size());
 }
 
 void ClickHouseClientImpl::selectStream(
@@ -801,7 +858,8 @@ void ClickHouseClientImpl::selectStream(
                return doSelectStream(std::move(query),
                                      std::move(rowCallback),
                                      maxRows);
-           });
+           },
+           query.size());
 }
 
 void ClickHouseClientImpl::exec(const std::string &query,
@@ -810,7 +868,7 @@ void ClickHouseClientImpl::exec(const std::string &query,
 {
     launch(std::move(resultCallback),
            std::move(exceptionCallback),
-           [this, query]() mutable { return doExec(std::move(query)); });
+           [this, query]() mutable { return doExec(std::move(query)); }, query.size());
 }
 
 }

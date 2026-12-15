@@ -39,12 +39,18 @@ static void doFilterChains(
                     auto ioLoop = req->getLoop();
                 if (ioLoop && !ioLoop->isInLoopThread())
                 {
+                    // The queued continuation must own the chain:
+                    // copying the vector here allocates only on this
+                    // off-loop hop and keeps it alive until it runs.
+                    auto filtersCopy =
+                        std::make_shared<const std::vector<
+                            std::shared_ptr<HttpFilterBase>>>(filters);
                     ioLoop->queueInLoop(
-                        [&filters,
+                        [filtersCopy,
                          index,
                          req,
                          callbackPtr = std::move(callbackPtr)]() mutable {
-                            doFilterChains(filters,
+                            doFilterChains(*filtersCopy,
                                            index + 1,
                                            req,
                                            std::move(callbackPtr));
@@ -145,13 +151,19 @@ static void passMiddlewareChains(
                 auto ioLoop = req->getLoop();
                 if (ioLoop && !ioLoop->isInLoopThread())
                 {
+                    // Own the chain for the queued continuation; the
+                    // copy only happens on this off-loop hop.
+                    auto middlewaresCopy =
+                        std::make_shared<const std::vector<
+                            std::shared_ptr<HttpMiddlewareBase>>>(
+                            middlewares);
                     ioLoop->queueInLoop(
-                        [&middlewares,
+                        [middlewaresCopy,
                          index,
                          req,
                          innermostHandler = std::move(innermostHandler),
                          userPostCb = std::move(userPostCb)]() mutable {
-                            passMiddlewareChains(middlewares,
+                            passMiddlewareChains(*middlewaresCopy,
                                                  index + 1,
                                                  req,
                                                  std::move(userPostCb),

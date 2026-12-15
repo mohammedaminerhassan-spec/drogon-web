@@ -80,7 +80,8 @@ class ElasticsearchClientImpl final
                const Operation &operation);
     void launch(ElasticsearchResultCallback &&resultCallback,
                 ElasticsearchExceptionCallback &&exceptionCallback,
-                Operation operation);
+                Operation operation,
+                size_t payloadBytes = 0);
     ElasticsearchResult doRequest(HttpMethod method,
                                   const std::string &path,
                                   const std::string &body,

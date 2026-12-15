@@ -1165,6 +1165,7 @@ void MysqlConnection::execSqlInLoop(
         stmtFromCache_ = true;
         activeStmtCacheKey_ = preparedSql_;
         stmtCacheParamCount_ = cacheIt->second.paramCount;
+        activeStmtMeta_ = cacheIt->second.meta;
         onStmtPrepared(0);
     }
     else
@@ -1203,39 +1204,62 @@ void MysqlConnection::cancelCurrentQueryViaKill()
     const std::string passwd = passwd_;
     const std::string dbname = dbname_;
     const unsigned int port = port_.empty() ? 3306 : atol(port_.c_str());
-    std::thread([host, user, passwd, dbname, port, threadId]() {
-        MysqlThreadEnv env;
-        (void)env;
-        MYSQL *killConn = mysql_init(nullptr);
-        if (killConn == nullptr)
-        {
-            return;
-        }
-        int connectTimeout = 5;
-        mysql_options(killConn, MYSQL_OPT_CONNECT_TIMEOUT, &connectTimeout);
-        MYSQL *connected = mysql_real_connect(killConn,
-                                              host.empty() ? nullptr
-                                                           : host.c_str(),
-                                              user.empty() ? nullptr
-                                                           : user.c_str(),
-                                              passwd.empty() ? nullptr
-                                                             : passwd.c_str(),
-                                              dbname.empty() ? nullptr
-                                                             : dbname.c_str(),
-                                              port,
-                                              nullptr,
-                                              0);
-        if (connected != nullptr)
-        {
-            char killSql[64];
-            std::snprintf(killSql,
-                          sizeof(killSql),
-                          "KILL QUERY %lu",
-                          threadId);
-            mysql_query(killConn, killSql);
-        }
-        mysql_close(killConn);
-    }).detach();
+    if (killInFlight_->exchange(true))
+    {
+        return;
+    }
+    if (killThread_.joinable())
+    {
+        killThread_.join();
+    }
+    try
+    {
+        killThread_ = std::thread(
+            [host, user, passwd, dbname, port, threadId, inFlight = killInFlight_]() {
+                struct FlagReset
+                {
+                    std::shared_ptr<std::atomic<bool>> flag;
+                    ~FlagReset()
+                    {
+                        flag->store(false);
+                    }
+                } reset{inFlight};
+                MysqlThreadEnv env;
+                (void)env;
+                MYSQL *killConn = mysql_init(nullptr);
+                if (killConn == nullptr)
+                {
+                    return;
+                }
+                int connectTimeout = 5;
+                mysql_options(killConn,
+                              MYSQL_OPT_CONNECT_TIMEOUT,
+                              &connectTimeout);
+                MYSQL *connected = mysql_real_connect(
+                    killConn,
+                    host.empty() ? nullptr : host.c_str(),
+                    user.empty() ? nullptr : user.c_str(),
+                    passwd.empty() ? nullptr : passwd.c_str(),
+                    dbname.empty() ? nullptr : dbname.c_str(),
+                    port,
+                    nullptr,
+                    0);
+                if (connected != nullptr)
+                {
+                    char killSql[64];
+                    std::snprintf(killSql,
+                                  sizeof(killSql),
+                                  "KILL QUERY %lu",
+                                  threadId);
+                    mysql_query(killConn, killSql);
+                }
+                mysql_close(killConn);
+            });
+    }
+    catch (...)
+    {
+        killInFlight_->store(false);
+    }
 }
 
 void MysqlConnection::outputError()
@@ -1374,6 +1398,7 @@ void MysqlConnection::resetStmtState()
     stmtFromCache_ = false;
     activeStmtCacheKey_.clear();
     stmtCacheParamCount_ = 0;
+    activeStmtMeta_.reset();
     stmtServerGone_ = false;
     preparedSql_.clear();
     stmtParamPtrs_.clear();
@@ -1510,43 +1535,64 @@ void MysqlConnection::onStmtStored(int err)
 
 void MysqlConnection::finishStmtResult()
 {
-    std::vector<MysqlResultImpl::FieldInfo> fields;
     MysqlResultImpl::OwnedData rows;
     const unsigned long long insertId = mysql_stmt_insert_id(stmtPtr_);
     unsigned long long affectedRows = mysql_stmt_affected_rows(stmtPtr_);
+    std::shared_ptr<const MysqlResultImpl::PreparedMeta> meta =
+        activeStmtMeta_;
     if (mysql_stmt_field_count(stmtPtr_) > 0)
     {
-        MYSQL_RES *metaRes = mysql_stmt_result_metadata(stmtPtr_);
-        if (!metaRes)
+        if (!meta)
         {
-            failStmtExecution();
-            return;
-        }
-        const unsigned int fieldCount = mysql_num_fields(metaRes);
-        const MYSQL_FIELD *metaFields = mysql_fetch_fields(metaRes);
-        if (!metaFields && fieldCount > 0)
-        {
+            MYSQL_RES *metaRes = mysql_stmt_result_metadata(stmtPtr_);
+            if (!metaRes)
+            {
+                failStmtExecution();
+                return;
+            }
+            const unsigned int fieldCount = mysql_num_fields(metaRes);
+            const MYSQL_FIELD *metaFields = mysql_fetch_fields(metaRes);
+            if (!metaFields && fieldCount > 0)
+            {
+                mysql_free_result(metaRes);
+                failStmtExecution();
+                return;
+            }
+            std::vector<MysqlResultImpl::FieldInfo> fields;
+            fields.reserve(fieldCount);
+            for (unsigned int i = 0; i < fieldCount; ++i)
+            {
+                const MYSQL_FIELD &f = metaFields[i];
+                fields.push_back(
+                    MysqlResultImpl::FieldInfo{f.name ? f.name : "",
+                                               f.type,
+                                               f.flags,
+                                               f.length,
+                                               f.decimals});
+            }
             mysql_free_result(metaRes);
-            failStmtExecution();
-            return;
+            meta = MysqlResultImpl::buildMeta(std::move(fields));
+            if (!activeStmtCacheKey_.empty())
+            {
+                auto cacheIt = stmtCache_.find(activeStmtCacheKey_);
+                if (cacheIt != stmtCache_.end())
+                {
+                    cacheIt->second.meta = meta;
+                }
+                activeStmtMeta_ = meta;
+            }
         }
-        fields.reserve(fieldCount);
-        for (unsigned int i = 0; i < fieldCount; ++i)
-        {
-            const MYSQL_FIELD &f = metaFields[i];
-            fields.push_back(MysqlResultImpl::FieldInfo{f.name ? f.name : "",
-                                                        f.type,
-                                                        f.flags,
-                                                        f.length,
-                                                        f.decimals});
-        }
-        mysql_free_result(metaRes);
         affectedRows = mysql_stmt_num_rows(stmtPtr_);
-        if (!fetchAllStmtRows(stmtPtr_, fields, rows))
+        if (!fetchAllStmtRows(stmtPtr_, meta->fields, rows))
         {
             failStmtExecution();
             return;
         }
+    }
+    if (!meta)
+    {
+        meta = MysqlResultImpl::buildMeta(
+            std::vector<MysqlResultImpl::FieldInfo>{});
     }
     if (mysql_stmt_more_results(stmtPtr_))
     {
@@ -1557,7 +1603,7 @@ void MysqlConnection::finishStmtResult()
         return;
     }
     Result result{std::make_shared<MysqlResultImpl>(
-        std::move(fields),
+        std::move(meta),
         std::move(rows),
         static_cast<Result::SizeType>(affectedRows),
         insertId)};

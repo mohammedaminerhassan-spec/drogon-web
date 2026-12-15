@@ -753,7 +753,7 @@ HttpResponsePtr HttpAppFrameworkImpl::handleSessionForResponse(
         }
         if (sessionPtr->needSetToClient())
         {
-            if (resp->expiredTime() >= 0)
+            if (resp->expiredTime() >= 0 && resp.use_count() > 1)
             {
                 auto newResp = std::make_shared<HttpResponseImpl>(
                     *static_cast<HttpResponseImpl *>(resp.get()));
@@ -773,6 +773,8 @@ HttpResponsePtr HttpAppFrameworkImpl::handleSessionForResponse(
             }
             else
             {
+                if (resp->expiredTime() >= 0)
+                    resp->setExpiredTime(-1);
                 auto sessionid =
                     Cookie(sessionCookieKey_, sessionPtr->sessionId());
                 sessionid.setPath("/");
@@ -786,6 +788,13 @@ HttpResponsePtr HttpAppFrameworkImpl::handleSessionForResponse(
 
                 return resp;
             }
+        }
+        else if (resp->version() != req->version() &&
+                 resp.use_count() == 1)
+        {
+            resp->setVersion(req->version());
+            resp->setExpiredTime(-1);
+            return resp;
         }
         else if (resp->version() != req->version())
         {
@@ -803,7 +812,8 @@ HttpResponsePtr HttpAppFrameworkImpl::handleSessionForResponse(
     }
     else
     {
-        if (resp->expiredTime() >= 0 && resp->version() != req->version())
+        if (resp->expiredTime() >= 0 && resp->version() != req->version() &&
+            resp.use_count() > 1)
         {
             auto newResp = std::make_shared<HttpResponseImpl>(
                 *static_cast<HttpResponseImpl *>(resp.get()));
@@ -811,6 +821,13 @@ HttpResponsePtr HttpAppFrameworkImpl::handleSessionForResponse(
             newResp->setExpiredTime(-1);
 
             return newResp;
+        }
+        else if (resp->expiredTime() >= 0 &&
+                 resp->version() != req->version())
+        {
+            resp->setVersion(req->version());
+            resp->setExpiredTime(-1);
+            return resp;
         }
         else
         {

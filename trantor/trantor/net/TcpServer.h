@@ -185,7 +185,7 @@ class TRANTOR_EXPORT TcpServer : NonCopyable
     WriteCompleteCallback writeCompleteCallback_;
     AcceptCallback acceptCallback_;
     size_t tlsHandshakeTimeout_{0};
-    size_t readBufferInitCap_{512};
+    size_t readBufferInitCap_{8192};
     bool zeroCopyEnabled_{false};
 
     size_t idleTimeout_{0};

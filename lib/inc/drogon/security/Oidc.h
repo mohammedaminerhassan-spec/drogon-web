@@ -246,8 +246,17 @@ class DROGON_EXPORT OidcClient
     std::chrono::steady_clock::time_point lastDiscoveryAttemptAt_{};
     std::vector<OidcDiscoveryCallback> discoveryWaiters_;
     mutable std::mutex keyWaitersMutex_;
-    std::vector<std::tuple<std::string, JwtAlgorithm, OidcKeyCallback>>
-        keyWaiters_;
+    // Waiters coalesced by (kid, algorithm): concurrent misses for the
+    // same key share one group entry. Total queued callbacks across
+    // all groups are capped (see OidcClient::resolveKeyAsync);
+    // excess callers fail fast.
+    struct KeyWaiterGroup
+    {
+        std::string kid;
+        JwtAlgorithm algorithm{JwtAlgorithm::RS256};
+        std::vector<OidcKeyCallback> callbacks;
+    };
+    std::vector<KeyWaiterGroup> keyWaiters_;
 };
 
 }

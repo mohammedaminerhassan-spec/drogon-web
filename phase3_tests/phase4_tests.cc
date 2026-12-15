@@ -213,15 +213,16 @@ void ssrfTests()
                                        allowLocal,
                                        "127.0.0.1"));
 
-    // Tiered default policy (HttpClient default): credential-theft
-    // ranges blocked, loopback/private still allowed for local clients.
+    // Default policy (HttpClient default): fail-closed strict baseline
+    // (Phase-1) — loopback/private are blocked too; local/internal
+    // clients must opt into a permissive SsrfPolicy explicitly.
     const SsrfPolicy tiered = SsrfGuard::tieredDefaultPolicy();
     CHECK(SsrfGuard::isBlockedIpString("169.254.169.254", tiered));
     CHECK(SsrfGuard::isBlockedIpString("169.254.1.1", tiered));
     CHECK(SsrfGuard::isBlockedIpString("0.0.0.0", tiered));
     CHECK(SsrfGuard::isBlockedIpString("224.0.0.1", tiered));
-    CHECK(!SsrfGuard::isBlockedIpString("127.0.0.1", tiered));
-    CHECK(!SsrfGuard::isBlockedIpString("192.168.1.1", tiered));
+    CHECK(SsrfGuard::isBlockedIpString("127.0.0.1", tiered));
+    CHECK(SsrfGuard::isBlockedIpString("192.168.1.1", tiered));
     CHECK(!SsrfGuard::isBlockedIpString("8.8.8.8", tiered));
 
     // Encoded IPv4 forms that inet_aton/getaddrinfo accept must not slip

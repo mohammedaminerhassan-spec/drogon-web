@@ -24,6 +24,7 @@
 namespace trantor
 {
 class EventLoop;
+class ConcurrentTaskQueue;
 }
 
 namespace drogon
@@ -233,6 +234,13 @@ class DROGON_EXPORT LlmClient
                             StreamTokenCallback &&tokenCallback,
                             ChatCallback &&resultCallback,
                             LlmExceptionCallback &&exceptionCallback) = 0;
+    // Optional: replaces the client's private worker queue with a
+    // shared one (LlmGateway installs its own). Default is a no-op
+    // for clients that do not dispatch through a queue.
+    virtual void setTaskQueue(
+        std::shared_ptr<trantor::ConcurrentTaskQueue> /*queue*/)
+    {
+    }
     virtual ~LlmClient() = default;
 
     ChatResponse chatSync(const ChatRequest &request)

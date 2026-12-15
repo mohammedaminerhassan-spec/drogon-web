@@ -193,30 +193,45 @@ void DbClientImpl::execSql(
     assert(paraNum == format.size());
     assert(rcb);
     {
-        const auto timingStart = std::chrono::steady_clock::now();
-        const char *timingClientName = sqlTimingClientName(type_);
-        const std::string_view timingStatement{sql, sqlLength};
-        auto timedResultCallback =
-            [orig = std::move(rcb), timingStart, timingClientName,
-             timingStatement](const Result &result) {
-                recordSqlTiming(timingClientName,
-                                timingStatement,
-                                timingStart,
-                                true);
-                orig(result);
-            };
-        auto timedExceptCallback =
-            [orig = std::move(exceptCallback), timingStart,
-             timingClientName,
-             timingStatement](const std::exception_ptr &err) {
-                recordSqlTiming(timingClientName,
-                                timingStatement,
-                                timingStart,
-                                false);
-                orig(err);
-            };
-        rcb = std::move(timedResultCallback);
-        exceptCallback = std::move(timedExceptCallback);
+        // Fast path when no timing sink is installed: skip both clock
+        // reads and the wrapper callbacks. hasSink() is added by the
+        // SqlTimingHook owner; detect it so this compiles either way.
+        bool timingEnabled = true;
+        auto &timingRegistry = drogon::plugin::sqlTimingHook();
+        (void)timingRegistry;
+        if constexpr (requires(drogon::plugin::SqlTimingHookRegistry &registry) {
+                          registry.hasSink();
+                      })
+        {
+            timingEnabled = static_cast<bool>(timingRegistry.hasSink());
+        }
+        if (timingEnabled)
+        {
+            const auto timingStart = std::chrono::steady_clock::now();
+            const char *timingClientName = sqlTimingClientName(type_);
+            const std::string_view timingStatement{sql, sqlLength};
+            auto timedResultCallback =
+                [orig = std::move(rcb), timingStart, timingClientName,
+                 timingStatement](const Result &result) {
+                    recordSqlTiming(timingClientName,
+                                    timingStatement,
+                                    timingStart,
+                                    true);
+                    orig(result);
+                };
+            auto timedExceptCallback =
+                [orig = std::move(exceptCallback), timingStart,
+                 timingClientName,
+                 timingStatement](const std::exception_ptr &err) {
+                    recordSqlTiming(timingClientName,
+                                    timingStatement,
+                                    timingStart,
+                                    false);
+                    orig(err);
+                };
+            rcb = std::move(timedResultCallback);
+            exceptCallback = std::move(timedExceptCallback);
+        }
     }
     auto deadline = drogon::internal::currentQueryDeadline();
     if (drogon::internal::deadlineExpired(deadline))

@@ -36,7 +36,12 @@ struct S3Config
     std::string sessionToken;
     AddressingStyle addressingStyle{AddressingStyle::kPath};
     double timeoutSeconds{0};
-    bool ssrfGuardEnabled{false};
+    // BEHAVIOR CHANGE: SSRF guard is on by default with the strict
+    // SsrfPolicy{} defaults (block private/loopback/link-local/
+    // metadata/...). Set ssrfGuardEnabled=false or pass a permissive
+    // ssrfPolicy explicitly to allow private/loopback endpoints
+    // (e.g. local MinIO at 127.0.0.1).
+    bool ssrfGuardEnabled{true};
     security::SsrfPolicy ssrfPolicy;
 };
 
@@ -74,6 +79,10 @@ class DROGON_EXPORT S3Client
     {
         return config_;
     }
+
+    // Apply an SSRF policy to the default and bucket clients and
+    // remember it for clients created afterwards.
+    void setSsrfPolicy(const security::SsrfPolicy &policy);
 
     void getObject(const std::string &bucket,
                    const std::string &key,
@@ -170,6 +179,7 @@ class DROGON_EXPORT S3Client
 
     S3Config config_;
     HttpClientPtr defaultClient_;
+    SigV4Signer signer_;
     std::string scheme_;
     std::string host_;
     std::string portSuffix_;

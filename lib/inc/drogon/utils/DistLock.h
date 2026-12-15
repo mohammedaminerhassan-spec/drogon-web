@@ -46,6 +46,18 @@ class DROGON_EXPORT DistLock
 
   protected:
     DistLock() = default;
+    // Attempt one lock using a caller-supplied owner token (so
+    // acquire() can generate the token once instead of per retry).
+    // Default implementations ignore the token and delegate to
+    // tryLock(); backends override to use it.
+    virtual std::optional<LockToken> tryLockWithOwnerToken(
+        const std::string &key,
+        std::chrono::milliseconds ttl,
+        const std::string &ownerToken)
+    {
+        (void)ownerToken;
+        return tryLock(key, ttl);
+    }
 };
 class DROGON_EXPORT RedisDistLock : public DistLock
 {
@@ -66,6 +78,10 @@ class DROGON_EXPORT RedisDistLock : public DistLock
     bool isHeld(const LockToken &token) override;
 
   private:
+    std::optional<LockToken> tryLockWithOwnerToken(
+        const std::string &key,
+        std::chrono::milliseconds ttl,
+        const std::string &ownerToken) override;
     nosql::RedisClientPtr client_;
 };
 class DROGON_EXPORT PgDistLock : public DistLock
@@ -88,6 +104,10 @@ class DROGON_EXPORT PgDistLock : public DistLock
     void ensureFencingSequence();
 
   private:
+    std::optional<LockToken> tryLockWithOwnerToken(
+        const std::string &key,
+        std::chrono::milliseconds ttl,
+        const std::string &ownerToken) override;
     struct HeldInfo
     {
         std::string ownerToken;

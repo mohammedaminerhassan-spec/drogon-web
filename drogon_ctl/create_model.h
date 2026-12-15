@@ -59,7 +59,7 @@ inline std::string nameTransform(const std::string &origName, bool isType)
             str[pos] += ('A' - 'a');
         startPos = pos;
     } while (1);
-    if (isType && ret[0] >= 'a' && ret[0] <= 'z')
+    if (isType && !ret.empty() && ret[0] >= 'a' && ret[0] <= 'z')
         ret[0] += ('A' - 'a');
     return ret;
 }

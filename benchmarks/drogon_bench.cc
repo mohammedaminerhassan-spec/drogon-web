@@ -32,6 +32,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -40,6 +41,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -71,6 +73,8 @@ struct Options
     std::string body;
     size_t bodySize{0};
     long long requests{10000};
+    // -1 selects the default: min(1000, requests/10) warmup requests.
+    long long warmup{-1};
     long long concurrency{50};
     long long loops{4};
     long long clients{10};
@@ -107,6 +111,8 @@ Options parseOptions(int argc, char *argv[])
             setStr(opt.body);
         else if (key == "--body-size")
             opt.bodySize = std::stoull(std::string{value});
+        else if (key == "--warmup")
+            opt.warmup = std::stoll(std::string{value});
         else if (key == "--requests")
             opt.requests = std::stoll(std::string{value});
         else if (key == "--request")
@@ -337,7 +343,6 @@ void issueMore(const std::shared_ptr<HttpClientState> &st)
             st->issued.fetch_add(1, std::memory_order_relaxed);
         if (seq >= st->total)
             return;
-        st->starts[static_cast<size_t>(seq)] = Clock::now();
         auto req = drogon::HttpRequest::newHttpRequest();
         req->setMethod(st->method);
         const auto qpos = st->path.find('?');
@@ -369,7 +374,16 @@ void issueMore(const std::shared_ptr<HttpClientState> &st)
             }
         }
         if (!st->body.empty())
+            // HttpRequest::setBody(const std::string &) copies into
+            // the request; no string_view body API exists. st->body
+            // outlives every issued request (st is held by each
+            // callback until completion), so a future view-based
+            // setter could drop this per-request copy safely.
             req->setBody(st->body);
+        // Stamp after bench-side request construction so latency
+        // excludes generator overhead; client queueing inside
+        // sendRequest is included.
+        st->starts[static_cast<size_t>(seq)] = Clock::now();
         st->client->sendRequest(
             req,
             [st, seq](drogon::ReqResult result,
@@ -423,26 +437,58 @@ int runClient(const Options &opt)
         std::vector<uint64_t> latenciesUs;
         long long errors{0};
     };
+    // Warmup is issued and discarded before the timed phase so
+    // thread/loop startup, connection establishment and pool ramp
+    // do not contaminate the reported numbers. Default total:
+    // min(1000, requests/10); --warmup=N overrides (0 disables).
+    const long long totalWarmup =
+        opt.warmup >= 0 ? opt.warmup
+                        : (std::min)(1000LL, opt.requests / 10);
     std::vector<long long> quotas;
+    std::vector<long long> warmupQuotas;
     for (long long i = 0; i < loopCount; ++i)
     {
         const long long quota =
             opt.requests / loopCount + (i < opt.requests % loopCount ? 1 : 0);
+        const long long warmupQuota =
+            totalWarmup / loopCount +
+            (i < totalWarmup % loopCount ? 1 : 0);
         if (quota > 0)
+        {
             quotas.push_back(quota);
+            warmupQuotas.push_back(warmupQuota);
+        }
     }
     if (quotas.empty())
+    {
         quotas.push_back(0);
+        warmupQuotas.push_back(0);
+    }
     const long long workers = static_cast<long long>(quotas.size());
     const long long windowPerWorker =
         (std::max)(1LL, (opt.concurrency + workers - 1) / workers);
 
+    // Timed-phase barrier: every worker finishes warmup, then the
+    // last arrival stamps phaseStart and releases all workers.
+    std::mutex barrierMutex;
+    std::condition_variable barrierCv;
+    long long barrierArrived{0};
+    Clock::time_point phaseStart{};
+
     std::vector<WorkerOutcome> outcomes(quotas.size());
     std::vector<std::thread> threads;
-    const auto wallStart = Clock::now();
     for (size_t w = 0; w < quotas.size(); ++w)
     {
-        threads.emplace_back([&opt, &outcomes, w, windowPerWorker, quotas]() {
+        threads.emplace_back([&opt,
+                              &outcomes,
+                              &warmupQuotas,
+                              &barrierMutex,
+                              &barrierCv,
+                              &barrierArrived,
+                              &phaseStart,
+                              w,
+                              windowPerWorker,
+                              quotas]() {
             // Declaration order is lifetime order: elt is declared first
             // so it is destroyed LAST. HttpClientImpl's destructor calls
             // queueInLoop on its loop, so the client state must die
@@ -455,14 +501,6 @@ int runClient(const Options &opt)
             st->body = opt.body;
             st->timeoutSeconds = opt.timeoutSeconds;
             st->method = benchMethod(opt.method);
-            st->done = std::make_shared<std::promise<void>>();
-            st->latenciesUs.assign(static_cast<size_t>(st->total), 0);
-            st->starts.assign(static_cast<size_t>(st->total), Clock::now());
-            if (st->total == 0)
-            {
-                outcomes[w].errors = 0;
-                return;
-            }
             elt.run();
             st->loop = elt.getLoop();
             st->client = drogon::HttpClient::newHttpClient(opt.host, opt.port,
@@ -472,9 +510,35 @@ int runClient(const Options &opt)
             st->client->setMaxPooledConnections(pooled);
             st->client->setMaxIdleConnections((std::max)(size_t{4},
                                                          pooled / 2));
-            auto doneFuture = st->done->get_future();
-            st->loop->queueInLoop([st]() { issueMore(st); });
-            doneFuture.get();
+            // One full run (warmup or timed) on this worker's loop:
+            // resets all counters/timers, issues exactly quota
+            // requests, blocks until the last one completes.
+            const auto runPhase = [st](long long quota) {
+                if (quota == 0)
+                    return;
+                st->total = quota;
+                st->issued.store(0, std::memory_order_relaxed);
+                st->completed.store(0, std::memory_order_relaxed);
+                st->errors.store(0, std::memory_order_relaxed);
+                st->latenciesUs.assign(static_cast<size_t>(quota), 0);
+                st->starts.assign(static_cast<size_t>(quota),
+                                  Clock::now());
+                st->done = std::make_shared<std::promise<void>>();
+                auto doneFuture = st->done->get_future();
+                st->loop->queueInLoop([st]() { issueMore(st); });
+                doneFuture.get();
+            };
+            runPhase(warmupQuotas[w]);
+            {
+                std::unique_lock<std::mutex> lock(barrierMutex);
+                if (++barrierArrived == workers)
+                    phaseStart = Clock::now();
+                barrierCv.notify_all();
+                barrierCv.wait(lock, [&barrierArrived, workers]() {
+                    return barrierArrived == workers;
+                });
+            }
+            runPhase(quotas[w]);
             outcomes[w].latenciesUs = std::move(st->latenciesUs);
             outcomes[w].errors = st->errors.load();
             // Destroy client and state while the loop is still running
@@ -487,8 +551,10 @@ int runClient(const Options &opt)
     }
     for (auto &thread : threads)
         thread.join();
+    // Timed window starts at the post-warmup barrier release, not
+    // at thread spawn.
     const double elapsed =
-        std::chrono::duration<double>(Clock::now() - wallStart).count();
+        std::chrono::duration<double>(Clock::now() - phaseStart).count();
 
     std::vector<uint64_t> allLatencies;
     allLatencies.reserve(static_cast<size_t>(opt.requests));
@@ -500,6 +566,11 @@ int runClient(const Options &opt)
                             outcome.latenciesUs.begin(),
                             outcome.latenciesUs.end());
     }
+    std::printf("http.client.warmup_requests=%lld\n", totalWarmup);
+    std::printf(
+        "http.client.methodology=warmup-excluded separate-process "
+        "client/server; same-host runs contend for cores - pin cores "
+        "or use separate hosts for publication-grade numbers\n");
     printPercentiles("http.client", allLatencies, elapsed, opt.requests,
                      errors);
     return errors == 0 ? 0 : 1;
@@ -667,6 +738,10 @@ int runWsClient(const Options &opt)
     allStates.clear();
     st.reset();
     elt.getLoop()->quit();
+    std::printf(
+        "websocket.client.methodology=single client loop thread; "
+        "same-host runs contend for cores - pin cores or use "
+        "separate hosts for publication-grade numbers\n");
     printPercentiles("websocket.client", latenciesUs, elapsed, total,
                      errors);
     return errors == 0 ? 0 : 1;
@@ -815,7 +890,7 @@ void printUsage()
         "[--path=/json]\n"
         "                       [--method=GET] [--body-size=N|--body=text]\n"
         "                       [--requests=10000] [--concurrency=50] "
-        "[--loops=4] [--timeout=30]\n"
+        "[--loops=4] [--timeout=30] [--warmup=N]\n"
         "  drogon_bench wsclient [--host=127.0.0.1] [--port=18080] "
         "[--path=/echo]\n"
         "                       [--clients=10] [--messages=1000]\n"

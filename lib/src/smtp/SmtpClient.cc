@@ -124,6 +124,11 @@ struct Session : std::enable_shared_from_this<Session>
     std::string rxBuffer;
     size_t rxPos{0};
     std::string replyText;
+    // Multi-line reply state, hoisted to members so a reply split
+    // across TCP packets keeps its earlier lines: cleared only when
+    // the final reply line arrives.
+    bool replyOpen{false};
+    int replyCode{0};
     std::string txBuffer;
 
     bool ehloDone{false};
@@ -422,8 +427,6 @@ void Session::onMessage(trantor::MsgBuffer *buffer)
         return;
     }
 
-    bool replyOpen = false;
-    int replyCode = 0;
     while (!finished.load())
     {
         const size_t nl = rxBuffer.find('\n', rxPos);
@@ -543,6 +546,25 @@ void Session::parseExtensions(std::string_view reply)
 
 void Session::afterEhlo()
 {
+    // FAIL-CLOSED: never send AUTH credentials over a plaintext
+    // connection. STARTTLS upgrade is not implemented (useTls is
+    // implicit TLS from connect), so credentials require useTls.
+    if (!config.username.empty() && !config.useTls)
+    {
+        if (hasStartTls)
+        {
+            fail("SMTP server advertises STARTTLS but the client is "
+                 "configured for plaintext; refusing to send AUTH "
+                 "credentials unencrypted");
+        }
+        else
+        {
+            fail("SMTP credentials configured but no TLS is available "
+                 "(no implicit TLS and no STARTTLS); refusing to "
+                 "send AUTH plaintext");
+        }
+        return;
+    }
     if (hasStartTls && !config.useTls)
     {
         LOG_WARN << "SMTP server advertises STARTTLS but the implicit-TLS "

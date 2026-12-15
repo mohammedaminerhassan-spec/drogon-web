@@ -25,6 +25,16 @@ namespace nosql
 // callback with an overload error in that case, exactly as they already did
 // when a detached worker thread could not be spawned).
 //
+// Byte admission (Phase-1): trySubmit(task, payloadBytes) additionally
+// rejects when queued payload bytes plus payloadBytes would exceed the
+// byte limit (default 256 MiB process-wide; 0 disables byte admission).
+// The count bound alone does not bound memory when tasks capture large
+// payloads (JsonValue trees, document vectors), so byte-aware callers pass
+// an estimate (exact serialized length where already built, otherwise a
+// documented estimate). Rejection is reported exactly like count overload:
+// return false, caller surfaces its overload error. Bytes are released
+// when the wrapped task completes.
+//
 // Shutdown semantics: the destructor stops accepting new tasks, lets each
 // worker finish the task it is currently running, and discards tasks that
 // are still queued. Discarding happens only at shutdown, never on overload.
@@ -50,18 +60,75 @@ class BoundedExecutor
     BoundedExecutor(const BoundedExecutor &) = delete;
     BoundedExecutor &operator=(const BoundedExecutor &) = delete;
 
+    static constexpr size_t kDefaultMaxQueuedBytes = 256 * 1024 * 1024;
+
     bool trySubmit(std::function<void()> task)
     {
+        return trySubmit(std::move(task), 0);
+    }
+
+    bool trySubmit(std::function<void()> task, size_t payloadBytes)
+    {
+        const size_t byteLimit = maxQueuedBytes_.load();
+        if (byteLimit > 0 && payloadBytes > byteLimit)
+        {
+            return false;
+        }
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (stopped_ || queue_.size() >= maxQueued_)
             {
                 return false;
             }
-            queue_.push(std::move(task));
+            if (byteLimit > 0)
+            {
+                const size_t queued = queuedBytes_.load();
+                if (queued > byteLimit || payloadBytes > byteLimit - queued)
+                {
+                    return false;
+                }
+            }
+            // Wrap so payload bytes are released on completion even when
+            // the task throws (workerLoop also catches, but the guard
+            // here runs during unwinding of the wrapper itself).
+            auto wrapped = [this, payloadBytes, task = std::move(task)]()
+                mutable {
+                struct ByteGuard
+                {
+                    BoundedExecutor *executor;
+                    size_t bytes;
+                    ~ByteGuard()
+                    {
+                        if (bytes > 0)
+                        {
+                            executor->queuedBytes_.fetch_sub(bytes);
+                        }
+                    }
+                };
+                ByteGuard guard{this, payloadBytes};
+                task();
+            };
+            queue_.push(std::move(wrapped));
+            queuedBytes_.fetch_add(payloadBytes);
         }
         queueCv_.notify_one();
         return true;
+    }
+
+    // Set the process-wide queued-payload byte limit (0 = unlimited).
+    void setMaxQueuedBytes(size_t bytes)
+    {
+        maxQueuedBytes_.store(bytes);
+    }
+
+    size_t maxQueuedBytes() const
+    {
+        return maxQueuedBytes_.load();
+    }
+
+    size_t queuedBytes() const
+    {
+        return queuedBytes_.load();
     }
 
     void shutdown()
@@ -83,6 +150,13 @@ class BoundedExecutor
             }
         }
         workers_.clear();
+        {
+            // Discarded queued tasks never run their byte guard; reset the
+            // accounting so a restarted view of the executor is consistent.
+            std::lock_guard<std::mutex> lock(mutex_);
+            queue_ = std::queue<std::function<void()>>{};
+            queuedBytes_.store(0);
+        }
     }
 
     bool stopped() const
@@ -148,6 +222,8 @@ class BoundedExecutor
     }
 
     const size_t maxQueued_;
+    std::atomic<size_t> maxQueuedBytes_{kDefaultMaxQueuedBytes};
+    std::atomic<size_t> queuedBytes_{0};
     mutable std::mutex mutex_;
     std::condition_variable queueCv_;
     std::queue<std::function<void()>> queue_;
@@ -159,7 +235,8 @@ class BoundedExecutor
 // (ClickHouse, Elasticsearch, Meilisearch, Milvus, Qdrant) in place of a
 // detached thread per operation. Worker count scales with hardware
 // concurrency (clamped to [4, 32]); the queue holds at most 4096 pending
-// operations process-wide. Overload is reported to the submitting client
+// operations and 256 MiB of declared payload bytes process-wide.
+// Overload is reported to the submitting client
 // through its exception callback, never by dropping work silently.
 inline BoundedExecutor &sharedBoundedExecutor()
 {

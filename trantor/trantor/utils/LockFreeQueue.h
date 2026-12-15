@@ -246,7 +246,10 @@ class BoundedMpmcQueue : public NonCopyable
     }
 
   private:
-    struct Cell
+    // One cell per cache line: producers claim neighbouring cells
+    // while the consumer frees them, so an unpadded cell stride
+    // (~48B for Func) makes adjacent cells ping-pong between cores.
+    struct alignas(64) Cell
     {
         std::atomic<std::size_t> sequence;
         T value;

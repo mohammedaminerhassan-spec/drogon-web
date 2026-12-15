@@ -4,6 +4,8 @@
 #include <drogon/plugins/Plugin.h>
 #include <regex>
 #include <memory>
+#include <string>
+#include <vector>
 
 namespace drogon
 {
@@ -28,7 +30,14 @@ class DROGON_EXPORT SecureSSLRedirector
                        std::string &,
                        std::string &) const;
 
-    std::regex exemptRegex_;
+    // Exempt patterns without regex meta-characters are matched as
+    // boundary-aware path prefixes (exact or up to a '/' boundary),
+    // avoiding std::regex on the request path. Patterns containing
+    // regex meta-characters keep compiled-regex fallback matching
+    // (full match, as before). regexFlag_ now means "at least one
+    // exempt pattern is configured" (either form).
+    std::vector<std::string> exemptPrefixes_;
+    std::vector<std::regex> exemptRegexes_;
     bool regexFlag_{false};
     std::string secureHost_;
 };

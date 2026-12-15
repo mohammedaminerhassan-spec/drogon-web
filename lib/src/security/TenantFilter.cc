@@ -68,10 +68,36 @@ std::string jwtTenantClaimValue(const HttpRequestPtr &req,
     }
 }
 
+// Attribute key carrying the tenant that was installed before
+// applyTenant ran, so the post-handling advice can restore it
+// (stack semantics) instead of blindly clearing.
+inline constexpr std::string_view kPreviousTenantAttribute =
+    "drogon.tenant.previous";
+
+void restoreTenant(const std::string &previous) noexcept
+{
+    if (previous.empty())
+        security::TenantContext::clear();
+    else
+        security::TenantContext::set(previous);
+}
+
 void applyTenant(const HttpRequestPtr &req,
                  const TenantFilter::Config &config) noexcept
 {
+    const std::string previous(
+        security::TenantContext::currentId());
     security::TenantContext::clear();
+    try
+    {
+        auto attributes = req ? req->attributes() : nullptr;
+        if (attributes)
+            attributes->insert(std::string(kPreviousTenantAttribute),
+                               std::any(previous));
+    }
+    catch (...)
+    {
+    }
     bool conflict = false;
     const std::string tenantId =
         TenantFilter::extractTenantId(req, config, conflict);
@@ -162,11 +188,19 @@ void TenantFilter::invoke(const HttpRequestPtr &req,
     auto cfg = configSnapshot();
     static const Config kDefaultConfig;
     const Config &effective = cfg ? *cfg : kDefaultConfig;
+    // Stack semantics: save whatever tenant this thread currently
+    // carries (e.g. installed by an outer filter) and restore it on
+    // the way out, instead of blindly clearing. The defensive clear
+    // below still guarantees this request never inherits the saved
+    // tenant unless it sets its own.
+    const std::string previousTenant(
+        security::TenantContext::currentId());
     security::TenantContext::clear();
     bool conflict = false;
     const std::string tenantId = extractTenantId(req, effective, conflict);
     if (conflict)
     {
+        restoreTenant(previousTenant);
         mcb(makeTextResponse(k400BadRequest, "Bad Request"));
         return;
     }
@@ -174,11 +208,13 @@ void TenantFilter::invoke(const HttpRequestPtr &req,
     if (tenantPresent &&
         !security::TenantContext::isValidTenantId(tenantId))
     {
+        restoreTenant(previousTenant);
         mcb(makeTextResponse(k400BadRequest, "Bad Request"));
         return;
     }
     if (!tenantPresent && effective.requireTenant)
     {
+        restoreTenant(previousTenant);
         mcb(makeTextResponse(k403Forbidden, "Forbidden"));
         return;
     }
@@ -200,10 +236,38 @@ void TenantFilter::invoke(const HttpRequestPtr &req,
             attributes->insert(std::string(kTenantIdAttribute),
                                std::any(tenantId));
         }
+        if (effective.requireTenant &&
+            !security::TenantContext::scopedKeyRequired(
+                 kTenantIdAttribute)
+                 .has_value())
+        {
+            // Fail closed: with requireTenant enabled this filter
+            // must never proceed under an unscoped (empty) tenant.
+            // scopedKey fallback semantics are unchanged; this
+            // filter simply refuses to run unscoped when tenant
+            // presence was required. Unreachable when set() above
+            // succeeded, kept as a defensive invariant check.
+            restoreTenant(previousTenant);
+            mcb(makeTextResponse(k403Forbidden, "Forbidden"));
+            return;
+        }
     }
+    const uint64_t generationAtSet =
+        security::TenantContext::currentGeneration();
     auto mcbPtr = std::make_shared<MiddlewareCallback>(std::move(mcb));
-    nextCb([mcbPtr](const HttpResponsePtr &resp) {
-        security::TenantContext::clear();
+    nextCb([mcbPtr, previousTenant, generationAtSet](
+               const HttpResponsePtr &resp) {
+        // Normally the generation is unchanged since set() and the
+        // saved previous tenant is restored. A changed generation
+        // means tenant state was mutated underneath us; restoring a
+        // non-empty previous tenant is still correct stack
+        // unwinding (nested filters), otherwise clear.
+        if (security::TenantContext::currentGeneration() ==
+                generationAtSet ||
+            !previousTenant.empty())
+            restoreTenant(previousTenant);
+        else
+            security::TenantContext::clear();
         (*mcbPtr)(resp);
     });
 }
@@ -217,8 +281,21 @@ void TenantFilter::installAopAdvices()
             applyTenant(req, cfg ? *cfg : kDefaultConfig);
         });
     app().registerPostHandlingAdvice(
-        [](const HttpRequestPtr &, const HttpResponsePtr &) {
-            security::TenantContext::clear();
+        [](const HttpRequestPtr &req, const HttpResponsePtr &) {
+            std::string previous;
+            try
+            {
+                auto attributes = req ? req->attributes() : nullptr;
+                if (attributes &&
+                    attributes->find(
+                        std::string(kPreviousTenantAttribute)))
+                    previous = attributes->get<std::string>(
+                        std::string(kPreviousTenantAttribute));
+            }
+            catch (...)
+            {
+            }
+            restoreTenant(previous);
         });
 }
 

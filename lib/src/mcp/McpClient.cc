@@ -3,6 +3,7 @@
 #include <drogon/HttpClient.h>
 #include <drogon/Sse.h>
 #include <drogon/utils/Utilities.h>
+#include <trantor/utils/ConcurrentTaskQueue.h>
 #include <trantor/utils/Logger.h>
 #include <algorithm>
 #include <cctype>
@@ -232,6 +233,9 @@ struct HttpMcpTransport::Impl
     std::string baseUrl;
     HttpMcpTransportOptions options;
     HttpClientPtr httpClient;
+    // Bounded worker pool for the blocking sync HTTP calls
+    // (replaces one detached thread per request).
+    std::shared_ptr<trantor::ConcurrentTaskQueue> taskQueue;
     mutable std::mutex mutex;
     std::string sessionId;
     std::string protocolVersion;
@@ -427,6 +431,8 @@ HttpMcpTransport::HttpMcpTransport(std::string baseUrl,
     {
         impl_->httpClient->addHeader(field, value);
     }
+    impl_->taskQueue = std::make_shared<trantor::ConcurrentTaskQueue>(
+        4, "mcp-http");
 }
 
 std::shared_ptr<HttpMcpTransport> HttpMcpTransport::newHttpTransport(
@@ -443,8 +449,17 @@ void HttpMcpTransport::send(const JsonValue &request,
     auto impl = impl_;
     try
     {
-        std::thread(
-            [impl, request, responseCallback = std::move(responseCallback),
+        // Bounded pool instead of a detached thread per request.
+        // The task captures the queue so it stays alive while queued.
+        auto queue = impl->taskQueue;
+        if (!queue)
+        {
+            throw McpException(McpErrorCode::kInternalError,
+                               "MCP transport has no task queue");
+        }
+        std::function<void()> task =
+            [impl, queue, request,
+             responseCallback = std::move(responseCallback),
              errorCallback = std::move(errorCallback)]() mutable {
                 try
                 {
@@ -468,14 +483,15 @@ void HttpMcpTransport::send(const JsonValue &request,
                         McpException(McpErrorCode::kInternalError,
                                      "unknown error during MCP HTTP request"));
                 }
-            }).detach();
+            };
+        queue->runTaskInQueue(std::move(task));
     }
     catch (const std::exception &e)
     {
         invokeTransportError(
             errorCallback,
             McpException(McpErrorCode::kInternalError,
-                         std::string("failed to start MCP worker thread: ") +
+                         std::string("failed to queue MCP worker task: ") +
                              e.what()));
     }
     catch (...)
@@ -483,7 +499,7 @@ void HttpMcpTransport::send(const JsonValue &request,
         invokeTransportError(
             errorCallback,
             McpException(McpErrorCode::kInternalError,
-                         "failed to start MCP worker thread"));
+                         "failed to queue MCP worker task"));
     }
 }
 
@@ -506,6 +522,7 @@ std::string HttpMcpTransport::protocolVersion() const
 }
 
 struct McpClient::Impl
+    : std::enable_shared_from_this<McpClient::Impl>
 {
     std::shared_ptr<McpTransport> transport;
     McpClientOptions options;
@@ -513,6 +530,14 @@ struct McpClient::Impl
     mutable std::mutex mutex;
     McpServerInfo serverInfo;
     bool initialized{false};
+
+    // Lives on Impl (not McpClient) so async completion chains can
+    // hold a shared_ptr<Impl> instead of a raw McpClient*.
+    void doRequest(const std::string &method,
+                   const JsonValue &params,
+                   bool isNotification,
+                   McpResultCallback &&resultCallback,
+                   McpExceptionCallback &&exceptionCallback);
 };
 
 McpClient::McpClient(std::shared_ptr<McpTransport> transport,
@@ -548,7 +573,20 @@ void McpClient::doRequest(const std::string &method,
                           McpResultCallback &&resultCallback,
                           McpExceptionCallback &&exceptionCallback)
 {
-    auto impl = impl_;
+    impl_->doRequest(method,
+                     params,
+                     isNotification,
+                     std::move(resultCallback),
+                     std::move(exceptionCallback));
+}
+
+void McpClient::Impl::doRequest(const std::string &method,
+                                const JsonValue &params,
+                                bool isNotification,
+                                McpResultCallback &&resultCallback,
+                                McpExceptionCallback &&exceptionCallback)
+{
+    auto impl = shared_from_this();
     JsonValue rpc(JsonValue::Type::Object);
     rpc.insertOrAssign("jsonrpc", JsonValue("2.0"));
     JsonValue requestId;
@@ -594,17 +632,19 @@ void McpClient::doRequest(const std::string &method,
                      "JSON-RPC response is not an object");
                 return;
             }
-            if (response.isMember("jsonrpc") &&
-                response["jsonrpc"].isString() &&
-                response["jsonrpc"].asStringView() != "2.0")
+            // One copy into a mutable local; from here the result
+            // member is moved out (no second deep copy for raw).
+            JsonValue owned = response;
+            if (owned.isMember("jsonrpc") && owned["jsonrpc"].isString() &&
+                owned["jsonrpc"].asStringView() != "2.0")
             {
                 fail(McpErrorCode::kProtocol,
                      "JSON-RPC response has wrong jsonrpc version");
                 return;
             }
-            if (response.isMember("error"))
+            if (owned.isMember("error"))
             {
-                const JsonValue &error = response["error"];
+                const JsonValue &error = owned["error"];
                 int rpcCode = 0;
                 std::string message = "MCP server error";
                 if (error.isObject())
@@ -621,18 +661,18 @@ void McpClient::doRequest(const std::string &method,
                 fail(McpErrorCode::kProtocol, message, rpcCode);
                 return;
             }
-            if (!isNotification && response.isMember("id") &&
-                response["id"] != requestId)
+            if (!isNotification && owned.isMember("id") &&
+                owned["id"] != requestId)
             {
                 fail(McpErrorCode::kProtocol,
                      "JSON-RPC response id does not match the request");
                 return;
             }
             McpResult result;
-            result.result = response.isMember("result")
-                                ? response["result"]
+            result.result = owned.isMember("result")
+                                ? std::move(owned["result"])
                                 : JsonValue();
-            result.rawResponse = response;
+            result.rawResponse = std::move(owned);
             result.ok = true;
             invokeResult(resultCallback, result);
             (void)impl;
@@ -691,7 +731,7 @@ void McpClient::initialize(McpResultCallback &&resultCallback,
     params.insertOrAssign("clientInfo", std::move(clientInfo));
     doRequest(
         "initialize", params, false,
-        [this, impl, resultCallback = std::move(resultCallback)](
+        [impl, resultCallback = std::move(resultCallback)](
             const McpResult &initResult) mutable {
             McpServerInfo info;
             if (initResult.result.isObject() &&
@@ -721,7 +761,7 @@ void McpClient::initialize(McpResultCallback &&resultCallback,
             }
             impl->transport->setProtocolVersion(
                 info.negotiatedProtocolVersion);
-            doRequest(
+            impl->doRequest(
                 "notifications/initialized",
                 JsonValue(JsonValue::Type::Object), true,
                 [resultCallback, initResult](const McpResult &) mutable {

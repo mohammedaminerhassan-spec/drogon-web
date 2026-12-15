@@ -32,6 +32,10 @@ class DROGON_EXPORT AccessLogger : public drogon::Plugin<AccessLogger>
     static bool useRealIp_;
     std::regex exemptRegex_;
     bool regexFlag_{false};
+    // Literal (metacharacter-free) exempt patterns, matched exactly
+    // before the regex fallback. regex_match requires a full match,
+    // so exact equality preserves the original semantics.
+    std::vector<std::string> exemptExact_;
 
     using LogFunction = std::function<void(trantor::LogStream &,
                                            const drogon::HttpRequestPtr &,

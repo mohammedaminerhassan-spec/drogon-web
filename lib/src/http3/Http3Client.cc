@@ -164,7 +164,10 @@ struct Http3StreamState
     std::string headerScratch;
     std::string_view reqBody;
     std::size_t reqBodyOffset{0};
-    std::vector<std::string> nvStorage;
+    // One contiguous block holding every header name and value,
+    // mirroring the HTTP/2 client arena: nghttp3_nv entries point
+    // into it and are fixed up only after the block is complete.
+    std::string nvArena;
     std::vector<nghttp3_nv> nvs;
 };
 
@@ -1062,12 +1065,29 @@ bool submitRequestOnConn(Http3ClientConn &conn,
     if (bodyData != nullptr && bodyLen > 0)
         stream->reqBody = std::string_view(bodyData, bodyLen);
 
-    auto &storage = stream->nvStorage;
-    storage.reserve(16);
-    storage.emplace_back(":method");
-    storage.emplace_back(methodToken);
-    storage.emplace_back(":scheme");
-    storage.emplace_back("https");
+    auto &arena = stream->nvArena;
+    struct FieldRef
+    {
+        std::size_t nameOff{0};
+        std::size_t nameLen{0};
+        std::size_t valueOff{0};
+        std::size_t valueLen{0};
+    };
+    std::vector<FieldRef> fields;
+    fields.reserve(req->headers().size() + 8);
+    const auto appendField = [&arena, &fields](std::string_view name,
+                                               std::string_view value) {
+        FieldRef ref{};
+        ref.nameOff = arena.size();
+        arena.append(name);
+        ref.nameLen = name.size();
+        ref.valueOff = arena.size();
+        arena.append(value);
+        ref.valueLen = value.size();
+        fields.push_back(ref);
+    };
+    appendField(":method", methodToken);
+    appendField(":scheme", "https");
     {
         std::string pathValue = req->path().empty() ? "/" : req->path();
         if (!req->query().empty())
@@ -1075,8 +1095,7 @@ bool submitRequestOnConn(Http3ClientConn &conn,
             pathValue.push_back('?');
             pathValue.append(req->query());
         }
-        storage.emplace_back(":path");
-        storage.emplace_back(std::move(pathValue));
+        appendField(":path", pathValue);
     }
     {
         std::string authority = req->getHeader("host");
@@ -1089,8 +1108,7 @@ bool submitRequestOnConn(Http3ClientConn &conn,
                 authority.append(std::to_string(requestState->port));
             }
         }
-        storage.emplace_back(":authority");
-        storage.emplace_back(std::move(authority));
+        appendField(":authority", authority);
     }
     static constexpr std::string_view kSkip[] = {
         "host",          "connection", "keep-alive", "transfer-encoding",
@@ -1123,8 +1141,7 @@ bool submitRequestOnConn(Http3ClientConn &conn,
                       << name;
             continue;
         }
-        storage.emplace_back(name);
-        storage.emplace_back(kv.second);
+        appendField(name, kv.second);
     }
     if (!req->cookies().empty())
     {
@@ -1137,17 +1154,18 @@ bool submitRequestOnConn(Http3ClientConn &conn,
             cookieValue.push_back('=');
             cookieValue.append(kv.second);
         }
-        storage.emplace_back("cookie");
-        storage.emplace_back(std::move(cookieValue));
+        appendField("cookie", cookieValue);
     }
-    stream->nvs.reserve(storage.size() / 2);
-    for (std::size_t i = 0; i + 1 < storage.size(); i += 2)
+    stream->nvs.reserve(fields.size());
+    for (const auto &field : fields)
     {
         nghttp3_nv nv{};
-        nv.name = reinterpret_cast<uint8_t *>(storage[i].data());
-        nv.value = reinterpret_cast<uint8_t *>(storage[i + 1].data());
-        nv.namelen = storage[i].size();
-        nv.valuelen = storage[i + 1].size();
+        nv.name =
+            reinterpret_cast<uint8_t *>(arena.data() + field.nameOff);
+        nv.value =
+            reinterpret_cast<uint8_t *>(arena.data() + field.valueOff);
+        nv.namelen = field.nameLen;
+        nv.valuelen = field.valueLen;
         nv.flags = NGHTTP3_NV_FLAG_NONE;
         stream->nvs.push_back(nv);
     }

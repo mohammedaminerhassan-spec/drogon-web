@@ -406,13 +406,8 @@ void LiveStreamEngine::applySubscriberCap(
     if (subscription.maxPendingBytes == 0)
         return;
     const uint64_t effectiveCursor = subscription.cursor.nextSequence;
-    std::size_t totalBytes = 0;
-    for (uint64_t seq = effectiveCursor; seq <= latest; ++seq)
-    {
-        auto segment = state.ring.readAt(seq);
-        if (segment && segment->data)
-            totalBytes += segment->data->size();
-    }
+    const std::size_t totalBytes =
+        subscriptionPendingBytes(state, subscription);
     if (totalBytes <= subscription.maxPendingBytes)
         return;
 
@@ -438,6 +433,77 @@ void LiveStreamEngine::applySubscriberCap(
         state.droppedSubscriberSegments.fetch_add(
             skipped, std::memory_order_relaxed);
     }
+}
+
+std::size_t LiveStreamEngine::subscriptionPendingBytes(
+    const ChannelState &state,
+    const Subscription &subscription) const
+{
+    const uint64_t latest = state.ring.latestSequence();
+    const uint64_t from = subscription.cursor.nextSequence;
+    if (from > latest)
+    {
+        subscription.capScanFrom = from;
+        subscription.capScanSeq = from > 0 ? from - 1 : 0;
+        subscription.capScanBytes = 0;
+        return 0;
+    }
+    auto segmentBytes = [&state](uint64_t seq) -> std::size_t {
+        auto segment = state.ring.readAt(seq);
+        return (segment && segment->data) ? segment->data->size() : 0;
+    };
+    const bool cacheUsable = subscription.capScanFrom != 0 &&
+                             subscription.capScanFrom <= from &&
+                             subscription.capScanSeq >=
+                                 subscription.capScanFrom &&
+                             from <= subscription.capScanSeq + 1;
+    if (!cacheUsable)
+    {
+        subscription.capScanFrom = from;
+        subscription.capScanSeq = from > 0 ? from - 1 : 0;
+        subscription.capScanBytes = 0;
+    }
+    else if (subscription.capScanFrom < from)
+    {
+        // Cursor advanced (delivered or resynced): subtract the
+        // skipped window. If a skipped segment was already
+        // overwritten in the ring, its bytes can no longer be
+        // subtracted exactly, so reset and rescan instead.
+        bool reset = false;
+        for (uint64_t seq = subscription.capScanFrom; seq < from; ++seq)
+        {
+            auto segment = state.ring.readAt(seq);
+            if (!segment)
+            {
+                reset = true;
+                break;
+            }
+            const std::size_t bytes =
+                segment->data ? segment->data->size() : 0;
+            subscription.capScanBytes =
+                bytes >= subscription.capScanBytes
+                    ? 0
+                    : subscription.capScanBytes - bytes;
+        }
+        if (reset)
+        {
+            subscription.capScanFrom = from;
+            subscription.capScanSeq = from > 0 ? from - 1 : 0;
+            subscription.capScanBytes = 0;
+        }
+        else
+        {
+            subscription.capScanFrom = from;
+        }
+    }
+    // Extend over newly published segments only.
+    for (uint64_t seq = subscription.capScanSeq + 1; seq <= latest; ++seq)
+    {
+        subscription.capScanBytes += segmentBytes(seq);
+    }
+    if (latest > subscription.capScanSeq)
+        subscription.capScanSeq = latest;
+    return subscription.capScanBytes;
 }
 
 std::optional<LiveSegment> LiveStreamEngine::peekNext(
@@ -485,16 +551,7 @@ std::size_t LiveStreamEngine::pendingBytes(
     auto state = lookupChannel(channelName);
     if (!state)
         return 0;
-    const uint64_t latest = state->ring.latestSequence();
-    std::size_t totalBytes = 0;
-    for (uint64_t seq = subscription.cursor.nextSequence; seq <= latest;
-         ++seq)
-    {
-        auto segment = state->ring.readAt(seq);
-        if (segment && segment->data)
-            totalBytes += segment->data->size();
-    }
-    return totalBytes;
+    return subscriptionPendingBytes(*state, subscription);
 }
 
 std::optional<LiveSegment> LiveStreamEngine::segmentAt(

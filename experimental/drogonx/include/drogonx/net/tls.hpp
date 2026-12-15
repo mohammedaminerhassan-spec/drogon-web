@@ -54,6 +54,14 @@ public:
                 context_ = nullptr;
                 throw_ssl_error("SSL_CTX_set_default_verify_paths");
             }
+        } else if (role_ == TlsRole::server && verify_peer_) {
+            // mTLS: require a client certificate and fail the
+            // handshake when none (or an unverifiable one) arrives.
+            // Previously the server role fell through to
+            // SSL_VERIFY_NONE regardless of verify_peer_.
+            SSL_CTX_set_verify(context_,
+                               SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+                               nullptr);
         } else {
             SSL_CTX_set_verify(context_, SSL_VERIFY_NONE, nullptr);
         }

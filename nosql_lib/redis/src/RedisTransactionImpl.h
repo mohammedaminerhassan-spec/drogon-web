@@ -4,6 +4,8 @@
 #include <drogon/nosql/RedisClient.h>
 #include <memory>
 #include <atomic>
+#include <mutex>
+#include <optional>
 
 namespace drogon
 {
@@ -58,6 +60,10 @@ class RedisTransactionImpl final
                             const RedisException &err);
     void sendDiscard();
     std::atomic<bool> isExecutedOrCancelled_{false};
+    // Failure of the initial MULTI, propagated to the first user command
+    // instead of being swallowed by an empty callback in doBegin().
+    mutable std::mutex beginErrorMutex_;
+    std::optional<RedisException> beginError_;
     RedisConnectionPtr connPtr_;
     double timeout_{-1.0};
 };

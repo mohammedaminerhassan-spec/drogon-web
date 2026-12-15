@@ -1069,11 +1069,7 @@ void create_model::createModel(const std::string &path,
         auto schema = config.get("schema", "public").asString();
         DbClientPtr client = drogon::orm::DbClient::newPgClient(connStr, 1);
         std::cout << "Connect to server..." << std::endl;
-        if (forceOverwrite_)
-        {
-            std::this_thread::sleep_for(2s);
-        }
-        else
+        if (!forceOverwrite_)
         {
             std::cout << "Source files in the " << path
                       << " folder will be overwritten, continue(y/n)?\n";
@@ -1183,11 +1179,7 @@ void create_model::createModel(const std::string &path,
         }
         DbClientPtr client = drogon::orm::DbClient::newMysqlClient(connStr, 1);
         std::cout << "Connect to server..." << std::endl;
-        if (forceOverwrite_)
-        {
-            std::this_thread::sleep_for(2s);
-        }
-        else
+        if (!forceOverwrite_)
         {
             std::cout << "Source files in the " << path
                       << " folder will be overwritten, continue(y/n)?\n";
@@ -1262,11 +1254,7 @@ void create_model::createModel(const std::string &path,
         DbClientPtr client =
             drogon::orm::DbClient::newSqlite3Client(connStr, 1);
         std::cout << "Connect..." << std::endl;
-        if (forceOverwrite_)
-        {
-            std::this_thread::sleep_for(1s);
-        }
-        else
+        if (!forceOverwrite_)
         {
             std::cout << "Source files in the " << path
                       << " folder will be overwritten, continue(y/n)?\n";

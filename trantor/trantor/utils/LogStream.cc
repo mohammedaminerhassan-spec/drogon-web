@@ -209,8 +209,16 @@ LogStream &LogStream::operator<<(const long double &v)
 template <typename T>
 Fmt::Fmt(const char *fmt, T val)
 {
-    length_ = snprintf(buf_, sizeof buf_, fmt, val);
-    assert(static_cast<size_t>(length_) < sizeof buf_);
+    const int written = snprintf(buf_, sizeof buf_, fmt, val);
+    // snprintf returns the would-be length; an over-wide conversion
+    // (for example a width in the format string) must not make
+    // length_ exceed the buffer -- callers append length_ bytes.
+    if (written <= 0)
+        length_ = 0;
+    else if (static_cast<size_t>(written) >= sizeof buf_)
+        length_ = static_cast<int>(sizeof buf_ - 1);
+    else
+        length_ = written;
 }
 template TRANTOR_EXPORT Fmt::Fmt(const char *fmt, char);
 

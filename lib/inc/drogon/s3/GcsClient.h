@@ -27,6 +27,10 @@ struct GcsConfig
     std::string sessionToken;
     double timeoutSeconds{0};
     size_t maxBufferedBytes{64 * 1024 * 1024};
+    // Mirrors S3Client: SSRF guard on by default with strict
+    // SsrfPolicy{} defaults. Disable explicitly for local endpoints.
+    bool ssrfGuardEnabled{true};
+    security::SsrfPolicy ssrfPolicy;
 };
 
 using GcsCallback = S3Callback;
@@ -45,6 +49,9 @@ class DROGON_EXPORT GcsClient
     {
         return config_;
     }
+
+    // Apply an SSRF policy to the underlying HTTP client.
+    void setSsrfPolicy(const security::SsrfPolicy &policy);
 
     void getObject(const std::string &bucket,
                    const std::string &key,
@@ -116,6 +123,7 @@ class DROGON_EXPORT GcsClient
 
     GcsConfig config_;
     HttpClientPtr defaultClient_;
+    SigV4Signer signer_;
     std::string scheme_;
     std::string host_;
     std::string portSuffix_;

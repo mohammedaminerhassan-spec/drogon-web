@@ -49,11 +49,14 @@ class RedisSentinelClient
         // on-demand refresh still trigger discovery).
         double rediscoveryPeriodSeconds;
         // Pending/queued/command-size caps forwarded to master and
-        // sentinel clients; 0 selects the library hard cap, larger values
-        // are clamped down to it (see RedisClient::setPendingLimits).
-        size_t maxPendingCommands{0};
-        size_t maxQueuedBytes{0};
-        size_t maxCommandBytes{0};
+        // sentinel clients. Defaults are the sane per-connection defaults
+        // (10000 pending, 16 MiB queued, 64 MiB per command; mirrored in
+        // RedisConnection). Explicitly setting 0 selects the library hard
+        // cap, larger values are clamped down to it (see
+        // RedisClient::setPendingLimits).
+        size_t maxPendingCommands{10000};
+        size_t maxQueuedBytes{16 * 1024 * 1024};
+        size_t maxCommandBytes{64 * 1024 * 1024};
         // Subscribe to sentinel +switch-master notifications and trigger
         // re-discovery on failover (subscriber auto-reconnects inside the
         // sentinel client). Started only via newSentinelClient().
@@ -185,7 +188,7 @@ class RedisSentinelClient
             std::move(resultCallback),
             std::move(exceptionCallback),
             std::move(command),
-            redisCoroVararg(std::forward<Args>(args))...);
+            std::forward<Args>(args)...);
     }
 
     template <typename... Args>
@@ -199,7 +202,7 @@ class RedisSentinelClient
                                         std::move(resultCallback),
                                         std::move(exceptionCallback),
                                         std::move(command),
-                                        redisCoroVararg(std::forward<Args>(args))...);
+                                        std::forward<Args>(args)...);
         routeState(state);
     }
     template <typename F, typename... Args>
@@ -211,7 +214,7 @@ class RedisSentinelClient
         return execCommandSync(std::forward<F>(processFunc),
                                Deadline::none(),
                                command,
-                               redisCoroVararg(std::forward<Args>(args))...);
+                               std::forward<Args>(args)...);
     }
 
     template <typename F, typename... Args>
@@ -252,7 +255,7 @@ class RedisSentinelClient
                 }
             },
             command,
-            redisCoroVararg(std::forward<Args>(args))...);
+            std::forward<Args>(args)...);
         return fut.get();
     }
 
@@ -268,7 +271,7 @@ class RedisSentinelClient
                 execCommandAsync(std::move(commandCallback),
                                  std::move(exceptionCallback),
                                  std::move(command),
-                                 redisCoroVararg(args)...);
+                                 args...);
             });
     }
 
@@ -287,7 +290,7 @@ class RedisSentinelClient
                                              std::move(commandCallback),
                                              std::move(exceptionCallback),
                                              std::move(command),
-                                             redisCoroVararg(args)...);
+                                             args...);
             });
     }
 #endif
@@ -442,12 +445,60 @@ class RedisSentinelClient
     }
 
   private:
+    // Stored argument type for asynchronous command state. String-like
+    // arguments are always stored as owning std::string copies (with
+    // length, so embedded NULs survive storage) because the state can be
+    // queued pending during sentinel discovery or resent after failover
+    // rediscovery, possibly after the caller's original argument storage
+    // may have died. The format walk on the master still treats
+    // std::string arguments as %s (see redisCoroVararg), so a NUL byte
+    // truncates at format time for %s formats; that residual limitation
+    // is inherent to the variadic %s API and is unchanged. Arithmetic and
+    // other types store decayed. (Mirrors RedisClusterClient.)
+    template <typename T>
+    using StoredRedisArg_t = std::conditional_t<
+        std::is_same_v<std::decay_t<T>, std::string_view> ||
+            std::is_same_v<std::decay_t<T>, std::string> ||
+            std::is_same_v<std::decay_t<T>, const char *> ||
+            std::is_same_v<std::decay_t<T>, char *>,
+        std::string,
+        std::decay_t<T>>;
+
+    template <typename T>
+    static StoredRedisArg_t<T> storedRedisArg(T &&arg)
+    {
+        using Stored = StoredRedisArg_t<T>;
+        if constexpr (std::is_same_v<Stored, std::string>)
+        {
+            using Decayed = std::decay_t<T>;
+            if constexpr (std::is_same_v<Decayed, std::string_view>)
+            {
+                return arg.empty()
+                           ? std::string{}
+                           : std::string{arg.data(), arg.size()};
+            }
+            else if constexpr (std::is_same_v<Decayed, std::string>)
+            {
+                return std::string(arg);
+            }
+            else
+            {
+                // const char * / char * (incl. decayed char arrays).
+                return arg ? std::string{arg} : std::string{};
+            }
+        }
+        else
+        {
+            return Stored(std::forward<T>(arg));
+        }
+    }
+
     template <typename... Args>
     struct CommandState
     {
         std::shared_ptr<RedisSentinelClient> self;
         std::string format;
-        std::tuple<std::decay_t<Args>...> args;
+        std::tuple<StoredRedisArg_t<Args>...> args;
         RedisResultCallback resultCallback;
         RedisExceptionCallback exceptionCallback;
         Deadline deadline;
@@ -530,8 +581,8 @@ class RedisSentinelClient
         auto state = std::make_shared<CommandState<Args...>>();
         state->self = shared_from_this();
         state->format = std::move(command);
-        state->args = std::tuple<std::decay_t<Args>...>{std::forward<Args>(
-            args)...};
+        state->args = std::tuple<StoredRedisArg_t<Args>...>{
+            storedRedisArg(std::forward<Args>(args))...};
         state->resultCallback = std::move(resultCallback);
         state->exceptionCallback = std::move(exceptionCallback);
         state->deadline = deadline;
@@ -1017,6 +1068,32 @@ class RedisSentinelClient
                                  "address: " +
                                  ip);
             return false;
+        }
+        // Reuse the existing client when discovery reports the master we
+        // already use. Periodic rediscovery (30s default) would otherwise
+        // tear down a healthy master client every cycle and break every
+        // command in flight on it. Only an actual address change swaps.
+        {
+            const std::string candidate = ip + ":" + std::to_string(port);
+            RedisClientPtr existing;
+            {
+                std::lock_guard<std::mutex> lock(masterMutex_);
+                if (masterClient_ && masterAddress_ == candidate)
+                {
+                    existing = masterClient_;
+                }
+            }
+            if (existing)
+            {
+                if (options_.commandTimeoutSeconds > 0.0)
+                {
+                    existing->setTimeout(options_.commandTimeoutSeconds);
+                }
+                existing->setPendingLimits(options_.maxPendingCommands,
+                                           options_.maxQueuedBytes,
+                                           options_.maxCommandBytes);
+                return true;
+            }
         }
         auto master = RedisClient::newRedisClient(
             addr,

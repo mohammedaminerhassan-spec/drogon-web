@@ -100,7 +100,8 @@ class MongoClientImpl final
                    const Operation &operation);
     void launch(MongoResultCallback &&resultCallback,
                 MongoExceptionCallback &&exceptionCallback,
-                Operation operation);
+                Operation operation,
+                size_t payloadBytes = 0);
 
     MongoResult doPing(mongoc_client_t *client);
     MongoResult doInsert(mongoc_client_t *client,

@@ -17,6 +17,59 @@ namespace nosql
 namespace
 {
 constexpr size_t kMaxErrorExcerpt = 512;
+// Payload byte estimate for BoundedExecutor byte admission. Estimate
+// only: ~64 bytes per JsonValue node plus string/key bytes, explicit
+// stack (no recursion), saturated above the executor limit.
+size_t estimateJsonPayloadBytes(const JsonValue &value)
+{
+    constexpr size_t kSaturation = 256 * 1024 * 1024;
+    size_t total = 0;
+    std::vector<const JsonValue *> stack;
+    stack.push_back(&value);
+    while (!stack.empty())
+    {
+        const JsonValue *node = stack.back();
+        stack.pop_back();
+        total += 64;
+        if (total >= kSaturation)
+        {
+            return total;
+        }
+        if (node->isString())
+        {
+            total += node->asStringView().size();
+        }
+        else if (node->isObject())
+        {
+            for (const auto &member : node->members())
+            {
+                total += member.first.size();
+                stack.push_back(&member.second);
+            }
+        }
+        else if (node->isArray())
+        {
+            for (const auto &element : node->elements())
+            {
+                stack.push_back(&element);
+            }
+        }
+    }
+    return total;
+}
+size_t estimateJsonPayloadBytes(const std::vector<JsonValue> &values)
+{
+    size_t total = 0;
+    for (const auto &value : values)
+    {
+        total += estimateJsonPayloadBytes(value);
+        if (total >= 256 * 1024 * 1024)
+        {
+            break;
+        }
+    }
+    return total;
+}
 
 std::string excerpt(std::string_view body)
 {
@@ -225,7 +278,8 @@ void QdrantClientImpl::runOp(QdrantResultCallback &&resultCallback,
 
 void QdrantClientImpl::launch(QdrantResultCallback &&resultCallback,
                               QdrantExceptionCallback &&exceptionCallback,
-                              Operation operation)
+                              Operation operation,
+                size_t payloadBytes)
 {
     const bool counted = options_.maxInFlight > 0;
     if (counted && inFlightOps_.fetch_add(1) >= options_.maxInFlight)
@@ -259,7 +313,8 @@ void QdrantClientImpl::launch(QdrantResultCallback &&resultCallback,
             {
                 self->inFlightOps_.fetch_sub(1);
             }
-        });
+        },
+        payloadBytes);
     if (!submitted)
     {
         if (counted)
@@ -342,7 +397,8 @@ void QdrantClientImpl::createCollection(
     launch(std::move(resultCallback), std::move(exceptionCallback),
            [this, name, config]() {
                return doRequest(Put, collectionPath(name), bodyJson(config));
-           });
+           },
+           estimateJsonPayloadBytes(config) + name.size());
 }
 void QdrantClientImpl::deleteCollection(
     const std::string &name,
@@ -377,7 +433,8 @@ void QdrantClientImpl::upsertPoints(
                body.insertOrAssign("points", points);
                return doRequest(Put, collectionPath(collection) + "/points",
                                 bodyJson(body), {{"wait", "true"}});
-           });
+           },
+           estimateJsonPayloadBytes(points) + collection.size());
 }
 void QdrantClientImpl::searchPoints(
     const std::string &collection,
@@ -390,7 +447,8 @@ void QdrantClientImpl::searchPoints(
                return doRequest(Post,
                                 collectionPath(collection) + "/points/search",
                                 bodyJson(query));
-           });
+           },
+           estimateJsonPayloadBytes(query) + collection.size());
 }
 void QdrantClientImpl::deletePoints(
     const std::string &collection,
@@ -410,7 +468,8 @@ void QdrantClientImpl::deletePoints(
                return doRequest(Post,
                                 collectionPath(collection) + "/points/delete",
                                 bodyJson(body), {{"wait", "true"}});
-           });
+           },
+           estimateJsonPayloadBytes(ids) + collection.size());
 }
 void QdrantClientImpl::scrollPoints(
     const std::string &collection,
@@ -423,7 +482,8 @@ void QdrantClientImpl::scrollPoints(
                return doRequest(Post,
                                 collectionPath(collection) + "/points/scroll",
                                 bodyJson(query));
-           });
+           },
+           estimateJsonPayloadBytes(query) + collection.size());
 }
 
 }

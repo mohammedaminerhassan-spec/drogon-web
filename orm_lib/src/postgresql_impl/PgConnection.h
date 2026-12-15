@@ -8,6 +8,9 @@
 #include <drogon/orm/Exception.h>
 #include <libpq-fe.h>
 #include <algorithm>
+#include <chrono>
+#include <optional>
+#include <queue>
 #include <unordered_map>
 #include <cstdint>
 #include <memory>
@@ -344,6 +347,9 @@ class PgConnection : public DbConnection,
     {
         deadlineCancelled_ = false;
         ++deadlineGeneration_;
+#if LIBPQ_SUPPORTS_BATCH_MODE
+        armedBatchDeadline_.reset();
+#endif
     }
 #if LIBPQ_SUPPORTS_BATCH_MODE
     void handleFatalError(bool clearAll,
@@ -351,6 +357,27 @@ class PgConnection : public DbConnection,
                           PGresult *result = nullptr);
     void sendMaintenanceDeallocate(const std::string &name);
     void refreshBatchDeadlineTimer();
+    void noteBatchDeadline(const std::shared_ptr<SqlCmd> &cmd);
+    void onBatchDeadlineFired();
+    struct BatchDeadlineEntry
+    {
+        std::chrono::steady_clock::time_point when{};
+        uint64_t seq{0};
+        std::weak_ptr<SqlCmd> cmd;
+        bool operator<(const BatchDeadlineEntry &other) const
+        {
+            // Reverse order: priority_queue top is the earliest deadline.
+            if (when != other.when)
+            {
+                return when > other.when;
+            }
+            return seq > other.seq;
+        }
+    };
+    std::priority_queue<BatchDeadlineEntry> batchDeadlineHeap_;
+    uint64_t batchDeadlineSeq_{0};
+    std::optional<std::chrono::steady_clock::time_point>
+        armedBatchDeadline_;
     size_t batchQueuedBytes_{0};
     void addBatchQueuedBytes(const SqlCmd &cmd)
     {

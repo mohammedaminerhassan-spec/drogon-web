@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <cmath>
 #include <queue>
+#include <random>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace drogon
@@ -121,9 +123,39 @@ int64_t steadyToSystemMs(SteadyTimePoint tp)
     return systemNowMs() + delta.count();
 }
 
-int64_t priorityAdjMs(int priority)
+// Priority is encoded in the sorted-set member (see Redis scripts
+// below), never in the score: score is the due time only. The member
+// prefix is (kPriorityClamp - clampedPriority), zero-padded, so
+// within one score value members order by priority descending, then
+// by the zero-padded INCR sequence (FIFO), then by job id.
+constexpr int64_t kPriorityClamp = 1000000;
+
+uint64_t priorityInverse(int priority)
 {
-    return std::clamp<int64_t>(static_cast<int64_t>(priority), 0, 60000);
+    const int64_t clamped =
+        std::clamp<int64_t>(static_cast<int64_t>(priority),
+                            -kPriorityClamp,
+                            kPriorityClamp);
+    return static_cast<uint64_t>(kPriorityClamp - clamped);
+}
+
+// Idle-claim sleep: base interval with +-25% jitter so workers do not
+// wake in phase. thread_local RNG: construction is once per thread.
+std::chrono::milliseconds jitteredPollInterval(
+    std::chrono::milliseconds base)
+{
+    const int64_t ms = base.count();
+    if (ms <= 0)
+        return base;
+    const int64_t quarter = ms / 4;
+    if (quarter <= 0)
+        return base;
+    thread_local std::mt19937_64 rng(
+        std::random_device{}() ^
+        (std::hash<std::thread::id>{}(std::this_thread::get_id()) << 32));
+    std::uniform_int_distribution<int64_t> dist(-quarter, quarter);
+    const int64_t value = ms + dist(rng);
+    return std::chrono::milliseconds(value < 1 ? 1 : value);
 }
 }
 struct MemoryJobStore::Impl
@@ -163,6 +195,24 @@ struct MemoryJobStore::Impl
         std::shared_ptr<Job> job;
         SteadyTimePoint expiry{};
     };
+    // Deadline-ordered heap of inflight expiries (lazy deletion: ack
+    // only erases from the map, stale heap entries are skipped on
+    // pop). Replaces the former full inflight scan per claim.
+    struct ExpiryEntry
+    {
+        SteadyTimePoint expiry{};
+        uint64_t seq{0};
+        std::string id;
+    };
+    struct ExpiryCmp
+    {
+        bool operator()(const ExpiryEntry &a, const ExpiryEntry &b) const
+        {
+            if (a.expiry != b.expiry)
+                return a.expiry > b.expiry;
+            return a.seq > b.seq;
+        }
+    };
 
     mutable std::mutex mutex;
     std::unordered_map<std::string,
@@ -175,6 +225,11 @@ struct MemoryJobStore::Impl
                         DelayedCmp>
         delayed;
     std::unordered_map<std::string, InflightEntry> inflight;
+    std::priority_queue<ExpiryEntry,
+                        std::vector<ExpiryEntry>,
+                        ExpiryCmp>
+        expiryHeap;
+    uint64_t expirySeq{0};
     std::vector<Job> dead;
     uint64_t seq{0};
     std::chrono::seconds visibility{60};
@@ -195,18 +250,16 @@ struct MemoryJobStore::Impl
     }
     void reapExpired(SteadyTimePoint now)
     {
-        for (auto it = inflight.begin(); it != inflight.end();)
+        while (!expiryHeap.empty() && expiryHeap.top().expiry <= now)
         {
-            if (it->second.expiry <= now)
-            {
-                auto job = it->second.job;
-                it = inflight.erase(it);
-                pushReady(std::move(job));
-            }
-            else
-            {
-                ++it;
-            }
+            const ExpiryEntry top = expiryHeap.top();
+            expiryHeap.pop();
+            auto it = inflight.find(top.id);
+            if (it == inflight.end() || it->second.expiry != top.expiry)
+                continue;  // acked already, or superseded by a re-claim
+            auto job = it->second.job;
+            inflight.erase(it);
+            pushReady(std::move(job));
         }
     }
 };
@@ -259,8 +312,11 @@ Task<std::optional<Job>> MemoryJobStore::claimNext(
     const auto chosenType = bestType;
     Impl::ReadyEntry taken = std::move(*best);
     impl_->ready[chosenType].pop();
-    impl_->inflight[taken.job->id] = Impl::InflightEntry{
-        taken.job, now + impl_->visibility};
+    const auto expiry = now + impl_->visibility;
+    impl_->inflight[taken.job->id] =
+        Impl::InflightEntry{taken.job, expiry};
+    impl_->expiryHeap.push(
+        Impl::ExpiryEntry{expiry, impl_->expirySeq++, taken.job->id});
     co_return std::optional<Job>(*taken.job);
 }
 
@@ -325,6 +381,8 @@ RedisJobStore::RedisJobStore(nosql::RedisClientPtr client,
       keyPrefix_(std::move(keyPrefix)),
       visibilityTimeout_(visibilityTimeout)
 {
+    seqKey_ = keyPrefix_ + ":seq";
+    memberKey_ = keyPrefix_ + ":member";
     if (!client_)
         LOG_ERROR << "RedisJobStore created with a null Redis client";
 }
@@ -354,22 +412,250 @@ void requireRedisClient(const nosql::RedisClientPtr &client)
         throw std::runtime_error("RedisJobStore: null Redis client");
 }
 
-bool parseScore(const nosql::RedisResult &result, int64_t &out)
-{
-    try
-    {
-        out = std::stoll(result.asString());
-        return true;
-    }
-    catch (...)
-    {
-        return false;
-    }
-}
-
 std::string payloadKeyOf(const std::string &prefix)
 {
     return prefix + ":payload";
+}
+
+// Scheduled-set member: "<prioInv:07d>:<seq:020d>:<jobId>". Score is
+// the due time in ms only. seq comes from a store-wide INCR counter
+// inside the enqueue/nack scripts. Legacy members (bare job id, from
+// the pre-Lua code) still parse: no prefix match means id == member.
+std::string jobIdOfMember(std::string_view member)
+{
+    const size_t first = member.find(':');
+    if (first == std::string_view::npos)
+        return std::string(member);
+    const size_t second = member.find(':', first + 1);
+    if (second == std::string_view::npos)
+        return std::string(member);
+    for (size_t i = 0; i < second; ++i)
+    {
+        const char c = member[i];
+        if (c != ':' && (c < '0' || c > '9'))
+            return std::string(member);
+    }
+    return std::string(member.substr(second + 1));
+}
+
+// KEYS[1]=scheduled KEYS[2]=payload KEYS[3]=seq KEYS[4]=member-map
+// ARGV[1]=id ARGV[2]=payload json ARGV[3]=priority-inverse ARGV[4]=score ms
+constexpr const char *kEnqueueScript =
+    "local seq = redis.call('INCR', KEYS[3]) "
+    "local seqStr = tostring(seq) "
+    "while #seqStr < 20 do seqStr = '0' .. seqStr end "
+    "local member = string.format('%07d:', tonumber(ARGV[3])) .. "
+    "seqStr .. ':' .. ARGV[1] "
+    "redis.call('HSET', KEYS[2], ARGV[1], ARGV[2]) "
+    "redis.call('HSET', KEYS[4], ARGV[1], member) "
+    "redis.call('ZADD', KEYS[1], ARGV[4], member) "
+    "return member";
+
+// KEYS[1]=scheduled KEYS[2]=inflight KEYS[3]=payload KEYS[4]=member-map
+// ARGV[1]=now ms ARGV[2]=inflight expiry ms
+// Returns {member, payload} on success, {id} when the scheduled
+// entry had no payload (already cleaned up), or nil when nothing is
+// due. Due-check, pop, inflight-add and payload fetch are atomic:
+// there is no window in which a popped job exists in neither set.
+constexpr const char *kClaimScript =
+    "local peek = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES') "
+    "if not peek[1] then return nil end "
+    "if tonumber(peek[2]) > tonumber(ARGV[1]) then return nil end "
+    "local popped = redis.call('ZPOPMIN', KEYS[1]) "
+    "if not popped[1] then return nil end "
+    "local member = popped[1] "
+    "local id = string.match(member, '^%d+:%d+:(.*)$') or member "
+    "redis.call('HSET', KEYS[4], id, member) "
+    "redis.call('ZADD', KEYS[2], ARGV[2], id) "
+    "local payload = redis.call('HGET', KEYS[3], id) "
+    "if not payload then "
+    "redis.call('ZREM', KEYS[2], id) "
+    "redis.call('HDEL', KEYS[4], id) "
+    "return {id} end "
+    "return {member, payload}";
+
+// KEYS[1]=scheduled KEYS[2]=inflight KEYS[3]=member-map
+// ARGV[1]=now ms: move up to 32 expired inflight entries back to due.
+constexpr const char *kReapScript =
+    "local expired = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', "
+    "ARGV[1], 'LIMIT', 0, 32) "
+    "for i = 1, #expired do "
+    "local m = redis.call('HGET', KEYS[3], expired[i]) or expired[i] "
+    "redis.call('ZADD', KEYS[1], ARGV[1], m) "
+    "redis.call('ZREM', KEYS[2], expired[i]) end "
+    "return #expired";
+
+// KEYS[1]=inflight KEYS[2]=payload KEYS[3]=member-map ARGV[1]=id
+constexpr const char *kAckScript =
+    "redis.call('ZREM', KEYS[1], ARGV[1]) "
+    "redis.call('HDEL', KEYS[2], ARGV[1]) "
+    "redis.call('HDEL', KEYS[3], ARGV[1]) "
+    "return 1";
+
+// KEYS[1]=scheduled KEYS[2]=payload KEYS[3]=seq KEYS[4]=member-map
+// KEYS[5]=inflight
+// ARGV[1]=id ARGV[2]=json ARGV[3]=priority-inverse ARGV[4]=score ms
+constexpr const char *kNackScript =
+    "local seq = redis.call('INCR', KEYS[3]) "
+    "local seqStr = tostring(seq) "
+    "while #seqStr < 20 do seqStr = '0' .. seqStr end "
+    "local member = string.format('%07d:', tonumber(ARGV[3])) .. "
+    "seqStr .. ':' .. ARGV[1] "
+    "redis.call('HSET', KEYS[2], ARGV[1], ARGV[2]) "
+    "redis.call('HSET', KEYS[4], ARGV[1], member) "
+    "redis.call('ZADD', KEYS[1], ARGV[4], member) "
+    "redis.call('ZREM', KEYS[5], ARGV[1]) "
+    "return member";
+
+// KEYS[1]=dead KEYS[2]=inflight KEYS[3]=payload KEYS[4]=member-map
+// ARGV[1]=id ARGV[2]=json
+constexpr const char *kDeadLetterScript =
+    "redis.call('LPUSH', KEYS[1], ARGV[2]) "
+    "redis.call('ZREM', KEYS[2], ARGV[1]) "
+    "redis.call('HDEL', KEYS[3], ARGV[1]) "
+    "redis.call('HDEL', KEYS[4], ARGV[1]) "
+    "return 1";
+
+Task<void> evalScript(const nosql::RedisClientPtr &client,
+                      const char *script,
+                      const std::vector<std::string> &keys,
+                      const std::vector<std::string> &args,
+                      nosql::RedisResult *out)
+{
+    // hiredis format: EVAL script numkeys key... arg...
+    std::string format = "EVAL %b %d %d";
+    std::string scriptStr(script);
+    std::vector<std::string> flat;
+    flat.reserve(keys.size() + args.size());
+    for (const auto &key : keys)
+    {
+        format += " %b";
+        flat.push_back(key);
+    }
+    for (const auto &arg : args)
+    {
+        format += " %b";
+        flat.push_back(arg);
+    }
+    // execCommandCoro is a printf-style variadic: build the call via
+    // a fixed-shape dispatch on total arity (keys+args counts used by
+    // the scripts above are 4..9). This keeps every call site typed
+    // exactly like the existing %b usages in this file.
+    nosql::RedisResult result;
+    const size_t total = flat.size();
+    auto arg2 = [&flat](size_t i) {
+        return std::pair<const char *, size_t>(flat[i].data(),
+                                               flat[i].size());
+    };
+    if (total == 4)
+    {
+        result = co_await client->execCommandCoro(
+            format.c_str(),
+            scriptStr.data(),
+            scriptStr.size(),
+            static_cast<int>(keys.size()),
+            arg2(0).first,
+            arg2(0).second,
+            arg2(1).first,
+            arg2(1).second,
+            arg2(2).first,
+            arg2(2).second,
+            arg2(3).first,
+            arg2(3).second);
+    }
+    else if (total == 5)
+    {
+        result = co_await client->execCommandCoro(
+            format.c_str(),
+            scriptStr.data(),
+            scriptStr.size(),
+            static_cast<int>(keys.size()),
+            arg2(0).first,
+            arg2(0).second,
+            arg2(1).first,
+            arg2(1).second,
+            arg2(2).first,
+            arg2(2).second,
+            arg2(3).first,
+            arg2(3).second,
+            arg2(4).first,
+            arg2(4).second);
+    }
+    else if (total == 6)
+    {
+        result = co_await client->execCommandCoro(
+            format.c_str(),
+            scriptStr.data(),
+            scriptStr.size(),
+            static_cast<int>(keys.size()),
+            arg2(0).first,
+            arg2(0).second,
+            arg2(1).first,
+            arg2(1).second,
+            arg2(2).first,
+            arg2(2).second,
+            arg2(3).first,
+            arg2(3).second,
+            arg2(4).first,
+            arg2(4).second,
+            arg2(5).first,
+            arg2(5).second);
+    }
+    else if (total == 8)
+    {
+        result = co_await client->execCommandCoro(
+            format.c_str(),
+            scriptStr.data(),
+            scriptStr.size(),
+            static_cast<int>(keys.size()),
+            arg2(0).first,
+            arg2(0).second,
+            arg2(1).first,
+            arg2(1).second,
+            arg2(2).first,
+            arg2(2).second,
+            arg2(3).first,
+            arg2(3).second,
+            arg2(4).first,
+            arg2(4).second,
+            arg2(5).first,
+            arg2(5).second,
+            arg2(6).first,
+            arg2(6).second,
+            arg2(7).first,
+            arg2(7).second);
+    }
+    else if (total == 9)
+    {
+        result = co_await client->execCommandCoro(
+            format.c_str(),
+            scriptStr.data(),
+            scriptStr.size(),
+            static_cast<int>(keys.size()),
+            arg2(0).first,
+            arg2(0).second,
+            arg2(1).first,
+            arg2(1).second,
+            arg2(2).first,
+            arg2(2).second,
+            arg2(3).first,
+            arg2(3).second,
+            arg2(4).first,
+            arg2(4).second,
+            arg2(5).first,
+            arg2(5).second,
+            arg2(6).first,
+            arg2(6).second,
+            arg2(7).first,
+            arg2(7).second);
+    }
+    else
+    {
+        throw std::runtime_error("RedisJobStore: unsupported EVAL arity");
+    }
+    if (out != nullptr)
+        *out = result;
+    co_return;
 }
 }
 
@@ -379,36 +665,26 @@ Task<void> RedisJobStore::enqueue(Job job)
     const std::string json = jobToJson(job);
     const TypeKeys &keys = keysFor(job.type);
     const std::string payloadKey = payloadKeyOf(keyPrefix_);
-    const int64_t score =
-        steadyToSystemMs(job.runAt) - priorityAdjMs(job.priority);
-    co_await client_->execCommandCoro("HSET %s %s %b",
-                                      payloadKey,
-                                      job.id,
-                                      json.data(),
-                                      json.size());
-    co_await client_->execCommandCoro("ZADD %s %lld %s",
-                                      keys.scheduled,
-                                      score,
-                                      job.id);
+    const int64_t score = steadyToSystemMs(job.runAt);
+    co_await evalScript(client_,
+                        kEnqueueScript,
+                        {keys.scheduled, payloadKey, seqKey_, memberKey_},
+                        {job.id,
+                         json,
+                         std::to_string(priorityInverse(job.priority)),
+                         std::to_string(score)},
+                        nullptr);
     co_return;
 }
 
 Task<void> RedisJobStore::reapType(const std::string &type, int64_t nowMs)
 {
     const TypeKeys &keys = keysFor(type);
-    auto expired = co_await client_->execCommandCoro(
-        "ZRANGEBYSCORE %s -inf %lld LIMIT 0 32", keys.inflight, nowMs);
-    if (expired.isNil())
-        co_return;
-    for (auto &member : expired.asArray())
-    {
-        const std::string id = member.asString();
-        co_await client_->execCommandCoro("ZADD %s %lld %s",
-                                          keys.scheduled,
-                                          nowMs,
-                                          id);
-        co_await client_->execCommandCoro("ZREM %s %s", keys.inflight, id);
-    }
+    co_await evalScript(client_,
+                        kReapScript,
+                        {keys.scheduled, keys.inflight, memberKey_},
+                        {std::to_string(nowMs)},
+                        nullptr);
     co_return;
 }
 
@@ -421,81 +697,51 @@ Task<std::optional<Job>> RedisJobStore::claimNext(
     {
         co_await reapType(type, systemNowMs());
         const TypeKeys &keys = keysFor(type);
-
-        auto peek = co_await client_->execCommandCoro(
-            "ZRANGE %s 0 0 WITHSCORES", keys.scheduled);
-        if (peek.isNil())
-            continue;
-        auto peekArray = peek.asArray();
-        if (peekArray.size() < 2)
-            continue;
-        int64_t peekScore = 0;
-        if (!parseScore(peekArray[1], peekScore))
-        {
-            LOG_WARN << "RedisJobStore: unparseable schedule score for type "
-                     << type;
-            continue;
-        }
-        if (peekScore > systemNowMs())
-            continue;
-
-        auto popped = co_await client_->execCommandCoro("ZPOPMIN %s 1",
-                                                        keys.scheduled);
-        if (popped.isNil())
-            continue;
-        auto poppedArray = popped.asArray();
-        if (poppedArray.size() < 2)
-            continue;
-        const std::string id = poppedArray[0].asString();
-        int64_t poppedScore = 0;
-        if (!parseScore(poppedArray[1], poppedScore))
-        {
-            LOG_ERROR << "RedisJobStore: unparseable popped score, job "
-                         "dropped: "
-                      << id;
-            co_await client_->execCommandCoro("HDEL %s %s", payloadKey, id);
-            continue;
-        }
-        if (poppedScore > systemNowMs())
-        {
-            co_await client_->execCommandCoro("ZADD %s %lld %s",
-                                              keys.scheduled,
-                                              poppedScore,
-                                              id);
-            continue;
-        }
-
+        const int64_t nowMs = systemNowMs();
         const int64_t expiryMs =
-            systemNowMs() +
+            nowMs +
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 visibilityTimeout_)
                 .count();
-        co_await client_->execCommandCoro("ZADD %s %lld %s",
-                                          keys.inflight,
-                                          expiryMs,
-                                          id);
-        auto payload = co_await client_->execCommandCoro("HGET %s %s",
-                                                         payloadKey,
-                                                         id);
-        if (payload.isNil())
+        nosql::RedisResult claimed;
+        co_await evalScript(client_,
+                            kClaimScript,
+                            {keys.scheduled,
+                             keys.inflight,
+                             payloadKey,
+                             memberKey_},
+                            {std::to_string(nowMs),
+                             std::to_string(expiryMs)},
+                            &claimed);
+        if (claimed.isNil())
+            continue;
+        auto claimedArray = claimed.asArray();
+        if (claimedArray.size() == 1)
         {
+            // Scheduled entry without a payload; the script already
+            // removed it from inflight and the member map.
             LOG_WARN << "RedisJobStore: scheduled job without payload: "
-                     << id;
-            co_await client_->execCommandCoro("ZREM %s %s", keys.inflight, id);
+                     << claimedArray[0].asString();
             continue;
         }
-        const std::string_view text = payload.asStringView();
+        if (claimedArray.size() < 2)
+            continue;
+        const std::string member = claimedArray[0].asString();
+        const std::string id = jobIdOfMember(member);
+        const std::string_view text = claimedArray[1].asStringView();
         Job job;
         std::string error;
         if (!jobFromJson(text, job, &error))
         {
             LOG_ERROR << "RedisJobStore: poison job " << id << ": " << error;
-            co_await client_->execCommandCoro("LPUSH %s %b",
-                                              keys.dead,
-                                              text.data(),
-                                              text.size());
-            co_await client_->execCommandCoro("ZREM %s %s", keys.inflight, id);
-            co_await client_->execCommandCoro("HDEL %s %s", payloadKey, id);
+            co_await evalScript(client_,
+                                kDeadLetterScript,
+                                {keys.dead,
+                                 keys.inflight,
+                                 payloadKey,
+                                 memberKey_},
+                                {id, std::string(text)},
+                                nullptr);
             continue;
         }
         co_return job;
@@ -508,8 +754,11 @@ Task<void> RedisJobStore::ack(const std::string &id, const std::string &type)
     requireRedisClient(client_);
     const TypeKeys &keys = keysFor(type);
     const std::string payloadKey = payloadKeyOf(keyPrefix_);
-    co_await client_->execCommandCoro("ZREM %s %s", keys.inflight, id);
-    co_await client_->execCommandCoro("HDEL %s %s", payloadKey, id);
+    co_await evalScript(client_,
+                        kAckScript,
+                        {keys.inflight, payloadKey, memberKey_},
+                        {id},
+                        nullptr);
     co_return;
 }
 
@@ -523,18 +772,19 @@ Task<void> RedisJobStore::nack(const std::string &id,
     const std::string payloadKey = payloadKeyOf(keyPrefix_);
     job.runAt = std::chrono::steady_clock::now() + delay;
     const std::string json = jobToJson(job);
-    const int64_t score = systemNowMs() + delay.count() -
-                          priorityAdjMs(job.priority);
-    co_await client_->execCommandCoro("HSET %s %s %b",
-                                      payloadKey,
-                                      id,
-                                      json.data(),
-                                      json.size());
-    co_await client_->execCommandCoro("ZADD %s %lld %s",
-                                      keys.scheduled,
-                                      score,
-                                      id);
-    co_await client_->execCommandCoro("ZREM %s %s", keys.inflight, id);
+    const int64_t score = systemNowMs() + delay.count();
+    co_await evalScript(client_,
+                        kNackScript,
+                        {keys.scheduled,
+                         payloadKey,
+                         seqKey_,
+                         memberKey_,
+                         keys.inflight},
+                        {id,
+                         json,
+                         std::to_string(priorityInverse(job.priority)),
+                         std::to_string(score)},
+                        nullptr);
     co_return;
 }
 
@@ -546,25 +796,48 @@ Task<void> RedisJobStore::deadLetter(const std::string &id,
     const TypeKeys &keys = keysFor(type);
     const std::string payloadKey = payloadKeyOf(keyPrefix_);
     const std::string json = jobToJson(job);
-    co_await client_->execCommandCoro("LPUSH %s %b",
-                                      keys.dead,
-                                      json.data(),
-                                      json.size());
-    co_await client_->execCommandCoro("ZREM %s %s", keys.inflight, id);
-    co_await client_->execCommandCoro("HDEL %s %s", payloadKey, id);
+    co_await evalScript(client_,
+                        kDeadLetterScript,
+                        {keys.dead, keys.inflight, payloadKey, memberKey_},
+                        {id, json},
+                        nullptr);
     co_return;
 }
+struct JobQueue::Impl : std::enable_shared_from_this<JobQueue::Impl>
+{
+    std::shared_ptr<JobStore> store_;
+    JobQueueConfig config_;
+    trantor::EventLoop *loop_{nullptr};
+    std::vector<std::string> claimTypes_;
+
+    using Registry =
+        std::unordered_map<std::string, JobHandler, std::hash<std::string>,
+                           std::equal_to<std::string>>;
+    mutable std::mutex registryMutex_;
+    std::atomic<std::shared_ptr<const Registry>> registry_{
+        std::make_shared<const Registry>()};
+    std::atomic<bool> running_{false};
+    alignas(64) std::atomic<bool> stopping_{false};
+    alignas(64) std::atomic<uint64_t> enqueued_{0};
+    alignas(64) std::atomic<uint64_t> completed_{0};
+    alignas(64) std::atomic<uint64_t> failed_{0};
+    alignas(64) std::atomic<uint64_t> deadLettered_{0};
+
+    Task<void> runWorker();
+    Task<void> processJob(Job &job);
+    Task<void> failJob(Job &job, std::string reason);
+    Task<void> deadLetterJob(Job &job, const std::string &reason);
+    std::chrono::milliseconds backoffDelay(int attempts);
+};
+
 JobQueue::JobQueue(std::shared_ptr<JobStore> store,
                    JobQueueConfig config,
                    trantor::EventLoop *loop)
-    : store_(std::move(store)), config_(std::move(config)), loop_(loop)
+    : impl_(std::make_shared<Impl>())
 {
-    const auto seed = std::chrono::steady_clock::now()
-                          .time_since_epoch()
-                          .count() ^
-                      static_cast<uint64_t>(
-                          reinterpret_cast<uintptr_t>(this));
-    jitterRng_.seed(static_cast<std::mt19937_64::result_type>(seed));
+    impl_->store_ = std::move(store);
+    impl_->config_ = std::move(config);
+    impl_->loop_ = loop;
 }
 
 JobQueue::~JobQueue()
@@ -574,51 +847,80 @@ JobQueue::~JobQueue()
 
 void JobQueue::registerHandler(std::string type, JobHandler handler)
 {
-    std::lock_guard<std::mutex> lock(registryMutex_);
-    auto next = std::make_shared<Registry>(*registry_.load());
+    std::lock_guard<std::mutex> lock(impl_->registryMutex_);
+    auto next = std::make_shared<Impl::Registry>(*impl_->registry_.load());
     (*next)[std::move(type)] = std::move(handler);
-    registry_.store(std::move(next));
+    impl_->registry_.store(std::move(next));
 }
 
 void JobQueue::start()
 {
-    if (running_.exchange(true))
+    auto impl = impl_;
+    if (impl->running_.exchange(true))
         return;
-    if (loop_ == nullptr || !store_)
+    if (impl->loop_ == nullptr || !impl->store_)
     {
         LOG_ERROR << "JobQueue::start requires a store and an EventLoop";
-        running_.store(false);
+        impl->running_.store(false);
         return;
     }
-    stopping_.store(false);
-    if (!config_.types.empty())
+    impl->stopping_.store(false);
+    if (!impl->config_.types.empty())
     {
-        claimTypes_ = config_.types;
+        impl->claimTypes_ = impl->config_.types;
     }
     else
     {
-        claimTypes_.clear();
-        for (const auto &entry : *registry_.load())
-            claimTypes_.push_back(entry.first);
+        impl->claimTypes_.clear();
+        for (const auto &entry : *impl->registry_.load())
+            impl->claimTypes_.push_back(entry.first);
     }
-    const size_t workers = config_.workerCount == 0 ? 1 : config_.workerCount;
+    const size_t workers =
+        impl->config_.workerCount == 0 ? 1 : impl->config_.workerCount;
     for (size_t i = 0; i < workers; ++i)
-        async_run([this]() { return runWorker(); });
+        async_run([impl]() { return impl->runWorker(); });
 }
 
 void JobQueue::stop()
 {
-    stopping_.store(true, std::memory_order_release);
+    if (impl_)
+        impl_->stopping_.store(true, std::memory_order_release);
+}
+
+bool JobQueue::running() const
+{
+    return impl_ && impl_->running_.load(std::memory_order_relaxed);
+}
+
+uint64_t JobQueue::enqueuedCount() const
+{
+    return impl_ ? impl_->enqueued_.load(std::memory_order_relaxed) : 0;
+}
+
+uint64_t JobQueue::completedCount() const
+{
+    return impl_ ? impl_->completed_.load(std::memory_order_relaxed) : 0;
+}
+
+uint64_t JobQueue::failedCount() const
+{
+    return impl_ ? impl_->failed_.load(std::memory_order_relaxed) : 0;
+}
+
+uint64_t JobQueue::deadLetteredCount() const
+{
+    return impl_ ? impl_->deadLettered_.load(std::memory_order_relaxed) : 0;
 }
 
 Task<void> JobQueue::enqueue(Job job)
 {
-    co_await store_->enqueue(std::move(job));
-    enqueued_.fetch_add(1, std::memory_order_relaxed);
+    auto impl = impl_;
+    co_await impl->store_->enqueue(std::move(job));
+    impl->enqueued_.fetch_add(1, std::memory_order_relaxed);
     co_return;
 }
 
-std::chrono::milliseconds JobQueue::backoffDelay(int attempts)
+std::chrono::milliseconds JobQueue::Impl::backoffDelay(int attempts)
 {
     double value = static_cast<double>(config_.backoffBase.count());
     for (int i = 1; i < attempts; ++i)
@@ -633,14 +935,25 @@ std::chrono::milliseconds JobQueue::backoffDelay(int attempts)
     int64_t ms = static_cast<int64_t>(std::llround(capped));
     if (config_.jitter && ms > 0)
     {
+        // thread_local: workers are coroutines that may resume on
+        // different threads over the queue lifetime; a shared member
+        // RNG would race.
+        thread_local std::mt19937_64 rng(
+            std::random_device{}() ^
+            (std::hash<std::thread::id>{}(std::this_thread::get_id())
+             << 32));
         std::uniform_int_distribution<int64_t> dist(0, ms / 4);
-        ms += dist(jitterRng_);
+        ms += dist(rng);
     }
     return std::chrono::milliseconds(ms < 0 ? 0 : ms);
 }
 
-Task<void> JobQueue::runWorker()
+Task<void> JobQueue::Impl::runWorker()
 {
+    // Keep Impl alive for the whole coroutine lifetime; the local is
+    // stored in the coroutine frame across every co_await below.
+    auto self = shared_from_this();
+    (void)self;
     while (!stopping_.load(std::memory_order_relaxed))
     {
         std::optional<Job> job;
@@ -661,12 +974,14 @@ Task<void> JobQueue::runWorker()
         }
         if (claimFailed)
         {
-            co_await sleepCoro(loop_, config_.pollInterval);
+            co_await sleepCoro(loop_,
+                               jitteredPollInterval(config_.pollInterval));
             continue;
         }
         if (!job.has_value())
         {
-            co_await sleepCoro(loop_, config_.pollInterval);
+            co_await sleepCoro(loop_,
+                               jitteredPollInterval(config_.pollInterval));
             continue;
         }
         if (stopping_.load(std::memory_order_relaxed))
@@ -695,7 +1010,7 @@ Task<void> JobQueue::runWorker()
     co_return;
 }
 
-Task<void> JobQueue::processJob(Job &job)
+Task<void> JobQueue::Impl::processJob(Job &job)
 {
     if (job.deadline.has_value() && job.deadline->expired())
     {
@@ -749,7 +1064,7 @@ Task<void> JobQueue::processJob(Job &job)
     co_return;
 }
 
-Task<void> JobQueue::failJob(Job &job, std::string reason)
+Task<void> JobQueue::Impl::failJob(Job &job, std::string reason)
 {
     job.attempts += 1;
     failed_.fetch_add(1, std::memory_order_relaxed);
@@ -783,7 +1098,7 @@ Task<void> JobQueue::failJob(Job &job, std::string reason)
     co_return;
 }
 
-Task<void> JobQueue::deadLetterJob(Job &job, const std::string &reason)
+Task<void> JobQueue::Impl::deadLetterJob(Job &job, const std::string &reason)
 {
     LOG_WARN << "JobQueue: dead-lettering job " << job.id << " type "
              << job.type << " after " << job.attempts

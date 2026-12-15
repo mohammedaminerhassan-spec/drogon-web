@@ -316,7 +316,11 @@ HttpResponsePtr HttpResponse::newFileResponse(
     }
     pbuf->pubseekoff(offset, std::ifstream::beg);
 
-    if (HttpAppFrameworkImpl::instance().useSendfile() && length > 1024 * 200)
+    // Sendfile at every non-empty size when enabled: the kernel
+    // path avoids the pread + full-body copy below on the IO loop.
+    // (True fd-based sendfile without the /proc/self/fd pathname is
+    // transport-side work, BLOCKED-BY Agent 1/2.)
+    if (HttpAppFrameworkImpl::instance().useSendfile() && length > 0)
     {
         resp->setSendfile(fullPath);
         resp->setSendfileRange(offset, length);
@@ -426,7 +430,11 @@ static HttpResponsePtr makeFileResponseFromFdKnownSize(
         length = filesize - offset;
     }
     auto resp = std::make_shared<HttpResponseImpl>();
-    if (HttpAppFrameworkImpl::instance().useSendfile() && length > 1024 * 200)
+    // Sendfile at every non-empty size when enabled: the kernel
+    // path avoids the pread + full-body copy below on the IO loop.
+    // (True fd-based sendfile without the /proc/self/fd pathname is
+    // transport-side work, BLOCKED-BY Agent 1/2.)
+    if (HttpAppFrameworkImpl::instance().useSendfile() && length > 0)
     {
         resp->setSendfileFd(fd);
         resp->setSendfileRange(offset, length);

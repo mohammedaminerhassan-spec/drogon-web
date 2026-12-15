@@ -20,9 +20,14 @@ using namespace drogon;
 static constexpr size_t CRLF_LEN = 2;
 static constexpr size_t METHOD_MAX_LEN = 7;
 static constexpr size_t TRUNK_LEN_MAX_LEN = 16;
-#if defined(__AVX2__) && \
-    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
-     defined(_M_IX86))
+// Compile the AVX2 body whenever the compiler can emit it via a
+// target attribute (GCC/Clang) or was explicitly told to (MSVC +
+// /arch:AVX2). Runtime CPUID dispatch inside decides whether it
+// actually runs, so a portable build no longer compiles the
+// detector but never uses it. Mirrors WebSocketConnectionImpl.cc.
+#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
+     defined(_M_IX86)) && \
+    (defined(__GNUC__) || defined(__clang__) || defined(__AVX2__))
 #define DROGON_PARSER_AVX2 1
 #include <immintrin.h>
 #if defined(_MSC_VER) && !defined(__GNUC__) && !defined(__clang__)
@@ -144,28 +149,6 @@ static const char *findCRLFAvx2Blocks(const char *begin, const char *end)
     }
     return nullptr;
 }
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((target("avx2")))
-#endif
-static bool hasBareLfAvx2Blocks(const char *begin, const char *end)
-{
-    const __m256i needle = _mm256_set1_epi8('\n');
-    for (const char *p = begin; p + 32 <= end; p += 32)
-    {
-        const __m256i chunk = _mm256_loadu_si256(
-            reinterpret_cast<const __m256i *>(p));
-        uint32_t mask = static_cast<uint32_t>(
-            _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, needle)));
-        while (mask != 0)
-        {
-            const char *q = p + firstBitIndex(mask);
-            if (q == begin || q[-1] != '\r')
-                return true;
-            mask &= mask - 1;
-        }
-    }
-    return false;
-}
 static const char *avx2BlockBoundary(const char *begin, const char *end)
 {
     return begin + ((end - begin) / 32) * 32;
@@ -218,38 +201,63 @@ static const char *findCRLFInBuffer(const trantor::MsgBuffer *buf)
 {
     return findCRLFRange(buf->peek(), buf->beginWrite());
 }
-static bool hasBareLf(const char *begin, const char *end)
+enum class LineScanResult
 {
-    const char *origin = begin;
-    const char *p = begin;
-#if defined(DROGON_PARSER_AVX2)
-    if (parserCpuHasAvx2() && end - p >= 32)
-    {
-        if (hasBareLfAvx2Blocks(p, end))
-            return true;
-        p = avx2BlockBoundary(p, end);
-    }
-#endif
+    kFound,
+    kNeedMore,
+    kBareLf,
+};
+
+// Fused CRLF search + bare-LF validation in a single SWAR pass over
+// [begin + resumeOffset, end). Bytes before resumeOffset were
+// already proven clean by an earlier call for this line. On
+// kNeedMore, nextResume rechecks the final byte so a CRLF split
+// across fragments (buffer ending in '\r') is still found.
+static LineScanResult scanLineForCRLF(const char *begin,
+                                      const char *end,
+                                      size_t resumeOffset,
+                                      const char *&crlfOut,
+                                      size_t &nextResume)
+{
+    const size_t len = static_cast<size_t>(end - begin);
+    if (resumeOffset > len)
+        resumeOffset = len;
+    const char *p = begin + resumeOffset;
     while (end - p >= 8)
     {
-        if (wordHasByte(loadWordBytes(p), '\n'))
+        const uint64_t word = loadWordBytes(p);
+        if (wordHasByte(word, '\r') || wordHasByte(word, '\n'))
         {
             for (int i = 0; i < 8; ++i)
             {
                 const char *q = p + i;
-                if (*q == '\n' && (q == origin || q[-1] != '\r'))
-                    return true;
+                if (*q == '\n' && (q == begin || q[-1] != '\r'))
+                    return LineScanResult::kBareLf;
+                if (*q == '\r' && q + 1 < end && q[1] == '\n')
+                {
+                    crlfOut = q;
+                    return LineScanResult::kFound;
+                }
             }
         }
         p += 8;
     }
     for (; p < end; ++p)
     {
-        if (*p == '\n' && (p == origin || p[-1] != '\r'))
-            return true;
+        if (*p == '\n' && (p == begin || p[-1] != '\r'))
+            return LineScanResult::kBareLf;
+        if (*p == '\r' && p + 1 < end && p[1] == '\n')
+        {
+            crlfOut = p;
+            return LineScanResult::kFound;
+        }
     }
-    return false;
+    nextResume = len > 0 ? len - 1 : 0;
+    if (nextResume < resumeOffset)
+        nextResume = resumeOffset;
+    return LineScanResult::kNeedMore;
 }
+
 static bool parseChunkSizeLine(std::string_view line, size_t &out)
 {
     size_t value = 0;
@@ -387,8 +395,13 @@ bool HttpRequestParser::processRequestLine(const char *begin, const char *end)
 void HttpRequestParser::recyclePooledRequest(HttpRequestImpl *p)
 {
     assert(loop_->isInLoopThread());
+    // Objects that carried a large body are dropped instead of
+    // retained: even after reset() shrink-to-fit, keeping up to
+    // kMaxPooledRequests such objects per connection pins the
+    // allocator arenas that served them.
+    const bool retainable = p->content_.capacity() <= 64 * 1024;
     p->reset();
-    if (requestsPool_.size() < kMaxPooledRequests)
+    if (retainable && requestsPool_.size() < kMaxPooledRequests)
     {
         requestsPool_.emplace_back(makeRequestForPool(p));
     }
@@ -430,6 +443,7 @@ void HttpRequestParser::reset()
     currentChunkLength_ = 0;
     headerSectionSize_ = 0;
     headerCount_ = 0;
+    scanResume_ = 0;
     if (requestDeadlineArmed_)
     {
         loop_->invalidateTimer(requestDeadlineTimer_);
@@ -530,38 +544,54 @@ int HttpRequestParser::parseRequestInternal(MsgBuffer *buf)
             }
             case HttpRequestParseStatus::kExpectRequestLine:
             {
-                const char *crlf = findCRLFInBuffer(buf);
-                if (!crlf)
+                const char *begin = buf->peek();
+                const char *end = buf->beginWrite();
+                const char *crlf = nullptr;
+                size_t nextResume = scanResume_;
+                const auto scan = scanLineForCRLF(begin,
+                                                  end,
+                                                  scanResume_,
+                                                  crlf,
+                                                  nextResume);
+                if (scan == LineScanResult::kBareLf)
+                    return -k400BadRequest;
+                if (scan == LineScanResult::kNeedMore)
                 {
-                    if (hasBareLf(buf->peek(), buf->beginWrite()))
-                        return -k400BadRequest;
                     if (buf->readableBytes() >= 64 * 1024) [[unlikely]]
                     {
                         return -k414RequestURITooLarge;
                     }
+                    scanResume_ = nextResume;
                     return 0;
                 }
-                if (hasBareLf(buf->peek(), crlf))
-                    return -k400BadRequest;
-                if (static_cast<size_t>(crlf - buf->peek()) >= 64 * 1024)
+                if (static_cast<size_t>(crlf - begin) >= 64 * 1024)
                 {
                     return -k414RequestURITooLarge;
                 }
-                if (!processRequestLine(buf->peek(), crlf))
+                if (!processRequestLine(begin, crlf))
                 {
                     return -k400BadRequest;
                 }
                 buf->retrieveUntil(crlf + CRLF_LEN);
+                scanResume_ = 0;
                 status_ = HttpRequestParseStatus::kExpectHeaders;
                 continue;
             }
             case HttpRequestParseStatus::kExpectHeaders:
             {
-                const char *crlf = findCRLFInBuffer(buf);
-                if (!crlf)
+                const char *begin = buf->peek();
+                const char *end = buf->beginWrite();
+                const char *crlf = nullptr;
+                size_t nextResume = scanResume_;
+                const auto scan = scanLineForCRLF(begin,
+                                                  end,
+                                                  scanResume_,
+                                                  crlf,
+                                                  nextResume);
+                if (scan == LineScanResult::kBareLf)
+                    return -k400BadRequest;
+                if (scan == LineScanResult::kNeedMore)
                 {
-                    if (hasBareLf(buf->peek(), buf->beginWrite()))
-                        return -k400BadRequest;
                     if (buf->readableBytes() >= 64 * 1024 ||
                         headerSectionSize_ > maxHeaderSectionSize ||
                         buf->readableBytes() >
@@ -569,14 +599,13 @@ int HttpRequestParser::parseRequestInternal(MsgBuffer *buf)
                     {
                         return -k400BadRequest;
                     }
+                    scanResume_ = nextResume;
                     return 0;
                 }
-                if (hasBareLf(buf->peek(), crlf))
-                    return -k400BadRequest;
 
                 const size_t lineWithCrlf =
-                    static_cast<size_t>(crlf - buf->peek()) + CRLF_LEN;
-                if (static_cast<size_t>(crlf - buf->peek()) >= 64 * 1024 ||
+                    static_cast<size_t>(crlf - begin) + CRLF_LEN;
+                if (static_cast<size_t>(crlf - begin) >= 64 * 1024 ||
                     headerSectionSize_ > maxHeaderSectionSize ||
                     lineWithCrlf >
                         maxHeaderSectionSize - headerSectionSize_)
@@ -594,6 +623,7 @@ int HttpRequestParser::parseRequestInternal(MsgBuffer *buf)
                 }
                 headerSectionSize_ += lineWithCrlf;
                 buf->retrieveUntil(crlf + CRLF_LEN);
+                scanResume_ = 0;
                 if (!line.empty())
                     continue;
                 if (request_->getVersion() == Version::kHttp11 &&
@@ -664,12 +694,16 @@ int HttpRequestParser::parseRequestInternal(MsgBuffer *buf)
                         {
                             return -1;
                         }
-                        auto resp = HttpResponse::newHttpResponse();
-                        resp->setStatusCode(k100Continue);
-                        auto httpString =
-                            static_cast<HttpResponseImpl *>(resp.get())
-                                ->renderToBuffer();
-                        connPtr->send(std::move(*httpString));
+                        // Constant 25-byte interim response: no
+                        // response object or render allocation.
+                        static constexpr char k100Http11[] =
+                            "HTTP/1.1 100 Continue\r\n\r\n";
+                        static constexpr char k100Http10[] =
+                            "HTTP/1.0 100 Continue\r\n\r\n";
+                        if (request_->getVersion() == Version::kHttp10)
+                            connPtr->send(k100Http10, sizeof(k100Http10) - 1);
+                        else
+                            connPtr->send(k100Http11, sizeof(k100Http11) - 1);
                     }
                 }
                 else if (!expect.empty())
@@ -797,11 +831,19 @@ int HttpRequestParser::parseRequestInternal(MsgBuffer *buf)
             }
             case HttpRequestParseStatus::kExpectTrailers:
             {
-                const char *crlf = findCRLFInBuffer(buf);
-                if (!crlf)
+                const char *begin = buf->peek();
+                const char *end = buf->beginWrite();
+                const char *crlf = nullptr;
+                size_t nextResume = scanResume_;
+                const auto scan = scanLineForCRLF(begin,
+                                                  end,
+                                                  scanResume_,
+                                                  crlf,
+                                                  nextResume);
+                if (scan == LineScanResult::kBareLf)
+                    return -k400BadRequest;
+                if (scan == LineScanResult::kNeedMore)
                 {
-                    if (hasBareLf(buf->peek(), buf->beginWrite()))
-                        return -k400BadRequest;
                     if (buf->readableBytes() >= 64 * 1024 ||
                         headerSectionSize_ > maxHeaderSectionSize ||
                         buf->readableBytes() >
@@ -809,12 +851,11 @@ int HttpRequestParser::parseRequestInternal(MsgBuffer *buf)
                     {
                         return -k400BadRequest;
                     }
+                    scanResume_ = nextResume;
                     return 0;
                 }
-                if (hasBareLf(buf->peek(), crlf))
-                    return -k400BadRequest;
                 const size_t lineWithCrlf =
-                    static_cast<size_t>(crlf - buf->peek()) + CRLF_LEN;
+                    static_cast<size_t>(crlf - begin) + CRLF_LEN;
                 if (lineWithCrlf > 64 * 1024 ||
                     headerSectionSize_ > maxHeaderSectionSize ||
                     lineWithCrlf > maxHeaderSectionSize - headerSectionSize_)
@@ -825,6 +866,7 @@ int HttpRequestParser::parseRequestInternal(MsgBuffer *buf)
                                             crlf - buf->peek());
                 headerSectionSize_ += lineWithCrlf;
                 buf->retrieveUntil(crlf + CRLF_LEN);
+                scanResume_ = 0;
                 if (!line.empty())
                 {
                     if (headerCount_ >= maxHeaderCount ||
@@ -838,10 +880,12 @@ int HttpRequestParser::parseRequestInternal(MsgBuffer *buf)
 
                 if (!request_->isStreamMode())
                 {
-                    request_->addHeader("content-length",
-                                        std::to_string(
-                                            request_->realContentLength()));
-                    request_->removeHeaderBy("transfer-encoding");
+                    // View-level mutation only: the public addHeader /
+                    // removeHeaderBy would materialize the header map
+                    // on every chunked request.
+                    request_->setContentLengthHeaderView(
+                        request_->realContentLength());
+                    request_->removeHeaderView("transfer-encoding");
                 }
                 status_ = HttpRequestParseStatus::kGotAll;
                 ++requestsCounter_;
@@ -857,11 +901,34 @@ int HttpRequestParser::parseRequestInternal(MsgBuffer *buf)
     return -1;
 }
 
-void HttpRequestParser::pushRequestToPipelining(const HttpRequestPtr &req,
-                                                bool isHeadMethod)
+uint64_t HttpRequestParser::pushRequestToPipelining(const HttpRequestPtr &req,
+                                                    bool isHeadMethod)
 {
     assert(loop_->isInLoopThread());
+    const uint64_t seq =
+        pipeliningBase_ + static_cast<uint64_t>(requestPipelining_.size());
     requestPipelining_.push_back({req, {nullptr, isHeadMethod}});
+    return seq;
+}
+bool HttpRequestParser::pushResponseToPipeliningAt(uint64_t seq,
+                                                   const HttpRequestPtr &req,
+                                                   HttpResponsePtr resp)
+{
+    assert(loop_->isInLoopThread());
+    if (seq >= pipeliningBase_)
+    {
+        const size_t idx =
+            static_cast<size_t>(seq - pipeliningBase_);
+        if (idx < requestPipelining_.size() &&
+            requestPipelining_[idx].first == req)
+        {
+            requestPipelining_[idx].second.first = std::move(resp);
+            return idx == 0;
+        }
+    }
+    // Stale/foreign sequence (should not happen): fall back to the
+    // linear scan rather than dropping the response.
+    return pushResponseToPipelining(req, std::move(resp));
 }
 bool HttpRequestParser::pushResponseToPipelining(const HttpRequestPtr &req,
                                                  HttpResponsePtr resp)
@@ -887,5 +954,6 @@ void HttpRequestParser::popReadyResponses(
     {
         buffer.push_back(std::move(requestPipelining_.front().second));
         requestPipelining_.pop_front();
+        ++pipeliningBase_;
     }
 }

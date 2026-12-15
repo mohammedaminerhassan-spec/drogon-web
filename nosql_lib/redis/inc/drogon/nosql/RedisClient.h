@@ -217,17 +217,22 @@ class DROGON_EXPORT RedisClient
         return prom.get_future().get();
     }
     // Execute a batch of commands (argv per command, binary-safe).
-    // Semantics: commands run in submission order; resultCallback fires
-    // per index (in order) as each reply arrives; the first error
-    // (transport failure, Redis error reply, or cap rejection) fails that
-    // index via exceptionCallback and every later index with the same
-    // error without executing it, exactly as sequential
-    // execCommandAsync chaining would. An empty command list invokes no
-    // callbacks. RedisClientImpl/RedisClientLockFree pipeline the batch
-    // onto one connection when one is ready; the default implementation
-    // (custom subclasses, RedisTransaction fallback paths) chains
-    // execCommandAsync sequentially using formatRedisCommandLiteral(),
-    // inheriting its documented limitations.
+    // Semantics: commands are submitted in order; resultCallback fires
+    // per index (in order) as each reply arrives; the first reported
+    // error fails that index via exceptionCallback and every later index
+    // with the same error. An empty command list invokes no callbacks.
+    // Execution-after-error differs by path (Phase-1 doc fix): the
+    // pipelined RedisClientImpl/RedisClientLockFree paths send the whole
+    // batch onto one connection before replies arrive, so commands after
+    // a *runtime* Redis error reply MAY already have executed on the
+    // server even though their indices report the error; only preset
+    // errors detected before sending (empty/oversize command, queue-full
+    // admission) guarantee later commands never execute. The sequential
+    // default implementation (custom subclasses, RedisTransaction
+    // fallback paths) chains execCommandAsync one reply at a time and
+    // does guarantee later commands are not executed after the first
+    // error; it uses formatRedisCommandLiteral(), inheriting its
+    // documented limitations (spaces split, NUL truncation).
     virtual void execCommandsBatch(
         const std::vector<std::vector<std::string>> &commands,
         RedisBatchResultCallback &&resultCallback,

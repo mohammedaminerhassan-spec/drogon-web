@@ -43,19 +43,27 @@ using namespace trantor;
 
 namespace internal
 {
+// kTLS socket-BIO mode is the default when compiled in: it
+// removes the memory-BIO double copy of every TLS byte, and the
+// kernel silently stays in user-space crypto when it cannot take
+// the connection over after the handshake. The environment
+// variable is now an emergency opt-out
+// (TRANTOR_OPENSSL_KTLS=0/false/off/no); any other value, or an
+// unset variable, keeps kTLS enabled. Setup failure at
+// SSL_set_fd time still falls back to memory BIOs.
 static bool ktlsRequestedByEnvironment()
 {
     static const bool requested = []() {
         const char *value = std::getenv("TRANTOR_OPENSSL_KTLS");
         if (value == nullptr)
-            return false;
-        return std::strcmp(value, "1") == 0 ||
-               std::strcmp(value, "true") == 0 ||
-               std::strcmp(value, "TRUE") == 0 ||
-               std::strcmp(value, "on") == 0 ||
-               std::strcmp(value, "ON") == 0 ||
-               std::strcmp(value, "yes") == 0 ||
-               std::strcmp(value, "YES") == 0;
+            return true;
+        return !(std::strcmp(value, "0") == 0 ||
+                 std::strcmp(value, "false") == 0 ||
+                 std::strcmp(value, "FALSE") == 0 ||
+                 std::strcmp(value, "off") == 0 ||
+                 std::strcmp(value, "OFF") == 0 ||
+                 std::strcmp(value, "no") == 0 ||
+                 std::strcmp(value, "NO") == 0);
     }();
     return requested;
 }
@@ -500,6 +508,27 @@ struct SSLContext
     bool allowBrokenChain{false};
     bool requestClientCertificate{false};
     bool requireClientCertificate{false};
+    // Single-entry SNI server-certificate cache: the provider is
+    // consulted per handshake, but the PEM it returns for a given
+    // SNI is parsed only once and the parsed leaf/chain/key are
+    // re-applied (by refcount) to each new SSL. Keyed by the exact
+    // certificate+key PEM strings, so a provider returning new
+    // material transparently replaces the entry.
+    mutable std::mutex serverCertCacheMutex;
+    mutable std::string serverCertCacheCertPem;
+    mutable std::string serverCertCacheKeyPem;
+    mutable X509 *serverCertCacheLeaf{nullptr};
+    mutable std::vector<X509 *> serverCertCacheChain;
+    mutable EVP_PKEY *serverCertCacheKey{nullptr};
+    ~SSLContext()
+    {
+        if (serverCertCacheLeaf != nullptr)
+            X509_free(serverCertCacheLeaf);
+        for (auto *chainCert : serverCertCacheChain)
+            X509_free(chainCert);
+        if (serverCertCacheKey != nullptr)
+            EVP_PKEY_free(serverCertCacheKey);
+    }
 };
 
 struct OpenSSLCertificate : public Certificate
@@ -646,54 +675,90 @@ bool loadCertificatePem(SSL_CTX *ctx,
     return SSL_CTX_check_private_key(ctx) == 1;
 }
 
-bool loadCertificatePem(SSL *ssl,
-                        const std::string &certificatePem,
-                        const std::string &privateKeyPem)
+// Parse-once-apply-many variant of the former per-connection
+// loadCertificatePem(SSL*): see the single-entry cache on
+// SSLContext. The cache lock is held across apply so the parsed
+// objects cannot be replaced mid-apply by another thread; the
+// SSL_* calls only incref, so releasing the lock afterwards is
+// safe against later replacement.
+bool applyCachedServerCertificate(SSL *ssl,
+                                  SSLContext *ctx,
+                                  const std::string &certificatePem,
+                                  const std::string &privateKeyPem)
 {
+    const std::string &keyPem =
+        privateKeyPem.empty() ? certificatePem : privateKeyPem;
+    std::lock_guard<std::mutex> lock(ctx->serverCertCacheMutex);
+    const auto applyRefs = [&]() -> bool {
+        if (SSL_use_certificate(ssl, ctx->serverCertCacheLeaf) != 1)
+            return false;
+        if (SSL_clear_chain_certs(ssl) != 1)
+            return false;
+        for (auto *chainCert : ctx->serverCertCacheChain)
+        {
+            if (SSL_add1_chain_cert(ssl, chainCert) != 1)
+                return false;
+        }
+        if (SSL_use_PrivateKey(ssl, ctx->serverCertCacheKey) != 1)
+            return false;
+        return SSL_check_private_key(ssl) == 1;
+    };
+    if (ctx->serverCertCacheLeaf != nullptr &&
+        ctx->serverCertCacheKey != nullptr &&
+        ctx->serverCertCacheCertPem == certificatePem &&
+        ctx->serverCertCacheKeyPem == keyPem)
+    {
+        return applyRefs();
+    }
     BIO *certBio = BIO_new_mem_buf(certificatePem.data(),
                                    static_cast<int>(certificatePem.size()));
     if (!certBio)
         return false;
     X509 *leaf = PEM_read_bio_X509_AUX(certBio, nullptr, nullptr, nullptr);
-    if (!leaf || SSL_use_certificate(ssl, leaf) != 1)
-    {
-        X509_free(leaf);
-        BIO_free(certBio);
-        return false;
-    }
-    X509_free(leaf);
-    if (SSL_clear_chain_certs(ssl) != 1)
+    if (!leaf)
     {
         BIO_free(certBio);
         return false;
     }
-    while (X509 *chain = PEM_read_bio_X509(certBio, nullptr, nullptr, nullptr))
+    std::vector<X509 *> chain;
+    while (X509 *chainCert =
+               PEM_read_bio_X509(certBio, nullptr, nullptr, nullptr))
     {
-        if (SSL_add1_chain_cert(ssl, chain) != 1)
-        {
-            X509_free(chain);
-            BIO_free(certBio);
-            return false;
-        }
-        X509_free(chain);
+        chain.push_back(chainCert);
     }
     ERR_clear_error();
     BIO_free(certBio);
 
-    const auto &keyPem = privateKeyPem.empty() ? certificatePem : privateKeyPem;
     BIO *keyBio =
         BIO_new_mem_buf(keyPem.data(), static_cast<int>(keyPem.size()));
     if (!keyBio)
-        return false;
-    EVP_PKEY *key = PEM_read_bio_PrivateKey(keyBio, nullptr, nullptr, nullptr);
-    BIO_free(keyBio);
-    if (!key || SSL_use_PrivateKey(ssl, key) != 1)
     {
-        EVP_PKEY_free(key);
+        X509_free(leaf);
+        for (auto *chainCert : chain)
+            X509_free(chainCert);
         return false;
     }
-    EVP_PKEY_free(key);
-    return SSL_check_private_key(ssl) == 1;
+    EVP_PKEY *key = PEM_read_bio_PrivateKey(keyBio, nullptr, nullptr, nullptr);
+    BIO_free(keyBio);
+    if (!key)
+    {
+        X509_free(leaf);
+        for (auto *chainCert : chain)
+            X509_free(chainCert);
+        return false;
+    }
+    if (ctx->serverCertCacheLeaf != nullptr)
+        X509_free(ctx->serverCertCacheLeaf);
+    for (auto *chainCert : ctx->serverCertCacheChain)
+        X509_free(chainCert);
+    if (ctx->serverCertCacheKey != nullptr)
+        EVP_PKEY_free(ctx->serverCertCacheKey);
+    ctx->serverCertCacheLeaf = leaf;
+    ctx->serverCertCacheChain = std::move(chain);
+    ctx->serverCertCacheKey = key;
+    ctx->serverCertCacheCertPem = certificatePem;
+    ctx->serverCertCacheKeyPem = keyPem;
+    return applyRefs();
 }
 
 int acceptUnverifiedPeerCertificate(int, X509_STORE_CTX *storeCtx)
@@ -1420,9 +1485,10 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
                 contextPtr_->certificateProvider(name ? name : "");
             if (!certificate.certificatePem.empty() &&
                 !certificate.privateKeyPem.empty() &&
-                loadCertificatePem(ssl_,
-                                   certificate.certificatePem,
-                                   certificate.privateKeyPem))
+                applyCachedServerCertificate(ssl_,
+                                             contextPtr_.get(),
+                                             certificate.certificatePem,
+                                             certificate.privateKeyPem))
             {
                 serverCertificateValid_ = true;
                 return SSL_TLSEXT_ERR_OK;

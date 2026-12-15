@@ -17,6 +17,59 @@ namespace nosql
 namespace
 {
 constexpr size_t kMaxErrorExcerpt = 512;
+// Payload byte estimate for BoundedExecutor byte admission. Estimate
+// only: ~64 bytes per JsonValue node plus string/key bytes, explicit
+// stack (no recursion), saturated above the executor limit.
+size_t estimateJsonPayloadBytes(const JsonValue &value)
+{
+    constexpr size_t kSaturation = 256 * 1024 * 1024;
+    size_t total = 0;
+    std::vector<const JsonValue *> stack;
+    stack.push_back(&value);
+    while (!stack.empty())
+    {
+        const JsonValue *node = stack.back();
+        stack.pop_back();
+        total += 64;
+        if (total >= kSaturation)
+        {
+            return total;
+        }
+        if (node->isString())
+        {
+            total += node->asStringView().size();
+        }
+        else if (node->isObject())
+        {
+            for (const auto &member : node->members())
+            {
+                total += member.first.size();
+                stack.push_back(&member.second);
+            }
+        }
+        else if (node->isArray())
+        {
+            for (const auto &element : node->elements())
+            {
+                stack.push_back(&element);
+            }
+        }
+    }
+    return total;
+}
+size_t estimateJsonPayloadBytes(const std::vector<JsonValue> &values)
+{
+    size_t total = 0;
+    for (const auto &value : values)
+    {
+        total += estimateJsonPayloadBytes(value);
+        if (total >= 256 * 1024 * 1024)
+        {
+            break;
+        }
+    }
+    return total;
+}
 constexpr size_t kMaxBulkOperations = 100000;
 
 std::string excerpt(std::string_view body)
@@ -257,7 +310,8 @@ void ElasticsearchClientImpl::runOp(
 void ElasticsearchClientImpl::launch(
     ElasticsearchResultCallback &&resultCallback,
     ElasticsearchExceptionCallback &&exceptionCallback,
-    Operation operation)
+    Operation operation,
+    size_t payloadBytes)
 {
     const bool counted = options_.maxInFlight > 0;
     if (counted && inFlightOps_.fetch_add(1) >= options_.maxInFlight)
@@ -291,7 +345,8 @@ void ElasticsearchClientImpl::launch(
             {
                 self->inFlightOps_.fetch_sub(1);
             }
-        });
+        },
+        payloadBytes);
     if (!submitted)
     {
         if (counted)
@@ -536,7 +591,8 @@ void ElasticsearchClientImpl::createIndex(
     ElasticsearchExceptionCallback &&exceptionCallback)
 {
     launch(std::move(resultCallback), std::move(exceptionCallback),
-           [this, index, settings]() { return doCreateIndex(index, settings); });
+           [this, index, settings]() { return doCreateIndex(index, settings); },
+           estimateJsonPayloadBytes(settings) + index.size());
 }
 void ElasticsearchClientImpl::deleteIndex(
     const std::string &index,
@@ -564,7 +620,9 @@ void ElasticsearchClientImpl::indexDocument(
     launch(std::move(resultCallback), std::move(exceptionCallback),
            [this, index, id, document]() {
                return doIndexDocument(index, id, document);
-           });
+           },
+           estimateJsonPayloadBytes(document) + index.size() +
+               id.size());
 }
 void ElasticsearchClientImpl::getDocument(
     const std::string &index,
@@ -585,7 +643,8 @@ void ElasticsearchClientImpl::updateDocument(
     launch(std::move(resultCallback), std::move(exceptionCallback),
            [this, index, id, update]() {
                return doUpdateDocument(index, id, update);
-           });
+           },
+           estimateJsonPayloadBytes(update) + index.size() + id.size());
 }
 void ElasticsearchClientImpl::deleteDocument(
     const std::string &index,
@@ -603,7 +662,8 @@ void ElasticsearchClientImpl::search(
     ElasticsearchExceptionCallback &&exceptionCallback)
 {
     launch(std::move(resultCallback), std::move(exceptionCallback),
-           [this, index, query]() { return doSearch(index, query); });
+           [this, index, query]() { return doSearch(index, query); },
+           estimateJsonPayloadBytes(query) + index.size());
 }
 void ElasticsearchClientImpl::count(
     const std::string &index,
@@ -612,7 +672,8 @@ void ElasticsearchClientImpl::count(
     ElasticsearchExceptionCallback &&exceptionCallback)
 {
     launch(std::move(resultCallback), std::move(exceptionCallback),
-           [this, index, query]() { return doCount(index, query); });
+           [this, index, query]() { return doCount(index, query); },
+           estimateJsonPayloadBytes(query) + index.size());
 }
 void ElasticsearchClientImpl::bulk(
     const std::string &index,
@@ -621,7 +682,8 @@ void ElasticsearchClientImpl::bulk(
     ElasticsearchExceptionCallback &&exceptionCallback)
 {
     launch(std::move(resultCallback), std::move(exceptionCallback),
-           [this, index, operations]() { return doBulk(index, operations); });
+           [this, index, operations]() { return doBulk(index, operations); },
+           estimateJsonPayloadBytes(operations) + index.size());
 }
 void ElasticsearchClientImpl::bulkRaw(
     const std::string &index,
@@ -629,10 +691,12 @@ void ElasticsearchClientImpl::bulkRaw(
     ElasticsearchResultCallback &&resultCallback,
     ElasticsearchExceptionCallback &&exceptionCallback)
 {
+    const size_t payloadBytes = ndjsonBody.size() + index.size();
     launch(std::move(resultCallback), std::move(exceptionCallback),
            [this, index, ndjsonBody = std::move(ndjsonBody)]() mutable {
                return doBulkRaw(index, std::move(ndjsonBody));
-           });
+           },
+           payloadBytes);
 }
 
 }

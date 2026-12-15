@@ -339,6 +339,20 @@ AzureBlobClient::AzureBlobClient(AzureBlobConfig config,
     {
         defaultClient_ = HttpClient::newHttpClient(endpoint_);
     }
+    if (config_.ssrfGuardEnabled && defaultClient_)
+    {
+        defaultClient_->setSsrfPolicy(config_.ssrfPolicy);
+    }
+    if (!config_.accountKeyBase64.empty())
+        accountKeyBytes_ = decodeAccountKey(config_.accountKeyBase64);
+}
+
+void AzureBlobClient::setSsrfPolicy(const security::SsrfPolicy &policy)
+{
+    config_.ssrfPolicy = policy;
+    config_.ssrfGuardEnabled = true;
+    if (defaultClient_)
+        defaultClient_->setSsrfPolicy(policy);
 }
 
 AzureBlobClient::AzureBlobClient(AzureBlobConfig config)
@@ -423,13 +437,13 @@ HttpRequestPtr AzureBlobClient::buildSignedRequest(
     stringToSign.append(
         canonicalResource(config_.accountName, container, blob, query));
 
-    const std::string keyBytes = decodeAccountKey(config_.accountKeyBase64);
-    if (keyBytes.empty())
+    if (accountKeyBytes_.empty())
     {
         errorOut = "account key is not valid base64";
         return nullptr;
     }
-    const std::string signature = signStringToSign(keyBytes, stringToSign);
+    const std::string signature =
+        signStringToSign(accountKeyBytes_, stringToSign);
 
     const std::string encodedBlob = encodeBlobName(blob);
     std::string wirePath = pathPrefix_ + "/" +
@@ -629,10 +643,10 @@ std::string AzureBlobClient::generateSasUrl(
     stringToSign.push_back('b');
     stringToSign.push_back('\n');
 
-    const std::string keyBytes = decodeAccountKey(config_.accountKeyBase64);
-    if (keyBytes.empty())
+    if (accountKeyBytes_.empty())
         return {};
-    const std::string signature = signStringToSign(keyBytes, stringToSign);
+    const std::string signature =
+        signStringToSign(accountKeyBytes_, stringToSign);
 
     std::string url = endpoint_;
     while (!url.empty() && url.back() == '/')

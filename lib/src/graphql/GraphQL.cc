@@ -1858,6 +1858,7 @@ void GraphQLSchema::addType(std::string name,
     GraphQLObjectType objectType;
     objectType.name = name;
     objectType.fields = std::move(fields);
+    objectType.buildFieldIndex();
     types_[name] = std::move(objectType);
 }
 
@@ -1894,6 +1895,7 @@ void GraphQLSchema::addField(std::string_view typeName,
         GraphQLObjectType objectType;
         objectType.name = std::string(typeName);
         objectType.fields.push_back(std::move(field));
+        objectType.buildFieldIndex();
         types_[objectType.name] = std::move(objectType);
         return;
     }
@@ -1901,11 +1903,14 @@ void GraphQLSchema::addField(std::string_view typeName,
     {
         if (existing.name == field.name)
         {
+            // Index entry (name -> this slot) is unchanged.
             existing = std::move(field);
             return;
         }
     }
     it->second.fields.push_back(std::move(field));
+    const GraphQLField &stored = it->second.fields.back();
+    it->second.fieldIndex_[stored.name] = it->second.fields.size() - 1;
 }
 
 const GraphQLObjectType *GraphQLSchema::findType(
@@ -2020,7 +2025,9 @@ class Executor
                     }
                     else
                     {
-                        variables_[def.name] = &value;
+                        variables_[def.name] =
+                            std::shared_ptr<const JsonValue>(
+                                &value, [](const JsonValue *) {});
                     }
                     continue;
                 }
@@ -2039,9 +2046,9 @@ class Executor
                 {
                     JsonValue wrapped(JsonValue::Type::Array);
                     wrapped.append(value);
-                    auto inserted =
-                        ownedVariables_.emplace(def.name, std::move(wrapped));
-                    variables_[def.name] = &inserted.first->second;
+                    variables_[def.name] =
+                        std::make_shared<const JsonValue>(
+                            std::move(wrapped));
                 }
                 else
                 {
@@ -2061,9 +2068,9 @@ class Executor
                                  def.type.toString());
                         continue;
                     }
-                    auto inserted = ownedVariables_.emplace(
-                        def.name, std::move(converted));
-                    variables_[def.name] = &inserted.first->second;
+                    variables_[def.name] =
+                        std::make_shared<const JsonValue>(
+                            std::move(converted));
                     continue;
                 }
                 addError("Variable " + quotedName(def.name) +
@@ -2081,7 +2088,8 @@ class Executor
             }
             else
             {
-                variables_[def.name] = &nullValue_;
+                variables_[def.name] = std::shared_ptr<const JsonValue>(
+                    &nullValue_, [](const JsonValue *) {});
             }
         }
         return errors_.size() != errorsBefore ||
@@ -2774,8 +2782,14 @@ class Executor
              const FragmentDefinition *,
              std::less<>>
         fragments_;
-    std::map<std::string_view, const JsonValue *, std::less<>> variables_;
-    std::map<std::string_view, JsonValue, std::less<>> ownedVariables_;
+    // Provided values alias the caller's JsonValue (no-op deleter;
+    // params outlive the executor). Wrapped/default values are
+    // owned via shared_ptr. Substitution copies only at the point
+    // a value is materialized into the result tree.
+    std::map<std::string_view,
+             std::shared_ptr<const JsonValue>,
+             std::less<>>
+        variables_;
     JsonValue errors_{JsonValue::Type::Array};
     bool truncatedErrors_{false};
     bool budgetReported_{false};

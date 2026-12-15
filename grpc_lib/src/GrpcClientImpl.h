@@ -99,6 +99,21 @@ void deliverGrpcFinished(const GrpcFinishedCallback &callback,
                          const GrpcResult &result);
 void deliverGrpcException(const GrpcExceptionCallback &callback,
                           const GrpcException &error);
+void enqueueGrpcDelivery(const std::shared_ptr<GrpcDeliveryCore> &core,
+                         std::function<void()> work);
+void deliverGrpcBytesResult(const std::shared_ptr<GrpcDeliveryCore> &core,
+                            const GrpcBytesResultCallback &callback,
+                            std::string bytes,
+                            const GrpcResult &result);
+void deliverGrpcMessage(const std::shared_ptr<GrpcDeliveryCore> &core,
+                        const GrpcBytesMessageCallback &callback,
+                        std::string bytes);
+void deliverGrpcFinished(const std::shared_ptr<GrpcDeliveryCore> &core,
+                         const GrpcFinishedCallback &callback,
+                         const GrpcResult &result);
+void deliverGrpcException(const std::shared_ptr<GrpcDeliveryCore> &core,
+                          const GrpcExceptionCallback &callback,
+                          const GrpcException &error);
 class GrpcUnaryCallState final
     : public GrpcCallBase,
       public std::enable_shared_from_this<GrpcUnaryCallState>
@@ -112,7 +127,8 @@ class GrpcUnaryCallState final
                        std::shared_ptr<std::atomic<bool>> shuttingDown,
                        int64_t maxResponseBytes,
                        GrpcBytesResultCallback resultCallback,
-                       GrpcExceptionCallback exceptionCallback);
+                       GrpcExceptionCallback exceptionCallback,
+                       std::shared_ptr<GrpcDeliveryCore> deliveryCore);
     bool start(std::string requestBytes);
     std::optional<GrpcException> takeStartError()
     {
@@ -137,11 +153,13 @@ class GrpcUnaryCallState final
     int64_t maxResponseBytes_;
     GrpcBytesResultCallback resultCallback_;
     GrpcExceptionCallback exceptionCallback_;
+    std::shared_ptr<GrpcDeliveryCore> deliveryCore_;
     std::optional<GrpcException> startError_;
 
     std::unique_ptr<::grpc::ClientContext> context_;
     std::unique_ptr<::grpc::ClientAsyncResponseReader<::grpc::ByteBuffer>>
         reader_;
+    std::string requestBytes_;
     ::grpc::ByteBuffer requestBuffer_;
     ::grpc::ByteBuffer responseBuffer_;
     ::grpc::Status status_;
@@ -162,7 +180,8 @@ class GrpcServerStreamCallState final
         int64_t maxResponseBytes,
         GrpcBytesMessageCallback messageCallback,
         GrpcFinishedCallback finishedCallback,
-        GrpcExceptionCallback exceptionCallback);
+        GrpcExceptionCallback exceptionCallback,
+        std::shared_ptr<GrpcDeliveryCore> deliveryCore);
 
     bool start(std::string requestBytes);
     std::optional<GrpcException> takeStartError()
@@ -203,6 +222,8 @@ class GrpcServerStreamCallState final
     GrpcBytesMessageCallback messageCallback_;
     GrpcFinishedCallback finishedCallback_;
     GrpcExceptionCallback exceptionCallback_;
+    std::shared_ptr<GrpcDeliveryCore> deliveryCore_;
+    std::optional<GrpcException> terminalError_;
 
     std::unique_ptr<::grpc::ClientContext> context_;
     std::unique_ptr<::grpc::ClientAsyncReaderWriter<::grpc::ByteBuffer,
@@ -230,7 +251,8 @@ class GrpcClientStreamCallState final
         int64_t maxRequestBytes,
         int64_t maxResponseBytes,
         GrpcBytesResultCallback resultCallback,
-        GrpcExceptionCallback exceptionCallback);
+        GrpcExceptionCallback exceptionCallback,
+        std::shared_ptr<GrpcDeliveryCore> deliveryCore);
 
     bool start();
     std::optional<GrpcException> takeStartError()
@@ -263,6 +285,7 @@ class GrpcClientStreamCallState final
     int64_t maxResponseBytes_;
     GrpcBytesResultCallback resultCallback_;
     GrpcExceptionCallback exceptionCallback_;
+    std::shared_ptr<GrpcDeliveryCore> deliveryCore_;
 
     std::unique_ptr<::grpc::ClientContext> context_;
     std::unique_ptr<::grpc::ClientAsyncReaderWriter<::grpc::ByteBuffer,
@@ -301,7 +324,8 @@ class GrpcBidiStreamCallState final
         int64_t maxResponseBytes,
         GrpcBytesMessageCallback messageCallback,
         GrpcFinishedCallback finishedCallback,
-        GrpcExceptionCallback exceptionCallback);
+        GrpcExceptionCallback exceptionCallback,
+        std::shared_ptr<GrpcDeliveryCore> deliveryCore);
 
     bool start();
     std::optional<GrpcException> takeStartError()
@@ -336,6 +360,7 @@ class GrpcBidiStreamCallState final
     GrpcBytesMessageCallback messageCallback_;
     GrpcFinishedCallback finishedCallback_;
     GrpcExceptionCallback exceptionCallback_;
+    std::shared_ptr<GrpcDeliveryCore> deliveryCore_;
 
     std::unique_ptr<::grpc::ClientContext> context_;
     std::unique_ptr<::grpc::ClientAsyncReaderWriter<::grpc::ByteBuffer,
@@ -345,6 +370,7 @@ class GrpcBidiStreamCallState final
     ::grpc::Status status_;
 
     std::mutex mutex_;
+    std::optional<GrpcException> terminalError_;
     std::deque<std::string> pendingWrites_;
     std::size_t pendingWriteBytes_{0};
     bool started_{false};

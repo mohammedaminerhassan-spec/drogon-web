@@ -1,5 +1,7 @@
 #include "TokenBucketRateLimiter.h"
 
+#include <stdexcept>
+
 using namespace drogon;
 
 TokenBucketRateLimiter::TokenBucketRateLimiter(
@@ -10,6 +12,11 @@ TokenBucketRateLimiter::TokenBucketRateLimiter(
       timeUnit_(timeUnit),
       tokens_((double)capacity_)
 {
+    if (!(timeUnit_.count() > 0.0))
+    {
+        throw std::invalid_argument(
+            "TokenBucketRateLimiter: timeUnit must be positive");
+    }
 }
 bool TokenBucketRateLimiter::isAllowed()
 {
@@ -20,7 +27,7 @@ bool TokenBucketRateLimiter::isAllowed()
     if (tokens_ > capacity_)
         tokens_ = (double)capacity_;
     lastTime_ = now;
-    if (tokens_ > 1.0)
+    if (tokens_ >= 1.0)
     {
         tokens_ -= 1.0;
         return true;

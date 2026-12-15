@@ -21,6 +21,9 @@ class EpollPoller : public Poller
     virtual void poll(int timeoutMs, ChannelList *activeChannels) override;
     virtual void updateChannel(Channel *channel) override;
     virtual void removeChannel(Channel *channel, bool fdClosed) override;
+#if defined __linux__ || defined _WIN32
+    void resetAfterFork() override;
+#endif
 #ifdef _WIN32
     virtual void postEvent(uint64_t event) override;
     virtual void setEventCallback(const EventCallback &cb) override
@@ -40,6 +43,12 @@ class EpollPoller : public Poller
     int epollfd_;
 #endif
     EventList events_;
+    // Intrusive registry of channels known to this poller, so
+    // resetAfterFork() can re-register them on a fresh epoll fd
+    // (an inherited epoll instance is shared with the parent).
+    Channel *registeredHead_{nullptr};
+    void linkChannel(Channel *channel);
+    void unlinkChannel(Channel *channel);
     void update(int operation, Channel *channel);
 #ifndef NDEBUG
     using ChannelMap = std::map<int, Channel *>;

@@ -37,6 +37,11 @@ std::string create::detail()
 
 void create::handleCommand(std::vector<std::string> &parameters)
 {
+    if (parameters.empty() || parameters[0].empty())
+    {
+        std::cout << ARGS_ERROR_STR << std::endl;
+        return;
+    }
     auto createObjName = parameters[0];
     createObjName = std::string("create_") + createObjName;
     parameters[0] = createObjName;

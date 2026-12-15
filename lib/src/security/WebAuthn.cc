@@ -1256,6 +1256,22 @@ bool InMemoryWebAuthnCredentialStore::updateSignCount(
     return true;
 }
 
+bool InMemoryWebAuthnCredentialStore::casSignCount(
+    std::string_view credentialIdBytes,
+    uint32_t expectedSignCount,
+    uint32_t nextSignCount)
+{
+    // Single lock hold: compare and swap atomically, so two concurrent
+    // assertions carrying the same sign count cannot both persist.
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto found = entries_.find(std::string(credentialIdBytes));
+    if (found == entries_.end() ||
+        found->second.signCount != expectedSignCount)
+        return false;
+    found->second.signCount = nextSignCount;
+    return true;
+}
+
 WebAuthnAssertionResult verifyAssertionWithStore(
     const WebAuthnAssertionRequest &request,
     std::string_view credentialIdBytes,
@@ -1291,7 +1307,9 @@ WebAuthnAssertionResult verifyAssertionWithStore(
         const bool counterActive =
             result.signCount != 0 || params.storedSignCount != 0;
         if (counterActive &&
-            !store.updateSignCount(credentialIdBytes, result.signCount))
+            !store.casSignCount(credentialIdBytes,
+                                params.storedSignCount,
+                                result.signCount))
         {
             result.ok = false;
             result.error = "signature counter could not be persisted";

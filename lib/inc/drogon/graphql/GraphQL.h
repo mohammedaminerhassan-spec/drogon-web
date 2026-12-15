@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 #ifdef __cpp_impl_coroutine
 #include <drogon/utils/coroutine.h>
@@ -115,13 +116,42 @@ struct GraphQLObjectType
 {
     std::string name;
     std::vector<GraphQLField> fields;
+    // Field-name -> index into fields, built by GraphQLSchema at
+    // registration time. Stores indices (not pointers) so copying
+    // or moving the schema/object keeps the index valid. Keys are
+    // owned strings; heterogeneous lookup by string_view allocates
+    // nothing.
+    std::unordered_map<std::string,
+                       std::size_t,
+                       std::hash<std::string_view>,
+                       std::equal_to<>>
+        fieldIndex_;
+    void buildFieldIndex()
+    {
+        fieldIndex_.clear();
+        fieldIndex_.reserve(fields.size() * 2);
+        for (std::size_t i = 0; i < fields.size(); ++i)
+        {
+            // First occurrence wins (matches the former linear scan).
+            fieldIndex_.emplace(fields[i].name, i);
+        }
+    }
     const GraphQLField *findField(std::string_view fieldName) const noexcept
     {
-        for (const GraphQLField &field : fields)
+        const auto it = fieldIndex_.find(fieldName);
+        if (it != fieldIndex_.end())
         {
-            if (std::string_view(field.name) == fieldName)
+            return &fields[it->second];
+        }
+        if (fieldIndex_.empty())
+        {
+            // Manually-constructed object without a built index.
+            for (const GraphQLField &field : fields)
             {
-                return &field;
+                if (std::string_view(field.name) == fieldName)
+                {
+                    return &field;
+                }
             }
         }
         return nullptr;

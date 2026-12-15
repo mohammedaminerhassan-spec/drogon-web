@@ -24,6 +24,16 @@ class PostgreSQLResultImpl : public ResultImpl
                 (str != nullptr && str[0] != '\0')
                     ? static_cast<SizeType>(atol(str))
                     : 0;
+            const int fieldCount = PQnfields(result_.get());
+            columnIndex_.reserve(fieldCount > 0 ? fieldCount : 0);
+            for (int i = 0; i < fieldCount; ++i)
+            {
+                const char *name = PQfname(result_.get(), i);
+                if (name != nullptr)
+                {
+                    columnIndex_.emplace(std::string_view{name}, i);
+                }
+            }
         }
     }
 
@@ -40,6 +50,11 @@ class PostgreSQLResultImpl : public ResultImpl
   private:
     std::shared_ptr<PGresult> result_;
     SizeType affectedRows_{0};
+    std::unordered_map<std::string_view,
+                       int,
+                       detail::CaseInsensitiveHash,
+                       detail::CaseInsensitiveEq>
+        columnIndex_;
 };
 
 }

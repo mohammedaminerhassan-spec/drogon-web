@@ -1,6 +1,8 @@
 #include <drogon/plugins/JwtAuth.h>
 #include <drogon/security/SecureString.h>
 #include <drogon/utils/Utilities.h>
+#include <trantor/net/EventLoop.h>
+#include <trantor/utils/ConcurrentTaskQueue.h>
 #include <trantor/utils/Logger.h>
 #include <any>
 #include <atomic>
@@ -9,6 +11,7 @@
 #include <iterator>
 #include <mutex>
 #include <optional>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -59,6 +62,101 @@ std::optional<std::string_view> bearerToken(std::string_view header)
         token.find_first_of(" \t") != std::string_view::npos)
         return std::nullopt;
     return token;
+}
+
+// Reads only the unverified header alg, to decide whether the
+// expensive asymmetric verification should be offloaded. Failure
+// maps to the inline path, which produces the authoritative error.
+std::optional<security::JwtAlgorithm> peekJwtAlgorithm(
+    std::string_view token) noexcept
+{
+    try
+    {
+        const std::size_t dot = token.find('.');
+        if (dot == std::string_view::npos || dot == 0)
+            return std::nullopt;
+        const auto headerJson =
+            security::base64UrlDecodeStrict(token.substr(0, dot));
+        if (!headerJson)
+            return std::nullopt;
+        JsonValue header;
+        std::string parseError;
+        if (!JsonValue::tryParse(*headerJson, header, &parseError) ||
+            !header.isObject() || !header.isMember("alg") ||
+            !header["alg"].isString())
+            return std::nullopt;
+        return security::jwtAlgorithmFromString(header["alg"].asString());
+    }
+    catch (...)
+    {
+        return std::nullopt;
+    }
+}
+
+// Process-wide worker queue for asymmetric JWT verification,
+// intentionally leaked: filter instances are framework-owned and
+// may come and go, while queued verifications must never outlive a
+// queue they were submitted to. Threads are reclaimed by the OS at
+// process exit (same pattern as the NoSQL BoundedExecutor).
+trantor::ConcurrentTaskQueue &jwtVerifyQueue()
+{
+    static trantor::ConcurrentTaskQueue *queue = []() {
+        unsigned hc = std::thread::hardware_concurrency();
+        std::size_t workers = 4;
+        if (hc != 0)
+        {
+            workers = hc / 2;
+            if (workers < 2)
+                workers = 2;
+            if (workers > 8)
+                workers = 8;
+        }
+        return new trantor::ConcurrentTaskQueue(workers, "jwt-verify");
+    }();
+    return *queue;
+}
+
+// Shared tail of doFilter: runs on the request loop thread in both
+// the inline and offloaded paths (resumed via queueInLoop after
+// off-loop verification), so response creation, request attribute
+// insertion, logging, and chain continuation keep their original
+// thread affinity.
+void finishVerified(const HttpRequestPtr &req,
+                    security::JwtVerifyResult &&verified,
+                    FilterCallback &fcb,
+                    FilterChainCallback &fccb)
+{
+    if (!verified)
+    {
+        LOG_WARN << "JwtAuthFilter: rejected token (" << verified.error
+                 << ")";
+        auto resp = makeTextResponse(k401Unauthorized, "Unauthorized");
+        resp->addHeader("WWW-Authenticate",
+                        "Bearer error=\"invalid_token\"");
+        fcb(std::move(resp));
+        return;
+    }
+    auto attributes = req->attributes();
+    if (attributes)
+    {
+        attributes->insert(std::string(kJwtClaimsAttribute),
+                           std::any(verified.claims));
+        attributes->insert(std::string(kJwtHeaderAttribute),
+                           std::any(verified.header));
+        std::optional<std::string> subject;
+        if (verified.claims.isObject() &&
+            verified.claims.isMember("sub") &&
+            verified.claims["sub"].isString())
+        {
+            subject = verified.claims["sub"].asString();
+        }
+        if (subject)
+        {
+            attributes->insert(std::string(kJwtSubjectAttribute),
+                               std::any(std::move(*subject)));
+        }
+    }
+    fccb();
 }
 
 std::optional<std::string> jsonString(const JsonValue &object,
@@ -297,39 +395,49 @@ void JwtAuthFilter::doFilter(const HttpRequestPtr &req,
         fcb(makeTextResponse(k401Unauthorized, "Unauthorized"));
         return;
     }
-    security::JwtVerifyResult verified =
-        security::decodeAndVerify(*token, cfg->keyResolver, cfg->expected);
-    if (!verified)
+    // Asymmetric verification (public-key crypto) runs off the IO
+    // loop on the shared jwt-verify queue; HS256 (one HMAC) and any
+    // token whose alg cannot be peeked or is not allowed stay
+    // inline. The continuation callbacks are movable std::function
+    // values (HttpFilterBase::invoke wraps them in shared state);
+    // they are moved into the task and invoked only from
+    // finishVerified on this loop thread via queueInLoop. The
+    // request and configuration snapshot are held by shared_ptr in
+    // the captures, so nothing here depends on filter-instance
+    // lifetime. Off-loop verification uses only thread-safe inputs:
+    // an immutable config snapshot, a copied token string, and
+    // decodeAndVerify over local values (shared EVP_PKEY objects
+    // are only read, as in the pre-existing global EVP cache).
+    const auto peekedAlg = peekJwtAlgorithm(*token);
+    trantor::EventLoop *loop =
+        trantor::EventLoop::getEventLoopOfCurrentThread();
+    const bool offload = peekedAlg &&
+                         *peekedAlg != security::JwtAlgorithm::HS256 &&
+                         cfg->expected.allowedAlgorithms.count(*peekedAlg) !=
+                             0 &&
+                         loop != nullptr;
+    if (!offload)
     {
-        LOG_WARN << "JwtAuthFilter: rejected token (" << verified.error
-                 << ")";
-        auto resp = makeTextResponse(k401Unauthorized, "Unauthorized");
-        resp->addHeader("WWW-Authenticate",
-                        "Bearer error=\"invalid_token\"");
-        fcb(std::move(resp));
+        security::JwtVerifyResult verified = security::decodeAndVerify(
+            *token, cfg->keyResolver, cfg->expected);
+        finishVerified(req, std::move(verified), fcb, fccb);
         return;
     }
-    auto attributes = req->attributes();
-    if (attributes)
-    {
-        attributes->insert(std::string(kJwtClaimsAttribute),
-                           std::any(verified.claims));
-        attributes->insert(std::string(kJwtHeaderAttribute),
-                           std::any(verified.header));
-        std::optional<std::string> subject;
-        if (verified.claims.isObject() &&
-            verified.claims.isMember("sub") &&
-            verified.claims["sub"].isString())
-        {
-            subject = verified.claims["sub"].asString();
-        }
-        if (subject)
-        {
-            attributes->insert(std::string(kJwtSubjectAttribute),
-                               std::any(std::move(*subject)));
-        }
-    }
-    fccb();
+    auto fcbPtr = std::make_shared<FilterCallback>(std::move(fcb));
+    auto fccbPtr =
+        std::make_shared<FilterChainCallback>(std::move(fccb));
+    const std::string tokenText(*token);
+    jwtVerifyQueue().runTaskInQueue(
+        [loop, req, cfg, tokenText, fcbPtr, fccbPtr]() mutable {
+            security::JwtVerifyResult verified =
+                security::decodeAndVerify(tokenText, cfg->keyResolver,
+                                          cfg->expected);
+            loop->queueInLoop(
+                [req, verified = std::move(verified), fcbPtr, fccbPtr]() mutable {
+                    finishVerified(req, std::move(verified), *fcbPtr,
+                                   *fccbPtr);
+                });
+        });
 }
 
 namespace plugin

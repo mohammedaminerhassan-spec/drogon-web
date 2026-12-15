@@ -1,15 +1,18 @@
 #pragma once
 
 #include "../DbConnection.h"
+#include "MysqlResultImpl.h"
 #include <drogon/orm/DbClient.h>
 #include <trantor/net/EventLoop.h>
 #include <trantor/net/Channel.h>
 #include <trantor/utils/NonCopyable.h>
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <thread>
 #include <unordered_map>
 #include <mysql.h>
 #include <string>
@@ -31,6 +34,10 @@ class MysqlConnection : public DbConnection,
 
     ~MysqlConnection()
     {
+        if (killThread_.joinable())
+        {
+            killThread_.join();
+        }
         if (stmtPtr_ && !stmtFromCache_)
         {
             mysql_stmt_close(stmtPtr_);
@@ -227,6 +234,9 @@ class MysqlConnection : public DbConnection,
     }
 
     void cancelCurrentQueryViaKill();
+    std::thread killThread_;
+    std::shared_ptr<std::atomic<bool>> killInFlight_{
+        std::make_shared<std::atomic<bool>>(false)};
     void outputError();
     void startStmtPrepare();
     void onStmtPrepared(int err);
@@ -243,6 +253,7 @@ class MysqlConnection : public DbConnection,
     {
         MYSQL_STMT *stmt{nullptr};
         unsigned long paramCount{0};
+        std::shared_ptr<const MysqlResultImpl::PreparedMeta> meta;
     };
     static constexpr size_t kMaxCachedStmts = 64;
     bool insertStmtCache(const std::string &key,
@@ -260,6 +271,7 @@ class MysqlConnection : public DbConnection,
     bool stmtFromCache_{false};
     std::string activeStmtCacheKey_;
     unsigned long stmtCacheParamCount_{0};
+    std::shared_ptr<const MysqlResultImpl::PreparedMeta> activeStmtMeta_;
     MYSQL_STMT *stmtPtr_{nullptr};
     my_bool stmtCloseRet_{0};
     bool stmtServerGone_{false};

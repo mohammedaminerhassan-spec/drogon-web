@@ -39,9 +39,18 @@ void HttpControllerBinder::handleRequest(
     const HttpRequestImplPtr &req,
     std::function<void(const HttpResponsePtr &)> &&callback) const
 {
-    binderPtr_->handleHttpRequestCursor(req->getRoutingParameters(),
-                                        req,
-                                        std::move(callback));
+    if (!req->routingParameterViews().empty())
+    {
+        binderPtr_->handleHttpRequestCursorView(req->routingParameterViews(),
+                                                req,
+                                                std::move(callback));
+    }
+    else
+    {
+        binderPtr_->handleHttpRequestCursor(req->getRoutingParameters(),
+                                            req,
+                                            std::move(callback));
+    }
 }
 
 void WebsocketControllerBinder::handleRequest(

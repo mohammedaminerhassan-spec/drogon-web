@@ -1,5 +1,6 @@
 #include "SlidingWindowRateLimiter.h"
 #include <assert.h>
+#include <stdexcept>
 
 using namespace drogon;
 
@@ -11,6 +12,11 @@ SlidingWindowRateLimiter::SlidingWindowRateLimiter(
       lastTime_(unitStartTime_),
       timeUnit_(timeUnit)
 {
+    if (!(timeUnit_.count() > 0.0))
+    {
+        throw std::invalid_argument(
+            "SlidingWindowRateLimiter: timeUnit must be positive");
+    }
 }
 bool SlidingWindowRateLimiter::isAllowed()
 {

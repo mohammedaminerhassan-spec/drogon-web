@@ -241,6 +241,7 @@ void HttpRequestImpl::appendToBuffer(
     const std::string *proxyAuthorization) const
 {
     materializeHeaders();
+    materializeCookies();
     if (containsForbiddenCtl(path_, false) ||
         containsForbiddenCtl(query_, false) ||
         containsForbiddenCtl(proxyTargetAuthority, false))
@@ -548,6 +549,7 @@ void HttpRequestImpl::appendToIovecs(
     std::vector<trantor::IoSlice> &out) const
 {
     materializeHeaders();
+    materializeCookies();
     std::string_view bodySlice;
     if (cacheFilePtr_)
         bodySlice = cacheFilePtr_->getStringView();
@@ -774,7 +776,40 @@ std::string_view HttpRequestImpl::findHeaderView(
     return std::string_view{};
 }
 
-void HttpRequestImpl::parseCookieHeader(std::string_view value)
+void HttpRequestImpl::materializeCookies() const
+{
+    if (cookiesMaterialized_)
+        return;
+    cookiesMaterialized_ = true;
+    if (cookieViewPending_)
+    {
+        const auto pending = cookieHeaderView_;
+        cookieViewPending_ = false;
+        cookieHeaderView_ = {};
+        parseCookieHeader(pending);
+    }
+}
+
+void HttpRequestImpl::storeCookieHeader(std::string_view value) const
+{
+    if (cookiesMaterialized_)
+    {
+        parseCookieHeader(value);
+        return;
+    }
+    if (cookieViewPending_)
+    {
+        // A second Cookie header: flush the pending view first so
+        // pairs from both headers end up in the map, in order.
+        materializeCookies();
+        parseCookieHeader(value);
+        return;
+    }
+    cookieHeaderView_ = arena_.copyString(value);
+    cookieViewPending_ = true;
+}
+
+void HttpRequestImpl::parseCookieHeader(std::string_view value) const
 {
     LOG_TRACE << "cookies!!!:" << value;
     std::string_view remaining = value;
@@ -809,7 +844,7 @@ bool HttpRequestImpl::addHeaderViewLine(std::string_view line)
         valueView.remove_suffix(1);
     if (utils::ci_equals(fieldView, "cookie"))
     {
-        parseCookieHeader(valueView);
+        storeCookieHeader(valueView);
         return true;
     }
     const bool isContentLength = utils::ci_equals(fieldView, "content-length");
@@ -891,6 +926,48 @@ void HttpRequestImpl::storeHeaderView(std::string_view fieldView,
         hash});
 }
 
+void HttpRequestImpl::setContentLengthHeaderView(size_t length)
+{
+    contentLengthHeaderValue_ = length;
+    char numBuf[32];
+    const auto numResult =
+        std::to_chars(numBuf, numBuf + sizeof(numBuf), length);
+    const std::string_view numView(numBuf,
+                                   static_cast<size_t>(numResult.ptr - numBuf));
+    if (headersMaterialized_)
+    {
+        headers_["content-length"] = std::string(numView);
+        return;
+    }
+    for (auto &view : headerViews_)
+    {
+        if (headerNameEqualsLowered(view.name, "content-length"))
+        {
+            view.value = arena_.copyString(numView);
+            return;
+        }
+    }
+    storeHeaderView("content-length", numView);
+}
+
+void HttpRequestImpl::removeHeaderView(std::string_view lowerField)
+{
+    if (headersMaterialized_)
+    {
+        headers_.erase(std::string(lowerField));
+        return;
+    }
+    for (size_t i = 0; i < headerViews_.size(); ++i)
+    {
+        if (headerNameEqualsLowered(headerViews_[i].name, lowerField))
+        {
+            headerViews_.erase(headerViews_.begin() +
+                               static_cast<std::ptrdiff_t>(i));
+            return;
+        }
+    }
+}
+
 void HttpRequestImpl::addHeaderView(std::string_view field,
                                     std::string_view value)
 {
@@ -935,7 +1012,7 @@ bool HttpRequestImpl::addHeader(std::string_view line)
     std::string value(valueView);
     if (field.length() == 6 && field == "cookie")
     {
-        parseCookieHeader(value);
+        storeCookieHeader(value);
     }
     else if (field == "content-length")
     {
@@ -1058,6 +1135,9 @@ void HttpRequestImpl::swap(HttpRequestImpl &that) noexcept
     swap(headerViews_, that.headerViews_);
     swap(headersMaterialized_, that.headersMaterialized_);
     swap(cookies_, that.cookies_);
+    swap(cookieHeaderView_, that.cookieHeaderView_);
+    swap(cookieViewPending_, that.cookieViewPending_);
+    swap(cookiesMaterialized_, that.cookiesMaterialized_);
     swap(contentLengthHeaderValue_, that.contentLengthHeaderValue_);
     swap(realContentLength_, that.realContentLength_);
     swap(parameters_, that.parameters_);
@@ -1081,6 +1161,8 @@ void HttpRequestImpl::swap(HttpRequestImpl &that) noexcept
     swap(flagForParsingContentType_, that.flagForParsingContentType_);
     swap(jsonParsingErrorPtr_, that.jsonParsingErrorPtr_);
     swap(routingParams_, that.routingParams_);
+    swap(routingParamViews_, that.routingParamViews_);
+    swap(routingViewsPending_, that.routingViewsPending_);
     swap(streamStatus_, that.streamStatus_);
     swap(streamReaderPtr_, that.streamReaderPtr_);
     swap(streamFinishCb_, that.streamFinishCb_);
@@ -1351,7 +1433,10 @@ StreamDecompressStatus HttpRequestImpl::decompressBody()
     auto contentEncoding = findHeaderView("content-encoding");
     if (contentEncoding.empty() || contentEncoding == "identity")
     {
-        removeHeaderBy("content-encoding");
+        // Skip removal when absent: removeHeaderBy() materializes the
+        // header map, which would tax every request on this path.
+        if (!contentEncoding.empty())
+            removeHeaderBy("content-encoding");
         return StreamDecompressStatus::Ok;
     }
 #ifdef USE_BROTLI

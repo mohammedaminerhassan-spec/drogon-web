@@ -123,6 +123,22 @@ static void validateCertificateAndKey(
             "The private key does not match the leaf certificate");
 }
 
+// Parse-once cache for SNI-provider server certificates, owned
+// by the SSLContext and shared (by pointer) into each
+// connection's Credentials. Single entry keyed by SNI plus the
+// exact PEM strings the provider returned, mirroring the OpenSSL
+// provider cache.
+struct BotanServerCertCache
+{
+    std::mutex mutex;
+    std::string serverName;
+    std::string certificatePem;
+    std::string privateKeyPem;
+    std::shared_ptr<Botan::Private_Key> key;
+    std::vector<Botan::X509_Certificate> certChain;
+    bool valid{false};
+};
+
 class Credentials : public Botan::Credentials_Manager
 {
   private:
@@ -138,10 +154,12 @@ class Credentials : public Botan::Credentials_Manager
     Credentials(std::shared_ptr<Botan::Private_Key> key,
                 std::vector<Botan::X509_Certificate> certChain,
                 std::shared_ptr<Botan::Certificate_Store> certStore,
-                ServerCertificateProvider certificateProvider)
+                ServerCertificateProvider certificateProvider,
+                std::shared_ptr<BotanServerCertCache> serverCertCache = nullptr)
         : configured_{std::move(key), std::move(certChain), {}, false},
           certStore_(std::move(certStore)),
-          certificateProvider_(std::move(certificateProvider))
+          certificateProvider_(std::move(certificateProvider)),
+          serverCertCache_(std::move(serverCertCache))
     {
         reset_for_next_handshake();
     }
@@ -266,13 +284,38 @@ class Credentials : public Botan::Credentials_Manager
                 certificate.privateKeyPem.empty())
                 return active_;
 
+            if (serverCertCache_)
+            {
+                std::lock_guard<std::mutex> lock(serverCertCache_->mutex);
+                if (serverCertCache_->valid &&
+                    serverCertCache_->serverName == context &&
+                    serverCertCache_->certificatePem ==
+                        certificate.certificatePem &&
+                    serverCertCache_->privateKeyPem ==
+                        certificate.privateKeyPem)
+                {
+                    active_.key = serverCertCache_->key;
+                    active_.certChain = serverCertCache_->certChain;
+                    return active_;
+                }
+            }
             Botan::DataSource_Memory keySource(certificate.privateKeyPem);
             auto key = Botan::PKCS8::load_key(keySource);
             Botan::DataSource_Memory certSource(certificate.certificatePem);
             auto certChain = loadCertificateChain(certSource);
             validateCertificateAndKey(certChain, key.get());
-            active_.key = std::move(key);
-            active_.certChain = std::move(certChain);
+            active_.key = key;
+            active_.certChain = certChain;
+            if (serverCertCache_)
+            {
+                std::lock_guard<std::mutex> lock(serverCertCache_->mutex);
+                serverCertCache_->serverName = context;
+                serverCertCache_->certificatePem = certificate.certificatePem;
+                serverCertCache_->privateKeyPem = certificate.privateKeyPem;
+                serverCertCache_->key = std::move(key);
+                serverCertCache_->certChain = std::move(certChain);
+                serverCertCache_->valid = true;
+            }
         }
         catch (const std::exception &e)
         {
@@ -285,6 +328,7 @@ class Credentials : public Botan::Credentials_Manager
     CredentialSet active_;
     std::shared_ptr<Botan::Certificate_Store> certStore_;
     ServerCertificateProvider certificateProvider_;
+    std::shared_ptr<BotanServerCertCache> serverCertCache_;
     bool serverSelected_ = false;
 };
 
@@ -334,6 +378,7 @@ struct SSLContext
     std::shared_ptr<Botan::Certificate_Store> certStore;
     std::shared_ptr<Botan::TLS::Session_Manager_In_Memory> sessionManager;
     ServerCertificateProvider certificateProvider;
+    std::shared_ptr<BotanServerCertCache> serverCertCache;
     std::vector<std::string> alpnProtocols;
     std::string hostname;
     bool isServer = false;
@@ -478,7 +523,8 @@ struct BotanTLSProvider : public TLSProvider,
             std::make_shared<Credentials>(contextPtr_->key,
                                           contextPtr_->certChain,
                                           contextPtr_->certStore,
-                                          contextPtr_->certificateProvider);
+                                          contextPtr_->certificateProvider,
+                                          contextPtr_->serverCertCache);
         auto callbacks = std::shared_ptr<Botan::TLS::Callbacks>(
             this, [](Botan::TLS::Callbacks *) {});
         drive("starting TLS",
@@ -806,6 +852,8 @@ SSLContextPtr trantor::newSSLContext(const TLSPolicy &policy, bool server)
     auto ctx = std::make_shared<SSLContext>();
     ctx->isServer = server;
     ctx->certificateProvider = policy.getServerCertificateProvider();
+    if (ctx->certificateProvider)
+        ctx->serverCertCache = std::make_shared<BotanServerCertCache>();
     ctx->alpnProtocols = policy.getAlpnProtocols();
     ctx->hostname = policy.getHostname();
     ctx->validate = policy.getValidate();

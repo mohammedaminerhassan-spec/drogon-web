@@ -3,6 +3,7 @@
 #include <trantor/net/EventLoop.h>
 #include <trantor/utils/Logger.h>
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <map>
 #include <mutex>
@@ -154,6 +155,11 @@ class CacheMap
         MapValue() = default;
         T2 value_;
         size_t timeout_{0};
+        // Absolute expiry instant for timed entries. Timed reads slide
+        // this deadline in place instead of inserting a new wheel
+        // entry on every access; the single wheel entry created for
+        // the key validates the deadline when it fires.
+        std::chrono::steady_clock::time_point deadline_{};
         std::function<void()> timeoutCallback_;
         WeakCallbackEntryPtr weakEntryPtr_;
     };
@@ -166,8 +172,8 @@ class CacheMap
         {
             MapValue v{std::move(value), timeout, std::move(timeoutCallback)};
             std::lock_guard<std::mutex> lock(mtx_);
-            map_.insert(std::make_pair(key, std::move(v)));
-            eraseAfter(timeout, key);
+            auto inserted = map_.insert(std::make_pair(key, std::move(v)));
+            refreshTimeoutLocked(inserted.first->second, key);
         }
         else
         {
@@ -187,8 +193,8 @@ class CacheMap
         {
             MapValue v{value, timeout, std::move(timeoutCallback)};
             std::lock_guard<std::mutex> lock(mtx_);
-            map_.insert(std::make_pair(key, std::move(v)));
-            eraseAfter(timeout, key);
+            auto inserted = map_.insert(std::make_pair(key, std::move(v)));
+            refreshTimeoutLocked(inserted.first->second, key);
         }
         else
         {
@@ -201,14 +207,11 @@ class CacheMap
     }
     T2 operator[](const T1 &key)
     {
-        size_t timeout = 0;
         std::lock_guard<std::mutex> lock(mtx_);
         auto iter = map_.find(key);
         if (iter != map_.end())
         {
-            timeout = iter->second.timeout_;
-            if (timeout > 0)
-                eraseAfter(timeout, key);
+            refreshTimeoutLocked(iter->second, key);
             return iter->second.value_;
         }
         return T2();
@@ -223,55 +226,43 @@ class CacheMap
             {
                 timeout = iter->second.timeout_;
                 handler(iter->second.value_);
-                if (timeout > 0)
-                    eraseAfter(timeout, key);
+                refreshTimeoutLocked(iter->second, key);
                 return;
             }
 
             MapValue v{T2(), timeout};
             handler(v.value_);
-            map_.insert(std::make_pair(key, std::move(v)));
-            if (timeout > 0)
-            {
-                eraseAfter(timeout, key);
-            }
+            auto inserted = map_.insert(std::make_pair(key, std::move(v)));
+            refreshTimeoutLocked(inserted.first->second, key);
         }
         if (fnOnInsert_)
             fnOnInsert_(key);
     }
     bool find(const T1 &key)
     {
-        size_t timeout = 0;
         bool flag = false;
 
         std::lock_guard<std::mutex> lock(mtx_);
         auto iter = map_.find(key);
         if (iter != map_.end())
         {
-            timeout = iter->second.timeout_;
             flag = true;
+            refreshTimeoutLocked(iter->second, key);
         }
-
-        if (timeout > 0)
-            eraseAfter(timeout, key);
 
         return flag;
     }
     bool findAndFetch(const T1 &key, T2 &value)
     {
-        size_t timeout = 0;
         bool flag = false;
         std::lock_guard<std::mutex> lock(mtx_);
         auto iter = map_.find(key);
         if (iter != map_.end())
         {
-            timeout = iter->second.timeout_;
             flag = true;
             value = iter->second.value_;
+            refreshTimeoutLocked(iter->second, key);
         }
-
-        if (timeout > 0)
-            eraseAfter(timeout, key);
 
         return flag;
     }
@@ -373,56 +364,87 @@ class CacheMap
         }
     }
 
-    void eraseAfter(size_t delay, const T1 &key)
+    static std::chrono::steady_clock::time_point makeDeadline(size_t timeout)
     {
-        if (noWheels_)
+        // Clamp absurd timeouts so the duration conversion stays in
+        // range; realistic timeouts are seconds to days.
+        constexpr double kMaxTimeoutSeconds = 3155760000.0;  // ~100 years
+        const double seconds =
+            timeout > static_cast<size_t>(kMaxTimeoutSeconds)
+                ? kMaxTimeoutSeconds
+                : static_cast<double>(timeout);
+        return std::chrono::steady_clock::now() +
+               std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                   std::chrono::duration<double>(seconds));
+    }
+
+    // Called with mtx_ held. Slides the entry deadline in place and
+    // makes sure exactly one wheel entry is pending for the key.
+    // The common case (entry already pending) is a weak_ptr lock
+    // check plus a clock read: no allocation, no wheel insert.
+    void refreshTimeoutLocked(MapValue &value, const T1 &key)
+    {
+        if (noWheels_ || value.timeout_ == 0)
             return;
-        assert(map_.find(key) != map_.end());
+        value.deadline_ = makeDeadline(value.timeout_);
+        if (value.weakEntryPtr_.lock())
+            return;
+        auto entryPtr = std::make_shared<CallbackEntry>(
+            [this, key]() { onWheelEntryFired(key); });
+        value.weakEntryPtr_ = entryPtr;
+        std::lock_guard<std::mutex> lock(bucketMutex_);
+        insertEntry(value.timeout_, entryPtr);
+    }
 
-        CallbackEntryPtr entryPtr;
-
-        if (map_.find(key) != map_.end())
+    // Runs from the CallbackEntry destructor when its last wheel
+    // bucket reference drops. Erases the entry only if the (possibly
+    // slid) deadline has passed; otherwise re-arms the wheel once
+    // for the remaining time.
+    void onWheelEntryFired(const T1 &key)
+    {
+        bool erased{false};
+        std::function<void()> timeoutCallback;
         {
-            entryPtr = map_[key].weakEntryPtr_.lock();
-        }
-
-        if (entryPtr)
-        {
-            std::lock_guard<std::mutex> lock(bucketMutex_);
-            insertEntry(delay, entryPtr);
-        }
-        else
-        {
-            std::function<void()> cb = [this, key]() {
-                bool erased{false};
-                std::function<void()> timeoutCallback;
-                {
-                    std::lock_guard<std::mutex> lock(mtx_);
-                    auto iter = map_.find(key);
-                    if (iter != map_.end())
-                    {
-                        auto &value = iter->second;
-                        auto entryPtr = value.weakEntryPtr_.lock();
-                        if (value.timeout_ > 0 && !entryPtr)
-                        {
-                            erased = true;
-                            timeoutCallback = std::move(value.timeoutCallback_);
-                            map_.erase(key);
-                        }
-                    }
-                }
-                if (erased && fnOnErase_)
-                    fnOnErase_(key);
-                if (erased && timeoutCallback)
-                    timeoutCallback();
-            };
-            entryPtr = std::make_shared<CallbackEntry>(std::move(cb));
-            map_[key].weakEntryPtr_ = entryPtr;
+            std::lock_guard<std::mutex> lock(mtx_);
+            auto iter = map_.find(key);
+            if (iter == map_.end())
+                return;
+            auto &value = iter->second;
+            // If a newer entry was stored while this one was firing,
+            // the newer entry owns expiry. Otherwise the stored weak
+            // refers to this dying entry and lock() fails.
+            if (value.timeout_ == 0 || value.weakEntryPtr_.lock())
+                return;
+            const auto now = std::chrono::steady_clock::now();
+            if (now < value.deadline_)
             {
+                const auto remaining =
+                    std::chrono::duration_cast<std::chrono::seconds>(
+                        value.deadline_ - now);
+                // Round up so a sub-second remainder still re-arms.
+                const size_t delay =
+                    static_cast<size_t>(remaining.count()) +
+                    (value.deadline_ - now >
+                             std::chrono::duration_cast<
+                                 std::chrono::steady_clock::duration>(
+                                 remaining)
+                         ? 1
+                         : 0);
+                auto entryPtr = std::make_shared<CallbackEntry>(
+                    [this, key]() { onWheelEntryFired(key); });
+                value.weakEntryPtr_ = entryPtr;
                 std::lock_guard<std::mutex> lock(bucketMutex_);
-                insertEntry(delay, entryPtr);
+                insertEntry(delay == 0 ? 1 : delay, entryPtr);
+                return;
             }
+            erased = true;
+            timeoutCallback = std::move(value.timeoutCallback_);
+            map_.erase(iter);
         }
+        if (erased && fnOnErase_)
+            fnOnErase_(key);
+        if (erased && timeoutCallback)
+            timeoutCallback();
     }
 };
 

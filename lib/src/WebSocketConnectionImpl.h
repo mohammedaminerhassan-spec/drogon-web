@@ -143,6 +143,11 @@ class WebSocketConnectionImpl final
     // message. send() is callable from any thread, hence the mutex;
     // it is held only for the duration of one compression.
     std::mutex deflateMutex_;
+    // Reused deflate output scratch, accessed only under
+    // deflateMutex_. Its capacity is grown to deflateBound() once
+    // and its size is kept equal to capacity, so per-message
+    // compression never memsets a fresh worst-case buffer.
+    std::string deflateScratch_;
     z_stream deflateStream_{};
     bool deflateStreamReady_{false};
     // Reused masked-payload scratch for large client frames sent

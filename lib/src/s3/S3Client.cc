@@ -213,6 +213,26 @@ S3Client::S3Client(S3Config config, HttpClientPtr defaultClient)
     {
         defaultClient_->setSsrfPolicy(config_.ssrfPolicy);
     }
+    signer_ = SigV4Signer(SigV4Credentials{config_.accessKeyId,
+                                           config_.secretAccessKey,
+                                           config_.sessionToken,
+                                           config_.region,
+                                           "s3"});
+}
+
+void S3Client::setSsrfPolicy(const security::SsrfPolicy &policy)
+{
+    config_.ssrfPolicy = policy;
+    config_.ssrfGuardEnabled = true;
+    if (defaultClient_)
+        defaultClient_->setSsrfPolicy(policy);
+    std::lock_guard<std::mutex> lock(clientsMutex_);
+    for (auto &[bucket, client] : bucketClients_)
+    {
+        (void)bucket;
+        if (client)
+            client->setSsrfPolicy(policy);
+    }
 }
 
 S3Client::S3Client(S3Config config)
@@ -352,12 +372,7 @@ HttpRequestPtr S3Client::buildSignedRequest(
     signRequest.amzDate = now.first;
     signRequest.dateStamp = now.second;
 
-    const SigV4Signer signer(SigV4Credentials{config_.accessKeyId,
-                                              config_.secretAccessKey,
-                                              config_.sessionToken,
-                                              config_.region,
-                                              "s3"});
-    if (!signer.sign(signRequest))
+    if (!signer_.sign(signRequest))
     {
         errorOut = "SigV4 signing failed";
         return nullptr;

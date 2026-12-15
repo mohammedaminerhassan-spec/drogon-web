@@ -2,6 +2,7 @@
 
 #include <drogon/utils/Utilities.h>
 
+#include <exception>
 #include <utility>
 
 namespace drogon
@@ -72,6 +73,23 @@ SmsWebhookNotifier::SmsWebhookNotifier(SmsWebhookConfig config,
                                        HttpClientPtr client)
     : config_(std::move(config)), client_(std::move(client))
 {
+    if (!client_)
+    {
+        // Create the pooled client once here, never per send.
+        std::string clientHost;
+        std::string path;
+        if (parseEndpoint(config_.endpoint, clientHost, path))
+        {
+            try
+            {
+                client_ = HttpClient::newHttpClient(clientHost);
+            }
+            catch (const std::exception &)
+            {
+                client_ = nullptr;
+            }
+        }
+    }
 }
 
 bool SmsWebhookNotifier::resolveFields(const NotificationMessage &message,
@@ -148,8 +166,6 @@ void SmsWebhookNotifier::send(const NotificationMessage &message,
         return;
     }
     HttpClientPtr client = client_;
-    if (!client)
-        client = HttpClient::newHttpClient(clientHost);
     if (!client)
     {
         NotificationResult result;

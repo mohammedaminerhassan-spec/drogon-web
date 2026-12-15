@@ -12,9 +12,14 @@
 
 using namespace trantor;
 using namespace drogon;
-#if defined(__AVX2__) && \
-    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
-     defined(_M_IX86))
+/* Mirror the WebSocketConnectionImpl gate: GCC/Clang can emit the
+ * AVX2 bodies via target attributes on portable builds, and the
+ * runtime CPUID dispatch inside decides whether they run. MSVC
+ * still requires an explicit /arch:AVX2 (__AVX2__) because it has
+ * no target-attribute equivalent here. */
+#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
+     defined(_M_IX86)) && \
+    (defined(__GNUC__) || defined(__clang__) || defined(__AVX2__))
 #define DROGON_PARSER_AVX2 1
 #include <immintrin.h>
 #if defined(_MSC_VER) && !defined(__GNUC__) && !defined(__clang__)

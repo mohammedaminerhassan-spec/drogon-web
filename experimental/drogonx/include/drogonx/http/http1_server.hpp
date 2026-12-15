@@ -459,7 +459,7 @@ private:
             }
             Connection *slot = &connections_[free_slots_[--free_slot_count_]];
 
-            slot->state = ConnectionState{};
+            slot->state.reset();
             slot->fd = fd;
             slot->active = true;
             active_connection_count_.fetch_add(1, std::memory_order_relaxed);
@@ -1220,7 +1220,7 @@ private:
             free_slots_[free_slot_count_++] = slot_index;
         active_connection_count_.fetch_sub(1, std::memory_order_relaxed);
         closed_connections_.fetch_add(1, std::memory_order_relaxed);
-        connection.state = ConnectionState{};
+        connection.state.reset();
         connection.peer_half_closed = false;
         connection.close_after_response = false;
         connection.async_pending = false;

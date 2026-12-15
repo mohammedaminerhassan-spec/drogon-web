@@ -118,6 +118,7 @@ void SubscribeContext::onMessage(const std::string &channel,
 void SubscribeContext::onSubscribe(const std::string &channel,
                                    long long numChannels)
 {
+    markSubscribed();
     LOG_DEBUG << "Subscribe success to [" << channel << "], total "
               << numChannels;
 }
@@ -125,6 +126,7 @@ void SubscribeContext::onSubscribe(const std::string &channel,
 void SubscribeContext::onUnsubscribe(const std::string &channel,
                                      long long numChannels)
 {
+    markUnsubscribed();
     LOG_DEBUG << "Unsubscribe success from [" << channel << "], total "
               << numChannels;
 }

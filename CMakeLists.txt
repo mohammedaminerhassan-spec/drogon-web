@@ -753,7 +753,7 @@ if(DROGON_PGO_USE)
     endif()
 endif()
 
-if(DROGON_LTO OR DROGON_PERF_NATIVE)
+if(DROGON_LTO)
     include(CheckIPOSupported)
     check_ipo_supported(RESULT _drogon_ipo_supported OUTPUT _drogon_ipo_error LANGUAGES CXX)
     if(_drogon_ipo_supported)
@@ -770,7 +770,7 @@ if(DROGON_LTO OR DROGON_PERF_NATIVE)
             message(STATUS "LTO enabled (INTERPROCEDURAL_OPTIMIZATION)")
         endif()
     else()
-        message(WARNING "LTO requested (DROGON_LTO/DROGON_PERF_NATIVE) but IPO is not supported: ${_drogon_ipo_error}; continuing without LTO")
+        message(WARNING "LTO requested (DROGON_LTO) but IPO is not supported: ${_drogon_ipo_error}; continuing without LTO")
     endif()
     unset(_drogon_ipo_supported)
     unset(_drogon_ipo_error)
@@ -1063,13 +1063,6 @@ file(GLOB _drogon_security_sources CONFIGURE_DEPENDS
      ${PROJECT_SOURCE_DIR}/lib/src/security/*.cc)
 if(_drogon_security_sources)
     set(DROGON_SOURCES ${DROGON_SOURCES} ${_drogon_security_sources})
-endif()
-file(GLOB _drogon_security_plugin_sources CONFIGURE_DEPENDS
-     ${PROJECT_SOURCE_DIR}/lib/src/*Jwt*.cc
-     ${PROJECT_SOURCE_DIR}/lib/src/*Csrf*.cc
-     ${PROJECT_SOURCE_DIR}/lib/src/*Rbac*.cc)
-if(_drogon_security_plugin_sources)
-    set(DROGON_SOURCES ${DROGON_SOURCES} ${_drogon_security_plugin_sources})
 endif()
 if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/IdempotencyFilter.cc)
     set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/IdempotencyFilter.cc)
@@ -1430,6 +1423,61 @@ set_target_properties(drogon_simdjson PROPERTIES
                       CXX_STANDARD 17
                       CXX_STANDARD_REQUIRED ON
                       POSITION_INDEPENDENT_CODE ON)
+# drogon_simdjson is created after the _drogon_flag_targets blocks above
+# (which cover only drogon and trantor), so mirror those option blocks
+# here from the same option variables; otherwise this TU would be built
+# without sanitizers/hardening/PGO/native/LTO in such builds.
+if(NOT MSVC)
+    set(_drogon_simdjson_sanitize "")
+    if(DROGON_SANITIZE_ASAN)
+        list(APPEND _drogon_simdjson_sanitize "address")
+    endif()
+    if(DROGON_SANITIZE_UBSAN)
+        list(APPEND _drogon_simdjson_sanitize "undefined")
+    endif()
+    if(DROGON_SANITIZE_TSAN)
+        set(_drogon_simdjson_sanitize "thread")
+    endif()
+    foreach(_san IN LISTS _drogon_simdjson_sanitize)
+        target_compile_options(drogon_simdjson PUBLIC -fsanitize=${_san})
+        target_link_options(drogon_simdjson PUBLIC -fsanitize=${_san})
+    endforeach()
+    unset(_drogon_simdjson_sanitize)
+    unset(_san)
+endif()
+if(DROGON_HARDENED_BUILD
+   AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+   AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(drogon_simdjson PRIVATE -fstack-protector-strong -D_FORTIFY_SOURCE=3 -fPIE -Wformat -Wformat-security)
+    target_link_options(drogon_simdjson PRIVATE -pie -Wl,-z,relro,-z,now)
+endif()
+if(DROGON_PERF_NATIVE AND NOT MSVC)
+    target_compile_options(drogon_simdjson PRIVATE -march=native -O3)
+endif()
+if(DROGON_PGO_GENERATE AND NOT MSVC)
+    target_compile_options(drogon_simdjson PRIVATE -fprofile-generate=${DROGON_PGO_GENERATE})
+    target_link_options(drogon_simdjson PRIVATE -fprofile-generate=${DROGON_PGO_GENERATE})
+endif()
+if(DROGON_PGO_USE AND NOT MSVC)
+    target_compile_options(drogon_simdjson PRIVATE -fprofile-use=${DROGON_PGO_USE} -fprofile-correction)
+    target_link_options(drogon_simdjson PRIVATE -fprofile-use=${DROGON_PGO_USE})
+endif()
+if(DROGON_LTO)
+    include(CheckIPOSupported)
+    check_ipo_supported(RESULT _drogon_simdjson_ipo_supported OUTPUT _drogon_simdjson_ipo_error LANGUAGES CXX)
+    if(_drogon_simdjson_ipo_supported)
+        if(CMAKE_CXX_COMPILER_ID MATCHES Clang)
+            target_compile_options(drogon_simdjson PRIVATE -flto=thin)
+            target_link_options(drogon_simdjson PRIVATE -flto=thin)
+        else()
+            set_property(TARGET drogon_simdjson PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+        endif()
+    else()
+        message(WARNING "LTO requested (DROGON_LTO) but IPO is not supported for drogon_simdjson: ${_drogon_simdjson_ipo_error}; continuing without LTO for that target")
+    endif()
+    unset(_drogon_simdjson_ipo_supported)
+    unset(_drogon_simdjson_ipo_error)
+endif()
 target_link_libraries(${PROJECT_NAME} PRIVATE drogon_simdjson)
 install(TARGETS drogon_simdjson
         EXPORT DrogonTargets
@@ -1443,12 +1491,6 @@ execute_process(COMMAND "git" rev-parse HEAD
     ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE)
 configure_file("${PROJECT_SOURCE_DIR}/cmake/templates/version.h.in"
     "${CMAKE_CURRENT_BINARY_DIR}/lib/inc/drogon/version.h" @ONLY)
-
-if (DROGON_CXX_STANDARD EQUAL 20)
-    option(USE_COROUTINE "Enable C++20 coroutine support" ON)
-else (DROGON_CXX_STANDARD EQUAL 20)
-    option(USE_COROUTINE "Enable C++20 coroutine support" OFF)
-endif (DROGON_CXX_STANDARD EQUAL 20)
 
 if (BUILD_CTL)
     if (CMAKE_CROSSCOMPILING)
@@ -1583,7 +1625,7 @@ endif()
 
 if (COZ_PROFILING)
     find_package(coz-profiler REQUIRED)
-    target_compile_definitions(${PROJECT_NAME} PRIVATE -DCOZ_PROFILING=1)
+    target_compile_definitions(${PROJECT_NAME} PRIVATE COZ_PROFILING=1)
     target_include_directories(${PROJECT_NAME} PUBLIC ${COZ_INCLUDE_DIRS})
 endif (COZ_PROFILING)
 
@@ -1771,6 +1813,9 @@ set(ORM_HEADERS
     orm_lib/inc/drogon/orm/Exception.h
     orm_lib/inc/drogon/orm/QueryDeadline.h
     orm_lib/inc/drogon/orm/Field.h
+    orm_lib/inc/drogon/orm/FilterBuilder.h
+    orm_lib/inc/drogon/orm/QueryBuilder.h
+    orm_lib/inc/drogon/orm/TransformBuilder.h
     orm_lib/inc/drogon/orm/FunctionTraits.h
     orm_lib/inc/drogon/orm/Mapper.h
     orm_lib/inc/drogon/orm/CoroMapper.h
@@ -1854,7 +1899,8 @@ set(DROGON_MONITORING_HEADERS
     lib/inc/drogon/utils/monitoring/Collector.h
     lib/inc/drogon/utils/monitoring/Sample.h
     lib/inc/drogon/utils/monitoring/Gauge.h
-    lib/inc/drogon/utils/monitoring/Histogram.h)
+    lib/inc/drogon/utils/monitoring/Histogram.h
+    lib/inc/drogon/utils/monitoring/StopWatch.h)
 
 install(FILES ${DROGON_MONITORING_HEADERS}
     DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/utils/monitoring)

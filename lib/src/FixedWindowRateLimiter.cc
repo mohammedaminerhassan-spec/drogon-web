@@ -1,5 +1,7 @@
 #include "FixedWindowRateLimiter.h"
 
+#include <stdexcept>
+
 using namespace drogon;
 
 FixedWindowRateLimiter::FixedWindowRateLimiter(
@@ -9,6 +11,11 @@ FixedWindowRateLimiter::FixedWindowRateLimiter(
       lastTime_(std::chrono::steady_clock::now()),
       timeUnit_(timeUnit)
 {
+    if (!(timeUnit_.count() > 0.0))
+    {
+        throw std::invalid_argument(
+            "FixedWindowRateLimiter: timeUnit must be positive");
+    }
 }
 bool FixedWindowRateLimiter::isAllowed()
 {

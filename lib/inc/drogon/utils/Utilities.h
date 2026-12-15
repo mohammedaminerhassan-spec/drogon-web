@@ -554,7 +554,11 @@ class SafeStringMap
 
   private:
     using Entry = value_type;
-    static constexpr size_t kBlockSize = 4;
+    // Entries per allocation block. Pointer stability (the reason
+    // for blocks) is preserved at any size; 16 entries per block
+    // cuts block allocations fourfold vs. 4. Every use goes
+    // through this constant, so no layout assumption depends on it.
+    static constexpr size_t kBlockSize = 16;
     static constexpr size_t kInlinePtrs = 16;
     static constexpr size_type npos = static_cast<size_type>(-1);
     struct Block

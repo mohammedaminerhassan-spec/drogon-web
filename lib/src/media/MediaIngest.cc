@@ -87,7 +87,10 @@ bool TsOverUdpSource::feedDatagram(std::string_view data, uint64_t ptsUs)
                 continue;
             }
         }
-        payload.append(data.data() + i * packetSize, packetSize);
+        // Copy from `base` (skipping any per-packet prefix) and only
+        // packetSize-packetPrefix bytes: appending the whole slot
+        // used to embed the 4-byte M2TS prefix in the TS payload.
+        payload.append(data.data() + base, packetSize - packetPrefix);
         payloadPackets_.fetch_add(1, std::memory_order_relaxed);
     }
     if (payload.empty())

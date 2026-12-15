@@ -33,12 +33,38 @@ bool allZero(const uint8_t *ptr, std::size_t len)
     }
     return true;
 }
+// Per-thread entropy pool: one getrandom syscall refills 256 bytes
+// and IDs are sliced from it, instead of a syscall per ID.
+struct EntropyPool
+{
+    uint8_t bytes[256];
+    std::size_t used{sizeof(bytes)};
+};
+thread_local EntropyPool entropyPool;
+bool fillRandomBytes(uint8_t *ptr, std::size_t len)
+{
+    if (len > sizeof(entropyPool.bytes))
+    {
+        return drogon::utils::secureRandomBytes(ptr, len);
+    }
+    if (entropyPool.used + len > sizeof(entropyPool.bytes))
+    {
+        if (!drogon::utils::secureRandomBytes(entropyPool.bytes,
+                                              sizeof(entropyPool.bytes)))
+        {
+            return false;
+        }
+        entropyPool.used = 0;
+    }
+    std::memcpy(ptr, entropyPool.bytes + entropyPool.used, len);
+    entropyPool.used += len;
+    return true;
+}
 bool randomNonZeroBytes(uint8_t *ptr, std::size_t len)
 {
     for (int attempt = 0; attempt < kRandomAttempts; ++attempt)
     {
-        if (drogon::utils::secureRandomBytes(ptr, len) &&
-            !allZero(ptr, len))
+        if (fillRandomBytes(ptr, len) && !allZero(ptr, len))
         {
             return true;
         }
@@ -394,10 +420,11 @@ void clearMatchedCurrentContext(const drogon::HttpRequestPtr &req)
     const std::string key = drogon::plugin::Tracing::traceContextAttributeKey();
     if (!attrs->find(key))
         return;
-    const auto &ctx = attrs->get<drogon::utils::TraceContext>(key);
+    const auto ctx =
+        attrs->get<std::shared_ptr<const drogon::utils::TraceContext>>(key);
     const auto *current = drogon::utils::getCurrentTraceContext();
-    if (current && current->traceId == ctx.traceId &&
-        current->spanId == ctx.spanId)
+    if (ctx && current && current->traceId == ctx->traceId &&
+        current->spanId == ctx->spanId)
     {
         drogon::utils::clearCurrentTraceContext();
     }
@@ -662,18 +689,21 @@ namespace plugin
 
 void Tracing::initAndStart(const JsonValue &config)
 {
-    generateRootContext_ = config.get("generate_root_context", true).asBool();
-    rootSampled_ = config.get("root_sampled", true).asBool();
-    propagateResponse_ = config.get("propagate_response", true).asBool();
-    propagateBaggage_ = config.get("propagate_baggage", true).asBool();
-    recordSpans_ = config.get("record_spans", false).asBool();
+    const auto readBool = [&config](const char *key, bool fallback) {
+        const JsonValue *value = config.find(key);
+        return value != nullptr ? value->asBool() : fallback;
+    };
+    generateRootContext_ = readBool("generate_root_context", true);
+    rootSampled_ = readBool("root_sampled", true);
+    propagateResponse_ = readBool("propagate_response", true);
+    propagateBaggage_ = readBool("propagate_baggage", true);
+    recordSpans_ = readBool("record_spans", false);
     {
         int64_t configured = 4096;
-        if (config.isMember("span_buffer_size"))
+        if (const JsonValue *value = config.find("span_buffer_size"))
         {
-            const auto &value = config["span_buffer_size"];
-            if (value.isIntegral() || value.isUInt())
-                configured = value.asInt64();
+            if (value->isIntegral() || value->isUInt())
+                configured = value->asInt64();
             else
                 LOG_ERROR << "Tracing: span_buffer_size must be an "
                              "integer; using default 4096";
@@ -763,7 +793,8 @@ void Tracing::onRequest(const drogon::HttpRequestPtr &req)
     utils::setCurrentTraceContext(ctx);
     if (auto attrs = req->attributes())
     {
-        attrs->insert(traceContextAttributeKey(), ctx);
+        attrs->insert(traceContextAttributeKey(),
+                      std::make_shared<const utils::TraceContext>(ctx));
         if (utils::spanRecordingEnabled() && ctx.sampled)
         {
             InFlightServerSpan inFlight;
@@ -799,12 +830,12 @@ void Tracing::onPreSending(const drogon::HttpRequestPtr &req,
             const std::string key = traceContextAttributeKey();
             if (attrs->find(key))
             {
-                const auto &ctx =
-                    attrs->get<utils::TraceContext>(key);
-                if (ctx.isValid())
+                const auto ctx = attrs->get<
+                    std::shared_ptr<const utils::TraceContext>>(key);
+                if (ctx && ctx->isValid())
                 {
                     resp->addHeader("traceparent",
-                                    utils::formatTraceparent(ctx));
+                                    utils::formatTraceparent(*ctx));
                 }
             }
         }

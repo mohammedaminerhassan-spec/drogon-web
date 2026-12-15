@@ -80,7 +80,7 @@ class DROGON_EXPORT OtlpExporter
                    std::string body,
                    const CompletionPtr &completion);
     void postOnLoop(std::string path,
-                    std::string body,
+                    std::shared_ptr<const std::string> body,
                     bool gzipped,
                     int attempt,
                     CompletionPtr completion);

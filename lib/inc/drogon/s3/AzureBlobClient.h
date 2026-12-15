@@ -27,6 +27,10 @@ struct AzureBlobConfig
     std::string apiVersion{"2020-04-01"};
     double timeoutSeconds{0};
     size_t maxBufferedBytes{64 * 1024 * 1024};
+    // Mirrors S3Client: SSRF guard on by default with strict
+    // SsrfPolicy{} defaults. Disable explicitly for local endpoints.
+    bool ssrfGuardEnabled{true};
+    security::SsrfPolicy ssrfPolicy;
 };
 
 struct AzureSasOptions
@@ -53,6 +57,9 @@ class DROGON_EXPORT AzureBlobClient
     {
         return config_;
     }
+
+    // Apply an SSRF policy to the underlying HTTP client.
+    void setSsrfPolicy(const security::SsrfPolicy &policy);
     std::string endpoint() const
     {
         return endpoint_;
@@ -135,6 +142,9 @@ class DROGON_EXPORT AzureBlobClient
 
     AzureBlobConfig config_;
     HttpClientPtr defaultClient_;
+    // Account key base64-decoded once at construction (was decoded
+    // on every request and every SAS URL generation).
+    std::string accountKeyBytes_;
     std::string endpoint_;
     std::string host_;
     std::string portSuffix_;

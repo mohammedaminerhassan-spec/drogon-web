@@ -86,7 +86,7 @@ bool containsForbiddenOriginChar(std::string_view value)
     }
     return false;
 }
-bool isValidHostName(const std::string &host)
+bool isValidHostName(std::string_view host)
 {
     if (host.empty() || host.size() > 253)
         return false;
@@ -109,7 +109,8 @@ bool isValidHostName(const std::string &host)
             const auto c = static_cast<unsigned char>(ch);
             if (c < '0' || c > '9')
                 labelNumeric = false;
-            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'))
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '-'))
                 return false;
         }
         if (labelNumeric)
@@ -159,10 +160,13 @@ bool parsePortValue(std::string_view text, int &port)
     return true;
 }
 
+// Views into the caller's origin string. Patterns store lowercased
+// scheme/host, so matching compares case-insensitively on the fly
+// instead of allocating lowercased copies per request.
 struct ParsedOrigin
 {
-    std::string scheme;
-    std::string host;
+    std::string_view scheme;
+    std::string_view host;
     int port{-1};
     bool bracketed{false};
 };
@@ -192,7 +196,7 @@ bool parseAuthority(std::string_view authority, ParsedOrigin &out)
             if (!hex && c != ':' && c != '.')
                 return false;
         }
-        out.host = toLowerString(inside);
+        out.host = inside;
         out.bracketed = true;
         const auto rest = authority.substr(close + 1);
         if (!rest.empty())
@@ -214,7 +218,7 @@ bool parseAuthority(std::string_view authority, ParsedOrigin &out)
             portPart = authority.substr(colon + 1);
             hasPort = true;
         }
-        out.host = toLowerString(hostPart);
+        out.host = hostPart;
         if (!isValidHostName(out.host))
             return false;
     }
@@ -247,7 +251,7 @@ bool parseSerializedOrigin(std::string_view origin, ParsedOrigin &out)
     const auto scheme = origin.substr(0, schemeEnd);
     if (!isValidScheme(scheme))
         return false;
-    out.scheme = toLowerString(scheme);
+    out.scheme = scheme;
     return parseAuthority(origin.substr(schemeEnd + 3), out);
 }
 
@@ -370,6 +374,19 @@ void addVaryTokens(const drogon::HttpResponsePtr &resp,
     if (!resp)
         return;
     const std::string existingValue = resp->getHeader("Vary");
+    if (existingValue.empty())
+    {
+        std::string joined;
+        for (const char *token : tokens)
+        {
+            if (!joined.empty())
+                joined.append(", ");
+            joined.append(token);
+        }
+        if (!joined.empty())
+            resp->addHeader("Vary", joined);
+        return;
+    }
     const auto existingTrimmed =
         drogon::utils::trim(std::string_view(existingValue));
     if (drogon::utils::ci_equals(existingTrimmed, "*"))
@@ -412,7 +429,7 @@ std::size_t Cors::allowOriginCount() const
     return allowOrigins_.size();
 }
 
-Cors::OriginMatch Cors::matchOrigin(const std::string &origin) const
+Cors::OriginMatch Cors::matchOrigin(std::string_view origin) const
 {
     if (drogon::utils::ci_equals(origin, "null"))
     {
@@ -438,8 +455,9 @@ Cors::OriginMatch Cors::matchOrigin(const std::string &origin) const
                 anyMatched = true;
                 break;
             case OriginPatternKind::Exact:
-                if (parsed.host == pattern.host &&
-                    parsed.scheme == pattern.scheme &&
+                if (drogon::utils::ci_equals(parsed.host, pattern.host) &&
+                    drogon::utils::ci_equals(parsed.scheme,
+                                             pattern.scheme) &&
                     parsed.port == pattern.port)
                 {
                     return OriginMatch::SpecificOrigin;
@@ -449,7 +467,8 @@ Cors::OriginMatch Cors::matchOrigin(const std::string &origin) const
             {
                 if (parsed.bracketed)
                     break;
-                if (parsed.scheme != pattern.scheme ||
+                if (!drogon::utils::ci_equals(parsed.scheme,
+                                              pattern.scheme) ||
                     parsed.port != pattern.port)
                 {
                     break;
@@ -461,9 +480,8 @@ Cors::OriginMatch Cors::matchOrigin(const std::string &origin) const
                     parsed.host.size() - suffix.size();
                 if (parsed.host[suffixStart - 1] != '.')
                     break;
-                if (parsed.host.compare(suffixStart,
-                                        suffix.size(),
-                                        suffix) != 0)
+                if (!drogon::utils::ci_equals(
+                        parsed.host.substr(suffixStart), suffix))
                 {
                     break;
                 }
@@ -527,7 +545,7 @@ std::string Cors::allowMethodsHeaderValue(
         return "*";
     if (allowMethodsWildcard_)
         return requestedMethod;
-    return joinComma(allowMethods_);
+    return allowMethodsJoined_;
 }
 
 std::string Cors::allowHeadersHeaderValue(
@@ -541,7 +559,7 @@ std::string Cors::allowHeadersHeaderValue(
                 return joinComma(requested);
             return "*";
         }
-        return joinComma(allowHeaders_);
+        return allowHeadersJoined_;
     }
     return joinComma(requested);
 }
@@ -602,7 +620,7 @@ void Cors::onPreRouting(const HttpRequestPtr &req,
             k405MethodNotAllowed,
             "method not allowed: " + requestedMethod);
         if (!allowMethodsWildcard_)
-            resp->addHeader("Allow", joinComma(allowMethods_));
+            resp->addHeader("Allow", allowMethodsJoined_);
         callback(resp);
         return;
     }
@@ -695,7 +713,7 @@ void Cors::onPreSending(const HttpRequestPtr &req,
     if (!exposeHeaders_.empty())
     {
         resp->addHeader("Access-Control-Expose-Headers",
-                        joinComma(exposeHeaders_));
+                        exposeHeadersJoined_);
     }
     addVaryTokens(resp, {"Origin"});
 }
@@ -764,7 +782,9 @@ void Cors::initAndStart(const JsonValue &config)
                              "skipping it";
                 continue;
             }
-            const auto labels = hostLabels(suffixParsed.host);
+            const auto suffixHostLower =
+                toLowerString(suffixParsed.host);
+            const auto labels = hostLabels(suffixHostLower);
             const bool singleLocalhost =
                 labels.size() == 1 && labels[0] == "localhost";
             bool lastLabelHasLetter = false;
@@ -788,7 +808,7 @@ void Cors::initAndStart(const JsonValue &config)
             allowOrigins_.push_back(OriginPattern{
                 OriginPatternKind::WildcardSubdomain,
                 scheme,
-                suffixParsed.host,
+                suffixHostLower,
                 suffixParsed.port});
             continue;
         }
@@ -799,10 +819,11 @@ void Cors::initAndStart(const JsonValue &config)
                       << "' is not a valid exact origin, skipping it";
             continue;
         }
-        allowOrigins_.push_back(OriginPattern{OriginPatternKind::Exact,
-                                              parsed.scheme,
-                                              parsed.host,
-                                              parsed.port});
+        allowOrigins_.push_back(OriginPattern{
+            OriginPatternKind::Exact,
+            toLowerString(parsed.scheme),
+            toLowerString(parsed.host),
+            parsed.port});
     }
     if (allowOrigins_.empty())
     {
@@ -839,6 +860,7 @@ void Cors::initAndStart(const JsonValue &config)
         validMethods = kDefaultMethods;
     }
     allowMethods_ = validMethods;
+    allowMethodsJoined_ = joinComma(allowMethods_);
     allowMethodsWildcard_ =
         std::find(allowMethods_.begin(), allowMethods_.end(), "*") !=
         allowMethods_.end();
@@ -861,6 +883,7 @@ void Cors::initAndStart(const JsonValue &config)
     }
     validHeaders = dedupCaseInsensitive(validHeaders);
     allowHeaders_ = validHeaders;
+    allowHeadersJoined_ = joinComma(allowHeaders_);
     allowHeadersConfigured_ = !allowHeaders_.empty();
     allowHeadersWildcard_ =
         std::find(allowHeaders_.begin(), allowHeaders_.end(), "*") !=
@@ -883,6 +906,7 @@ void Cors::initAndStart(const JsonValue &config)
         validExpose.push_back(header);
     }
     exposeHeaders_ = dedupCaseInsensitive(validExpose);
+    exposeHeadersJoined_ = joinComma(exposeHeaders_);
 
     if (!enabled_)
     {

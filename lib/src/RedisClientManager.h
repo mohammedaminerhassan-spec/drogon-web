@@ -7,6 +7,7 @@
 #include <trantor/net/EventLoop.h>
 #include <string>
 #include <memory>
+#include <cstdlib>
 
 namespace drogon
 {
@@ -19,14 +20,25 @@ class RedisClientManager : public trantor::NonCopyable
 
     RedisClientPtr getRedisClient(const std::string &name)
     {
-        assert(redisClientsMap_.find(name) != redisClientsMap_.end());
-        return redisClientsMap_[name];
+        auto iter = redisClientsMap_.find(name);
+        if (iter == redisClientsMap_.end())
+        {
+            LOG_FATAL << "RedisClientManager: no redis client named '" << name
+                      << "'";
+            std::abort();
+        }
+        return iter->second;
     }
 
     RedisClientPtr getFastRedisClient(const std::string &name)
     {
         auto iter = redisFastClientsMap_.find(name);
-        assert(iter != redisFastClientsMap_.end());
+        if (iter == redisFastClientsMap_.end())
+        {
+            LOG_FATAL << "RedisClientManager: no fast redis client named '"
+                      << name << "'";
+            std::abort();
+        }
         return iter->second.getThreadData();
     }
     bool hasRedisClient(const std::string &name) const noexcept

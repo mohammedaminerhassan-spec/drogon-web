@@ -539,6 +539,22 @@ bool JsonValue::isMember(std::string_view key) const
            std::get<Object>(storage_).end();
 }
 
+const JsonValue *JsonValue::find(std::string_view key) const noexcept
+{
+    if (!isObject())
+    {
+        return nullptr;
+    }
+    const Object &object = std::get<Object>(storage_);
+    const auto it = object.find(key);
+    return it == object.end() ? nullptr : &it->second;
+}
+
+JsonValue &JsonValue::find(std::string_view key)
+{
+    return (*this)[key];
+}
+
 bool JsonValue::asBool() const
 {
     switch (type())

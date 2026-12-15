@@ -14,7 +14,7 @@ void create_controller::handleCommand(std::vector<std::string> &parameters)
     ControllerType type = Simple;
     for (auto iter = parameters.begin(); iter != parameters.end(); ++iter)
     {
-        if ((*iter)[0] == '-')
+        if (!iter->empty() && (*iter)[0] == '-')
         {
             if (*iter == "-s" || (*iter == "--simple"))
             {
@@ -59,7 +59,7 @@ void create_controller::handleCommand(std::vector<std::string> &parameters)
                 parameters.erase(iter);
                 break;
             }
-            if ((*iter)[0] == '-')
+            if (!iter->empty() && (*iter)[0] == '-')
             {
                 std::cerr << "Error parameter for '" << (*iter) << "'"
                           << std::endl;
@@ -70,6 +70,11 @@ void create_controller::handleCommand(std::vector<std::string> &parameters)
         {
             std::cerr << "Too many parameters" << std::endl;
             exit(1);
+        }
+        if (parameters.empty() || parameters[0].empty())
+        {
+            std::cout << ARGS_ERROR_STR << std::endl;
+            return;
         }
         auto className = parameters[0];
         createARestfulController(className, resource);
@@ -317,7 +322,7 @@ void create_controller::createController(std::vector<std::string> &httpClasses,
 {
     for (auto iter = httpClasses.begin(); iter != httpClasses.end(); ++iter)
     {
-        if ((*iter)[0] == '-')
+        if (!iter->empty() && (*iter)[0] == '-')
         {
             std::cout << ARGS_ERROR_STR << std::endl;
             return;

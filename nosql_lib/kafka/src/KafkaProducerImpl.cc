@@ -149,40 +149,77 @@ KafkaProducerImpl::~KafkaProducerImpl()
         }
         handleEvent(event.get());
     }
-    for (auto &[name, topic] : topics_)
+    for (auto &[name, entry] : topics_)
     {
-        rd_kafka_topic_destroy(topic);
+        (void)name;
+        rd_kafka_topic_destroy(entry.first);
     }
     topics_.clear();
+    topicOrder_.clear();
     rk_.reset();
 }
 
-rd_kafka_topic_t *KafkaProducerImpl::topicFor(const std::string &topic)
+KafkaProducerImpl::TopicHandle KafkaProducerImpl::topicFor(
+    const std::string &topic)
 {
+    while (true)
     {
+        {
+            std::unique_lock<std::shared_mutex> lock(topicsMutex_);
+            auto it = topics_.find(topic);
+            if (it != topics_.end())
+            {
+                // Refresh recency on hit (splice is O(1) with the stored
+                // list iterator).
+                topicOrder_.splice(topicOrder_.end(),
+                                   topicOrder_,
+                                   it->second.second);
+            }
+            else
+            {
+                // Bounded cache: evict least-recently-used topics, but
+                // only while nothing is in flight anywhere. When messages
+                // are in flight the cache may temporarily exceed the bound
+                // rather than destroy a topic librdkafka messages still
+                // reference through our handle.
+                while (topics_.size() >= kMaxCachedTopics &&
+                       inFlight_.load(std::memory_order_relaxed) == 0 &&
+                       !topicOrder_.empty())
+                {
+                    auto victim = topics_.find(topicOrder_.front());
+                    if (victim == topics_.end())
+                    {
+                        topicOrder_.pop_front();
+                        continue;
+                    }
+                    rd_kafka_topic_destroy(victim->second.first);
+                    topics_.erase(victim);
+                    topicOrder_.pop_front();
+                }
+                rd_kafka_topic_t *t =
+                    rd_kafka_topic_new(rk_.get(), topic.c_str(), nullptr);
+                if (!t)
+                {
+                    throw KafkaException(
+                        KafkaErrorCode::kInternalError,
+                        "rd_kafka_topic_new failed for topic: " + topic);
+                }
+                topicOrder_.push_back(topic);
+                topics_.emplace(
+                    topic,
+                    std::make_pair(t, std::prev(topicOrder_.end())));
+            }
+        }
+        // Pin the topic with a shared lock for the caller's producev
+        // window; eviction needs the unique lock. If the entry was
+        // evicted in the gap, retry from the refresh/create path.
         std::shared_lock<std::shared_mutex> lock(topicsMutex_);
         auto it = topics_.find(topic);
         if (it != topics_.end())
         {
-            return it->second;
+            return TopicHandle{it->second.first, std::move(lock)};
         }
     }
-    std::unique_lock<std::shared_mutex> lock(topicsMutex_);
-    auto it = topics_.find(topic);
-    if (it != topics_.end())
-    {
-        return it->second;
-    }
-    rd_kafka_topic_t *t =
-        rd_kafka_topic_new(rk_.get(), topic.c_str(), nullptr);
-    if (!t)
-    {
-        throw KafkaException(KafkaErrorCode::kInternalError,
-                             "rd_kafka_topic_new failed for topic: " +
-                                 topic);
-    }
-    topics_.emplace(topic, t);
-    return t;
 }
 
 void KafkaProducerImpl::produce(
@@ -253,7 +290,27 @@ void KafkaProducerImpl::produce(
             }
         }
     }
-    bool counted = false;
+    // RAII inFlight accounting: the slot taken below is released on every
+    // exit path until rd_kafka_producev succeeds, at which point ownership
+    // of the decrement transfers to handleDelivery. Without this guard the
+    // header/topic failure paths below leaked one slot each.
+    struct InFlightGuard
+    {
+        std::atomic<int64_t> *counter{nullptr};
+        bool active{false};
+        ~InFlightGuard()
+        {
+            if (active && counter)
+            {
+                counter->fetch_sub(1);
+            }
+        }
+        void dismiss()
+        {
+            active = false;
+        }
+    };
+    InFlightGuard inFlightGuard{&inFlight_, false};
     if (maxInFlight_ > 0)
     {
         if (inFlight_.fetch_add(1) >= static_cast<int64_t>(maxInFlight_))
@@ -264,18 +321,27 @@ void KafkaProducerImpl::produce(
                                 true));
             return;
         }
-        counted = true;
+        inFlightGuard.active = true;
     }
     std::unique_ptr<Pending> pending(new Pending{
         std::move(resultCallback), std::move(exceptionCallback)});
+    // exceptionCallback was moved into pending above; the fail() helper
+    // would see the moved-from original and silently drop the error.
+    // Every failure from here on must go through pending.
+    auto failPending = [&pending](const KafkaException &error) {
+        if (pending->exceptionCallback)
+        {
+            pending->exceptionCallback(error);
+        }
+    };
     HeadersPtr hdrs;
     if (!headers.empty())
     {
         hdrs.reset(rd_kafka_headers_new(headers.size()));
         if (!hdrs)
         {
-            fail(KafkaException(KafkaErrorCode::kInternalError,
-                                "rd_kafka_headers_new failed"));
+            failPending(KafkaException(KafkaErrorCode::kInternalError,
+                                       "rd_kafka_headers_new failed"));
             return;
         }
         for (const auto &[name, hdrValue] : headers)
@@ -285,22 +351,25 @@ void KafkaProducerImpl::produce(
                                             hdrValue.size());
             if (herr != RD_KAFKA_RESP_ERR_NO_ERROR)
             {
-                fail(makeKafkaException(herr, "rd_kafka_header_add",
+                failPending(makeKafkaException(herr, "rd_kafka_header_add",
                                         KafkaErrorCode::kInternalError));
                 return;
             }
         }
     }
-    rd_kafka_topic_t *rkt = nullptr;
+    // topicHandle pins the topic against cache eviction until producev
+    // below has enqueued the message with librdkafka.
+    TopicHandle topicHandle;
     try
     {
-        rkt = topicFor(topic);
+        topicHandle = topicFor(topic);
     }
     catch (const KafkaException &e)
     {
-        fail(e);
+        failPending(e);
         return;
     }
+    rd_kafka_topic_t *rkt = topicHandle.topic;
     const char *keyData = key.empty() ? "" : key.data();
     const char *valueData = value.empty() ? "" : value.data();
     rd_kafka_resp_err_t err;
@@ -329,18 +398,13 @@ void KafkaProducerImpl::produce(
     }
     if (err != RD_KAFKA_RESP_ERR_NO_ERROR)
     {
-        if (counted)
-        {
-            inFlight_.fetch_sub(1);
-        }
-        // exceptionCallback was moved into pending above; invoke from
-        // there (the fail() helper would see the moved-from original).
-        if (pending->exceptionCallback)
-        {
-            pending->exceptionCallback(makeKafkaException(err, "produce"));
-        }
+        // inFlightGuard releases the in-flight slot on scope exit.
+        failPending(makeKafkaException(err, "produce"));
         return;
     }
+    // Ownership of the in-flight decrement transfers to handleDelivery,
+    // which runs when librdkafka reports this message.
+    inFlightGuard.dismiss();
     (void)pending.release();
     (void)hdrs.release();
 }
@@ -356,20 +420,23 @@ int KafkaProducerImpl::flush(int timeoutMs)
 
 void KafkaProducer::flushAsync(KafkaFlushCallback callback)
 {
-    if (!sharedBoundedExecutor().trySubmit([this, callback]() {
-            const int remaining =
-                flush((std::numeric_limits<int>::max)());
-            if (callback)
-            {
-                callback(remaining);
-            }
-        }))
+    // KafkaProducer itself does not derive from enable_shared_from_this, so
+    // the default implementation has no safe way to keep `this` alive on the
+    // shared executor. KafkaProducerImpl (the factory-created subclass, its
+    // enable_shared_from_this) provides the real implementation; delegate
+    // to it when the dynamic type is the impl. For any other subclass the
+    // honest result is -1 ("flush could not be queued"), never a raw-this
+    // capture that could outlive the producer.
+    auto *impl = dynamic_cast<KafkaProducerImpl *>(this);
+    if (!impl)
     {
         if (callback)
         {
             callback(-1);
         }
+        return;
     }
+    impl->flushAsync(std::move(callback));
 }
 
 void KafkaProducerImpl::flushAsync(KafkaFlushCallback callback)
@@ -382,22 +449,53 @@ void KafkaProducerImpl::flushAsync(KafkaFlushCallback callback)
         }
         return;
     }
-    if (!sharedBoundedExecutor().trySubmit([this, callback]() {
-            int remaining = 0;
-            while (!closed_.load(std::memory_order_relaxed))
-            {
-                remaining = rk_ ? rd_kafka_flush(rk_.get(), 0) : 0;
-                if (remaining == 0)
+    // Capture only a weak_ptr: the task must never dereference a raw this
+    // that could be destroyed while queued on the shared executor. The
+    // wait is bounded by flushTimeoutMs_; on expiry the callback receives
+    // the last remaining count instead of waiting forever.
+    std::weak_ptr<KafkaProducerImpl> weakSelf = weak_from_this();
+    const int timeoutMs = flushTimeoutMs_;
+    if (!sharedBoundedExecutor().trySubmit(
+            [weakSelf, timeoutMs, callback]() {
+                int remaining = -1;
+                const auto deadline = std::chrono::steady_clock::now() +
+                                      std::chrono::milliseconds(timeoutMs);
+                while (true)
                 {
-                    break;
+                    bool done = false;
+                    {
+                        auto self = weakSelf.lock();
+                        if (!self)
+                        {
+                            break;
+                        }
+                        remaining = self->rk_
+                                        ? rd_kafka_flush(self->rk_.get(), 0)
+                                        : 0;
+                        done = remaining == 0 ||
+                               self->closed_.load(
+                                   std::memory_order_relaxed);
+                    }
+                    if (done || timeoutMs <= 0)
+                    {
+                        break;
+                    }
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now >= deadline)
+                    {
+                        break;
+                    }
+                    const auto slice =
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            deadline - now);
+                    std::this_thread::sleep_for(
+                        (std::min)(std::chrono::milliseconds(10), slice));
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            }
-            if (callback)
-            {
-                callback(remaining);
-            }
-        }))
+                if (callback)
+                {
+                    callback(remaining);
+                }
+            }))
     {
         if (callback)
         {

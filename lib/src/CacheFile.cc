@@ -46,7 +46,7 @@ CacheFile::CacheFile(const std::string &path, bool autoDelete)
 
 CacheFile::~CacheFile()
 {
-    if (data_)
+    if (data_ && dataLength_ > 0)
     {
         munmap(data_, dataLength_);
     }
@@ -81,14 +81,20 @@ bool CacheFile::append(const char *data, size_t length)
     {
         return false;
     }
+    // Appending after data() mapped the file invalidates the cached
+    // mapping length; drop it so the next data() remaps freshly.
+    // Buffering is left to stdio: flushing happens in data() (before
+    // mmap) and in the destructor (fclose), not per append.
+    if (data_)
+    {
+        if (dataLength_ > 0)
+            munmap(data_, dataLength_);
+        data_ = nullptr;
+        dataLength_ = 0;
+    }
     if (fwrite(data, 1, length, file_) != length)
     {
         LOG_SYSERR << "CacheFile append:";
-        return false;
-    }
-    if (fflush(file_) != 0)
-    {
-        LOG_SYSERR << "CacheFile append flush:";
         return false;
     }
     return true;
@@ -141,6 +147,13 @@ char *CacheFile::data()
             return nullptr;
         }
         dataLength_ = static_cast<size_t>(rawLen);
+        if (dataLength_ == 0)
+        {
+            // Zero-length file: an empty view, not a failure. The
+            // sentinel pointer is never munmapped (length is 0).
+            data_ = const_cast<char *>("");
+            return data_;
+        }
         data_ = static_cast<char *>(
             mmap(nullptr, dataLength_, PROT_READ, MAP_SHARED, fd, 0));
         if (data_ == MAP_FAILED)

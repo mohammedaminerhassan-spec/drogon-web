@@ -19,20 +19,39 @@ namespace trantor
 {
 namespace utils
 {
+namespace
+{
+// One reused context per thread: EVP_MD_fetch (provider lookup plus
+// refcounting) and EVP_MD_CTX_new otherwise dominated the cost of
+// hashing small inputs. The EVP_MD objects cached per algorithm in
+// the functions below are intentionally leaked (never EVP_MD_free):
+// one per algorithm for the process lifetime, and freeing them would
+// race with contexts still referencing them at static destruction.
+bool digestWithMd(const EVP_MD *md,
+                  const void* data,
+                  size_t len,
+                  unsigned char *out)
+{
+    if (md == nullptr)
+        return false;
+    thread_local EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    if (ctx == nullptr)
+        return false;
+    (void)EVP_MD_CTX_reset(ctx);
+    if (EVP_DigestInit_ex(ctx, md, nullptr) != 1)
+        return false;
+    if (len > 0 && EVP_DigestUpdate(ctx, data, len) != 1)
+        return false;
+    return EVP_DigestFinal_ex(ctx, out, nullptr) == 1;
+}
+}  // namespace
+
 Hash128 md5(const void* data, size_t len)
 {
 #if OPENSSL_VERSION_MAJOR >= 3
     Hash128 hash{};
-    auto md = EVP_MD_fetch(nullptr, "MD5", nullptr);
-    auto ctx = md != nullptr ? EVP_MD_CTX_new() : nullptr;
-    const bool ok = ctx != nullptr &&
-                    EVP_DigestInit_ex(ctx, md, nullptr) == 1 &&
-                    EVP_DigestUpdate(ctx, data, len) == 1 &&
-                    EVP_DigestFinal_ex(ctx, (unsigned char*)&hash, nullptr) ==
-                        1;
-    EVP_MD_CTX_free(ctx);
-    EVP_MD_free(md);
-    if (!ok)
+    static const EVP_MD *md = EVP_MD_fetch(nullptr, "MD5", nullptr);
+    if (!digestWithMd(md, data, len, (unsigned char*)&hash))
     {
         LOG_FATAL << "OpenSSL MD5 digest computation failed";
         abort();
@@ -55,16 +74,8 @@ Hash160 sha1(const void* data, size_t len)
 {
 #if OPENSSL_VERSION_MAJOR >= 3
     Hash160 hash{};
-    auto md = EVP_MD_fetch(nullptr, "SHA1", nullptr);
-    auto ctx = md != nullptr ? EVP_MD_CTX_new() : nullptr;
-    const bool ok = ctx != nullptr &&
-                    EVP_DigestInit_ex(ctx, md, nullptr) == 1 &&
-                    EVP_DigestUpdate(ctx, data, len) == 1 &&
-                    EVP_DigestFinal_ex(ctx, (unsigned char*)&hash, nullptr) ==
-                        1;
-    EVP_MD_CTX_free(ctx);
-    EVP_MD_free(md);
-    if (!ok)
+    static const EVP_MD *md = EVP_MD_fetch(nullptr, "SHA1", nullptr);
+    if (!digestWithMd(md, data, len, (unsigned char*)&hash))
     {
         LOG_FATAL << "OpenSSL SHA-1 digest computation failed";
         abort();
@@ -87,16 +98,8 @@ Hash256 sha256(const void* data, size_t len)
 {
 #if OPENSSL_VERSION_MAJOR >= 3
     Hash256 hash{};
-    auto md = EVP_MD_fetch(nullptr, "SHA256", nullptr);
-    auto ctx = md != nullptr ? EVP_MD_CTX_new() : nullptr;
-    const bool ok = ctx != nullptr &&
-                    EVP_DigestInit_ex(ctx, md, nullptr) == 1 &&
-                    EVP_DigestUpdate(ctx, data, len) == 1 &&
-                    EVP_DigestFinal_ex(ctx, (unsigned char*)&hash, nullptr) ==
-                        1;
-    EVP_MD_CTX_free(ctx);
-    EVP_MD_free(md);
-    if (!ok)
+    static const EVP_MD *md = EVP_MD_fetch(nullptr, "SHA256", nullptr);
+    if (!digestWithMd(md, data, len, (unsigned char*)&hash))
     {
         LOG_FATAL << "OpenSSL SHA-256 digest computation failed";
         abort();
@@ -119,40 +122,19 @@ Hash256 sha3(const void* data, size_t len)
 {
     Hash256 hash{};
 #if OPENSSL_VERSION_MAJOR >= 3
-    auto md = EVP_MD_fetch(nullptr, "SHA3-256", nullptr);
+    static const EVP_MD *md = EVP_MD_fetch(nullptr, "SHA3-256", nullptr);
     if (md != nullptr)
     {
-        auto ctx = EVP_MD_CTX_new();
-        const bool ok = ctx != nullptr &&
-                        EVP_DigestInit_ex(ctx, md, nullptr) == 1 &&
-                        EVP_DigestUpdate(ctx, data, len) == 1 &&
-                        EVP_DigestFinal_ex(ctx,
-                                           (unsigned char*)&hash,
-                                           nullptr) == 1;
-        EVP_MD_CTX_free(ctx);
-        EVP_MD_free(md);
-        if (ok)
+        if (digestWithMd(md, data, len, (unsigned char*)&hash))
             return hash;
         LOG_ERROR << "OpenSSL SHA3-256 digest failed; using the "
                      "bundled software implementation";
     }
 #elif !defined(LIBRESSL_VERSION_NUMBER)
-    auto md = EVP_sha3_256();
-    if (md != nullptr)
-    {
-        EVP_MD_CTX* ctx = EVP_MD_CTX_new();
-        const bool ok = ctx != nullptr &&
-                        EVP_DigestInit_ex(ctx, md, nullptr) == 1 &&
-                        EVP_DigestUpdate(ctx, data, len) == 1 &&
-                        EVP_DigestFinal_ex(ctx,
-                                           (unsigned char*)&hash,
-                                           nullptr) == 1;
-        EVP_MD_CTX_free(ctx);
-        if (ok)
-            return hash;
-        LOG_ERROR << "OpenSSL SHA3-256 digest failed; using the "
-                     "bundled software implementation";
-    }
+    if (digestWithMd(EVP_sha3_256(), data, len, (unsigned char*)&hash))
+        return hash;
+    LOG_ERROR << "OpenSSL SHA3-256 digest failed; using the "
+                 "bundled software implementation";
 #endif
     trantor_sha3((const unsigned char*)data, len, &hash, sizeof(hash));
     return hash;
@@ -162,19 +144,11 @@ Hash256 blake2b(const void* data, size_t len)
 {
     Hash256 hash{};
 #if OPENSSL_VERSION_MAJOR >= 3
-    auto md = EVP_MD_fetch(nullptr, "BLAKE2b-256", nullptr);
+    static const EVP_MD *md =
+        EVP_MD_fetch(nullptr, "BLAKE2b-256", nullptr);
     if (md != nullptr)
     {
-        auto ctx = EVP_MD_CTX_new();
-        const bool ok = ctx != nullptr &&
-                        EVP_DigestInit_ex(ctx, md, nullptr) == 1 &&
-                        EVP_DigestUpdate(ctx, data, len) == 1 &&
-                        EVP_DigestFinal_ex(ctx,
-                                           (unsigned char*)&hash,
-                                           nullptr) == 1;
-        EVP_MD_CTX_free(ctx);
-        EVP_MD_free(md);
-        if (ok)
+        if (digestWithMd(md, data, len, (unsigned char*)&hash))
             return hash;
         LOG_ERROR << "OpenSSL BLAKE2b-256 digest failed; using the "
                      "bundled software implementation";
@@ -184,5 +158,5 @@ Hash256 blake2b(const void* data, size_t len)
     return hash;
 }
 
-}
-}
+}  // namespace utils
+}  // namespace trantor

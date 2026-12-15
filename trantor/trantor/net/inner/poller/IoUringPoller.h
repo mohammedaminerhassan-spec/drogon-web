@@ -28,14 +28,6 @@ class IoUringPoller : public Poller
     {
         return ringValid_;
     }
-    std::size_t registeredBufferCount() const
-    {
-        return registeredBufferCount_;
-    }
-    bool hasRegisteredBuffers() const
-    {
-        return registeredBuffers_;
-    }
     bool supportsIoUringSend() const override
     {
         return supportsSend_;
@@ -120,7 +112,6 @@ class IoUringPoller : public Poller
     };
 
     bool initRing();
-    bool tryRegisterBuffers();
     void probeFeatures();
     void tryRegisterRingFd();
     void teardownRingFd();
@@ -135,15 +126,19 @@ class IoUringPoller : public Poller
     bool preparePollRemove(Channel *channel);
     void queueRemoval(int fd, Channel *channel, int inflightEvents);
     void flushPendingRemovals();
+    // Dirty-list driving: channels whose desiredEvents changed are
+    // queued here by updateChannel() and processed once by the next
+    // poll(), instead of scanning every channel on every poll.
+    void markDirty(Channel *channel);
+    void setInflightEvents(ChannelState &state, int events);
+    void processDirtyChannel(Channel *channel, int fd);
 
     struct io_uring ring_{};
     bool ringValid_{false};
-    bool registeredBuffers_{false};
-    static constexpr std::size_t kRegisteredBufferCount = 16;
-    static constexpr std::size_t kRegisteredBufferSize = 4096;
-    std::vector<unsigned char> registeredStorage_;
-    std::vector<struct iovec> registeredIovecs_;
-    std::size_t registeredBufferCount_{0};
+    std::vector<Channel *> dirtyChannels_;
+    std::size_t inflightChannelCount_{0};
+    std::uint64_t pollGeneration_{0};
+    bool sqPending_{false};
     struct __kernel_timespec timeoutTs_{};
     bool timeoutPending_{false};
     std::unordered_map<int, ChannelState> channelsByFd_;

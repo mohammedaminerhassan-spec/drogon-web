@@ -88,6 +88,18 @@ public:
         return response_pending_ ? tx_size_ - tx_offset_ : 0;
     }
     [[nodiscard]] bool response_pending() const noexcept { return response_pending_; }
+    // Light reset for slot reuse: clears sizes/flags and the parse
+    // result only. The fixed rx_/tx_/decoded_body_ arrays are left
+    // untouched (their stale bytes are never read beyond the sizes
+    // tracked here), avoiding a full-array zero-fill of up to
+    // ~180KB per accept/close that whole-object assignment caused.
+    void reset() noexcept {
+        rx_size_ = 0;
+        tx_size_ = 0;
+        tx_offset_ = 0;
+        response_pending_ = false;
+        parse_ = {};
+    }
     [[nodiscard]] static constexpr std::size_t receive_capacity() noexcept { return RxCapacity; }
     [[nodiscard]] static constexpr std::size_t transmit_capacity() noexcept { return TxCapacity; }
 

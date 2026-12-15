@@ -72,6 +72,9 @@ class HttpRequestImpl : public HttpRequest
         headerViews_.clear();
         headersMaterialized_ = false;
         cookies_.clear();
+        cookiesMaterialized_ = false;
+        cookieViewPending_ = false;
+        cookieHeaderView_ = {};
         contentLengthHeaderValue_.reset();
         realContentLength_ = 0;
         flagForParsingParameters_ = false;
@@ -94,7 +97,7 @@ class HttpRequestImpl : public HttpRequest
         cacheFilePtr_.reset();
         expectPtr_.reset();
         content_.clear();
-        if (content_.capacity() > 262144)
+        if (content_.capacity() > 65536)
             std::string().swap(content_);
         contentType_ = CT_TEXT_PLAIN;
         flagForParsingContentType_ = false;
@@ -105,6 +108,8 @@ class HttpRequestImpl : public HttpRequest
         jsonParsingErrorPtr_.reset();
         peerCertificate_.reset();
         routingParams_.clear();
+        routingParamViews_.clear();
+        routingViewsPending_ = false;
         iovHeaderBuffer_.clear();
         if (iovHeaderBuffer_.capacity() > 4096)
             std::string().swap(iovHeaderBuffer_);
@@ -181,12 +186,41 @@ class HttpRequestImpl : public HttpRequest
 
     const std::vector<std::string> &getRoutingParameters() const override
     {
+        // Lazily materialize the owning storage from the view-based
+        // captures on first public-API access; the binder hot path
+        // consumes routingParameterViews() directly and never pays
+        // for these copies.
+        if (routingViewsPending_)
+        {
+            routingParams_.clear();
+            routingParams_.reserve(routingParamViews_.size());
+            for (const auto &view : routingParamViews_)
+                routingParams_.emplace_back(view.data(), view.size());
+            routingViewsPending_ = false;
+        }
         return routingParams_;
     }
 
     void setRoutingParameters(std::vector<std::string> &&params) override
     {
         routingParams_ = std::move(params);
+        routingParamViews_.clear();
+        routingViewsPending_ = false;
+    }
+
+    // Internal view-based capture storage used by the router/binder
+    // hot path. Views reference path_/query values owned by this
+    // request and stay valid until reset()/swap().
+    void setRoutingParameterViews(std::vector<std::string_view> &&views)
+    {
+        routingParamViews_ = std::move(views);
+        routingViewsPending_ = true;
+        routingParams_.clear();
+    }
+
+    const std::vector<std::string_view> &routingParameterViews() const
+    {
+        return routingParamViews_;
     }
 
     void setPath(const std::string &path) override
@@ -358,6 +392,12 @@ class HttpRequestImpl : public HttpRequest
     // like the public addHeader overloads.
     void addHeaderView(std::string_view field, std::string_view value);
 
+    // Parser-internal view mutation for the chunked-transfer finish
+    // path: updates the arena views (or the materialized map when it
+    // is already authoritative) without forcing materialization.
+    void setContentLengthHeaderView(size_t length);
+    void removeHeaderView(std::string_view lowerField);
+
     void removeHeader(std::string key) override
     {
         internal::lowercaseAsciiInPlace(key);
@@ -404,6 +444,7 @@ class HttpRequestImpl : public HttpRequest
 
     const std::string &getCookie(const std::string &field) const override
     {
+        materializeCookies();
         static const std::string defaultVal;
         auto it = cookies_.find(field);
         if (it != cookies_.end())
@@ -421,6 +462,7 @@ class HttpRequestImpl : public HttpRequest
 
     const SafeStringMap<std::string> &cookies() const override
     {
+        materializeCookies();
         return cookies_;
     }
 
@@ -505,6 +547,7 @@ class HttpRequestImpl : public HttpRequest
     {
         if (!isValidCookie(key, value))
             return;
+        materializeCookies();
         cookies_[std::move(key)] = std::move(value);
     }
 
@@ -722,7 +765,9 @@ class HttpRequestImpl : public HttpRequest
     void storeHeaderView(std::string_view fieldView,
                          std::string_view valueView);
     bool addHeaderViewLine(std::string_view line);
-    void parseCookieHeader(std::string_view value);
+    void parseCookieHeader(std::string_view value) const;
+    void materializeCookies() const;
+    void storeCookieHeader(std::string_view value) const;
     void parseParameters() const;
 
     void parseParametersOnce() const
@@ -768,7 +813,13 @@ class HttpRequestImpl : public HttpRequest
     mutable SafeStringMap<std::string> headers_;
     mutable std::vector<HeaderView> headerViews_;
     mutable bool headersMaterialized_{false};
-    SafeStringMap<std::string> cookies_;
+    // Cookies are parsed lazily from the arena-copied Cookie header
+    // view, mirroring the header-view design: requests that never
+    // read cookies (the common case) pay no map insertions.
+    mutable SafeStringMap<std::string> cookies_;
+    mutable std::string_view cookieHeaderView_{};
+    mutable bool cookieViewPending_{false};
+    mutable bool cookiesMaterialized_{false};
     std::optional<size_t> contentLengthHeaderValue_;
     size_t realContentLength_{0};
     mutable SafeStringMap<std::string> parameters_;
@@ -788,7 +839,9 @@ class HttpRequestImpl : public HttpRequest
     bool keepAlive_{true};
     bool isOnSecureConnection_{false};
     bool passThrough_{false};
-    std::vector<std::string> routingParams_;
+    mutable std::vector<std::string> routingParams_;
+    std::vector<std::string_view> routingParamViews_;
+    mutable bool routingViewsPending_{false};
 
     ReqStreamStatus streamStatus_{ReqStreamStatus::None};
     std::function<void()> streamFinishCb_;

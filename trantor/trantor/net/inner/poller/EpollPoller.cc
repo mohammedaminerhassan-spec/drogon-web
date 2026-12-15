@@ -157,6 +157,7 @@ void EpollPoller::updateChannel(Channel *channel)
         }
 #endif
         channel->setIndex(kAdded);
+        linkChannel(channel);
         update(EPOLL_CTL_ADD, channel);
     }
     else
@@ -203,8 +204,58 @@ void EpollPoller::removeChannel(Channel *channel, bool fdClosed)
     {
         update(EPOLL_CTL_DEL, channel);
     }
+    unlinkChannel(channel);
     channel->registeredEvents_ = -1;
     channel->setIndex(kNew);
+}
+void EpollPoller::linkChannel(Channel *channel)
+{
+    if (channel->epollListed_)
+        return;
+    channel->epollListed_ = true;
+    channel->epollPrev_ = nullptr;
+    channel->epollNext_ = registeredHead_;
+    if (registeredHead_ != nullptr)
+        registeredHead_->epollPrev_ = channel;
+    registeredHead_ = channel;
+}
+void EpollPoller::unlinkChannel(Channel *channel)
+{
+    if (!channel->epollListed_)
+        return;
+    if (channel->epollPrev_ != nullptr)
+        channel->epollPrev_->epollNext_ = channel->epollNext_;
+    else
+        registeredHead_ = channel->epollNext_;
+    if (channel->epollNext_ != nullptr)
+        channel->epollNext_->epollPrev_ = channel->epollPrev_;
+    channel->epollNext_ = nullptr;
+    channel->epollPrev_ = nullptr;
+    channel->epollListed_ = false;
+}
+void EpollPoller::resetAfterFork()
+{
+    // The inherited epoll instance is shared with the parent
+    // process (same open file description): registrations made
+    // here would affect the parent and vice versa. Close it and
+    // re-register every currently added channel on a fresh fd.
+    // Called in the fork child, before the loop runs there.
+#ifdef _WIN32
+    if (epollfd_ != nullptr)
+        epoll_close(epollfd_);
+    epollfd_ = ::epoll_create1(0);
+#else
+    if (epollfd_ >= 0)
+        close(epollfd_);
+    epollfd_ = ::epoll_create1(EPOLL_CLOEXEC);
+#endif
+    for (Channel *channel = registeredHead_; channel != nullptr;
+         channel = channel->epollNext_)
+    {
+        channel->registeredEvents_ = -1;
+        if (channel->index() == kAdded && !channel->isNoneEvent())
+            update(EPOLL_CTL_ADD, channel);
+    }
 }
 void EpollPoller::update(int operation, Channel *channel)
 {

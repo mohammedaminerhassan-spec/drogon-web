@@ -9,6 +9,8 @@
 #include <cstdio>
 #include <exception>
 #include <ctime>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -44,6 +46,7 @@ class DROGON_EXPORT SigV4Signer
     static constexpr std::string_view kUnsignedPayload = "UNSIGNED-PAYLOAD";
     static constexpr std::string_view kAlgorithm = "AWS4-HMAC-SHA256";
 
+    SigV4Signer() = default;
     explicit SigV4Signer(SigV4Credentials credentials)
         : credentials_(std::move(credentials))
     {
@@ -223,8 +226,7 @@ class DROGON_EXPORT SigV4Signer
             stringToSign.push_back('\n');
             stringToSign.append(sha256Hex(canonicalRequest));
 
-            const std::string signingKey = deriveSigningKey(
-                credentials_.secretAccessKey,
+            const std::string signingKey = deriveSigningKeyCached(
                 request.dateStamp,
                 credentials_.region,
                 credentials_.service);
@@ -251,6 +253,52 @@ class DROGON_EXPORT SigV4Signer
     }
 
   private:
+    // Single-entry signing-key cache: the derived key depends only
+    // on (secret, dateStamp, region, service), so it is reused
+    // until the UTC date (or region/service) changes, replacing
+    // per-request 4xHMAC derivation. Heap state so that copies of a
+    // signer share the cache and the signer stays copyable.
+    struct SigningKeyCache
+    {
+        std::mutex mutex;
+        std::string dateStamp;
+        std::string region;
+        std::string service;
+        std::string key;
+        bool valid{false};
+    };
+    mutable std::shared_ptr<SigningKeyCache> keyCache_{
+        std::make_shared<SigningKeyCache>()};
+
+    std::string deriveSigningKeyCached(const std::string &dateStamp,
+                                       const std::string &region,
+                                       const std::string &service) const
+    {
+        if (keyCache_)
+        {
+            std::lock_guard<std::mutex> lock(keyCache_->mutex);
+            if (keyCache_->valid &&
+                keyCache_->dateStamp == dateStamp &&
+                keyCache_->region == region &&
+                keyCache_->service == service)
+            {
+                return keyCache_->key;
+            }
+            std::string derived = deriveSigningKey(
+                credentials_.secretAccessKey, dateStamp, region, service);
+            keyCache_->dateStamp = dateStamp;
+            keyCache_->region = region;
+            keyCache_->service = service;
+            keyCache_->key = derived;
+            keyCache_->valid = true;
+            return derived;
+        }
+        return deriveSigningKey(credentials_.secretAccessKey,
+                                dateStamp,
+                                region,
+                                service);
+    }
+
     static std::string normalizeHeaderValue(std::string_view value)
     {
         while (!value.empty() &&

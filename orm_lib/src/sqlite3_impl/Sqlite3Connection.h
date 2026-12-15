@@ -86,8 +86,12 @@ class Sqlite3Connection : public DbConnection,
     std::shared_ptr<sqlite3> connectionPtr_;
     std::shared_ptr<SharedMutex> sharedMutexPtr_;
     static constexpr size_t kMaxCachedStmts = 256;
-    using StmtCacheEntry = std::pair<std::shared_ptr<sqlite3_stmt>,
-                                     std::list<std::string_view>::iterator>;
+    struct StmtCacheEntry
+    {
+        std::shared_ptr<sqlite3_stmt> stmt;
+        std::list<std::string_view>::iterator lruIt;
+        std::shared_ptr<const Sqlite3ResultImpl::PreparedMeta> meta;
+    };
     std::unordered_map<std::string_view, StmtCacheEntry> stmtsMap_;
     std::set<std::string> stmts_;
     std::list<std::string_view> stmtsLru_;

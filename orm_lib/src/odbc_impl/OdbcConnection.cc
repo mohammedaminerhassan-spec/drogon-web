@@ -18,20 +18,17 @@ using namespace drogon::orm;
 namespace
 {
 
-struct StmtHolder
+std::shared_ptr<SQLHSTMT> makeStmtHolder(SQLHSTMT stmt)
 {
-    SQLHSTMT stmt{SQL_NULL_HSTMT};
-    ~StmtHolder()
-    {
-        if (stmt != SQL_NULL_HSTMT)
-        {
-            SQLFreeHandle(SQL_HANDLE_STMT, stmt);
-        }
-    }
-    StmtHolder() = default;
-    StmtHolder(const StmtHolder &) = delete;
-    StmtHolder &operator=(const StmtHolder &) = delete;
-};
+    return std::shared_ptr<SQLHSTMT>(
+        new SQLHSTMT(stmt), [](SQLHSTMT *holder) {
+            if (holder != nullptr && *holder != SQL_NULL_HSTMT)
+            {
+                SQLFreeHandle(SQL_HANDLE_STMT, *holder);
+            }
+            delete holder;
+        });
+}
 
 std::string_view trimView(std::string_view text) noexcept
 {
@@ -630,40 +627,81 @@ void OdbcConnection::execSqlInQueue(
         return;
     }
 
-    StmtHolder stmtHolder;
+    std::shared_ptr<SQLHSTMT> stmtHolderPtr;
     SQLHSTMT stmt = SQL_NULL_HSTMT;
-    auto allocRet =
-        SQLAllocHandle(SQL_HANDLE_STMT, dbcHolder_->dbc, &stmt);
-    stmtHolder.stmt = stmt;
-    if (!odbcOk(allocRet) || stmt == SQL_NULL_HSTMT)
+    bool fromStmtCache = false;
+    std::shared_ptr<const OdbcResultImpl::PreparedMeta> cachedMeta;
+    auto cacheIt = stmtCache_.find(sql);
+    if (cacheIt != stmtCache_.end())
     {
-        exceptCallback(
-            makeError(SQL_HANDLE_DBC, dbcHolder_->dbc, sql));
-        finish();
-        return;
+        stmtHolderPtr = cacheIt->second.stmt;
+        stmt = *stmtHolderPtr;
+        cachedMeta = cacheIt->second.meta;
+        stmtCacheOrder_.splice(stmtCacheOrder_.end(),
+                               stmtCacheOrder_,
+                               cacheIt->second.lruIt);
+        fromStmtCache = true;
+        SQLFreeStmt(stmt, SQL_RESET_PARAMS);
+        if (cacheIt->second.paramCount != paraNum)
+        {
+            exceptCallback(std::make_exception_ptr(SqlError(
+                "The number of parameters does not match the number of "
+                "placeholders",
+                std::string{sql})));
+            finish();
+            return;
+        }
     }
-
-    auto prepareRet = SQLPrepare(stmt,
-                                 reinterpret_cast<SQLCHAR *>(
-                                     const_cast<char *>(sql.data())),
-                                 static_cast<SQLINTEGER>(sql.size()));
-    if (!odbcOk(prepareRet))
+    else
     {
-        exceptCallback(makeError(SQL_HANDLE_STMT, stmt, sql));
-        finish();
-        return;
-    }
+        auto allocRet =
+            SQLAllocHandle(SQL_HANDLE_STMT, dbcHolder_->dbc, &stmt);
+        if (!odbcOk(allocRet) || stmt == SQL_NULL_HSTMT)
+        {
+            exceptCallback(
+                makeError(SQL_HANDLE_DBC, dbcHolder_->dbc, sql));
+            finish();
+            return;
+        }
+        stmtHolderPtr = makeStmtHolder(stmt);
 
-    SQLSMALLINT paramCount = 0;
-    if (odbcOk(SQLNumParams(stmt, &paramCount)) &&
-        paramCount != static_cast<SQLSMALLINT>(paraNum))
-    {
-        exceptCallback(std::make_exception_ptr(SqlError(
-            "The number of parameters does not match the number of "
-            "placeholders",
-            std::string{sql})));
-        finish();
-        return;
+        auto prepareRet = SQLPrepare(stmt,
+                                     reinterpret_cast<SQLCHAR *>(
+                                         const_cast<char *>(sql.data())),
+                                     static_cast<SQLINTEGER>(sql.size()));
+        if (!odbcOk(prepareRet))
+        {
+            exceptCallback(makeError(SQL_HANDLE_STMT, stmt, sql));
+            finish();
+            return;
+        }
+
+        SQLSMALLINT paramCount = 0;
+        if (odbcOk(SQLNumParams(stmt, &paramCount)) &&
+            paramCount != static_cast<SQLSMALLINT>(paraNum))
+        {
+            exceptCallback(std::make_exception_ptr(SqlError(
+                "The number of parameters does not match the number of "
+                "placeholders",
+                std::string{sql})));
+            finish();
+            return;
+        }
+        if (kMaxCachedStmts != 0 &&
+            stmtCache_.size() >= kMaxCachedStmts &&
+            !stmtCacheOrder_.empty())
+        {
+            stmtCache_.erase(std::string_view{stmtCacheOrder_.front()});
+            stmtCacheOrder_.pop_front();
+        }
+        stmtCacheOrder_.push_back(std::string{sql});
+        auto lruIt = std::prev(stmtCacheOrder_.end());
+        const std::string &storedKey = stmtCacheOrder_.back();
+        stmtCache_.emplace(std::string_view{storedKey},
+                           StmtCacheEntry{stmtHolderPtr,
+                                          lruIt,
+                                          static_cast<unsigned long>(paraNum),
+                                          nullptr});
     }
 
     const bool hasDeadline = !deadline.isNone();
@@ -856,19 +894,31 @@ void OdbcConnection::execSqlInQueue(
         return;
     }
 
+    auto resultPtr = std::make_shared<OdbcResultImpl>();
     SQLSMALLINT columnCount = 0;
+    std::shared_ptr<const OdbcResultImpl::PreparedMeta> activeMeta =
+        cachedMeta;
+    if (activeMeta)
+    {
+        columnCount =
+            static_cast<SQLSMALLINT>(activeMeta->columnNames.size());
+        resultPtr->setColumnCount(
+            static_cast<size_t>(columnCount));
+        resultPtr->meta_ = activeMeta;
+    }
+    else
+    {
     SQLNumResultCols(stmt, &columnCount);
     if (columnCount < 0)
     {
         columnCount = 0;
     }
-
-    auto resultPtr = std::make_shared<OdbcResultImpl>();
     resultPtr->setColumnCount(static_cast<size_t>(columnCount));
-    resultPtr->columnNames_.reserve(static_cast<size_t>(columnCount));
-    resultPtr->columnNamesMap_.reserve(
+    auto builtMeta = std::make_shared<OdbcResultImpl::PreparedMeta>();
+    builtMeta->columnNames.reserve(static_cast<size_t>(columnCount));
+    builtMeta->columnNamesMap.reserve(
         static_cast<size_t>(columnCount) * 2);
-    resultPtr->columnMeta_.reserve(static_cast<size_t>(columnCount));
+    builtMeta->columnMetas.reserve(static_cast<size_t>(columnCount));
     for (SQLSMALLINT col = 1; col <= columnCount; ++col)
     {
         SQLCHAR nameBuf[512] = {};
@@ -889,8 +939,8 @@ void OdbcConnection::execSqlInQueue(
         auto name = lowerCopy(
             std::string_view{reinterpret_cast<const char *>(nameBuf)});
         LOG_TRACE << "column name:" << name;
-        resultPtr->columnNames_.push_back(name);
-        resultPtr->columnNamesMap_.insert(
+        builtMeta->columnNames.push_back(name);
+        builtMeta->columnNamesMap.insert(
             {name, static_cast<size_t>(col - 1)});
 
         ColumnMeta meta;
@@ -925,7 +975,18 @@ void OdbcConnection::execSqlInQueue(
         {
             meta.unsigned_ = unsignedValue != 0;
         }
-        resultPtr->columnMeta_.push_back(std::move(meta));
+        builtMeta->columnMetas.push_back(std::move(meta));
+    }
+    activeMeta = builtMeta;
+    resultPtr->meta_ = activeMeta;
+    if (fromStmtCache)
+    {
+        auto entryIt = stmtCache_.find(sql);
+        if (entryIt != stmtCache_.end())
+        {
+            entryIt->second.meta = activeMeta;
+        }
+    }
     }
 
     char fetchBuf[8192];
@@ -1052,6 +1113,7 @@ void OdbcConnection::disconnect()
     if (loop_ == nullptr || loop_->isInLoopThread())
     {
         status_ = ConnectStatus::Bad;
+        clearStmtCache();
         dbcHolder_.reset();
         return;
     }
@@ -1068,6 +1130,7 @@ void OdbcConnection::disconnect()
                 return;
             }
             locked->status_ = ConnectStatus::Bad;
+            locked->clearStmtCache();
             locked->dbcHolder_.reset();
         }
         pro.set_value(1);

@@ -59,7 +59,8 @@ class QdrantClientImpl final
                const Operation &operation);
     void launch(QdrantResultCallback &&resultCallback,
                 QdrantExceptionCallback &&exceptionCallback,
-                Operation operation);
+                Operation operation,
+                size_t payloadBytes = 0);
     QdrantResult doRequest(
         HttpMethod method,
         const std::string &path,

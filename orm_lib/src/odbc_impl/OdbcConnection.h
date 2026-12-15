@@ -6,8 +6,10 @@
 #include <trantor/net/EventLoopThread.h>
 #include <trantor/utils/NonCopyable.h>
 #include <deque>
+#include <list>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #if defined(DROGON_USE_ODBC)
@@ -104,11 +106,26 @@ class OdbcConnection : public DbConnection,
             idleCb_();
         }
     }
+    struct StmtCacheEntry
+    {
+        std::shared_ptr<SQLHSTMT> stmt;
+        std::list<std::string>::iterator lruIt;
+        unsigned long paramCount{0};
+        std::shared_ptr<const OdbcResultImpl::PreparedMeta> meta;
+    };
+    static constexpr size_t kMaxCachedStmts = 256;
+    void clearStmtCache()
+    {
+        stmtCache_.clear();
+        stmtCacheOrder_.clear();
+    }
     trantor::EventLoopThread loopThread_;
     std::shared_ptr<EnvHolder> envHolder_;
     std::shared_ptr<DbcHolder> dbcHolder_;
     std::string connInfo_;
     ClientType type_{ClientType::Oracle};
+    std::list<std::string> stmtCacheOrder_;
+    std::unordered_map<std::string_view, StmtCacheEntry> stmtCache_;
 };
 
 }

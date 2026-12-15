@@ -47,7 +47,8 @@ class ClickHouseClientImpl final
                const Operation &operation);
     void launch(ClickHouseResultCallback &&resultCallback,
                 ClickHouseExceptionCallback &&exceptionCallback,
-                Operation operation);
+                Operation operation,
+                size_t payloadBytes = 0);
     ClickHouseResult doPing();
     ClickHouseResult doInsertRows(const std::string &table,
                                   const std::vector<JsonValue> &rows);

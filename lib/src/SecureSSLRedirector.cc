@@ -4,12 +4,58 @@
 #include <cctype>
 #include <cstddef>
 #include <string>
+#include <string_view>
 
 using namespace drogon;
 using namespace drogon::plugin;
 
 namespace
 {
+// Characters that make a configured exempt pattern a real regex
+// rather than a plain path. Patterns without any of these are
+// matched as boundary-aware prefixes without std::regex.
+bool hasRegexMetaChars(std::string_view pattern) noexcept
+{
+    for (const char c : pattern)
+    {
+        switch (c)
+        {
+            case '.':
+            case '^':
+            case '$':
+            case '*':
+            case '+':
+            case '?':
+            case '(':
+            case ')':
+            case '[':
+            case ']':
+            case '{':
+            case '}':
+            case '|':
+            case '\\':
+                return true;
+            default:
+                break;
+        }
+    }
+    return false;
+}
+
+// Boundary-aware prefix match: exact match, or the path continues
+// past the prefix at a '/' boundary (pattern ending in '/' also
+// matches everything below it). "/health" matches "/health" and
+// "/health/x" but not "/healthcare".
+bool prefixExemptMatch(std::string_view path,
+                       std::string_view pattern) noexcept
+{
+    if (path.size() < pattern.size() ||
+        path.compare(0, pattern.size(), pattern) != 0)
+        return false;
+    return path.size() == pattern.size() || pattern.empty() ||
+           pattern.back() == '/' || path[pattern.size()] == '/';
+}
+
 bool isTrustedRedirectHost(const std::string &host)
 {
     if (host.empty())
@@ -77,42 +123,42 @@ void SecureSSLRedirector::initAndStart(const JsonValue &config)
 {
     if (config.isMember("ssl_redirect_exempt"))
     {
+        // Plain patterns (no regex meta-characters) become
+        // boundary-aware prefixes; real regex patterns keep the
+        // compiled-regex full-match fallback individually.
+        auto addExempt = [this](const std::string &pattern) {
+            if (pattern.empty())
+                return;
+            if (hasRegexMetaChars(pattern))
+                exemptRegexes_.emplace_back(pattern);
+            else
+                exemptPrefixes_.push_back(pattern);
+        };
         if (config["ssl_redirect_exempt"].isArray())
         {
             const auto &exempts = config["ssl_redirect_exempt"];
-            size_t exemptsCount = exempts.size();
-            if (exemptsCount)
+            for (const auto &exempt : exempts)
             {
-                std::string regexString;
-                size_t len = 0;
-                for (const auto &exempt : exempts)
+                assert(exempt.isString());
+                if (!exempt.isString())
                 {
-                    assert(exempt.isString());
-                    len += exempt.size();
+                    LOG_ERROR << "ssl_redirect_exempt entries must be "
+                                 "strings!";
+                    continue;
                 }
-                regexString.reserve((exemptsCount * (1 + 2)) - 1 + len);
-
-                const auto last = --exempts.end();
-                for (auto exempt = exempts.begin(); exempt != last; ++exempt)
-                    regexString.append("(")
-                        .append(exempt->asString())
-                        .append(")|");
-                regexString.append("(").append(last->asString()).append(")");
-
-                exemptRegex_ = std::regex(regexString);
-                regexFlag_ = true;
+                addExempt(exempt.asString());
             }
         }
         else if (config["ssl_redirect_exempt"].isString())
         {
-            exemptRegex_ = std::regex(config["ssl_redirect_exempt"].asString());
-            regexFlag_ = true;
+            addExempt(config["ssl_redirect_exempt"].asString());
         }
         else
         {
             LOG_ERROR
                 << "ssl_redirect_exempt must be a string or string array!";
         }
+        regexFlag_ = !exemptPrefixes_.empty() || !exemptRegexes_.empty();
     }
     secureHost_ = config.get("secure_ssl_host", "").asString();
     std::weak_ptr<SecureSSLRedirector> weakPtr = shared_from_this();
@@ -150,8 +196,28 @@ bool SecureSSLRedirector::redirectingAdvice(const HttpRequestPtr &req,
     }
     else if (regexFlag_)
     {
-        std::smatch regexResult;
-        if (std::regex_match(req->path(), regexResult, exemptRegex_))
+        const std::string &path = req->path();
+        bool exempt = false;
+        for (const auto &prefix : exemptPrefixes_)
+        {
+            if (prefixExemptMatch(path, prefix))
+            {
+                exempt = true;
+                break;
+            }
+        }
+        if (!exempt)
+        {
+            for (const auto &regex : exemptRegexes_)
+            {
+                if (std::regex_match(path, regex))
+                {
+                    exempt = true;
+                    break;
+                }
+            }
+        }
+        if (exempt)
         {
             return true;
         }

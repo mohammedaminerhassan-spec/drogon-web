@@ -151,6 +151,23 @@ class WebAuthnCredentialStore
         std::string_view credentialIdBytes) const = 0;
     virtual bool updateSignCount(std::string_view credentialIdBytes,
                                  uint32_t signCount) = 0;
+    // Compare-and-swap the stored sign count: succeeds only when the
+    // currently stored count still equals expectedSignCount, in which
+    // case it is replaced with nextSignCount. The default
+    // implementation is a non-atomic read-modify-write fallback for
+    // custom stores (storedSignCount + updateSignCount); it is NOT
+    // race-free under concurrent assertions for the same credential.
+    // Stores backed by a database or shared map should override this
+    // with a single atomic operation (one lock hold, or one
+    // conditional UPDATE ... WHERE sign_count = expected).
+    virtual bool casSignCount(std::string_view credentialIdBytes,
+                              uint32_t expectedSignCount,
+                              uint32_t nextSignCount)
+    {
+        if (storedSignCount(credentialIdBytes) != expectedSignCount)
+            return false;
+        return updateSignCount(credentialIdBytes, nextSignCount);
+    }
 };
 
 class DROGON_EXPORT InMemoryWebAuthnCredentialStore
@@ -166,6 +183,9 @@ class DROGON_EXPORT InMemoryWebAuthnCredentialStore
         std::string_view credentialIdBytes) const override;
     bool updateSignCount(std::string_view credentialIdBytes,
                          uint32_t signCount) override;
+    bool casSignCount(std::string_view credentialIdBytes,
+                      uint32_t expectedSignCount,
+                      uint32_t nextSignCount) override;
 
   private:
     struct Entry
