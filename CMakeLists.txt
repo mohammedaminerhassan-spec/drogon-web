@@ -648,7 +648,7 @@ install(FILES ${ultrantor_public_utils_headers} DESTINATION ${INSTALL_INCLUDE_DI
 include(CMakePackageConfigHelpers)
 file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/ultrantor/CMakeFiles)
 configure_package_config_file(
-  ${ULTRANTOR_DIR}/cmake/templates/UlultrantorConfig.cmake.in ${CMAKE_CURRENT_BINARY_DIR}/ultrantor/CMakeFiles/UlultrantorConfig.cmake
+  ${ULTRANTOR_DIR}/cmake/templates/UltrantorConfig.cmake.in ${CMAKE_CURRENT_BINARY_DIR}/ultrantor/CMakeFiles/UlultrantorConfig.cmake
   INSTALL_DESTINATION ${INSTALL_ULTRANTOR_CMAKE_DIR}
 )
 write_basic_package_version_file(
