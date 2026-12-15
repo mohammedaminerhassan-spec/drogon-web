@@ -1,0 +1,104 @@
+name: ultrantor CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  linux-build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -yqq
+          sudo apt-get install -yqq --no-install-recommends \
+            g++ libssl-dev zlib1g-dev libc-ares-dev liburing-dev
+      - name: Generate exports header and compile Ultrantor core
+        run: |
+          mkdir -p build/ultrantor
+          cat << 'EOF' > build/ultrantor/exports.h
+          #pragma once
+          #define ULTRANTOR_EXPORT
+          EOF
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread \
+            -DULTRANTOR_USE_IO_URING \
+            -Ibuild -I. -Iultrantor/net -Iultrantor/net/inner -Iultrantor/utils \
+            -c \
+            ultrantor/utils/AsyncFileLogger.cc \
+            ultrantor/utils/ConcurrentTaskQueue.cc \
+            ultrantor/utils/Date.cc \
+            ultrantor/utils/LogStream.cc \
+            ultrantor/utils/Logger.cc \
+            ultrantor/utils/MsgBuffer.cc \
+            ultrantor/utils/SerialTaskQueue.cc \
+            ultrantor/utils/TimingWheel.cc \
+            ultrantor/utils/Utilities.cc \
+            ultrantor/net/EventLoop.cc \
+            ultrantor/net/EventLoopThread.cc \
+            ultrantor/net/EventLoopThreadPool.cc \
+            ultrantor/net/InetAddress.cc \
+            ultrantor/net/TcpClient.cc \
+            ultrantor/net/TcpServer.cc \
+            ultrantor/net/Channel.cc \
+            ultrantor/net/TcpConnection.cc \
+            ultrantor/net/inner/Acceptor.cc \
+            ultrantor/net/inner/Connector.cc \
+            ultrantor/net/inner/Poller.cc \
+            ultrantor/net/inner/Socket.cc \
+            ultrantor/net/inner/MemBufferNode.cc \
+            ultrantor/net/inner/StreamBufferNode.cc \
+            ultrantor/net/inner/AsyncStreamBufferNode.cc \
+            ultrantor/net/inner/FileBufferNodeUnix.cc \
+            ultrantor/net/inner/TcpConnectionImpl.cc \
+            ultrantor/net/inner/Timer.cc \
+            ultrantor/net/inner/TimerQueue.cc \
+            ultrantor/net/inner/poller/EpollPoller.cc \
+            ultrantor/net/inner/poller/PollPoller.cc \
+            ultrantor/net/inner/poller/IoUringPoller.cc \
+            ultrantor/http/HttpParser.cc \
+            ultrantor/http/HttpServer.cc \
+            ultrantor/http/HttpClient.cc \
+            ultrantor/websocket/WebSocketCodec.cc
+          mv *.o build/
+      - name: Run Ultrantor unit smoke test
+        run: |
+          cat << 'EOF' > build/smoke_test.cc
+          #include "ultrantor/http/HttpParser.h"
+          #include "ultrantor/websocket/WebSocketCodec.h"
+          #include "ultrantor/utils/TemporaryBuffer.h"
+          #include <cassert>
+          #include <string>
+
+          int main() {
+              using namespace ultrantor;
+              using namespace ultrantor::http;
+              using namespace ultrantor::ws;
+
+              MsgBuffer reqBuf;
+              reqBuf.append("GET /health?ok=1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+              HttpRequestParser parser;
+              HttpRequestView req;
+              std::size_t consumed = 0;
+              assert(parser.parse(reqBuf, req, consumed) == ParseStatus::kComplete);
+              assert(req.path == "/health");
+              assert(req.query == "ok=1");
+
+              MsgBuffer wsWire;
+              WebSocketCodec::encodeFrame(wsWire, Opcode::kText, "ultrantor-ci", true, 0xCAFEBABEu, true);
+              TemporaryBuffer tb = TemporaryBuffer::copyOf(std::string_view(wsWire.peek(), wsWire.readableBytes()));
+              WebSocketCodec codec(true);
+              WebSocketFrame frame;
+              assert(codec.parseFrame(tb, frame) == FrameParseStatus::kComplete);
+              assert(frame.payload.view() == "ultrantor-ci");
+              return 0;
+          }
+          EOF
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread \
+            -Ibuild -I. \
+            build/smoke_test.cc build/MsgBuffer.o build/HttpParser.o build/WebSocketCodec.o \
+            -o build/smoke_test
+          ./build/smoke_test
