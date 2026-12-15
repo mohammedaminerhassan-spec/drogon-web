@@ -8,7 +8,7 @@
 #if defined(DROGON_ENABLE_BLOCKING_DETECTOR) && \
     DROGON_ENABLE_BLOCKING_DETECTOR
 
-#include <trantor/net/EventLoop.h>
+#include <ultrantor/net/EventLoop.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -23,7 +23,7 @@ namespace detail
 struct StallEntry
 {
     uint64_t id{0};
-    trantor::EventLoop *loop{nullptr};
+    ultrantor::EventLoop *loop{nullptr};
     std::chrono::steady_clock::time_point start{};
     std::chrono::milliseconds threshold{0};
     std::function<void(std::chrono::milliseconds)> callback;
@@ -60,7 +60,7 @@ class StallGuard
         std::chrono::milliseconds threshold,
         std::function<void(std::chrono::milliseconds)> callback) noexcept
     {
-        auto *loop = trantor::EventLoop::getEventLoopOfCurrentThread();
+        auto *loop = ultrantor::EventLoop::getEventLoopOfCurrentThread();
         if (loop == nullptr)
             return;
         auto &registry = detail::stallRegistry();

@@ -1,7 +1,7 @@
 #include <drogon/utils/AsyncFile.h>
 
-#include <trantor/net/EventLoop.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/net/EventLoop.h>
+#include <ultrantor/utils/Logger.h>
 
 #include <algorithm>
 #include <chrono>
@@ -22,7 +22,7 @@ namespace utils
 
 struct AsyncFile::Impl
 {
-    trantor::EventLoop *loop{nullptr};
+    ultrantor::EventLoop *loop{nullptr};
     std::mutex mutex;
     std::condition_variable cv;
     std::queue<std::function<void()>> jobs;
@@ -69,7 +69,7 @@ struct AsyncFile::Impl
     }
 };
 
-AsyncFile::AsyncFile(trantor::EventLoop *loop, std::size_t workerCount)
+AsyncFile::AsyncFile(ultrantor::EventLoop *loop, std::size_t workerCount)
     : impl_(std::make_unique<Impl>())
 {
     impl_->loop = loop;

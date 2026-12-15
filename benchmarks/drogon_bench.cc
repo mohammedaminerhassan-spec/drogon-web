@@ -26,8 +26,8 @@
 #include <drogon/WebSocketController.h>
 #include <drogon/security/SsrfGuard.h>
 #include <drogon/config.h>
-#include <trantor/net/EventLoopThread.h>
-#include <trantor/net/InetAddress.h>
+#include <ultrantor/net/EventLoopThread.h>
+#include <ultrantor/net/InetAddress.h>
 
 #include <algorithm>
 #include <array>
@@ -323,7 +323,7 @@ struct HttpClientState
     long long total{0};
     long long window{1};
     drogon::HttpClientPtr client;
-    trantor::EventLoop *loop{nullptr};
+    ultrantor::EventLoop *loop{nullptr};
     std::string path;
     drogon::HttpMethod method{drogon::Get};
     std::string body;
@@ -495,7 +495,7 @@ int runClient(const Options &opt)
             // so it is destroyed LAST. HttpClientImpl's destructor calls
             // queueInLoop on its loop, so the client state must die
             // before the loop thread (ASan heap-use-after-free otherwise).
-            trantor::EventLoopThread elt{"drogon-bench-client"};
+            ultrantor::EventLoopThread elt{"drogon-bench-client"};
             auto st = std::make_shared<HttpClientState>();
             st->total = quotas[w];
             st->window = windowPerWorker;
@@ -599,7 +599,7 @@ struct WsState
     // Written only on the client loop thread; read after the watchdog
     // thread has been joined.
     std::vector<uint64_t> latenciesUs;
-    trantor::EventLoop *loop{nullptr};
+    ultrantor::EventLoop *loop{nullptr};
     std::shared_ptr<std::promise<void>> done;
 };
 
@@ -656,7 +656,7 @@ int runWsClient(const Options &opt)
 {
     // elt declared first so it is destroyed last: WebSocketClient
     // teardown may queue work on the loop, which must outlive it.
-    trantor::EventLoopThread elt{"drogon-bench-ws"};
+    ultrantor::EventLoopThread elt{"drogon-bench-ws"};
     auto st = std::make_shared<WsState>();
     st->perConnection = opt.messages;
     st->totalClients = opt.clients;
@@ -839,7 +839,7 @@ int runRedis(const Options &opt)
 {
 #if defined(USE_REDIS)
     auto client = drogon::nosql::RedisClient::newRedisClient(
-        trantor::InetAddress(opt.host, opt.port), 4);
+        ultrantor::InetAddress(opt.host, opt.port), 4);
     const std::string key = "drogon_bench:key";
     const std::string value = "value";
     auto ping = client->execCommandSync(

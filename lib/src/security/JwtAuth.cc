@@ -1,9 +1,9 @@
 #include <drogon/plugins/JwtAuth.h>
 #include <drogon/security/SecureString.h>
 #include <drogon/utils/Utilities.h>
-#include <trantor/net/EventLoop.h>
-#include <trantor/utils/ConcurrentTaskQueue.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/net/EventLoop.h>
+#include <ultrantor/utils/ConcurrentTaskQueue.h>
+#include <ultrantor/utils/Logger.h>
 #include <any>
 #include <atomic>
 #include <cstdlib>
@@ -98,9 +98,9 @@ std::optional<security::JwtAlgorithm> peekJwtAlgorithm(
 // may come and go, while queued verifications must never outlive a
 // queue they were submitted to. Threads are reclaimed by the OS at
 // process exit (same pattern as the NoSQL BoundedExecutor).
-trantor::ConcurrentTaskQueue &jwtVerifyQueue()
+ultrantor::ConcurrentTaskQueue &jwtVerifyQueue()
 {
-    static trantor::ConcurrentTaskQueue *queue = []() {
+    static ultrantor::ConcurrentTaskQueue *queue = []() {
         unsigned hc = std::thread::hardware_concurrency();
         std::size_t workers = 4;
         if (hc != 0)
@@ -111,7 +111,7 @@ trantor::ConcurrentTaskQueue &jwtVerifyQueue()
             if (workers > 8)
                 workers = 8;
         }
-        return new trantor::ConcurrentTaskQueue(workers, "jwt-verify");
+        return new ultrantor::ConcurrentTaskQueue(workers, "jwt-verify");
     }();
     return *queue;
 }
@@ -409,8 +409,8 @@ void JwtAuthFilter::doFilter(const HttpRequestPtr &req,
     // decodeAndVerify over local values (shared EVP_PKEY objects
     // are only read, as in the pre-existing global EVP cache).
     const auto peekedAlg = peekJwtAlgorithm(*token);
-    trantor::EventLoop *loop =
-        trantor::EventLoop::getEventLoopOfCurrentThread();
+    ultrantor::EventLoop *loop =
+        ultrantor::EventLoop::getEventLoopOfCurrentThread();
     const bool offload = peekedAlg &&
                          *peekedAlg != security::JwtAlgorithm::HS256 &&
                          cfg->expected.allowedAlgorithms.count(*peekedAlg) !=

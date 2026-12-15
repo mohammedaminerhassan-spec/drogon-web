@@ -356,7 +356,7 @@ void stackSlicesTests()
     auto resp = HttpResponse::newHttpResponse();
     resp->setBody("hello");
     auto *impl = static_cast<HttpResponseImpl *>(resp.get());
-    trantor::IoSlice slices[4];
+    ultrantor::IoSlice slices[4];
     const size_t count = impl->appendToIovecs(slices, 4);
     CHECK(count == 2);
     if (count == 2)

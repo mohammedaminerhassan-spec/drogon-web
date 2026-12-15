@@ -2,7 +2,7 @@
 #include "HttpFileUploadRequest.h"
 #include "HttpAppFrameworkImpl.h"
 #include "HttpUtils.h"
-#include "SimdJsonBridge.h"
+#include "JsonicBridge.h"
 
 #include <drogon/utils/Utilities.h>
 #include <charconv>
@@ -72,7 +72,7 @@ void HttpRequestImpl::parseJson() const
             std::string_view{"application/json"}) != std::string_view::npos)
     {
         jsonPtr_ = std::make_shared<JsonValue>();
-        drogon::detail::SimdJsonParseOptions options;
+        drogon::detail::JsonicParseOptions options;
         const size_t stackLimit = drogon::app().getJsonParserStackLimit();
         if (stackLimit != 0)
         {
@@ -235,7 +235,7 @@ void HttpRequestImpl::parseParameters() const
 }
 
 void HttpRequestImpl::appendToBuffer(
-    trantor::MsgBuffer *output,
+    ultrantor::MsgBuffer *output,
     std::string_view proxyTargetAuthority,
     bool tunneled,
     const std::string *proxyAuthorization) const
@@ -546,7 +546,7 @@ void HttpRequestImpl::appendToBuffer(
 }
 
 void HttpRequestImpl::appendToIovecs(
-    std::vector<trantor::IoSlice> &out) const
+    std::vector<ultrantor::IoSlice> &out) const
 {
     materializeHeaders();
     materializeCookies();
@@ -566,7 +566,7 @@ void HttpRequestImpl::appendToIovecs(
         appendToBuffer(&iovRenderBuffer_);
         if (iovRenderBuffer_.readableBytes() > 0)
         {
-            out.push_back(trantor::IoSlice{iovRenderBuffer_.peek(),
+            out.push_back(ultrantor::IoSlice{iovRenderBuffer_.peek(),
                                            iovRenderBuffer_.readableBytes()});
         }
         return;
@@ -709,11 +709,11 @@ void HttpRequestImpl::appendToIovecs(
     }
     header.append("\r\n");
     out.push_back(
-        trantor::IoSlice{header.data(), header.size()});
+        ultrantor::IoSlice{header.data(), header.size()});
     if (!bodySlice.empty())
     {
         out.push_back(
-            trantor::IoSlice{bodySlice.data(), bodySlice.size()});
+            ultrantor::IoSlice{bodySlice.data(), bodySlice.size()});
     }
 }
 

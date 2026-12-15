@@ -1,8 +1,8 @@
 #pragma once
 #include <drogon/grpc/GrpcClient.h>
 #include <drogon/utils/coroutine.h>
-#include <trantor/utils/Logger.h>
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/utils/Logger.h>
+#include <ultrantor/utils/NonCopyable.h>
 #include <grpcpp/channel.h>
 #include <grpcpp/client_context.h>
 #include <grpcpp/completion_queue.h>
@@ -481,7 +481,7 @@ class GrpcBidiStreamHandleImpl final : public GrpcBidiStreamHandleBase
 }
 class GrpcClientImpl final
     : public GrpcClient,
-      public trantor::NonCopyable,
+      public ultrantor::NonCopyable,
       public std::enable_shared_from_this<GrpcClientImpl>
 {
   public:

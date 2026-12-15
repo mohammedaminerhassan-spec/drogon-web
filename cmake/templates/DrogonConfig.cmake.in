@@ -12,11 +12,11 @@
 include(CMakeFindDependencyMacro)
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_LIST_DIR})
 
-# JSON values use drogon::JsonValue backed by the bundled simdjson
-# (linked into DrogonTargets as drogon_simdjson). Consumers no longer
+# JSON values use drogon::JsonValue backed by the bundled jsonic
+# (linked into DrogonTargets as drogon_jsonic). Consumers no longer
 # need the former JSON library dependency; do not re-add it here.
 
-find_dependency(Trantor REQUIRED)
+find_dependency(Ulultrantor REQUIRED)
 if(@GRPCPP_FOUND@ AND @PROTOBUF_FOUND@)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(GRPCPP REQUIRED IMPORTED_TARGET grpc++)

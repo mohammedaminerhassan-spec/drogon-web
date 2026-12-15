@@ -2,8 +2,8 @@
 
 #include "RabbitImplCommon.h"
 #include <drogon/nosql/RabbitConsumer.h>
-#include <trantor/net/EventLoop.h>
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/net/EventLoop.h>
+#include <ultrantor/utils/NonCopyable.h>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -22,12 +22,12 @@ namespace nosql
 {
 class RabbitConsumerImpl final
     : public RabbitConsumer,
-      public trantor::NonCopyable,
+      public ultrantor::NonCopyable,
       public std::enable_shared_from_this<RabbitConsumerImpl>
 {
   public:
     RabbitConsumerImpl(const RabbitConsumerConfig &config,
-                       trantor::EventLoop *loop);
+                       ultrantor::EventLoop *loop);
     ~RabbitConsumerImpl() override;
 
     void start(RabbitMessageCallback &&callback) override;
@@ -135,7 +135,7 @@ class RabbitConsumerImpl final
 
     RabbitConsumerConfig config_;
     rabbit_internal::RabbitConnection conn_;
-    trantor::EventLoop *loop_{nullptr};
+    ultrantor::EventLoop *loop_{nullptr};
 
     std::mutex mutex_;
     RabbitMessageCallback messageCallback_;

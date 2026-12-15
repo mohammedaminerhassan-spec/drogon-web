@@ -6,7 +6,7 @@ void Histogram::observe(double value)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     if (maxAge_ > std::chrono::seconds(0) &&
-        timerId_ == trantor::InvalidTimerId)
+        timerId_ == ultrantor::InvalidTimerId)
     {
         std::weak_ptr<Histogram> weakPtr =
             std::dynamic_pointer_cast<Histogram>(shared_from_this());

@@ -30,7 +30,7 @@ inline std::string escapeConnString(const std::string &str)
 }
 
 static void initFastDbClients(IOThreadStorage<orm::DbClientPtr> &storage,
-                              const std::vector<trantor::EventLoop *> &ioLoops,
+                              const std::vector<ultrantor::EventLoop *> &ioLoops,
                               const std::string &connInfo,
                               ClientType dbType,
                               size_t connNum,
@@ -62,7 +62,7 @@ static void initFastDbClients(IOThreadStorage<orm::DbClientPtr> &storage,
 }
 
 void DbClientManager::createDbClients(
-    const std::vector<trantor::EventLoop *> &ioLoops)
+    const std::vector<ultrantor::EventLoop *> &ioLoops)
 {
     assert(dbClientsMap_.empty());
     assert(dbFastClientsMap_.empty());
@@ -258,7 +258,7 @@ bool DbClientManager::areAllDbClientsAvailable() const noexcept
         if (!(pair.second)->hasAvailableConnections())
             return false;
     }
-    auto loop = trantor::EventLoop::getEventLoopOfCurrentThread();
+    auto loop = ultrantor::EventLoop::getEventLoopOfCurrentThread();
     if (loop && loop->index() < app().getThreadNum())
     {
         for (auto const &pair : dbFastClientsMap_)

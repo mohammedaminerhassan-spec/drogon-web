@@ -3,7 +3,7 @@
 #include <drogon/utils/Utilities.h>
 #include <drogon/JsonValue.h>
 #include <zlib.h>
-#include <simdjson.h>
+#include <jsonic.h>
 #include <cstring>
 #include <optional>
 #include <thread>
@@ -101,7 +101,7 @@ inline void applyWebSocketMask(char *out,
 inline bool isValidUtf8Text(const char *data, size_t len)
 {
     if (len >= 64)
-        return simdjson::validate_utf8(data, len);
+        return jsonic::validate_utf8(data, len);
     return utils::isValidUTF8(std::string_view(data, len));
 }
 }
@@ -258,7 +258,7 @@ bool WebSocketConnectionImpl::compressMessage(const char *data,
 }
 
 WebSocketConnectionImpl::WebSocketConnectionImpl(
-    const trantor::TcpConnectionPtr &conn,
+    const ultrantor::TcpConnectionPtr &conn,
     bool isServer)
     : tcpConnectionPtr_(conn),
       localAddr_(conn->localAddr()),
@@ -442,13 +442,13 @@ void WebSocketConnectionImpl::sendWsData(const char *msg,
         // on the loop thread sendv writes or copies each slice once,
         // and off the loop thread it copies them into one owned
         // buffer before returning. Frame atomicity is preserved.
-        std::vector<trantor::IoSlice> slices;
+        std::vector<ultrantor::IoSlice> slices;
         slices.reserve(2);
-        slices.push_back(trantor::IoSlice{prefix, prefixLen});
+        slices.push_back(ultrantor::IoSlice{prefix, prefixLen});
         if (payloadLen > 0)
         {
             slices.push_back(
-                trantor::IoSlice{payload, static_cast<size_t>(payloadLen)});
+                ultrantor::IoSlice{payload, static_cast<size_t>(payloadLen)});
         }
         tcpConnectionPtr_->sendv(std::move(slices));
         return;
@@ -479,11 +479,11 @@ void WebSocketConnectionImpl::sendWsData(const char *msg,
                            maskWord,
                            reinterpret_cast<const unsigned char *>(
                                prefix + prefixLen - 4));
-        std::vector<trantor::IoSlice> slices;
+        std::vector<ultrantor::IoSlice> slices;
         slices.reserve(2);
-        slices.push_back(trantor::IoSlice{prefix, prefixLen});
+        slices.push_back(ultrantor::IoSlice{prefix, prefixLen});
         slices.push_back(
-            trantor::IoSlice{maskedScratch_.data(), maskedScratch_.size()});
+            ultrantor::IoSlice{maskedScratch_.data(), maskedScratch_.size()});
         tcpConnectionPtr_->sendv(std::move(slices));
         return;
     }
@@ -523,12 +523,12 @@ void WebSocketConnectionImpl::sendJson(const JsonValue &json,
     send(msg.data(), msg.length(), type);
 }
 
-const trantor::InetAddress &WebSocketConnectionImpl::localAddr() const
+const ultrantor::InetAddress &WebSocketConnectionImpl::localAddr() const
 {
     return localAddr_;
 }
 
-const trantor::InetAddress &WebSocketConnectionImpl::peerAddr() const
+const ultrantor::InetAddress &WebSocketConnectionImpl::peerAddr() const
 {
     return peerAddr_;
 }
@@ -597,7 +597,7 @@ void WebSocketConnectionImpl::disablePing()
     }
 }
 
-bool WebSocketMessageParser::parse(trantor::MsgBuffer *buffer, bool isServer)
+bool WebSocketMessageParser::parse(ultrantor::MsgBuffer *buffer, bool isServer)
 {
     gotAll_ = false;
     while (buffer->readableBytes() >= 2)
@@ -837,8 +837,8 @@ bool WebSocketMessageParser::parse(trantor::MsgBuffer *buffer, bool isServer)
 }
 
 void WebSocketConnectionImpl::onNewMessage(
-    const trantor::TcpConnectionPtr &connPtr,
-    trantor::MsgBuffer *buffer)
+    const ultrantor::TcpConnectionPtr &connPtr,
+    ultrantor::MsgBuffer *buffer)
 {
     auto self = shared_from_this();
     if (closeReceived_)
@@ -914,7 +914,7 @@ void WebSocketConnectionImpl::onNewMessage(
 void WebSocketConnectionImpl::disablePingInLoop()
 {
     awaitingPongSince_.reset();
-    if (pingTimerId_ != trantor::InvalidTimerId)
+    if (pingTimerId_ != ultrantor::InvalidTimerId)
     {
         tcpConnectionPtr_->getLoop()->invalidateTimer(pingTimerId_);
     }

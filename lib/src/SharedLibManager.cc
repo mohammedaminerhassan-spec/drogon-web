@@ -9,9 +9,9 @@
 #include <sstream>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <trantor/net/Channel.h>
-#include <trantor/net/EventLoop.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/net/Channel.h>
+#include <ultrantor/net/EventLoop.h>
+#include <ultrantor/utils/Logger.h>
 #include <unistd.h>
 #if defined(__linux__)
 #include <fcntl.h>
@@ -438,7 +438,7 @@ void SharedLibManager::setupHotReloadOnLoop()
     {
         inotifyFd_ = fd;
         inotifyChannel_ =
-            std::make_unique<trantor::Channel>(workingThread_.getLoop(), fd);
+            std::make_unique<ultrantor::Channel>(workingThread_.getLoop(), fd);
         inotifyChannel_->setReadCallback(
             [this]() { onInotifyReadable(); });
         const uint32_t mask = IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE |

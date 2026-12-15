@@ -5,8 +5,8 @@
 #include <string>
 #include <drogon/HttpTypes.h>
 #include <string_view>
-#include <trantor/net/InetAddress.h>
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/net/InetAddress.h>
+#include <ultrantor/utils/NonCopyable.h>
 
 namespace drogon
 {
@@ -40,8 +40,8 @@ class WebSocketConnection
     virtual void sendJson(
         const JsonValue &json,
         const WebSocketMessageType type = WebSocketMessageType::Text) = 0;
-    virtual const trantor::InetAddress &localAddr() const = 0;
-    virtual const trantor::InetAddress &peerAddr() const = 0;
+    virtual const ultrantor::InetAddress &localAddr() const = 0;
+    virtual const ultrantor::InetAddress &peerAddr() const = 0;
     virtual bool connected() const = 0;
     virtual bool disconnected() const = 0;
     virtual void shutdown(const CloseCode code = CloseCode::kNormalClosure,

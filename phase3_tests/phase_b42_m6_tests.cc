@@ -2,7 +2,7 @@
 #include <drogon/utils/JsonBinding.h>
 #include <drogon/utils/JsonSerialize.h>
 
-#include "../lib/src/SimdJsonBridge.h"
+#include "../lib/src/JsonicBridge.h"
 
 #include <cmath>
 #include <cstdint>
@@ -231,23 +231,23 @@ static void retainedTests()
     ceiling.maxRetainedBytes = 1024;
     JsonValue out;
     CHECK(JsonValue::tryParse(big, out, nullptr, ceiling));
-    CHECK(drogon::detail::simdjsonDomParserRetainedCapacity() <= 1024);
+    CHECK(drogon::detail::jsonicDomParserRetainedCapacity() <= 1024);
     CHECK(JsonValue::tryParse("{\"a\":1}", out, nullptr, ceiling));
     CHECK(JsonValue::tryParse(big, out, nullptr, ceiling));
-    CHECK(drogon::detail::simdjsonDomParserRetainedCapacity() <= 1024);
+    CHECK(drogon::detail::jsonicDomParserRetainedCapacity() <= 1024);
 
     CHECK(JsonValue::tryParseOnDemand(big, out, nullptr, ceiling));
-    CHECK(drogon::detail::simdjsonOnDemandParserRetainedCapacity() <=
+    CHECK(drogon::detail::jsonicOnDemandParserRetainedCapacity() <=
           1024);
     CHECK(JsonValue::tryParseOnDemand("{\"a\":1}", out, nullptr, ceiling));
     CHECK(JsonValue::tryParseOnDemand(big, out, nullptr, ceiling));
-    CHECK(drogon::detail::simdjsonOnDemandParserRetainedCapacity() <=
+    CHECK(drogon::detail::jsonicOnDemandParserRetainedCapacity() <=
           1024);
 
     drogon::JsonValueParseOptions unlimited;
     unlimited.maxRetainedBytes = 0;
     CHECK(JsonValue::tryParse(big, out, nullptr, unlimited));
-    CHECK(drogon::detail::simdjsonDomParserRetainedCapacity() >= 4096);
+    CHECK(drogon::detail::jsonicDomParserRetainedCapacity() >= 4096);
 }
 
 static void bigintTests()
@@ -431,11 +431,11 @@ static void retainedKnobTests()
     JsonValue out;
     const drogon::JsonValueParseOptions sentinelOptions;
     CHECK(JsonValue::tryParse(big, out, nullptr, sentinelOptions));
-    CHECK(drogon::detail::simdjsonDomParserRetainedCapacity() <= 1024);
+    CHECK(drogon::detail::jsonicDomParserRetainedCapacity() <= 1024);
     drogon::JsonValueParseOptions zeroOptions;
     zeroOptions.maxRetainedBytes = 0;
     CHECK(JsonValue::tryParse(big, out, nullptr, zeroOptions));
-    CHECK(drogon::detail::simdjsonDomParserRetainedCapacity() >= 4096);
+    CHECK(drogon::detail::jsonicDomParserRetainedCapacity() >= 4096);
     drogon::setDefaultJsonMaxRetainedBytes(8 * 1024 * 1024);
     CHECK(drogon::defaultJsonMaxRetainedBytes() == 8 * 1024 * 1024);
 }

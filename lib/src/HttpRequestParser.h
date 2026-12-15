@@ -1,9 +1,9 @@
 #pragma once
 
 #include <drogon/HttpTypes.h>
-#include <trantor/net/TcpConnection.h>
-#include <trantor/utils/MsgBuffer.h>
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/net/TcpConnection.h>
+#include <ultrantor/utils/MsgBuffer.h>
+#include <ultrantor/utils/NonCopyable.h>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -14,7 +14,7 @@ namespace drogon
 {
 class PendingHttpRequest;
 
-class HttpRequestParser : public trantor::NonCopyable,
+class HttpRequestParser : public ultrantor::NonCopyable,
                           public std::enable_shared_from_this<HttpRequestParser>
 {
   public:
@@ -30,9 +30,9 @@ class HttpRequestParser : public trantor::NonCopyable,
         kGotAll,
     };
 
-    explicit HttpRequestParser(const trantor::TcpConnectionPtr &connPtr);
+    explicit HttpRequestParser(const ultrantor::TcpConnectionPtr &connPtr);
 
-    int parseRequest(trantor::MsgBuffer *buf);
+    int parseRequest(ultrantor::MsgBuffer *buf);
 
     bool gotAll() const
     {
@@ -95,7 +95,7 @@ class HttpRequestParser : public trantor::NonCopyable,
         return requestsCounter_;
     }
 
-    trantor::MsgBuffer &getBuffer()
+    ultrantor::MsgBuffer &getBuffer()
     {
         return sendBuffer_;
     }
@@ -128,10 +128,10 @@ class HttpRequestParser : public trantor::NonCopyable,
     HttpRequestImplPtr makeRequestForPool(HttpRequestImpl *p);
     void recyclePooledRequest(HttpRequestImpl *p);
     bool processRequestLine(const char *begin, const char *end);
-    int parseRequestInternal(trantor::MsgBuffer *buf);
+    int parseRequestInternal(ultrantor::MsgBuffer *buf);
     void armRequestDeadline();
     HttpRequestParseStatus status_;
-    trantor::EventLoop *loop_;
+    ultrantor::EventLoop *loop_;
     HttpRequestImplPtr request_;
     std::shared_ptr<PendingHttpRequest> pendingStream_;
     WebSocketConnectionImplPtr websockConnPtr_;
@@ -141,9 +141,9 @@ class HttpRequestParser : public trantor::NonCopyable,
     // pop so slot sequences stay valid across deque size changes.
     uint64_t pipeliningBase_{0};
     size_t requestsCounter_{0};
-    std::weak_ptr<trantor::TcpConnection> conn_;
+    std::weak_ptr<ultrantor::TcpConnection> conn_;
     bool stopWorking_{false};
-    trantor::MsgBuffer sendBuffer_;
+    ultrantor::MsgBuffer sendBuffer_;
     std::unique_ptr<std::vector<std::pair<HttpResponsePtr, bool>>>
         responseBuffer_;
     std::unique_ptr<std::vector<HttpRequestImplPtr>> requestBuffer_;
@@ -160,7 +160,7 @@ class HttpRequestParser : public trantor::NonCopyable,
     size_t scanResume_{0};
     uint64_t requestGeneration_{0};
     bool requestDeadlineArmed_{false};
-    trantor::TimerId requestDeadlineTimer_{0};
+    ultrantor::TimerId requestDeadlineTimer_{0};
 };
 
 }

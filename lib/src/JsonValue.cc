@@ -1,6 +1,6 @@
 #include <drogon/JsonValue.h>
 
-#include "SimdJsonBridge.h"
+#include "JsonicBridge.h"
 
 #include <atomic>
 #include <cmath>

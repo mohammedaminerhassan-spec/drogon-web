@@ -1,7 +1,7 @@
 #pragma once
 
 #include <drogon/nosql/MongoClient.h>
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/utils/NonCopyable.h>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -20,7 +20,7 @@ namespace nosql
 {
 class MongoClientImpl final
     : public MongoClient,
-      public trantor::NonCopyable,
+      public ultrantor::NonCopyable,
       public std::enable_shared_from_this<MongoClientImpl>
 {
   public:

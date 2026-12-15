@@ -6,7 +6,7 @@
 #include <string_view>
 #include <vector>
 
-namespace trantor
+namespace ultrantor
 {
 class InetAddress;
 }
@@ -42,7 +42,7 @@ class DROGON_EXPORT SsrfGuard
     // only to turn protection off entirely.
     static SsrfPolicy tieredDefaultPolicy();
 
-    static bool isBlocked(const trantor::InetAddress &address,
+    static bool isBlocked(const ultrantor::InetAddress &address,
                           const SsrfPolicy &policy,
                           std::string_view configuredHost = {});
     static bool isBlockedIpString(std::string_view ip,

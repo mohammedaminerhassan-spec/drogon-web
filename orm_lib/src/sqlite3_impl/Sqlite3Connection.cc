@@ -66,7 +66,7 @@ void Sqlite3Connection::onError(
 }
 
 Sqlite3Connection::Sqlite3Connection(
-    trantor::EventLoop *loop,
+    ultrantor::EventLoop *loop,
     const std::string &connInfo,
     const std::shared_ptr<SharedMutex> &sharedMutex,
     const std::vector<std::string> &initializationQueries)

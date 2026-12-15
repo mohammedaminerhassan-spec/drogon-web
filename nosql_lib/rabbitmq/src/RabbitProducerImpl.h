@@ -2,7 +2,7 @@
 
 #include "RabbitImplCommon.h"
 #include <drogon/nosql/RabbitProducer.h>
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/utils/NonCopyable.h>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -22,7 +22,7 @@ namespace nosql
 {
 class RabbitProducerImpl final
     : public RabbitProducer,
-      public trantor::NonCopyable,
+      public ultrantor::NonCopyable,
       public std::enable_shared_from_this<RabbitProducerImpl>
 {
   public:

@@ -172,7 +172,7 @@ uint64_t staticCtrlHash(std::string_view key)
 }
 
 void HttpControllersRouter::init(
-    const std::vector<trantor::EventLoop *> & )
+    const std::vector<ultrantor::EventLoop *> & )
 {
     auto initMiddlewaresAndCorsMethods = [](const auto &item) {
         auto corsMethods = std::make_shared<std::string>("OPTIONS,");

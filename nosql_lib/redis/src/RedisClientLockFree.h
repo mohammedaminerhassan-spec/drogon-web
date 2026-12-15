@@ -3,8 +3,8 @@
 #include "RedisConnection.h"
 #include "RedisSubscriberImpl.h"
 #include <drogon/nosql/RedisClient.h>
-#include <trantor/utils/NonCopyable.h>
-#include <trantor/net/EventLoopThreadPool.h>
+#include <ultrantor/utils/NonCopyable.h>
+#include <ultrantor/net/EventLoopThreadPool.h>
 #include <chrono>
 #include <vector>
 #include <unordered_set>
@@ -20,14 +20,14 @@ using RedisConnectionPtr = std::shared_ptr<RedisConnection>;
 
 class RedisClientLockFree final
     : public RedisClient,
-      public trantor::NonCopyable,
+      public ultrantor::NonCopyable,
       public std::enable_shared_from_this<RedisClientLockFree>
 {
   public:
-    RedisClientLockFree(const trantor::InetAddress &serverAddress,
+    RedisClientLockFree(const ultrantor::InetAddress &serverAddress,
                         std::string hostname,
                         size_t numberOfConnections,
-                        trantor::EventLoop *loop,
+                        ultrantor::EventLoop *loop,
                         std::string username = "",
                         std::string password = "",
                         unsigned int db = 0);
@@ -67,11 +67,11 @@ class RedisClientLockFree final
     void closeAll() override;
 
   private:
-    trantor::EventLoop *loop_;
+    ultrantor::EventLoop *loop_;
     std::unordered_set<RedisConnectionPtr> connections_;
     std::vector<RedisConnectionPtr> readyConnections_;
     size_t connectionPos_{0};
-    const trantor::InetAddress serverAddr_;
+    const ultrantor::InetAddress serverAddr_;
     const std::string hostname_;
     const std::string username_;
     const std::string password_;

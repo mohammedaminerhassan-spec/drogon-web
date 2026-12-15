@@ -2,8 +2,8 @@
 
 #include "../impl_forwards.h"
 #include <drogon/HttpRequest.h>
-#include <trantor/net/TcpConnection.h>
-#include <trantor/utils/MsgBuffer.h>
+#include <ultrantor/net/TcpConnection.h>
+#include <ultrantor/utils/MsgBuffer.h>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -40,7 +40,7 @@ class Http2ClientSession : public std::enable_shared_from_this<Http2ClientSessio
         size_t streamedBytes{0};
     };
     static std::shared_ptr<Http2ClientSession> create(
-        const trantor::TcpConnectionPtr &conn,
+        const ultrantor::TcpConnectionPtr &conn,
         const std::string &authority);
 
     ~Http2ClientSession();
@@ -50,7 +50,7 @@ class Http2ClientSession : public std::enable_shared_from_this<Http2ClientSessio
     bool sendRequest(const HttpRequestPtr &req,
                      double timeoutSeconds,
                      int32_t *streamIdOut);
-    void onMessage(trantor::MsgBuffer *buf);
+    void onMessage(ultrantor::MsgBuffer *buf);
     bool cancelStream(int32_t streamId, ReqResult result);
     std::vector<DrainedStream> failAllStreams(ReqResult result);
     void onDisconnect();

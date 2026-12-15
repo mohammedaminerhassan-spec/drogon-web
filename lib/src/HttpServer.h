@@ -1,9 +1,9 @@
 #pragma once
 
 #include <drogon/Transport.h>
-#include <trantor/net/EventLoop.h>
-#include <trantor/net/TcpServer.h>
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/net/EventLoop.h>
+#include <ultrantor/net/TcpServer.h>
+#include <ultrantor/utils/NonCopyable.h>
 #include <chrono>
 #include <functional>
 #include <string>
@@ -23,36 +23,36 @@ struct HttpConnectionContext
     bool http2Decided{false};
     bool acceptedPending{false};
     std::chrono::steady_clock::time_point acceptedAt{};
-    trantor::TimerId probeTimerId{trantor::InvalidTimerId};
+    ultrantor::TimerId probeTimerId{ultrantor::InvalidTimerId};
     bool probeTimerArmed{false};
 };
-class HttpServer : trantor::NonCopyable
+class HttpServer : ultrantor::NonCopyable
 {
   public:
-    HttpServer(trantor::EventLoop *loop,
-               const trantor::InetAddress &listenAddr,
+    HttpServer(ultrantor::EventLoop *loop,
+               const ultrantor::InetAddress &listenAddr,
                std::string name);
 
     ~HttpServer();
 
-    void setIoLoops(const std::vector<trantor::EventLoop *> &ioLoops)
+    void setIoLoops(const std::vector<ultrantor::EventLoop *> &ioLoops)
     {
         server_.setIoLoops(ioLoops);
     }
 
     void start();
     void stop();
-    static void drainRequests(trantor::EventLoop *loop,
+    static void drainRequests(ultrantor::EventLoop *loop,
                               std::function<void()> drained);
 
-    void enableSSL(trantor::TLSPolicyPtr policy);
+    void enableSSL(ultrantor::TLSPolicyPtr policy);
 
     void reloadSSL()
     {
         server_.reloadSSL();
     }
 
-    const trantor::InetAddress &address() const
+    const ultrantor::InetAddress &address() const
     {
         return server_.address();
     }
@@ -68,7 +68,7 @@ class HttpServer : trantor::NonCopyable
     }
 
     void setConnectionCallback(
-        std::function<void(const trantor::TcpConnectionPtr &)> cb)
+        std::function<void(const ultrantor::TcpConnectionPtr &)> cb)
     {
         connectionCallback_ = std::move(cb);
     }
@@ -76,10 +76,10 @@ class HttpServer : trantor::NonCopyable
   private:
     friend class HttpInternalForwardHelper;
 
-    static void onConnection(const trantor::TcpConnectionPtr &conn);
-    static void onMessage(const trantor::TcpConnectionPtr &,
-                          trantor::MsgBuffer *);
-    static void onRequests(const trantor::TcpConnectionPtr &,
+    static void onConnection(const ultrantor::TcpConnectionPtr &conn);
+    static void onMessage(const ultrantor::TcpConnectionPtr &,
+                          ultrantor::MsgBuffer *);
+    static void onRequests(const ultrantor::TcpConnectionPtr &,
                            const std::vector<HttpRequestImplPtr> &,
                            const std::shared_ptr<HttpRequestParser> &);
 
@@ -141,19 +141,19 @@ class HttpServer : trantor::NonCopyable
     // request is not a candidate (caller then decompresses inline).
     static bool tryDecompressRequestOffloop(
         const std::shared_ptr<CallbackParamPack> &paramPack);
-    static void sendResponse(const trantor::TcpConnectionPtr &,
+    static void sendResponse(const ultrantor::TcpConnectionPtr &,
                              const HttpResponsePtr &,
                              bool isHeadMethod);
     static void sendResponses(
-        const trantor::TcpConnectionPtr &conn,
+        const ultrantor::TcpConnectionPtr &conn,
         const std::vector<std::pair<HttpResponsePtr, bool>> &responses,
-        trantor::MsgBuffer &buffer);
+        ultrantor::MsgBuffer &buffer);
 
-    trantor::TcpServer server_;
+    ultrantor::TcpServer server_;
 
     std::function<void(int)> beforeListenSetSockOptCallback_;
     std::function<void(int)> afterAcceptSetSockOptCallback_;
-    std::function<void(const trantor::TcpConnectionPtr &)> connectionCallback_;
+    std::function<void(const ultrantor::TcpConnectionPtr &)> connectionCallback_;
 };
 
 class HttpInternalForwardHelper

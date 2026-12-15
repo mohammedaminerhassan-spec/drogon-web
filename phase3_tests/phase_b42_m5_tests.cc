@@ -3,8 +3,8 @@
 
 #include "../lib/src/WebSocketConnectionImpl.h"
 
-#include <trantor/net/EventLoop.h>
-#include <trantor/net/TcpConnection.h>
+#include <ultrantor/net/EventLoop.h>
+#include <ultrantor/net/TcpConnection.h>
 #include <zlib.h>
 
 #include <cstdint>
@@ -358,7 +358,7 @@ std::string makeFrame(bool fin,
 }
 
 bool parseOne(WebSocketMessageParser &parser,
-              trantor::MsgBuffer &buffer,
+              ultrantor::MsgBuffer &buffer,
               bool isServer,
               std::string &message,
               WebSocketMessageType &type)
@@ -372,7 +372,7 @@ void webSocketParserTests()
 {
     runSection("ws-unmasked-text", [] {
         WebSocketMessageParser parser;
-        trantor::MsgBuffer buffer;
+        ultrantor::MsgBuffer buffer;
         const std::string frame =
             makeFrame(true, false, 1, "hello", false, 0);
         buffer.append(frame.data(), frame.size());
@@ -385,7 +385,7 @@ void webSocketParserTests()
 
     runSection("ws-masked-text", [] {
         WebSocketMessageParser parser;
-        trantor::MsgBuffer buffer;
+        ultrantor::MsgBuffer buffer;
         const std::string frame =
             makeFrame(true, false, 1, "hello world", true, 0x12345678u);
         buffer.append(frame.data(), frame.size());
@@ -398,7 +398,7 @@ void webSocketParserTests()
 
     runSection("ws-fragmented-masked", [] {
         WebSocketMessageParser parser;
-        trantor::MsgBuffer buffer;
+        ultrantor::MsgBuffer buffer;
         const std::string f1 =
             makeFrame(false, false, 1, "Hel", true, 0xdeadbeefu);
         buffer.append(f1.data(), f1.size());
@@ -415,7 +415,7 @@ void webSocketParserTests()
 
     runSection("ws-binary-unmasked", [] {
         WebSocketMessageParser parser;
-        trantor::MsgBuffer buffer;
+        ultrantor::MsgBuffer buffer;
         std::string payload;
         payload.push_back('\0');
         payload.push_back(static_cast<char>(0xff));
@@ -443,7 +443,7 @@ void webSocketParserTests()
         };
         for (const auto &original : payloads)
         {
-            trantor::MsgBuffer buffer;
+            ultrantor::MsgBuffer buffer;
             const std::string frame = makeFrame(
                 true, true, 1, compressFresh(original), false, 0);
             buffer.append(frame.data(), frame.size());
@@ -459,7 +459,7 @@ void webSocketParserTests()
         app().setClientMaxWebSocketMessageSize(16);
         WebSocketMessageParser parser;
         parser.setPermessageDeflateEnabled(true);
-        trantor::MsgBuffer buffer;
+        ultrantor::MsgBuffer buffer;
         const std::string original(100, 'b');
         const std::string frame =
             makeFrame(true, true, 1, compressFresh(original), false, 0);
@@ -473,7 +473,7 @@ void webSocketParserTests()
 
 // ---------------- B4-3: SPEC-D passthrough + SSE auto-probe ----------------
 
-class FakeAsyncStream : public trantor::AsyncStream
+class FakeAsyncStream : public ultrantor::AsyncStream
 {
   public:
     bool send(const char *data, size_t len) override
@@ -586,10 +586,10 @@ void specDTests()
 
 // ---------------- B4-3: WS masked gather ----------------
 
-class FakeTcpConnection : public trantor::TcpConnection
+class FakeTcpConnection : public ultrantor::TcpConnection
 {
   public:
-    FakeTcpConnection(trantor::EventLoop *loop, bool ssl)
+    FakeTcpConnection(ultrantor::EventLoop *loop, bool ssl)
         : loop_(loop),
           local_("127.0.0.1", 12345),
           peer_("127.0.0.1", 54321),
@@ -613,11 +613,11 @@ class FakeTcpConnection : public trantor::TcpConnection
     {
         wire.append(msg);
     }
-    void send(const trantor::MsgBuffer &buffer) override
+    void send(const ultrantor::MsgBuffer &buffer) override
     {
         wire.append(buffer.peek(), buffer.readableBytes());
     }
-    void send(trantor::MsgBuffer &&buffer) override
+    void send(ultrantor::MsgBuffer &&buffer) override
     {
         wire.append(buffer.peek(), buffer.readableBytes());
     }
@@ -626,12 +626,12 @@ class FakeTcpConnection : public trantor::TcpConnection
         if (msgPtr)
             wire.append(*msgPtr);
     }
-    void send(const std::shared_ptr<trantor::MsgBuffer> &msgPtr) override
+    void send(const std::shared_ptr<ultrantor::MsgBuffer> &msgPtr) override
     {
         if (msgPtr)
             wire.append(msgPtr->peek(), msgPtr->readableBytes());
     }
-    void sendv(std::vector<trantor::IoSlice> &&slices) override
+    void sendv(std::vector<ultrantor::IoSlice> &&slices) override
     {
         ++sendvCalls;
         for (const auto &slice : slices)
@@ -641,7 +641,7 @@ class FakeTcpConnection : public trantor::TcpConnection
                             slice.size);
         }
     }
-    void sendv(const trantor::IoSlice *slices, std::size_t count) override
+    void sendv(const ultrantor::IoSlice *slices, std::size_t count) override
     {
         ++sendvCalls;
         for (std::size_t i = 0; i < count; ++i)
@@ -660,15 +660,15 @@ class FakeTcpConnection : public trantor::TcpConnection
     void sendStream(std::function<std::size_t(char *, std::size_t)> callback) override
     {
     }
-    trantor::AsyncStreamPtr sendAsyncStream(bool) override
+    ultrantor::AsyncStreamPtr sendAsyncStream(bool) override
     {
         return nullptr;
     }
-    const trantor::InetAddress &localAddr() const override
+    const ultrantor::InetAddress &localAddr() const override
     {
         return local_;
     }
-    const trantor::InetAddress &peerAddr() const override
+    const ultrantor::InetAddress &peerAddr() const override
     {
         return peer_;
     }
@@ -681,7 +681,7 @@ class FakeTcpConnection : public trantor::TcpConnection
         return !connected_;
     }
     void setHighWaterMarkCallback(
-        const trantor::HighWaterMarkCallback &, size_t) override
+        const ultrantor::HighWaterMarkCallback &, size_t) override
     {
     }
     void setTcpNoDelay(bool) override
@@ -695,7 +695,7 @@ class FakeTcpConnection : public trantor::TcpConnection
     {
         connected_ = false;
     }
-    trantor::EventLoop *getLoop() override
+    ultrantor::EventLoop *getLoop() override
     {
         return loop_;
     }
@@ -722,15 +722,15 @@ class FakeTcpConnection : public trantor::TcpConnection
     {
         return ssl_;
     }
-    trantor::MsgBuffer *getRecvBuffer() override
+    ultrantor::MsgBuffer *getRecvBuffer() override
     {
         return &recvBuffer_;
     }
-    trantor::CertificatePtr peerCertificate() const override
+    ultrantor::CertificatePtr peerCertificate() const override
     {
         return nullptr;
     }
-    trantor::CertificatePtr localCertificate() const override
+    ultrantor::CertificatePtr localCertificate() const override
     {
         return nullptr;
     }
@@ -739,9 +739,9 @@ class FakeTcpConnection : public trantor::TcpConnection
         return "";
     }
     void startEncryption(
-        trantor::TLSPolicyPtr,
+        ultrantor::TLSPolicyPtr,
         bool,
-        std::function<void(const trantor::TcpConnectionPtr &)> =
+        std::function<void(const ultrantor::TcpConnectionPtr &)> =
             nullptr) override
     {
     }
@@ -752,10 +752,10 @@ class FakeTcpConnection : public trantor::TcpConnection
     {
     }
     void enableKickingOff(size_t,
-                          const std::shared_ptr<trantor::TimingWheel> &) override
+                          const std::shared_ptr<ultrantor::TimingWheel> &) override
     {
     }
-    void forwardToTLSBuffer(trantor::MsgBuffer *) override
+    void forwardToTLSBuffer(ultrantor::MsgBuffer *) override
     {
     }
 
@@ -763,12 +763,12 @@ class FakeTcpConnection : public trantor::TcpConnection
     int sendvCalls{0};
 
   private:
-    trantor::EventLoop *loop_;
-    trantor::InetAddress local_;
-    trantor::InetAddress peer_;
+    ultrantor::EventLoop *loop_;
+    ultrantor::InetAddress local_;
+    ultrantor::InetAddress peer_;
     bool ssl_{false};
     bool connected_{true};
-    trantor::MsgBuffer recvBuffer_;
+    ultrantor::MsgBuffer recvBuffer_;
 };
 
 std::string binaryPattern(std::size_t n, unsigned seed)
@@ -787,7 +787,7 @@ bool roundTripWire(const std::string &wire,
 {
     WebSocketMessageParser parser;
     parser.setPermessageDeflateEnabled(true);
-    trantor::MsgBuffer buffer;
+    ultrantor::MsgBuffer buffer;
     buffer.append(wire.data(), wire.size());
     return parseOne(parser, buffer, serverSide, out, type);
 }
@@ -795,7 +795,7 @@ bool roundTripWire(const std::string &wire,
 void webSocketSendTestsImpl()
 {
     runSection("ws-masked-gather-roundtrip", [] {
-        trantor::EventLoop loop;
+        ultrantor::EventLoop loop;
         auto fake = std::make_shared<FakeTcpConnection>(&loop, false);
         auto impl = std::make_shared<WebSocketConnectionImpl>(fake, false);
         std::string out;
@@ -837,7 +837,7 @@ void webSocketSendTestsImpl()
     });
 
     runSection("ws-masked-tls-contiguous", [] {
-        trantor::EventLoop loop;
+        ultrantor::EventLoop loop;
         auto fake = std::make_shared<FakeTcpConnection>(&loop, true);
         auto impl = std::make_shared<WebSocketConnectionImpl>(fake, false);
         const std::string payload = binaryPattern(5000, 4);
@@ -852,7 +852,7 @@ void webSocketSendTestsImpl()
     });
 
     runSection("ws-unmasked-server-large", [] {
-        trantor::EventLoop loop;
+        ultrantor::EventLoop loop;
         auto fake = std::make_shared<FakeTcpConnection>(&loop, false);
         auto impl = std::make_shared<WebSocketConnectionImpl>(fake, true);
         const std::string payload = binaryPattern(5000, 5);
@@ -869,7 +869,7 @@ void webSocketSendTestsImpl()
 void webSocketSendTests()
 {
     // Earlier sections may have lazily created an EventLoop in the
-    // main thread (drogon internals); trantor allows one EventLoop
+    // main thread (drogon internals); ultrantor allows one EventLoop
     // per thread, so these sections run on a fresh thread.
     std::thread worker([]() { webSocketSendTestsImpl(); });
     worker.join();

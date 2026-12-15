@@ -1,15 +1,15 @@
 #pragma once
 
 #include "impl_forwards.h"
-#include <trantor/utils/NonCopyable.h>
-#include <trantor/net/TcpConnection.h>
-#include <trantor/utils/MsgBuffer.h>
+#include <ultrantor/utils/NonCopyable.h>
+#include <ultrantor/net/TcpConnection.h>
+#include <ultrantor/utils/MsgBuffer.h>
 #include <list>
 #include <mutex>
 
 namespace drogon
 {
-class HttpResponseParser : public trantor::NonCopyable
+class HttpResponseParser : public ultrantor::NonCopyable
 {
   public:
     enum class HttpResponseParseStatus
@@ -25,8 +25,8 @@ class HttpResponseParser : public trantor::NonCopyable
         kGotAll,
     };
 
-    explicit HttpResponseParser(const trantor::TcpConnectionPtr &connPtr);
-    bool parseResponse(trantor::MsgBuffer *buf, bool forConnect = false);
+    explicit HttpResponseParser(const ultrantor::TcpConnectionPtr &connPtr);
+    bool parseResponse(ultrantor::MsgBuffer *buf, bool forConnect = false);
     bool parseResponseOnClose();
     bool shouldCloseConnection() const;
 
@@ -80,7 +80,7 @@ class HttpResponseParser : public trantor::NonCopyable
     size_t bodySize_{0};
     size_t trailerCount_{0};
     size_t trailerSize_{0};
-    std::weak_ptr<trantor::TcpConnection> conn_;
+    std::weak_ptr<ultrantor::TcpConnection> conn_;
 };
 
 }

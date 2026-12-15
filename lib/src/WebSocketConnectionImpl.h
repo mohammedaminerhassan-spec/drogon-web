@@ -9,8 +9,8 @@
 #include <mutex>
 #include <optional>
 #include <string_view>
-#include <trantor/utils/NonCopyable.h>
-#include <trantor/net/TcpConnection.h>
+#include <ultrantor/utils/NonCopyable.h>
+#include <ultrantor/net/TcpConnection.h>
 
 namespace drogon
 {
@@ -22,7 +22,7 @@ class WebSocketMessageParser
   public:
     WebSocketMessageParser() = default;
     ~WebSocketMessageParser();
-    bool parse(trantor::MsgBuffer *buffer, bool isServer = true);
+    bool parse(ultrantor::MsgBuffer *buffer, bool isServer = true);
     void setPermessageDeflateEnabled(bool enabled)
     {
         permessageDeflate_ = enabled;
@@ -60,10 +60,10 @@ class WebSocketMessageParser
 class WebSocketConnectionImpl final
     : public WebSocketConnection,
       public std::enable_shared_from_this<WebSocketConnectionImpl>,
-      public trantor::NonCopyable
+      public ultrantor::NonCopyable
 {
   public:
-    explicit WebSocketConnectionImpl(const trantor::TcpConnectionPtr &conn,
+    explicit WebSocketConnectionImpl(const ultrantor::TcpConnectionPtr &conn,
                                      bool isServer = true);
 
     ~WebSocketConnectionImpl() override;
@@ -78,8 +78,8 @@ class WebSocketConnectionImpl final
         const JsonValue &json,
         const WebSocketMessageType type = WebSocketMessageType::Text) override;
 
-    const trantor::InetAddress &localAddr() const override;
-    const trantor::InetAddress &peerAddr() const override;
+    const ultrantor::InetAddress &localAddr() const override;
+    const ultrantor::InetAddress &peerAddr() const override;
 
     bool connected() const override;
     bool disconnected() const override;
@@ -112,24 +112,24 @@ class WebSocketConnectionImpl final
         closeCallback_ = callback;
     }
 
-    void onNewMessage(const trantor::TcpConnectionPtr &connPtr,
-                      trantor::MsgBuffer *buffer);
+    void onNewMessage(const ultrantor::TcpConnectionPtr &connPtr,
+                      ultrantor::MsgBuffer *buffer);
 
     void onClose()
     {
-        if (pingTimerId_ != trantor::InvalidTimerId)
+        if (pingTimerId_ != ultrantor::InvalidTimerId)
             tcpConnectionPtr_->getLoop()->invalidateTimer(pingTimerId_);
         closeCallback_(shared_from_this());
     }
 
   private:
-    trantor::TcpConnectionPtr tcpConnectionPtr_;
-    trantor::InetAddress localAddr_;
-    trantor::InetAddress peerAddr_;
+    ultrantor::TcpConnectionPtr tcpConnectionPtr_;
+    ultrantor::InetAddress localAddr_;
+    ultrantor::InetAddress peerAddr_;
     bool isServer_{true};
     bool closeReceived_{false};
     WebSocketMessageParser parser_;
-    trantor::TimerId pingTimerId_{trantor::InvalidTimerId};
+    ultrantor::TimerId pingTimerId_{ultrantor::InvalidTimerId};
     std::vector<uint32_t> masks_;
     std::atomic<bool> usingMask_;
     static constexpr size_t kMaxPingsPerWindow = 10;

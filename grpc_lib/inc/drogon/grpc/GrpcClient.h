@@ -20,7 +20,7 @@
 #include <vector>
 #ifdef __cpp_impl_coroutine
 #include <drogon/utils/coroutine.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/utils/Logger.h>
 #endif
 
 namespace drogon

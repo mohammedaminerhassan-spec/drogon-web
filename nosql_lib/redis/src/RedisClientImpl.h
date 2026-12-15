@@ -4,8 +4,8 @@
 #include "RedisSubscriberImpl.h"
 #include "SubscribeContext.h"
 #include <drogon/nosql/RedisClient.h>
-#include <trantor/utils/NonCopyable.h>
-#include <trantor/net/EventLoopThreadPool.h>
+#include <ultrantor/utils/NonCopyable.h>
+#include <ultrantor/net/EventLoopThreadPool.h>
 #include <chrono>
 #include <vector>
 #include <unordered_set>
@@ -21,11 +21,11 @@ using RedisConnectionPtr = std::shared_ptr<RedisConnection>;
 
 class RedisClientImpl final
     : public RedisClient,
-      public trantor::NonCopyable,
+      public ultrantor::NonCopyable,
       public std::enable_shared_from_this<RedisClientImpl>
 {
   public:
-    RedisClientImpl(const trantor::InetAddress &serverAddress,
+    RedisClientImpl(const ultrantor::InetAddress &serverAddress,
                     std::string hostname,
                     size_t numberOfConnections,
                     std::string username = "",
@@ -60,7 +60,7 @@ class RedisClientImpl final
         {
             return makeTransaction(connPtr);
         }
-        if (trantor::EventLoop::getEventLoopOfCurrentThread() != nullptr)
+        if (ultrantor::EventLoop::getEventLoopOfCurrentThread() != nullptr)
         {
             throw RedisException(
                 RedisErrorCode::kNoConnectionAvailable,
@@ -96,12 +96,12 @@ class RedisClientImpl final
     void closeAll() override;
 
   private:
-    trantor::EventLoopThreadPool loops_;
+    ultrantor::EventLoopThreadPool loops_;
     std::mutex connectionsMutex_;
     std::unordered_set<RedisConnectionPtr> connections_;
     std::vector<RedisConnectionPtr> readyConnections_;
     size_t connectionPos_{0};
-    const trantor::InetAddress serverAddr_;
+    const ultrantor::InetAddress serverAddr_;
     const std::string hostname_;
     const std::string username_;
     const std::string password_;
@@ -122,9 +122,9 @@ class RedisClientImpl final
     std::atomic<size_t> limitCommandBytes_{
         RedisConnection::kDefaultMaxCommandBytes};
 
-    RedisConnectionPtr newConnection(trantor::EventLoop *loop);
+    RedisConnectionPtr newConnection(ultrantor::EventLoop *loop);
     RedisConnectionPtr newSubscribeConnection(
-        trantor::EventLoop *loop,
+        ultrantor::EventLoop *loop,
         const std::shared_ptr<RedisSubscriberImpl> &subscriber);
 
     std::shared_ptr<RedisTransaction> makeTransaction(

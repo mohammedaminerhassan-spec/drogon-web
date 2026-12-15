@@ -7,7 +7,7 @@
 #include <mutex>
 #include <utility>
 
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/utils/NonCopyable.h>
 
 namespace drogon
 {
@@ -25,7 +25,7 @@ struct CircuitBreakerConfig
     std::chrono::milliseconds resetTimeout{30000};
     std::size_t successThreshold{1};
 };
-class CircuitBreaker : public trantor::NonCopyable
+class CircuitBreaker : public ultrantor::NonCopyable
 {
   public:
     explicit CircuitBreaker(CircuitBreakerConfig config = {})

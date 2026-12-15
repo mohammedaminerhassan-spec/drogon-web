@@ -5,10 +5,10 @@
 #include <drogon/exports.h>
 #include <drogon/HttpResponse.h>
 #include <drogon/utils/Utilities.h>
-#include <trantor/net/InetAddress.h>
-#include <trantor/utils/Date.h>
-#include <trantor/utils/Logger.h>
-#include <trantor/utils/MsgBuffer.h>
+#include <ultrantor/net/InetAddress.h>
+#include <ultrantor/utils/Date.h>
+#include <ultrantor/utils/Logger.h>
+#include <ultrantor/utils/MsgBuffer.h>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -17,7 +17,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace trantor
+namespace ultrantor
 {
 struct IoSlice;
 }
@@ -29,14 +29,14 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
     friend class HttpResponseParser;
 
   public:
-    HttpResponseImpl() : creationDate_(trantor::Date::now())
+    HttpResponseImpl() : creationDate_(ultrantor::Date::now())
     {
     }
 
     HttpResponseImpl(HttpStatusCode code, ContentType type)
         : statusCode_(code),
           statusMessage_(statusCodeToString(code)),
-          creationDate_(trantor::Date::now()),
+          creationDate_(ultrantor::Date::now()),
           contentType_(type),
           flagForParsingContentType_(true),
           contentTypeString_(contentTypeToMime(type))
@@ -55,7 +55,7 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
         return statusCode_;
     }
 
-    const trantor::Date &creationDate() const override
+    const ultrantor::Date &creationDate() const override
     {
         return creationDate_;
     }
@@ -242,18 +242,18 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
         headers_["location"] = url;
     }
 
-    std::shared_ptr<trantor::MsgBuffer> renderToBuffer();
-    void renderToBuffer(trantor::MsgBuffer &buffer);
-    std::shared_ptr<trantor::MsgBuffer> renderHeaderForHeadMethod();
-    void renderHeaderForHeadMethod(trantor::MsgBuffer &buffer);
-    void appendToIovecs(std::vector<trantor::IoSlice> &out);
+    std::shared_ptr<ultrantor::MsgBuffer> renderToBuffer();
+    void renderToBuffer(ultrantor::MsgBuffer &buffer);
+    std::shared_ptr<ultrantor::MsgBuffer> renderHeaderForHeadMethod();
+    void renderHeaderForHeadMethod(ultrantor::MsgBuffer &buffer);
+    void appendToIovecs(std::vector<ultrantor::IoSlice> &out);
     // Stack-array variant: writes at most `capacity` slices (header
     // rendered into iovHeaderBuffer_, then body) and returns the
     // count. Returns 0 when the response needs the renderToBuffer()
     // path (expired-cache, stream, or sendfile), leaving the caller
     // to fall back to rendering. Slices reference members of this
     // response and are valid only while it stays alive and unmodified.
-    size_t appendToIovecs(trantor::IoSlice *out, size_t capacity);
+    size_t appendToIovecs(ultrantor::IoSlice *out, size_t capacity);
     void clear() override;
 
     void setExpiredTime(ssize_t expiredTime) override
@@ -339,12 +339,12 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
         return sendfileRange_;
     }
 
-    const trantor::CertificatePtr &peerCertificate() const override
+    const ultrantor::CertificatePtr &peerCertificate() const override
     {
         return peerCertificate_;
     }
 
-    void setPeerCertificate(const trantor::CertificatePtr &cert)
+    void setPeerCertificate(const ultrantor::CertificatePtr &cert)
     {
         peerCertificate_ = cert;
     }
@@ -397,7 +397,7 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
 
     void makeHeaderString()
     {
-        fullHeaderString_ = std::make_shared<trantor::MsgBuffer>(128);
+        fullHeaderString_ = std::make_shared<ultrantor::MsgBuffer>(128);
         makeHeaderString(*fullHeaderString_);
     }
 
@@ -508,8 +508,8 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
     ~HttpResponseImpl() override;
 
   protected:
-    void makeHeaderString(trantor::MsgBuffer &headerString);
-    void appendCookiesToBuffer(trantor::MsgBuffer &buffer);
+    void makeHeaderString(ultrantor::MsgBuffer &headerString);
+    void appendCookiesToBuffer(ultrantor::MsgBuffer &buffer);
 
     void parseContentTypeAndString() const
     {
@@ -603,7 +603,7 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
     HttpStatusCode statusCode_{kUnknown};
     std::string_view statusMessage_;
 
-    trantor::Date creationDate_;
+    ultrantor::Date creationDate_;
     Version version_{Version::kHttp11};
     bool closeConnection_{false};
     bool closeConnectionSetByUser_{false};
@@ -618,10 +618,10 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
 
     mutable std::shared_ptr<JsonValue> jsonPtr_;
 
-    std::shared_ptr<trantor::MsgBuffer> fullHeaderString_;
-    trantor::MsgBuffer iovHeaderBuffer_;
-    trantor::CertificatePtr peerCertificate_;
-    mutable std::shared_ptr<trantor::MsgBuffer> httpString_;
+    std::shared_ptr<ultrantor::MsgBuffer> fullHeaderString_;
+    ultrantor::MsgBuffer iovHeaderBuffer_;
+    ultrantor::CertificatePtr peerCertificate_;
+    mutable std::shared_ptr<ultrantor::MsgBuffer> httpString_;
     mutable size_t datePos_{static_cast<size_t>(-1)};
     mutable int64_t httpStringDate_{-1};
     mutable bool flagForParsingJson_{false};

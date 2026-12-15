@@ -1,7 +1,7 @@
 #pragma once
 
-#include <trantor/net/EventLoop.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/net/EventLoop.h>
+#include <ultrantor/utils/Logger.h>
 #include <atomic>
 #include <chrono>
 #include <deque>
@@ -45,7 +45,7 @@ template <typename T1, typename T2>
 class CacheMap
 {
   public:
-    CacheMap(trantor::EventLoop *loop,
+    CacheMap(ultrantor::EventLoop *loop,
              float tickInterval = TICK_INTERVAL,
              size_t wheelsNum = WHEELS_NUM,
              size_t bucketsNumPerWheel = BUCKET_NUM_PER_WHEEL,
@@ -280,7 +280,7 @@ class CacheMap
         if (fnOnErase_)
             fnOnErase_(key);
     }
-    trantor::EventLoop *getLoop()
+    ultrantor::EventLoop *getLoop()
     {
         return loop_;
     }
@@ -316,8 +316,8 @@ class CacheMap
 
     std::mutex mtx_;
     std::mutex bucketMutex_;
-    trantor::TimerId timerId_;
-    trantor::EventLoop *loop_;
+    ultrantor::TimerId timerId_;
+    ultrantor::EventLoop *loop_;
 
     float tickInterval_;
     size_t wheelsNumber_;

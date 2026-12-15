@@ -2,10 +2,10 @@
 
 #include <drogon/Cookie.h>
 #include <drogon/HttpClient.h>
-#include <trantor/net/EventLoop.h>
-#include <trantor/net/Resolver.h>
-#include <trantor/net/TcpClient.h>
-#include <trantor/utils/MsgBuffer.h>
+#include <ultrantor/net/EventLoop.h>
+#include <ultrantor/net/Resolver.h>
+#include <ultrantor/net/TcpClient.h>
+#include <ultrantor/utils/MsgBuffer.h>
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -68,14 +68,14 @@ class HttpClientImpl final : public HttpClient,
     // requests; called by TimedRequestCallback in the .cc file
     // (internal header only, not part of the public HttpClient API).
     void eraseRequestDeadline(RequestCallbackParams &params);
-    HttpClientImpl(trantor::EventLoop *loop,
-                   const trantor::InetAddress &addr,
+    HttpClientImpl(ultrantor::EventLoop *loop,
+                   const ultrantor::InetAddress &addr,
                    bool useSSL = false,
                    bool validateCert = true);
-    HttpClientImpl(trantor::EventLoop *loop,
+    HttpClientImpl(ultrantor::EventLoop *loop,
                    const std::string &hostString,
                    bool validateCert = true);
-    HttpClientImpl(trantor::EventLoop *loop,
+    HttpClientImpl(ultrantor::EventLoop *loop,
                    const std::string &hostString,
                    const std::string &proxyUrl,
                    bool validateCert);
@@ -86,7 +86,7 @@ class HttpClientImpl final : public HttpClient,
                      HttpReqCallback &&callback,
                      double timeout = 0) override;
 
-    trantor::EventLoop *getLoop() override
+    ultrantor::EventLoop *getLoop() override
     {
         return loop_;
     }
@@ -231,13 +231,13 @@ class HttpClientImpl final : public HttpClient,
     struct Proxy
     {
         std::string host;
-        trantor::InetAddress address;
+        ultrantor::InetAddress address;
         std::string targetAuthority;
         bool targetPortSpecified;
     };
 
-    trantor::EventLoop *loop_;
-    trantor::InetAddress serverAddr_;
+    ultrantor::EventLoop *loop_;
+    ultrantor::InetAddress serverAddr_;
     bool useSSL_;
     bool validateCert_;
     std::optional<Proxy> proxy_;
@@ -247,7 +247,7 @@ class HttpClientImpl final : public HttpClient,
         return proxy_ && useSSL_;
     }
 
-    const trantor::InetAddress &connectAddress() const
+    const ultrantor::InetAddress &connectAddress() const
     {
         return proxy_ ? proxy_->address : serverAddr_;
     }
@@ -302,7 +302,7 @@ class HttpClientImpl final : public HttpClient,
     };
     struct Connection
     {
-        std::shared_ptr<trantor::TcpClient> tcpClient;
+        std::shared_ptr<ultrantor::TcpClient> tcpClient;
         std::queue<InflightRequest> inflight;
         std::unordered_map<int32_t, InflightRequest> http2Inflight;
         std::shared_ptr<Http2ClientSession> http2Session;
@@ -322,16 +322,16 @@ class HttpClientImpl final : public HttpClient,
     };
     using ConnectionPtr = std::shared_ptr<Connection>;
 
-    trantor::TLSPolicyPtr makeTlsPolicy() const;
+    ultrantor::TLSPolicyPtr makeTlsPolicy() const;
     const std::string &connectionKey();
     void refreshHostCache();
     void applyAddHeader(std::string field, const std::string &value);
     void applyAddSSLConfigs(
         const std::vector<std::pair<std::string, std::string>> &sslConfCmds);
     void onProxyConnectResponse(const ConnectionPtr &conn,
-                                const trantor::TcpConnectionPtr &connPtr,
-                                trantor::MsgBuffer *msg);
-    void sendReq(const trantor::TcpConnectionPtr &connPtr,
+                                const ultrantor::TcpConnectionPtr &connPtr,
+                                ultrantor::MsgBuffer *msg);
+    void sendReq(const ultrantor::TcpConnectionPtr &connPtr,
                  const HttpRequestPtr &req);
     void sendRequestInLoop(const HttpRequestPtr &req,
                            HttpReqCallback &&callback,
@@ -341,17 +341,17 @@ class HttpClientImpl final : public HttpClient,
                                double timeout,
                                bool redirectHop);
     bool installHttp2Session(const ConnectionPtr &conn,
-                             const trantor::TcpConnectionPtr &connPtr);
+                             const ultrantor::TcpConnectionPtr &connPtr);
     void teardownHttp2Connection(const ConnectionPtr &conn);
     std::pair<std::shared_ptr<HttpClientImpl>, ConnectionPtr>
     resolveTrackedConnection(const std::weak_ptr<Connection> &weakConn);
     ConnectionPtr findHttp2Connection(bool &full);
     void sendHttp2Request(const ConnectionPtr &conn,
-                          const trantor::TcpConnectionPtr &connPtr,
+                          const ultrantor::TcpConnectionPtr &connPtr,
                           PendingRequest &&pending,
                           bool fromPool);
     void completeHttp2Request(const ConnectionPtr &conn,
-                              const trantor::TcpConnectionPtr &connPtr,
+                              const ultrantor::TcpConnectionPtr &connPtr,
                               InflightRequest &&entry,
                               ReqResult result,
                               const HttpResponseImplPtr &resp,
@@ -359,7 +359,7 @@ class HttpClientImpl final : public HttpClient,
                               size_t streamedBytes);
     void drainHttp2Entries(
         const ConnectionPtr &conn,
-        const trantor::TcpConnectionPtr &connPtr,
+        const ultrantor::TcpConnectionPtr &connPtr,
         std::vector<Http2ClientSession::DrainedStream> &&drained,
         std::unordered_map<int32_t, InflightRequest> &&entries,
         ReqResult fallback);
@@ -372,20 +372,20 @@ class HttpClientImpl final : public HttpClient,
     bool handleResponse(const HttpResponseImplPtr &resp,
                         InflightRequest &&entry,
                         const ConnectionPtr &conn,
-                        const trantor::TcpConnectionPtr &connPtr);
-    ConnectionPtr createConnection(const trantor::InetAddress &address,
+                        const ultrantor::TcpConnectionPtr &connPtr);
+    ConnectionPtr createConnection(const ultrantor::InetAddress &address,
                                    uint64_t happyEyeballsGeneration = 0);
     void connectToEndpoint();
-    void handleResolvedAddresses(std::vector<trantor::InetAddress> addresses);
+    void handleResolvedAddresses(std::vector<ultrantor::InetAddress> addresses);
     struct HappyEyeballsRace
     {
         uint64_t generation{0};
-        std::vector<trantor::InetAddress> candidates;
+        std::vector<ultrantor::InetAddress> candidates;
         size_t nextIndex{0};
         std::vector<ConnectionPtr> attempts;
         bool winnerChosen{false};
         bool finished{false};
-        trantor::TimerId staggerTimer{trantor::InvalidTimerId};
+        ultrantor::TimerId staggerTimer{ultrantor::InvalidTimerId};
     };
     void launchHappyEyeballsAttempt(
         const std::shared_ptr<HappyEyeballsRace> &race);
@@ -401,7 +401,7 @@ class HttpClientImpl final : public HttpClient,
         std::chrono::steady_clock::time_point expiresAt{};
     };
     static std::unordered_map<std::string, std::deque<SharedPoolEntry>> &
-    sharedPoolForLoop(trantor::EventLoop *loop);
+    sharedPoolForLoop(ultrantor::EventLoop *loop);
     bool tryCheckoutSharedConnection(ConnectionPtr &out);
     bool releaseConnectionToSharedPool(const ConnectionPtr &conn);
     struct CircuitBreakerState
@@ -444,8 +444,8 @@ class HttpClientImpl final : public HttpClient,
     void fireRequestDeadline(
         const std::shared_ptr<RequestCallbackParams> &params);
     std::string sslContextFingerprint() const;
-    trantor::SSLContextPtr cachedSslContextFor(
-        const trantor::TLSPolicyPtr &policy);
+    ultrantor::SSLContextPtr cachedSslContextFor(
+        const ultrantor::TLSPolicyPtr &policy);
     struct RedirectState
     {
         HttpRequestPtr originalReq;
@@ -499,7 +499,7 @@ class HttpClientImpl final : public HttpClient,
     void failConnection(const ConnectionPtr &conn, ReqResult result);
     void failPendingRequests(ReqResult result, bool allowRetry = true);
     void onConnectionClosed(const ConnectionPtr &conn,
-                            const trantor::TcpConnectionPtr &connPtr);
+                            const ultrantor::TcpConnectionPtr &connPtr);
     bool scheduleRetryOrFail(InflightRequest entry, ReqResult result);
     bool scheduleRetryOrFailInternal(InflightRequest entry, ReqResult result);
     bool scheduleRetryOrFail(PendingRequest entry, ReqResult result);
@@ -510,18 +510,18 @@ class HttpClientImpl final : public HttpClient,
     std::deque<PendingRequest> requestsBuffer_;
     std::vector<ConnectionPtr> activeConns_;
     std::vector<ConnectionPtr> idleConns_;
-    trantor::MsgBuffer sendScratch_;
+    ultrantor::MsgBuffer sendScratch_;
     // Reused gather slices for trySendRequestGathered (loop thread
     // only); capacity retained across requests instead of one
     // vector allocation per request.
-    std::vector<trantor::IoSlice> sendSlices_;
+    std::vector<ultrantor::IoSlice> sendSlices_;
     std::string keyCache_;
     bool keyCacheValid_{false};
     bool keyCacheHttp2_{false};
-    trantor::TimerId poolTimerId_{trantor::InvalidTimerId};
+    ultrantor::TimerId poolTimerId_{ultrantor::InvalidTimerId};
     void onRecvMessage(const ConnectionPtr &conn,
-                       const trantor::TcpConnectionPtr &,
-                       trantor::MsgBuffer *);
+                       const ultrantor::TcpConnectionPtr &,
+                       ultrantor::MsgBuffer *);
     std::string domain_;
     bool isDomainName_{true};
     std::atomic<std::size_t> outstandingRequests_{0};
@@ -537,7 +537,7 @@ class HttpClientImpl final : public HttpClient,
         std::make_shared<const std::string>()};
     std::atomic<uint16_t> cachedPort_{0};
     bool dns_{false};
-    std::shared_ptr<trantor::Resolver> resolverPtr_;
+    std::shared_ptr<ultrantor::Resolver> resolverPtr_;
     std::string userAgent_{"DrogonClient"};
     std::vector<std::pair<std::string, std::string>> sslConfCmds_;
     std::string clientCertPath_;
@@ -571,11 +571,11 @@ class HttpClientImpl final : public HttpClient,
     uint64_t happyEyeballsGenerationCounter_{0};
     uint64_t streamSequence_{0};
     DeadlineSet deadlines_;
-    trantor::TimerId requestDeadlineTimerId_{trantor::InvalidTimerId};
+    ultrantor::TimerId requestDeadlineTimerId_{ultrantor::InvalidTimerId};
     std::chrono::steady_clock::time_point requestDeadlineTimerAt_{};
     bool requestDeadlineTimerArmed_{false};
     uint64_t requestDeadlineSequence_{0};
-    trantor::SSLContextPtr cachedSslContext_;
+    ultrantor::SSLContextPtr cachedSslContext_;
     std::string cachedSslFingerprint_;
     std::atomic<bool> followRedirects_{false};
     std::atomic<size_t> followRedirectMaxHops_{5};

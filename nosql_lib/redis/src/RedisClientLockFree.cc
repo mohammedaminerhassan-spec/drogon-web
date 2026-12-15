@@ -23,10 +23,10 @@ void RedisClientLockFree::setPendingLimits(size_t maxPendingCommands,
 }
 
 RedisClientLockFree::RedisClientLockFree(
-    const trantor::InetAddress &serverAddress,
+    const ultrantor::InetAddress &serverAddress,
     std::string hostname,
     size_t numberOfConnections,
-    trantor::EventLoop *loop,
+    ultrantor::EventLoop *loop,
     std::string username,
     std::string password,
     unsigned int db)

@@ -1,8 +1,8 @@
 #pragma once
 
-#include <trantor/utils/NonCopyable.h>
-#include <trantor/net/EventLoop.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/utils/NonCopyable.h>
+#include <ultrantor/net/EventLoop.h>
+#include <ultrantor/utils/Logger.h>
 #include <algorithm>
 #include <atomic>
 #include <cassert>
@@ -384,7 +384,7 @@ struct AsyncTask
     handle_type coro_;
 };
 template <typename T = void>
-struct CallbackAwaiter : public trantor::NonCopyable
+struct CallbackAwaiter : public ultrantor::NonCopyable
 {
     bool await_ready() noexcept
     {
@@ -427,7 +427,7 @@ struct CallbackAwaiter : public trantor::NonCopyable
 };
 
 template <>
-struct CallbackAwaiter<void> : public trantor::NonCopyable
+struct CallbackAwaiter<void> : public ultrantor::NonCopyable
 {
     bool await_ready() noexcept
     {
@@ -545,13 +545,13 @@ namespace internal
 {
 struct [[nodiscard]] TimerAwaiter : CallbackAwaiter<void>
 {
-    TimerAwaiter(trantor::EventLoop *loop,
+    TimerAwaiter(ultrantor::EventLoop *loop,
                  const std::chrono::duration<double> &delay)
         : loop_(loop), delay_(delay.count())
     {
     }
 
-    TimerAwaiter(trantor::EventLoop *loop, double delay)
+    TimerAwaiter(ultrantor::EventLoop *loop, double delay)
         : loop_(loop), delay_(delay)
     {
     }
@@ -562,15 +562,15 @@ struct [[nodiscard]] TimerAwaiter : CallbackAwaiter<void>
     }
 
   private:
-    trantor::EventLoop *loop_;
+    ultrantor::EventLoop *loop_;
     double delay_;
 };
 
 struct [[nodiscard]] LoopAwaiter : CallbackAwaiter<void>
 {
-    LoopAwaiter(trantor::EventLoop *workLoop,
+    LoopAwaiter(ultrantor::EventLoop *workLoop,
                 std::function<void()> &&taskFunc,
-                trantor::EventLoop *resumeLoop = nullptr)
+                ultrantor::EventLoop *resumeLoop = nullptr)
         : workLoop_(workLoop),
           resumeLoop_(resumeLoop),
           taskFunc_(std::move(taskFunc))
@@ -601,14 +601,14 @@ struct [[nodiscard]] LoopAwaiter : CallbackAwaiter<void>
     }
 
   private:
-    trantor::EventLoop *workLoop_{nullptr};
-    trantor::EventLoop *resumeLoop_{nullptr};
+    ultrantor::EventLoop *workLoop_{nullptr};
+    ultrantor::EventLoop *resumeLoop_{nullptr};
     std::function<void()> taskFunc_;
 };
 
 struct [[nodiscard]] SwitchThreadAwaiter : CallbackAwaiter<void>
 {
-    explicit SwitchThreadAwaiter(trantor::EventLoop *loop) : loop_(loop)
+    explicit SwitchThreadAwaiter(ultrantor::EventLoop *loop) : loop_(loop)
     {
     }
 
@@ -618,12 +618,12 @@ struct [[nodiscard]] SwitchThreadAwaiter : CallbackAwaiter<void>
     }
 
   private:
-    trantor::EventLoop *loop_;
+    ultrantor::EventLoop *loop_;
 };
 
 struct [[nodiscard]] EndAwaiter : CallbackAwaiter<void>
 {
-    EndAwaiter(trantor::EventLoop *loop) : loop_(loop)
+    EndAwaiter(ultrantor::EventLoop *loop) : loop_(loop)
     {
         assert(loop);
     }
@@ -634,20 +634,20 @@ struct [[nodiscard]] EndAwaiter : CallbackAwaiter<void>
     }
 
   private:
-    trantor::EventLoop *loop_{nullptr};
+    ultrantor::EventLoop *loop_{nullptr};
 };
 
 }
 
 inline internal::TimerAwaiter sleepCoro(
-    trantor::EventLoop *loop,
+    ultrantor::EventLoop *loop,
     const std::chrono::duration<double> &delay) noexcept
 {
     assert(loop);
     return {loop, delay};
 }
 
-inline internal::TimerAwaiter sleepCoro(trantor::EventLoop *loop,
+inline internal::TimerAwaiter sleepCoro(ultrantor::EventLoop *loop,
                                         double delay) noexcept
 {
     assert(loop);
@@ -655,22 +655,22 @@ inline internal::TimerAwaiter sleepCoro(trantor::EventLoop *loop,
 }
 
 inline internal::LoopAwaiter queueInLoopCoro(
-    trantor::EventLoop *workLoop,
+    ultrantor::EventLoop *workLoop,
     std::function<void()> taskFunc,
-    trantor::EventLoop *resumeLoop = nullptr)
+    ultrantor::EventLoop *resumeLoop = nullptr)
 {
     assert(workLoop);
     return {workLoop, std::move(taskFunc), resumeLoop};
 }
 
 inline internal::SwitchThreadAwaiter switchThreadCoro(
-    trantor::EventLoop *loop) noexcept
+    ultrantor::EventLoop *loop) noexcept
 {
     assert(loop);
     return internal::SwitchThreadAwaiter{loop};
 }
 
-inline internal::EndAwaiter untilQuit(trantor::EventLoop *loop)
+inline internal::EndAwaiter untilQuit(ultrantor::EventLoop *loop)
 {
     assert(loop);
     return {loop};
@@ -724,7 +724,7 @@ namespace internal
 template <typename T>
 struct [[nodiscard]] EventLoopAwaiter : public drogon::CallbackAwaiter<T>
 {
-    EventLoopAwaiter(std::function<T()> &&task, trantor::EventLoop *loop)
+    EventLoopAwaiter(std::function<T()> &&task, ultrantor::EventLoop *loop)
         : task_(std::move(task)), loop_(loop)
     {
     }
@@ -762,7 +762,7 @@ struct [[nodiscard]] EventLoopAwaiter : public drogon::CallbackAwaiter<T>
 
   private:
     std::function<T()> task_;
-    trantor::EventLoop *loop_;
+    ultrantor::EventLoop *loop_;
 };
 
 template <typename... Tasks>
@@ -946,7 +946,7 @@ struct WhenAllAwaiter<std::vector<Task<void>>> : public CallbackAwaiter<void>
 };
 }
 template <typename T>
-inline internal::EventLoopAwaiter<T> queueInLoopCoro(trantor::EventLoop *loop,
+inline internal::EventLoopAwaiter<T> queueInLoopCoro(ultrantor::EventLoop *loop,
                                                      std::function<T()> task)
 {
     return internal::EventLoopAwaiter<T>(std::move(task), loop);
@@ -984,15 +984,15 @@ class Mutex final
     }
 
     [[nodiscard]] ScopedCoroMutexAwaiter scoped_lock(
-        trantor::EventLoop *loop =
-            trantor::EventLoop::getEventLoopOfCurrentThread()) noexcept
+        ultrantor::EventLoop *loop =
+            ultrantor::EventLoop::getEventLoopOfCurrentThread()) noexcept
     {
         return ScopedCoroMutexAwaiter(*this, loop);
     }
 
     [[nodiscard]] CoroMutexAwaiter lock(
-        trantor::EventLoop *loop =
-            trantor::EventLoop::getEventLoopOfCurrentThread()) noexcept
+        ultrantor::EventLoop *loop =
+            ultrantor::EventLoop::getEventLoopOfCurrentThread()) noexcept
     {
         return CoroMutexAwaiter(*this, loop);
     }
@@ -1045,7 +1045,7 @@ class Mutex final
     class CoroMutexAwaiter
     {
       public:
-        CoroMutexAwaiter(Mutex &mutex, trantor::EventLoop *loop) noexcept
+        CoroMutexAwaiter(Mutex &mutex, ultrantor::EventLoop *loop) noexcept
             : mutex_(mutex), loop_(loop)
         {
         }
@@ -1069,7 +1069,7 @@ class Mutex final
         friend class Mutex;
 
         Mutex &mutex_;
-        trantor::EventLoop *loop_;
+        ultrantor::EventLoop *loop_;
         std::coroutine_handle<> handle_;
         CoroMutexAwaiter *next_;
     };
@@ -1077,7 +1077,7 @@ class Mutex final
     class ScopedCoroMutexAwaiter : public CoroMutexAwaiter
     {
       public:
-        ScopedCoroMutexAwaiter(Mutex &mutex, trantor::EventLoop *loop)
+        ScopedCoroMutexAwaiter(Mutex &mutex, ultrantor::EventLoop *loop)
             : CoroMutexAwaiter(mutex, loop)
         {
         }

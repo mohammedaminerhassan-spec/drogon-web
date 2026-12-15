@@ -4,8 +4,8 @@
 #include <drogon/DrObject.h>
 #include <drogon/HttpAppFramework.h>
 #include <drogon/HttpClient.h>
-#include <trantor/utils/Date.h>
-#include <trantor/net/EventLoopThreadPool.h>
+#include <ultrantor/utils/Date.h>
+#include <ultrantor/net/EventLoopThreadPool.h>
 #include <functional>
 #include <string>
 #include <atomic>
@@ -23,8 +23,8 @@ struct Statistics
     std::atomic_size_t numOfGoodResponse_{0};
     std::atomic_size_t numOfBadResponse_{0};
     std::atomic_size_t totalDelay_{0};
-    trantor::Date startDate_;
-    trantor::Date endDate_;
+    ultrantor::Date startDate_;
+    ultrantor::Date endDate_;
 };
 
 class press : public DrObject<press>, public CommandHandler
@@ -60,7 +60,7 @@ class press : public DrObject<press>, public CommandHandler
     void createRequestAndClients();
     void sendRequest(const HttpClientPtr &client);
     void outputResults();
-    std::unique_ptr<trantor::EventLoopThreadPool> loopPool_;
+    std::unique_ptr<ultrantor::EventLoopThreadPool> loopPool_;
     std::vector<HttpClientPtr> clients_;
     Statistics statistics_;
 };

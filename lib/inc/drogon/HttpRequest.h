@@ -8,15 +8,15 @@
 #include <drogon/Attribute.h>
 #include <drogon/UploadFile.h>
 #include <drogon/JsonValue.h>
-#include <trantor/net/InetAddress.h>
-#include <trantor/net/Certificate.h>
-#include <trantor/utils/Date.h>
+#include <ultrantor/net/InetAddress.h>
+#include <ultrantor/net/Certificate.h>
+#include <ultrantor/utils/Date.h>
 #include <memory>
 #include <string>
 #include <unordered_map>
 #include <optional>
 #include <string_view>
-#include <trantor/net/TcpConnection.h>
+#include <ultrantor/net/TcpConnection.h>
 
 namespace drogon
 {
@@ -186,27 +186,27 @@ class DROGON_EXPORT HttpRequest
             return std::optional<T>{};
         }
     }
-    virtual const trantor::InetAddress &peerAddr() const = 0;
+    virtual const ultrantor::InetAddress &peerAddr() const = 0;
 
-    const trantor::InetAddress &getPeerAddr() const
+    const ultrantor::InetAddress &getPeerAddr() const
     {
         return peerAddr();
     }
-    virtual const trantor::InetAddress &localAddr() const = 0;
+    virtual const ultrantor::InetAddress &localAddr() const = 0;
 
-    const trantor::InetAddress &getLocalAddr() const
+    const ultrantor::InetAddress &getLocalAddr() const
     {
         return localAddr();
     }
-    virtual const trantor::Date &creationDate() const = 0;
+    virtual const ultrantor::Date &creationDate() const = 0;
 
-    const trantor::Date &getCreationDate() const
+    const ultrantor::Date &getCreationDate() const
     {
         return creationDate();
     }
-    virtual const trantor::CertificatePtr &peerCertificate() const = 0;
+    virtual const ultrantor::CertificatePtr &peerCertificate() const = 0;
 
-    const trantor::CertificatePtr &getPeerCertificate() const
+    const ultrantor::CertificatePtr &getPeerCertificate() const
     {
         return peerCertificate();
     }
@@ -269,7 +269,7 @@ class DROGON_EXPORT HttpRequest
 
     virtual bool connected() const noexcept = 0;
 
-    virtual const std::weak_ptr<trantor::TcpConnection> &getConnectionPtr()
+    virtual const std::weak_ptr<ultrantor::TcpConnection> &getConnectionPtr()
         const noexcept = 0;
 
     virtual ~HttpRequest()

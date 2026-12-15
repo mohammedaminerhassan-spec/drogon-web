@@ -8,13 +8,13 @@
 #include <drogon/HttpRequest.h>
 #include <drogon/RequestStream.h>
 #include <drogon/utils/Utilities.h>
-#include <trantor/net/EventLoop.h>
-#include <trantor/net/InetAddress.h>
-#include <trantor/net/Certificate.h>
-#include <trantor/utils/Logger.h>
-#include <trantor/utils/MsgBuffer.h>
-#include <trantor/utils/NonCopyable.h>
-#include <trantor/net/TcpConnection.h>
+#include <ultrantor/net/EventLoop.h>
+#include <ultrantor/net/InetAddress.h>
+#include <ultrantor/net/Certificate.h>
+#include <ultrantor/utils/Logger.h>
+#include <ultrantor/utils/MsgBuffer.h>
+#include <ultrantor/utils/NonCopyable.h>
+#include <ultrantor/net/TcpConnection.h>
 #include <algorithm>
 #include <cstdint>
 #include <functional>
@@ -28,7 +28,7 @@
 #include <stdio.h>
 class HttpRequestImplCacheFileTestAccess;
 
-namespace trantor
+namespace ultrantor
 {
 struct IoSlice;
 }
@@ -57,8 +57,8 @@ class HttpRequestImpl : public HttpRequest
     friend class HttpRequestParser;
     friend class ::HttpRequestImplCacheFileTestAccess;
 
-    explicit HttpRequestImpl(trantor::EventLoop *loop)
-        : creationDate_(trantor::Date::now()), loop_(loop)
+    explicit HttpRequestImpl(ultrantor::EventLoop *loop)
+        : creationDate_(ultrantor::Date::now()), loop_(loop)
     {
     }
 
@@ -122,7 +122,7 @@ class HttpRequestImpl : public HttpRequest
         connPtr_.reset();
     }
 
-    trantor::EventLoop *getLoop()
+    ultrantor::EventLoop *getLoop()
     {
         return loop_;
     }
@@ -338,47 +338,47 @@ class HttpRequestImpl : public HttpRequest
         return query_;
     }
 
-    const trantor::InetAddress &peerAddr() const override
+    const ultrantor::InetAddress &peerAddr() const override
     {
         return peer_;
     }
 
-    const trantor::InetAddress &localAddr() const override
+    const ultrantor::InetAddress &localAddr() const override
     {
         return local_;
     }
 
-    const trantor::Date &creationDate() const override
+    const ultrantor::Date &creationDate() const override
     {
         return creationDate_;
     }
 
-    const trantor::CertificatePtr &peerCertificate() const override
+    const ultrantor::CertificatePtr &peerCertificate() const override
     {
         return peerCertificate_;
     }
 
-    void setCreationDate(const trantor::Date &date)
+    void setCreationDate(const ultrantor::Date &date)
     {
         creationDate_ = date;
     }
 
-    void setPeerAddr(const trantor::InetAddress &peer)
+    void setPeerAddr(const ultrantor::InetAddress &peer)
     {
         peer_ = peer;
     }
 
-    void setLocalAddr(const trantor::InetAddress &local)
+    void setLocalAddr(const ultrantor::InetAddress &local)
     {
         local_ = local;
     }
 
-    void setPeerCertificate(const trantor::CertificatePtr &cert)
+    void setPeerCertificate(const ultrantor::CertificatePtr &cert)
     {
         peerCertificate_ = cert;
     }
 
-    void setConnectionPtr(const std::shared_ptr<trantor::TcpConnection> &ptr)
+    void setConnectionPtr(const std::shared_ptr<ultrantor::TcpConnection> &ptr)
     {
         connPtr_ = ptr;
     }
@@ -561,11 +561,11 @@ class HttpRequestImpl : public HttpRequest
         return passThrough_;
     }
 
-    void appendToBuffer(trantor::MsgBuffer *output,
+    void appendToBuffer(ultrantor::MsgBuffer *output,
                         std::string_view proxyTargetAuthority = {},
                         bool tunneled = false,
                         const std::string *proxyAuthorization = nullptr) const;
-    void appendToIovecs(std::vector<trantor::IoSlice> &out) const;
+    void appendToIovecs(std::vector<ultrantor::IoSlice> &out) const;
 
     const SessionPtr &session() const override
     {
@@ -671,7 +671,7 @@ class HttpRequestImpl : public HttpRequest
         return false;
     }
 
-    const std::weak_ptr<trantor::TcpConnection> &getConnectionPtr()
+    const std::weak_ptr<ultrantor::TcpConnection> &getConnectionPtr()
         const noexcept override
     {
         return connPtr_;
@@ -825,14 +825,14 @@ class HttpRequestImpl : public HttpRequest
     mutable SafeStringMap<std::string> parameters_;
     mutable utils::Arena arena_;
     mutable std::string iovHeaderBuffer_;
-    mutable trantor::MsgBuffer iovRenderBuffer_;
+    mutable ultrantor::MsgBuffer iovRenderBuffer_;
     mutable std::shared_ptr<JsonValue> jsonPtr_;
     SessionPtr sessionPtr_;
     mutable AttributesPtr attributesPtr_;
-    trantor::InetAddress peer_;
-    trantor::InetAddress local_;
-    trantor::Date creationDate_;
-    trantor::CertificatePtr peerCertificate_;
+    ultrantor::InetAddress peer_;
+    ultrantor::InetAddress local_;
+    ultrantor::Date creationDate_;
+    ultrantor::CertificatePtr peerCertificate_;
     std::unique_ptr<CacheFile> cacheFilePtr_;
     mutable std::unique_ptr<std::string> jsonParsingErrorPtr_;
     std::unique_ptr<std::string> expectPtr_;
@@ -848,11 +848,11 @@ class HttpRequestImpl : public HttpRequest
     RequestStreamReaderPtr streamReaderPtr_;
     std::exception_ptr streamExceptionPtr_;
     bool startProcessing_{false};
-    std::weak_ptr<trantor::TcpConnection> connPtr_;
+    std::weak_ptr<ultrantor::TcpConnection> connPtr_;
 
   protected:
     std::string content_;
-    trantor::EventLoop *loop_;
+    ultrantor::EventLoop *loop_;
     mutable ContentType contentType_{CT_TEXT_PLAIN};
     mutable bool flagForParsingContentType_{false};
     mutable std::string contentTypeString_;

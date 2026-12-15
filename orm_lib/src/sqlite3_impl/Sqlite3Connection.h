@@ -3,9 +3,9 @@
 #include "../DbConnection.h"
 #include "Sqlite3ResultImpl.h"
 #include <drogon/orm/DbClient.h>
-#include <trantor/net/EventLoopThread.h>
-#include <trantor/utils/NonCopyable.h>
-#include <trantor/utils/SerialTaskQueue.h>
+#include <ultrantor/net/EventLoopThread.h>
+#include <ultrantor/utils/NonCopyable.h>
+#include <ultrantor/utils/SerialTaskQueue.h>
 #include <sqlite3.h>
 #include <functional>
 #include <iostream>
@@ -29,7 +29,7 @@ class Sqlite3Connection : public DbConnection,
                           public std::enable_shared_from_this<Sqlite3Connection>
 {
   public:
-    Sqlite3Connection(trantor::EventLoop *loop,
+    Sqlite3Connection(ultrantor::EventLoop *loop,
                       const std::string &connInfo,
                       const std::shared_ptr<SharedMutex> &sharedMutex,
                       const std::vector<std::string> &initializationQueries);
@@ -82,7 +82,7 @@ class Sqlite3Connection : public DbConnection,
     int stmtStep(sqlite3_stmt *stmt,
                  const std::shared_ptr<Sqlite3ResultImpl> &resultPtr,
                  int columnNum);
-    trantor::EventLoopThread loopThread_;
+    ultrantor::EventLoopThread loopThread_;
     std::shared_ptr<sqlite3> connectionPtr_;
     std::shared_ptr<SharedMutex> sharedMutexPtr_;
     static constexpr size_t kMaxCachedStmts = 256;

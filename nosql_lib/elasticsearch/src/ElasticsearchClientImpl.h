@@ -2,7 +2,7 @@
 
 #include <drogon/HttpClient.h>
 #include <drogon/nosql/ElasticsearchClient.h>
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/utils/NonCopyable.h>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -16,7 +16,7 @@ namespace nosql
 {
 class ElasticsearchClientImpl final
     : public ElasticsearchClient,
-      public trantor::NonCopyable,
+      public ultrantor::NonCopyable,
       public std::enable_shared_from_this<ElasticsearchClientImpl>
 {
   public:

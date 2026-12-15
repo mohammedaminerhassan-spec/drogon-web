@@ -1,5 +1,5 @@
 #include "JsonConfigAdapter.h"
-#include "SimdJsonBridge.h"
+#include "JsonicBridge.h"
 #include <fstream>
 #include <stdexcept>
 

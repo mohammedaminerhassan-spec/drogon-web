@@ -10,7 +10,7 @@ on:
       - "lib/**"
       - "orm_lib/**"
       - "nosql_lib/**"
-      - "trantor/**"
+      - "ultrantor/**"
       - "grpc_lib/**"
       - "phase3_tests/**"
       - "benchmarks/**"
@@ -26,7 +26,7 @@ on:
       - "lib/**"
       - "orm_lib/**"
       - "nosql_lib/**"
-      - "trantor/**"
+      - "ultrantor/**"
       - "grpc_lib/**"
       - "phase3_tests/**"
       - "benchmarks/**"
@@ -48,6 +48,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          token: ${{ secrets.SUBMODULE_TOKEN || github.token }}
       - name: Install dependencies
         shell: bash
         run: |
@@ -78,6 +81,9 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          token: ${{ secrets.SUBMODULE_TOKEN || github.token }}
       - name: Install dependencies
         shell: bash
         run: |
@@ -92,7 +98,7 @@ jobs:
       - name: Configure ASan/UBSan
         shell: bash
         # -Wno-array-bounds: GCC 15 false positive in libstdc++
-        # shared_ptr_base.h under ASan+UBSan -O3 (hits trantor
+        # shared_ptr_base.h under ASan+UBSan -O3 (hits ultrantor
         # TimingWheel.cc, which uses no shared_ptr directly). Scoped
         # to this job only; the Release job stays full -Werror.
         run: |
@@ -118,6 +124,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          token: ${{ secrets.SUBMODULE_TOKEN || github.token }}
       - name: Install dependencies
         shell: bash
         run: |
@@ -171,6 +180,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          token: ${{ secrets.SUBMODULE_TOKEN || github.token }}
       - name: Install dependencies
         shell: bash
         run: |
@@ -242,6 +254,9 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          token: ${{ secrets.SUBMODULE_TOKEN || github.token }}
       - name: Install dependencies
         shell: bash
         run: |
@@ -333,6 +348,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          token: ${{ secrets.SUBMODULE_TOKEN || github.token }}
       - name: Install dependencies
         shell: bash
         run: |

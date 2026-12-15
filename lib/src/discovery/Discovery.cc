@@ -1,8 +1,8 @@
 #include <drogon/discovery/Discovery.h>
 
 #include <drogon/utils/Utilities.h>
-#include <trantor/net/EventLoop.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/net/EventLoop.h>
+#include <ultrantor/utils/Logger.h>
 
 #include <algorithm>
 #include <cmath>
@@ -895,7 +895,7 @@ DiscoveryAutoRefresher::~DiscoveryAutoRefresher()
     stop();
 }
 
-void DiscoveryAutoRefresher::start(trantor::EventLoop *loop)
+void DiscoveryAutoRefresher::start(ultrantor::EventLoop *loop)
 {
     if (!loop || services_.empty())
         return;

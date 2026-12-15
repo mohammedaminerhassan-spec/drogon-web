@@ -15,8 +15,8 @@
 #include <string>
 #include <string_view>
 #include <vector>
-#include <trantor/utils/Logger.h>
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/utils/Logger.h>
+#include <ultrantor/utils/NonCopyable.h>
 
 #ifdef __cpp_impl_coroutine
 #include <drogon/utils/coroutine.h>
@@ -96,7 +96,7 @@ struct [[nodiscard]] TransactionAwaiter
 #endif
 
 }
-class DROGON_EXPORT DbClient : public trantor::NonCopyable
+class DROGON_EXPORT DbClient : public ultrantor::NonCopyable
 {
   public:
     virtual ~DbClient();

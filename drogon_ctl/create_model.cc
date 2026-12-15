@@ -5,7 +5,7 @@
 #include <drogon/utils/Utilities.h>
 #include <drogon/HttpViewData.h>
 #include <drogon/DrTemplateBase.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/utils/Logger.h>
 #include <drogon/JsonValue.h>
 #include <iostream>
 #include <fstream>
@@ -320,11 +320,11 @@ void create_model::createModelClassFromPG(
                 }
                 else if (type == "date")
                 {
-                    info.colType_ = "::trantor::Date";
+                    info.colType_ = "::ultrantor::Date";
                 }
                 else if (type.find("timestamp") != std::string::npos)
                 {
-                    info.colType_ = "::trantor::Date";
+                    info.colType_ = "::ultrantor::Date";
                 }
                 else if (type == "bytea")
                 {
@@ -630,7 +630,7 @@ void create_model::createModelClassFromMysql(
                 else if (type.find("date") == 0 || type.find("datetime") == 0 ||
                          type.find("timestamp") == 0)
                 {
-                    info.colType_ = "::trantor::Date";
+                    info.colType_ = "::ultrantor::Date";
                 }
                 else if (type.find("blob") != std::string::npos)
                 {
@@ -868,7 +868,7 @@ void create_model::createModelClassFromSqlite3(
             }
             else if (type == "datetime" || type == "date")
             {
-                info.colType_ = "::trantor::Date";
+                info.colType_ = "::ultrantor::Date";
             }
             else
             {

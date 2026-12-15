@@ -1,5 +1,5 @@
 #include "HttpConnectionLimit.h"
-#include <trantor/utils/Logger.h>
+#include <ultrantor/utils/Logger.h>
 
 using namespace drogon;
 
@@ -71,7 +71,7 @@ void HttpConnectionLimit::releaseAcceptedConnection(const std::string &peerIp)
 }
 
 bool HttpConnectionLimit::tryAddConnection(
-    const trantor::TcpConnectionPtr &conn, bool *transferredFromAccept)
+    const ultrantor::TcpConnectionPtr &conn, bool *transferredFromAccept)
 {
     assert(conn->connected());
     if (transferredFromAccept)
@@ -99,7 +99,7 @@ bool HttpConnectionLimit::tryAddConnection(
 }
 
 void HttpConnectionLimit::releaseConnection(
-    const trantor::TcpConnectionPtr &conn)
+    const ultrantor::TcpConnectionPtr &conn)
 {
     assert(!conn->connected());
     std::lock_guard<std::mutex> lock(mutex_);

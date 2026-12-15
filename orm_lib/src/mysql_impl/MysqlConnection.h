@@ -3,9 +3,9 @@
 #include "../DbConnection.h"
 #include "MysqlResultImpl.h"
 #include <drogon/orm/DbClient.h>
-#include <trantor/net/EventLoop.h>
-#include <trantor/net/Channel.h>
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/net/EventLoop.h>
+#include <ultrantor/net/Channel.h>
+#include <ultrantor/utils/NonCopyable.h>
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -28,7 +28,7 @@ class MysqlConnection : public DbConnection,
                         public std::enable_shared_from_this<MysqlConnection>
 {
   public:
-    MysqlConnection(trantor::EventLoop *loop, const std::string &connInfo);
+    MysqlConnection(ultrantor::EventLoop *loop, const std::string &connInfo);
 
     void init() override;
 
@@ -159,7 +159,7 @@ class MysqlConnection : public DbConnection,
         Deadline deadline);
     void startSetCharacterSet();
     void continueSetCharacterSet(int status);
-    std::unique_ptr<trantor::Channel> channelPtr_;
+    std::unique_ptr<ultrantor::Channel> channelPtr_;
     std::shared_ptr<MYSQL> mysqlPtr_;
     std::string characterSet_;
     void handleTimeout();

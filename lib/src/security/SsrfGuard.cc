@@ -1,6 +1,6 @@
 #include <drogon/security/SsrfGuard.h>
 
-#include <trantor/net/InetAddress.h>
+#include <ultrantor/net/InetAddress.h>
 
 #include <array>
 #include <cstdint>
@@ -256,7 +256,7 @@ SsrfPolicy SsrfGuard::tieredDefaultPolicy()
     return SsrfPolicy{};
 }
 
-bool SsrfGuard::isBlocked(const trantor::InetAddress &address,
+bool SsrfGuard::isBlocked(const ultrantor::InetAddress &address,
                           const SsrfPolicy &policy,
                           std::string_view configuredHost)
 {

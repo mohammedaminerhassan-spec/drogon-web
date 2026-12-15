@@ -1,7 +1,7 @@
 #include "ListenerManager.h"
 #include <drogon/config.h>
 #include <fcntl.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/utils/Logger.h>
 #include <future>
 #include "HttpAppFrameworkImpl.h"
 #include "HttpServer.h"
@@ -13,7 +13,7 @@
 namespace drogon
 {
 #ifndef _WIN32
-class DrogonFileLocker : public trantor::NonCopyable
+class DrogonFileLocker : public ultrantor::NonCopyable
 {
   public:
     DrogonFileLocker()
@@ -34,7 +34,7 @@ class DrogonFileLocker : public trantor::NonCopyable
 #endif
 }
 
-using namespace trantor;
+using namespace ultrantor;
 using namespace drogon;
 
 void ListenerManager::addListener(
@@ -51,7 +51,7 @@ void ListenerManager::addListener(
         ip, port, useSSL, certFile, keyFile, sslConfCmds);
 }
 
-std::vector<trantor::InetAddress> ListenerManager::getListeners() const
+std::vector<ultrantor::InetAddress> ListenerManager::getListeners() const
 {
     return addresses_;
 }
@@ -60,7 +60,7 @@ void ListenerManager::createListeners(
     const std::string &globalCertFile,
     const std::string &globalKeyFile,
     const std::vector<std::pair<std::string, std::string>> &sslConfCmds,
-    const std::vector<trantor::EventLoop *> &ioLoops)
+    const std::vector<ultrantor::EventLoop *> &ioLoops)
 {
     LOG_TRACE << "thread num=" << ioLoops.size();
 #ifdef __linux__
@@ -126,7 +126,7 @@ void ListenerManager::createListeners(
                           listener.sslConfCmds_.end(),
                           std::back_inserter(cmds));
                 auto policy =
-                    trantor::TLSPolicy::defaultServerPolicy(cert, key);
+                    ultrantor::TLSPolicy::defaultServerPolicy(cert, key);
                 policy->setConfCmds(cmds);
                 serverPtr->enableSSL(std::move(policy));
             }
@@ -165,7 +165,7 @@ void ListenerManager::createListeners(
                 }
                 auto cmds = sslConfCmds;
                 auto policy =
-                    trantor::TLSPolicy::defaultServerPolicy(cert, key);
+                    ultrantor::TLSPolicy::defaultServerPolicy(cert, key);
                 policy->setConfCmds(cmds);
                 serverPtr->enableSSL(std::move(policy));
             }

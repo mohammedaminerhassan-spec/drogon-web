@@ -1,8 +1,8 @@
 #include "HttpResponseParser.h"
 #include "HttpResponseImpl.h"
 #include "HttpUtils.h"
-#include <trantor/utils/Logger.h>
-#include <trantor/utils/MsgBuffer.h>
+#include <ultrantor/utils/Logger.h>
+#include <ultrantor/utils/MsgBuffer.h>
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -10,7 +10,7 @@
 #include <limits>
 #include <string_view>
 
-using namespace trantor;
+using namespace ultrantor;
 using namespace drogon;
 /* Mirror the WebSocketConnectionImpl gate: GCC/Clang can emit the
  * AVX2 bodies via target attributes on portable builds, and the
@@ -189,7 +189,7 @@ static const char *findCRLFRange(const char *begin, const char *end)
     }
     return nullptr;
 }
-static const char *findCRLFInBuffer(const trantor::MsgBuffer *buf)
+static const char *findCRLFInBuffer(const ultrantor::MsgBuffer *buf)
 {
     return findCRLFRange(buf->peek(), buf->beginWrite());
 }
@@ -295,7 +295,7 @@ size_t HttpResponseParser::retainedBytesEstimate() const
     return bufferedBodyBytes() + bufferedHeaderCount() * 64;
 }
 
-HttpResponseParser::HttpResponseParser(const trantor::TcpConnectionPtr &connPtr)
+HttpResponseParser::HttpResponseParser(const ultrantor::TcpConnectionPtr &connPtr)
     : status_(HttpResponseParseStatus::kExpectResponseLine),
       responsePtr_(new HttpResponseImpl),
       conn_(connPtr)

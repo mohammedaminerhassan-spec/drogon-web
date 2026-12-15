@@ -1,9 +1,9 @@
 #pragma once
 
 #include <drogon/exports.h>
-#include <trantor/net/Certificate.h>
-#include <trantor/net/callbacks.h>
-#include <trantor/net/AsyncStream.h>
+#include <ultrantor/net/Certificate.h>
+#include <ultrantor/net/callbacks.h>
+#include <ultrantor/net/AsyncStream.h>
 #include <drogon/DrClassMap.h>
 #include <drogon/Cookie.h>
 #include <drogon/HttpRequest.h>
@@ -51,7 +51,7 @@ inline HttpResponsePtr toResponse<JsonValue &>(JsonValue &pJson)
 class DROGON_EXPORT ResponseStream
 {
   public:
-    explicit ResponseStream(trantor::AsyncStreamPtr asyncStream)
+    explicit ResponseStream(ultrantor::AsyncStreamPtr asyncStream)
         : asyncStream_(std::move(asyncStream))
     {
     }
@@ -136,7 +136,7 @@ class DROGON_EXPORT ResponseStream
     }
 
   private:
-    trantor::AsyncStreamPtr asyncStream_;
+    ultrantor::AsyncStreamPtr asyncStream_;
     bool raw_{false};
 };
 
@@ -170,9 +170,9 @@ class DROGON_EXPORT HttpResponse
     }
     virtual void setAllowCompression(bool allow) = 0;
     virtual bool allowCompression() const = 0;
-    virtual const trantor::Date &creationDate() const = 0;
+    virtual const ultrantor::Date &creationDate() const = 0;
 
-    const trantor::Date &getCreationDate() const
+    const ultrantor::Date &getCreationDate() const
     {
         return creationDate();
     }
@@ -270,9 +270,9 @@ class DROGON_EXPORT HttpResponse
     }
     virtual const std::string &getJsonError() const = 0;
     virtual void setPassThrough(bool flag) = 0;
-    virtual const trantor::CertificatePtr &peerCertificate() const = 0;
+    virtual const ultrantor::CertificatePtr &peerCertificate() const = 0;
 
-    const trantor::CertificatePtr &getPeerCertificate() const
+    const ultrantor::CertificatePtr &getPeerCertificate() const
     {
         return peerCertificate();
     }

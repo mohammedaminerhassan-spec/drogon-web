@@ -140,7 +140,7 @@ void Hodor::shutdown()
 
 bool Hodor::checkLimit(const drogon::HttpRequestPtr &req,
                        const LimitStrategy &strategy,
-                       const trantor::InetAddress &ip,
+                       const ultrantor::InetAddress &ip,
                        const std::optional<std::string> &userId,
                        bool pathMatched)
 {
@@ -227,7 +227,7 @@ void Hodor::onHttpRequest(const drogon::HttpRequestPtr &req,
                           drogon::AdviceCallback &&adviceCallback,
                           drogon::AdviceChainCallback &&chainCallback)
 {
-    const trantor::InetAddress &ip =
+    const ultrantor::InetAddress &ip =
         useRealIpResolver_ ? drogon::plugin::RealIpResolver::GetRealAddr(req)
                            : req->peerAddr();
     std::optional<std::string> userId;

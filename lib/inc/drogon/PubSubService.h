@@ -1,7 +1,7 @@
 #pragma once
 
 #include <drogon/utils/Utilities.h>
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/utils/NonCopyable.h>
 #include <functional>
 #include <mutex>
 #include <shared_mutex>
@@ -13,7 +13,7 @@ namespace drogon
 {
 using SubscriberID = uint64_t;
 template <typename MessageType>
-class Topic : public trantor::NonCopyable
+class Topic : public ultrantor::NonCopyable
 {
   public:
     using MessageHandler = std::function<void(const MessageType &)>;
@@ -80,7 +80,7 @@ class Topic : public trantor::NonCopyable
     SubscriberID id_{0};
 };
 template <typename MessageType>
-class PubSubService : public trantor::NonCopyable
+class PubSubService : public ultrantor::NonCopyable
 {
   public:
     using MessageHandler =

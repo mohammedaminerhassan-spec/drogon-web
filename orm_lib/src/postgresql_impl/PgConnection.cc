@@ -3,7 +3,7 @@
 #include <drogon/orm/Exception.h>
 #include <drogon/utils/Utilities.h>
 #include <string_view>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/utils/Logger.h>
 #include <memory>
 #include <stdio.h>
 
@@ -42,7 +42,7 @@ int PgConnection::flush()
     return ret;
 }
 
-PgConnection::PgConnection(trantor::EventLoop *loop,
+PgConnection::PgConnection(ultrantor::EventLoop *loop,
                            const std::string &connInfo,
                            bool)
     : DbConnection(loop),

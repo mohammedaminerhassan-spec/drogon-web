@@ -4,7 +4,7 @@
 #include <drogon/drogon.h>
 #include <drogon/orm/DbClient.h>
 #include <drogon/orm/Mapper.h>
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/utils/NonCopyable.h>
 #include <string>
 #include <functional>
 #include <optional>
@@ -12,7 +12,7 @@
 
 namespace drogon
 {
-class DROGON_EXPORT RestfulController : trantor::NonCopyable
+class DROGON_EXPORT RestfulController : ultrantor::NonCopyable
 {
   public:
     void enableMasquerading(const std::vector<std::string> &pMasqueradingVector)

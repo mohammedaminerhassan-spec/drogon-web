@@ -1,6 +1,6 @@
-#include "SimdJsonBridge.h"
+#include "JsonicBridge.h"
 
-#include <simdjson.h>
+#include <jsonic.h>
 
 #include <drogon/utils/JsonBinding.h>
 #include <drogon/utils/JsonSerialize.h>
@@ -25,17 +25,17 @@ bool failWith(std::string *errorOut, std::string message)
     return false;
 }
 
-std::string simdErrorString(simdjson::error_code error)
+std::string simdErrorString(jsonic::error_code error)
 {
-    std::string message{"simdjson error "};
+    std::string message{"jsonic error "};
     message.reserve(48);
     message.append(std::to_string(static_cast<int>(error)));
     message.append(": ");
-    const char *text = simdjson::error_message(error);
+    const char *text = jsonic::error_message(error);
     message.append(text != nullptr ? text : "unknown");
     return message;
 }
-// simdjson has already validated the token syntax before reporting
+// jsonic has already validated the token syntax before reporting
 // BIGINT_ERROR, so a locale-independent from_chars on the view can
 // replace the old copy-to-NUL-terminated-string plus strtod. A token
 // too large for double saturates to infinity, matching strtod.
@@ -63,29 +63,29 @@ bool parseBigIntToken(std::string_view token, double &out) noexcept
     out = value;
     return true;
 }
-bool convertElementToOwn(const simdjson::dom::element &element,
+bool convertElementToOwn(const jsonic::dom::element &element,
                          JsonValue &out,
                          size_t depth,
                          size_t &count,
-                         const SimdJsonParseOptions &options,
+                         const JsonicParseOptions &options,
                          std::string *errorOut)
 {
     if (++count > options.maxElements)
     {
-        return failWith(errorOut, "simdjson bridge: element count limit exceeded");
+        return failWith(errorOut, "jsonic bridge: element count limit exceeded");
     }
     if (depth > options.maxDepth)
     {
-        return failWith(errorOut, "simdjson bridge: depth limit exceeded");
+        return failWith(errorOut, "jsonic bridge: depth limit exceeded");
     }
 
     switch (element.type())
     {
-        case simdjson::dom::element_type::NULL_VALUE:
+        case jsonic::dom::element_type::NULL_VALUE:
             out = JsonValue();
             return true;
 
-        case simdjson::dom::element_type::BOOL:
+        case jsonic::dom::element_type::BOOL:
         {
             auto result = element.get_bool();
             bool value = false;
@@ -98,7 +98,7 @@ bool convertElementToOwn(const simdjson::dom::element &element,
             return true;
         }
 
-        case simdjson::dom::element_type::INT64:
+        case jsonic::dom::element_type::INT64:
         {
             auto result = element.get_int64();
             int64_t value = 0;
@@ -111,7 +111,7 @@ bool convertElementToOwn(const simdjson::dom::element &element,
             return true;
         }
 
-        case simdjson::dom::element_type::UINT64:
+        case jsonic::dom::element_type::UINT64:
         {
             auto result = element.get_uint64();
             uint64_t value = 0;
@@ -124,7 +124,7 @@ bool convertElementToOwn(const simdjson::dom::element &element,
             return true;
         }
 
-        case simdjson::dom::element_type::DOUBLE:
+        case jsonic::dom::element_type::DOUBLE:
         {
             auto result = element.get_double();
             double value = 0.0;
@@ -137,7 +137,7 @@ bool convertElementToOwn(const simdjson::dom::element &element,
             return true;
         }
 
-        case simdjson::dom::element_type::STRING:
+        case jsonic::dom::element_type::STRING:
         {
             auto result = element.get_string();
             std::string_view text;
@@ -150,10 +150,10 @@ bool convertElementToOwn(const simdjson::dom::element &element,
             return true;
         }
 
-        case simdjson::dom::element_type::ARRAY:
+        case jsonic::dom::element_type::ARRAY:
         {
             auto result = element.get_array();
-            simdjson::dom::array domArray;
+            jsonic::dom::array domArray;
             const auto error = std::move(result).get(domArray);
             if (error)
             {
@@ -179,10 +179,10 @@ bool convertElementToOwn(const simdjson::dom::element &element,
             return true;
         }
 
-        case simdjson::dom::element_type::OBJECT:
+        case jsonic::dom::element_type::OBJECT:
         {
             auto result = element.get_object();
-            simdjson::dom::object domObject;
+            jsonic::dom::object domObject;
             const auto error = std::move(result).get(domObject);
             if (error)
             {
@@ -207,12 +207,12 @@ bool convertElementToOwn(const simdjson::dom::element &element,
             return true;
         }
 
-        case simdjson::dom::element_type::BIGINT:
+        case jsonic::dom::element_type::BIGINT:
         {
             if (!options.bigintAsDouble)
             {
                 return failWith(errorOut,
-                                "simdjson bridge: integer out of range");
+                                "jsonic bridge: integer out of range");
             }
             std::string_view digits;
             const auto error = element.get_bigint().get(digits);
@@ -224,17 +224,17 @@ bool convertElementToOwn(const simdjson::dom::element &element,
             if (!parseBigIntToken(digits, value))
             {
                 return failWith(errorOut,
-                                "simdjson bridge: integer out of range");
+                                "jsonic bridge: integer out of range");
             }
             out = JsonValue(value);
             return true;
         }
     }
-    return failWith(errorOut, "simdjson bridge: unknown element type");
+    return failWith(errorOut, "jsonic bridge: unknown element type");
 }
 struct ThreadLocalDomParserState
 {
-    simdjson::dom::parser parser;
+    jsonic::dom::parser parser;
     std::size_t allocatedDepth{0};
 };
 ThreadLocalDomParserState &threadLocalDomParserState()
@@ -246,8 +246,8 @@ template <typename TrimFn>
 struct ParserTrimGuard
 {
     TrimFn trimFn;
-    const SimdJsonParseOptions &options;
-    ParserTrimGuard(TrimFn fn, const SimdJsonParseOptions &opts) noexcept
+    const JsonicParseOptions &options;
+    ParserTrimGuard(TrimFn fn, const JsonicParseOptions &opts) noexcept
         : trimFn(fn), options(opts)
     {
     }
@@ -264,12 +264,12 @@ struct ParserTrimGuard
         }
     }
 };
-// simdjson permits depths up to SIMDJSON_MAX_DEPTH, but parser depth
+// jsonic permits depths up to JSONIC_MAX_DEPTH, but parser depth
 // arrays are allocated proportionally to this value and the bridge
 // converters recurse once per level, so the bridge keeps a bounded
 // cap well above the historical 1024 default.
 constexpr std::size_t kMaxParserDepth = 65536;
-std::size_t requiredParserDepth(const SimdJsonParseOptions &options)
+std::size_t requiredParserDepth(const JsonicParseOptions &options)
 {
     std::size_t depth = options.maxDepth;
     if (depth == 0)
@@ -302,7 +302,7 @@ std::size_t geometricCapacity(std::size_t current, std::size_t needed)
     }
     return capacity;
 }
-std::size_t resolvedRetainedCeiling(const SimdJsonParseOptions &options)
+std::size_t resolvedRetainedCeiling(const JsonicParseOptions &options)
 {
     return options.maxRetainedBytes == kJsonDefaultMaxRetainedBytes
                ? defaultJsonMaxRetainedBytes()
@@ -310,9 +310,9 @@ std::size_t resolvedRetainedCeiling(const SimdJsonParseOptions &options)
 }
 // Grow-only: capacity and allocated depth never shrink during reuse.
 // Shrinking allocated depth would make a later deeper parse fail inside
-// simdjson even when its options allow that depth.
+// jsonic even when its options allow that depth.
 bool ensureDomParserCapacity(size_t viewSize,
-                             const SimdJsonParseOptions &options,
+                             const JsonicParseOptions &options,
                              std::string *errorOut)
 {
     auto &state = threadLocalDomParserState();
@@ -335,7 +335,7 @@ bool ensureDomParserCapacity(size_t viewSize,
     state.allocatedDepth = newDepth;
     return true;
 }
-void trimDomParser(const SimdJsonParseOptions &options)
+void trimDomParser(const JsonicParseOptions &options)
 {
     auto &state = threadLocalDomParserState();
     const std::size_t ceiling = resolvedRetainedCeiling(options);
@@ -343,24 +343,24 @@ void trimDomParser(const SimdJsonParseOptions &options)
     {
         return;
     }
-    state.parser = simdjson::dom::parser();
+    state.parser = jsonic::dom::parser();
     state.allocatedDepth = 0;
     const std::size_t warmDepth = requiredParserDepth(options);
-    if (state.parser.allocate(ceiling, warmDepth) == simdjson::SUCCESS)
+    if (state.parser.allocate(ceiling, warmDepth) == jsonic::SUCCESS)
     {
         state.allocatedDepth = warmDepth;
     }
 }
 
-bool parseOnDemandToOwn(simdjson::padded_string_view view,
+bool parseOnDemandToOwn(jsonic::padded_string_view view,
                         JsonValue &out,
                         std::string *errorOut,
-                        const SimdJsonParseOptions &options);
+                        const JsonicParseOptions &options);
 
-bool parseDomToOwn(simdjson::padded_string_view view,
+bool parseDomToOwn(jsonic::padded_string_view view,
                    JsonValue &out,
                    std::string *errorOut,
-                   const SimdJsonParseOptions &options)
+                   const JsonicParseOptions &options)
 {
     try
     {
@@ -374,11 +374,11 @@ bool parseDomToOwn(simdjson::padded_string_view view,
             return false;
         }
         auto document = state.parser.parse(view);
-        simdjson::dom::element root;
+        jsonic::dom::element root;
         const auto error = std::move(document).get(root);
         if (error)
         {
-            if (error == simdjson::BIGINT_ERROR && options.bigintAsDouble)
+            if (error == jsonic::BIGINT_ERROR && options.bigintAsDouble)
             {
                 return parseOnDemandToOwn(view, out, errorOut, options);
             }
@@ -401,13 +401,13 @@ bool parseDomToOwn(simdjson::padded_string_view view,
     catch (const std::exception &ex)
     {
         return failWith(errorOut,
-                        std::string{"simdjson bridge: "} + ex.what());
+                        std::string{"jsonic bridge: "} + ex.what());
     }
 }
 
 struct ThreadLocalOnDemandParserState
 {
-    simdjson::ondemand::parser parser;
+    jsonic::ondemand::parser parser;
     std::size_t allocatedDepth{0};
 };
 ThreadLocalOnDemandParserState &threadLocalOnDemandParserState()
@@ -419,7 +419,7 @@ ThreadLocalOnDemandParserState &threadLocalOnDemandParserState()
 // shared thread-local parser underneath the outer document.
 thread_local bool onDemandReaderActive{false};
 bool ensureOnDemandParserCapacity(size_t viewSize,
-                                  const SimdJsonParseOptions &options,
+                                  const JsonicParseOptions &options,
                                   std::string *errorOut)
 {
     auto &state = threadLocalOnDemandParserState();
@@ -444,7 +444,7 @@ bool ensureOnDemandParserCapacity(size_t viewSize,
 }
 // On-Demand allocate() never shrinks an existing buffer, so trimming
 // replaces the parser object and warms it back up to the ceiling.
-void trimOnDemandParser(const SimdJsonParseOptions &options)
+void trimOnDemandParser(const JsonicParseOptions &options)
 {
     auto &state = threadLocalOnDemandParserState();
     const std::size_t ceiling = resolvedRetainedCeiling(options);
@@ -452,32 +452,32 @@ void trimOnDemandParser(const SimdJsonParseOptions &options)
     {
         return;
     }
-    state.parser = simdjson::ondemand::parser();
+    state.parser = jsonic::ondemand::parser();
     state.allocatedDepth = 0;
     const std::size_t warmDepth = requiredParserDepth(options);
-    if (state.parser.allocate(ceiling, warmDepth) == simdjson::SUCCESS)
+    if (state.parser.allocate(ceiling, warmDepth) == jsonic::SUCCESS)
     {
         state.allocatedDepth = warmDepth;
     }
 }
-bool convertValueToOwn(simdjson::ondemand::value &value,
+bool convertValueToOwn(jsonic::ondemand::value &value,
                        JsonValue &out,
                        size_t depth,
                        size_t &count,
-                       const SimdJsonParseOptions &options,
+                       const JsonicParseOptions &options,
                        std::string *errorOut,
                        bool countCurrentNode = true)
 {
     if (countCurrentNode && ++count > options.maxElements)
     {
-        return failWith(errorOut, "simdjson bridge: element count limit exceeded");
+        return failWith(errorOut, "jsonic bridge: element count limit exceeded");
     }
     if (depth > options.maxDepth)
     {
-        return failWith(errorOut, "simdjson bridge: depth limit exceeded");
+        return failWith(errorOut, "jsonic bridge: depth limit exceeded");
     }
 
-    simdjson::ondemand::json_type type{};
+    jsonic::ondemand::json_type type{};
     const auto typeError = value.type().get(type);
     if (typeError)
     {
@@ -486,7 +486,7 @@ bool convertValueToOwn(simdjson::ondemand::value &value,
 
     switch (type)
     {
-        case simdjson::ondemand::json_type::null:
+        case jsonic::ondemand::json_type::null:
         {
             bool isNull = false;
             const auto error = value.is_null().get(isNull);
@@ -498,7 +498,7 @@ bool convertValueToOwn(simdjson::ondemand::value &value,
             return true;
         }
 
-        case simdjson::ondemand::json_type::boolean:
+        case jsonic::ondemand::json_type::boolean:
         {
             bool flag = false;
             const auto error = value.get_bool().get(flag);
@@ -510,34 +510,34 @@ bool convertValueToOwn(simdjson::ondemand::value &value,
             return true;
         }
 
-        case simdjson::ondemand::json_type::number:
+        case jsonic::ondemand::json_type::number:
         {
             const std::string_view rawToken = value.raw_json_token();
-            simdjson::ondemand::number number{};
+            jsonic::ondemand::number number{};
             const auto error = value.get_number().get(number);
             if (error)
             {
-                if (error == simdjson::BIGINT_ERROR)
+                if (error == jsonic::BIGINT_ERROR)
                 {
                     if (!options.bigintAsDouble)
                     {
                         return failWith(
                             errorOut,
-                            "simdjson bridge: integer out of range");
+                            "jsonic bridge: integer out of range");
                     }
                     const std::string_view token = rawToken;
                     if (token.empty())
                     {
                         return failWith(
                             errorOut,
-                            "simdjson bridge: integer out of range");
+                            "jsonic bridge: integer out of range");
                     }
                     double parsed = 0.0;
                     if (!parseBigIntToken(token, parsed))
                     {
                         return failWith(
                             errorOut,
-                            "simdjson bridge: integer out of range");
+                            "jsonic bridge: integer out of range");
                     }
                     out = JsonValue(parsed);
                     return true;
@@ -546,22 +546,22 @@ bool convertValueToOwn(simdjson::ondemand::value &value,
             }
             switch (number.get_number_type())
             {
-                case simdjson::ondemand::number_type::signed_integer:
+                case jsonic::ondemand::number_type::signed_integer:
                     out = JsonValue(number.get_int64());
                     return true;
-                case simdjson::ondemand::number_type::unsigned_integer:
+                case jsonic::ondemand::number_type::unsigned_integer:
                     out = JsonValue(number.get_uint64());
                     return true;
-                case simdjson::ondemand::number_type::floating_point_number:
+                case jsonic::ondemand::number_type::floating_point_number:
                     out = JsonValue(number.get_double());
                     return true;
                 default:
                     return failWith(errorOut,
-                                    "simdjson bridge: integer out of range");
+                                    "jsonic bridge: integer out of range");
             }
         }
 
-        case simdjson::ondemand::json_type::string:
+        case jsonic::ondemand::json_type::string:
         {
             std::string_view text;
             const auto error = value.get_string().get(text);
@@ -573,10 +573,10 @@ bool convertValueToOwn(simdjson::ondemand::value &value,
             return true;
         }
 
-        case simdjson::ondemand::json_type::array:
+        case jsonic::ondemand::json_type::array:
         {
             auto arrayResult = value.get_array();
-            simdjson::ondemand::array odArray;
+            jsonic::ondemand::array odArray;
             const auto arrayError = std::move(arrayResult).get(odArray);
             if (arrayError)
             {
@@ -584,14 +584,14 @@ bool convertValueToOwn(simdjson::ondemand::value &value,
             }
             JsonValue array(JsonValue::Type::Array);
             auto beginResult = odArray.begin();
-            simdjson::ondemand::array_iterator it{};
+            jsonic::ondemand::array_iterator it{};
             const auto beginError = std::move(beginResult).get(it);
             if (beginError)
             {
                 return failWith(errorOut, simdErrorString(beginError));
             }
             auto endResult = odArray.end();
-            simdjson::ondemand::array_iterator endIt{};
+            jsonic::ondemand::array_iterator endIt{};
             const auto endError = std::move(endResult).get(endIt);
             if (endError)
             {
@@ -600,7 +600,7 @@ bool convertValueToOwn(simdjson::ondemand::value &value,
             for (; it != endIt; ++it)
             {
                 auto elemResult = *it;
-                simdjson::ondemand::value elem{};
+                jsonic::ondemand::value elem{};
                 const auto elemError = std::move(elemResult).get(elem);
                 if (elemError)
                 {
@@ -622,10 +622,10 @@ bool convertValueToOwn(simdjson::ondemand::value &value,
             return true;
         }
 
-        case simdjson::ondemand::json_type::object:
+        case jsonic::ondemand::json_type::object:
         {
             auto objectResult = value.get_object();
-            simdjson::ondemand::object odObject;
+            jsonic::ondemand::object odObject;
             const auto objectError = std::move(objectResult).get(odObject);
             if (objectError)
             {
@@ -633,14 +633,14 @@ bool convertValueToOwn(simdjson::ondemand::value &value,
             }
             JsonValue object(JsonValue::Type::Object);
             auto beginResult = odObject.begin();
-            simdjson::ondemand::object_iterator it{};
+            jsonic::ondemand::object_iterator it{};
             const auto beginError = std::move(beginResult).get(it);
             if (beginError)
             {
                 return failWith(errorOut, simdErrorString(beginError));
             }
             auto endResult = odObject.end();
-            simdjson::ondemand::object_iterator endIt{};
+            jsonic::ondemand::object_iterator endIt{};
             const auto endError = std::move(endResult).get(endIt);
             if (endError)
             {
@@ -655,7 +655,7 @@ bool convertValueToOwn(simdjson::ondemand::value &value,
                 {
                     return failWith(errorOut, simdErrorString(keyError));
                 }
-                simdjson::ondemand::value fieldValue{};
+                jsonic::ondemand::value fieldValue{};
                 const auto valueError = fieldResult.value().get(fieldValue);
                 if (valueError)
                 {
@@ -678,14 +678,14 @@ bool convertValueToOwn(simdjson::ondemand::value &value,
         }
 
         default:
-            return failWith(errorOut, "simdjson bridge: unknown element type");
+            return failWith(errorOut, "jsonic bridge: unknown element type");
     }
 }
 
-bool parseOnDemandToOwn(simdjson::padded_string_view view,
+bool parseOnDemandToOwn(jsonic::padded_string_view view,
                         JsonValue &out,
                         std::string *errorOut,
-                        const SimdJsonParseOptions &options)
+                        const JsonicParseOptions &options)
 {
     // An open JsonReader on this thread shares the thread-local
     // On-Demand parser; iterating here would rewind it underneath
@@ -694,7 +694,7 @@ bool parseOnDemandToOwn(simdjson::padded_string_view view,
     {
         return failWith(
             errorOut,
-            "simdjson bridge: On-Demand parse while a JsonReader is "
+            "jsonic bridge: On-Demand parse while a JsonReader is "
             "open on this thread");
     }
     try
@@ -709,7 +709,7 @@ bool parseOnDemandToOwn(simdjson::padded_string_view view,
             return false;
         }
         auto documentResult = state.parser.iterate(view);
-        simdjson::ondemand::document document;
+        jsonic::ondemand::document document;
         const auto documentError =
             std::move(documentResult).get(document);
         if (documentError)
@@ -717,11 +717,11 @@ bool parseOnDemandToOwn(simdjson::padded_string_view view,
             return failWith(errorOut, simdErrorString(documentError));
         }
         auto valueResult = document.get_value();
-        simdjson::ondemand::value root{};
+        jsonic::ondemand::value root{};
         const auto valueError = std::move(valueResult).get(root);
-        if (valueError == simdjson::SCALAR_DOCUMENT_AS_VALUE)
+        if (valueError == jsonic::SCALAR_DOCUMENT_AS_VALUE)
         {
-            simdjson::ondemand::json_type dtype{};
+            jsonic::ondemand::json_type dtype{};
             const auto typeError = document.type().get(dtype);
             if (typeError)
             {
@@ -729,10 +729,10 @@ bool parseOnDemandToOwn(simdjson::padded_string_view view,
             }
             switch (dtype)
             {
-                case simdjson::ondemand::json_type::null:
+                case jsonic::ondemand::json_type::null:
                     out = JsonValue();
                     return true;
-                case simdjson::ondemand::json_type::boolean:
+                case jsonic::ondemand::json_type::boolean:
                 {
                     bool flag = false;
                     const auto err = document.get_bool().get(flag);
@@ -743,7 +743,7 @@ bool parseOnDemandToOwn(simdjson::padded_string_view view,
                     out = JsonValue(flag);
                     return true;
                 }
-                case simdjson::ondemand::json_type::string:
+                case jsonic::ondemand::json_type::string:
                 {
                     std::string_view text;
                     const auto err = document.get_string().get(text);
@@ -754,26 +754,26 @@ bool parseOnDemandToOwn(simdjson::padded_string_view view,
                     out = JsonValue(text);
                     return true;
                 }
-                case simdjson::ondemand::json_type::number:
+                case jsonic::ondemand::json_type::number:
                 {
                     std::string_view token;
                     const auto tokenError =
                         document.raw_json_token().get(token);
-                    simdjson::ondemand::number number{};
+                    jsonic::ondemand::number number{};
                     const auto err = document.get_number().get(number);
                     if (!err)
                     {
                         switch (number.get_number_type())
                         {
-                            case simdjson::ondemand::number_type::
+                            case jsonic::ondemand::number_type::
                                 signed_integer:
                                 out = JsonValue(number.get_int64());
                                 return true;
-                            case simdjson::ondemand::number_type::
+                            case jsonic::ondemand::number_type::
                                 unsigned_integer:
                                 out = JsonValue(number.get_uint64());
                                 return true;
-                            case simdjson::ondemand::number_type::
+                            case jsonic::ondemand::number_type::
                                 floating_point_number:
                                 out = JsonValue(number.get_double());
                                 return true;
@@ -781,7 +781,7 @@ bool parseOnDemandToOwn(simdjson::padded_string_view view,
                                 break;
                         }
                     }
-                    if (err == simdjson::BIGINT_ERROR &&
+                    if (err == jsonic::BIGINT_ERROR &&
                         options.bigintAsDouble && !tokenError &&
                         !token.empty())
                     {
@@ -827,7 +827,7 @@ bool parseOnDemandToOwn(simdjson::padded_string_view view,
     catch (const std::exception &ex)
     {
         return failWith(errorOut,
-                        std::string{"simdjson bridge: "} + ex.what());
+                        std::string{"jsonic bridge: "} + ex.what());
     }
 }
 
@@ -839,32 +839,32 @@ struct JsonReader::Impl
     {
         bool isArray{true};
         bool fieldLookup{false};
-        simdjson::ondemand::value parent{};
+        jsonic::ondemand::value parent{};
         JsonKind parentKind{JsonKind::Unknown};
         std::size_t parentDepth{0};
         bool hasChild{false};
-        simdjson::ondemand::array array{};
-        simdjson::ondemand::array_iterator iterator{};
-        simdjson::ondemand::array_iterator endIterator{};
-        simdjson::ondemand::object object{};
-        simdjson::ondemand::object_iterator objectIterator{};
-        simdjson::ondemand::object_iterator objectEndIterator{};
-        std::optional<simdjson::ondemand::object> lookupObject{};
+        jsonic::ondemand::array array{};
+        jsonic::ondemand::array_iterator iterator{};
+        jsonic::ondemand::array_iterator endIterator{};
+        jsonic::ondemand::object object{};
+        jsonic::ondemand::object_iterator objectIterator{};
+        jsonic::ondemand::object_iterator objectEndIterator{};
+        std::optional<jsonic::ondemand::object> lookupObject{};
         bool lookupObjectValid{false};
     };
-    explicit Impl(simdjson::padded_string in,
-                  const SimdJsonParseOptions &opts)
+    explicit Impl(jsonic::padded_string in,
+                  const JsonicParseOptions &opts)
         : input(std::move(in)), options(opts)
     {
     }
-    simdjson::padded_string input;
-    simdjson::ondemand::document document{};
-    simdjson::ondemand::value current{};
+    jsonic::padded_string input;
+    jsonic::ondemand::document document{};
+    jsonic::ondemand::value current{};
     bool scalarRoot{false};
     JsonKind currentKind{JsonKind::Unknown};
     std::size_t currentDepth{0};
     std::size_t count{0};
-    SimdJsonParseOptions options;
+    JsonicParseOptions options;
     std::vector<Frame> frames;
     std::string_view currentFieldName{};
     bool failed{false};
@@ -872,7 +872,7 @@ struct JsonReader::Impl
     std::string error;
     bool numberCached{false};
     JsonNumberInfo numberCache{};
-    std::optional<simdjson::ondemand::object> lookupObject{};
+    std::optional<jsonic::ondemand::object> lookupObject{};
     bool lookupObjectValid{false};
     bool fail(std::string message)
     {
@@ -888,15 +888,15 @@ struct JsonReader::Impl
         if (++count > options.maxElements)
         {
             return fail(
-                "simdjson bridge: element count limit exceeded");
+                "jsonic bridge: element count limit exceeded");
         }
         if (depth > options.maxDepth)
         {
-            return fail("simdjson bridge: depth limit exceeded");
+            return fail("jsonic bridge: depth limit exceeded");
         }
         return true;
     }
-    void setCurrent(simdjson::ondemand::value value,
+    void setCurrent(jsonic::ondemand::value value,
                     JsonKind kind,
                     std::size_t depth,
                     bool preserveLookupObject = false)
@@ -922,29 +922,29 @@ struct JsonReader::Impl
         frames.clear();
         lookupObjectValid = false;
         lookupObject.reset();
-        current = simdjson::ondemand::value{};
+        current = jsonic::ondemand::value{};
         currentFieldName = {};
-        document = simdjson::ondemand::document{};
+        document = jsonic::ondemand::document{};
         trimOnDemandParser(options);
         onDemandReaderActive = false;
     }
 };
 
-JsonKind jsonKindOf(simdjson::ondemand::json_type type) noexcept
+JsonKind jsonKindOf(jsonic::ondemand::json_type type) noexcept
 {
     switch (type)
     {
-        case simdjson::ondemand::json_type::null:
+        case jsonic::ondemand::json_type::null:
             return JsonKind::Null;
-        case simdjson::ondemand::json_type::boolean:
+        case jsonic::ondemand::json_type::boolean:
             return JsonKind::Bool;
-        case simdjson::ondemand::json_type::number:
+        case jsonic::ondemand::json_type::number:
             return JsonKind::Number;
-        case simdjson::ondemand::json_type::string:
+        case jsonic::ondemand::json_type::string:
             return JsonKind::String;
-        case simdjson::ondemand::json_type::array:
+        case jsonic::ondemand::json_type::array:
             return JsonKind::Array;
-        case simdjson::ondemand::json_type::object:
+        case jsonic::ondemand::json_type::object:
             return JsonKind::Object;
         default:
             return JsonKind::Unknown;
@@ -952,10 +952,10 @@ JsonKind jsonKindOf(simdjson::ondemand::json_type type) noexcept
 }
 
 bool jsonValueKind(JsonReader::Impl &impl,
-                   simdjson::ondemand::value &value,
+                   jsonic::ondemand::value &value,
                    JsonKind &out)
 {
-    simdjson::ondemand::json_type type{};
+    jsonic::ondemand::json_type type{};
     const auto error = value.type().get(type);
     if (error)
     {
@@ -972,12 +972,12 @@ bool fillBigIntNumber(JsonReader::Impl &impl,
 {
     if (!impl.options.bigintAsDouble || !haveToken || token.empty())
     {
-        return impl.fail("simdjson bridge: integer out of range");
+        return impl.fail("jsonic bridge: integer out of range");
     }
     double parsed = 0.0;
     if (!parseBigIntToken(token, parsed))
     {
-        return impl.fail("simdjson bridge: integer out of range");
+        return impl.fail("jsonic bridge: integer out of range");
     }
     info.kind = JsonNumberKind::BigInt;
     info.doubleValue = parsed;
@@ -995,13 +995,13 @@ bool fillNumberCache(JsonReader::Impl &impl)
     {
         std::string_view token;
         const auto tokenError = impl.document.raw_json_token().get(token);
-        simdjson::ondemand::number number{};
+        jsonic::ondemand::number number{};
         const auto error = impl.document.get_number().get(number);
         if (!error)
         {
             switch (number.get_number_type())
             {
-                case simdjson::ondemand::number_type::signed_integer:
+                case jsonic::ondemand::number_type::signed_integer:
                     info.kind = JsonNumberKind::SignedInteger;
                     info.signedValue = number.get_int64();
                     info.unsignedValue =
@@ -1009,7 +1009,7 @@ bool fillNumberCache(JsonReader::Impl &impl)
                     info.doubleValue =
                         static_cast<double>(info.signedValue);
                     break;
-                case simdjson::ondemand::number_type::unsigned_integer:
+                case jsonic::ondemand::number_type::unsigned_integer:
                     info.kind = JsonNumberKind::UnsignedInteger;
                     info.unsignedValue = number.get_uint64();
                     info.signedValue =
@@ -1017,19 +1017,19 @@ bool fillNumberCache(JsonReader::Impl &impl)
                     info.doubleValue =
                         static_cast<double>(info.unsignedValue);
                     break;
-                case simdjson::ondemand::number_type::floating_point_number:
+                case jsonic::ondemand::number_type::floating_point_number:
                     info.kind = JsonNumberKind::FloatingPoint;
                     info.doubleValue = number.get_double();
                     break;
                 default:
                     return impl.fail(
-                        "simdjson bridge: integer out of range");
+                        "jsonic bridge: integer out of range");
             }
             impl.numberCache = info;
             impl.numberCached = true;
             return true;
         }
-        if (error == simdjson::BIGINT_ERROR &&
+        if (error == jsonic::BIGINT_ERROR &&
             fillBigIntNumber(impl, token, !tokenError, info))
         {
             impl.numberCache = info;
@@ -1043,20 +1043,20 @@ bool fillNumberCache(JsonReader::Impl &impl)
         return impl.fail(simdErrorString(error ? error : tokenError));
     }
     const std::string_view rawToken = impl.current.raw_json_token();
-    simdjson::ondemand::number number{};
+    jsonic::ondemand::number number{};
     const auto error = impl.current.get_number().get(number);
     if (!error)
     {
         switch (number.get_number_type())
         {
-            case simdjson::ondemand::number_type::signed_integer:
+            case jsonic::ondemand::number_type::signed_integer:
                 info.kind = JsonNumberKind::SignedInteger;
                 info.signedValue = number.get_int64();
                 info.unsignedValue =
                     static_cast<uint64_t>(info.signedValue);
                 info.doubleValue = static_cast<double>(info.signedValue);
                 break;
-            case simdjson::ondemand::number_type::unsigned_integer:
+            case jsonic::ondemand::number_type::unsigned_integer:
                 info.kind = JsonNumberKind::UnsignedInteger;
                 info.unsignedValue = number.get_uint64();
                 info.signedValue =
@@ -1064,18 +1064,18 @@ bool fillNumberCache(JsonReader::Impl &impl)
                 info.doubleValue =
                     static_cast<double>(info.unsignedValue);
                 break;
-            case simdjson::ondemand::number_type::floating_point_number:
+            case jsonic::ondemand::number_type::floating_point_number:
                 info.kind = JsonNumberKind::FloatingPoint;
                 info.doubleValue = number.get_double();
                 break;
             default:
-                return impl.fail("simdjson bridge: integer out of range");
+                return impl.fail("jsonic bridge: integer out of range");
         }
         impl.numberCache = info;
         impl.numberCached = true;
         return true;
     }
-    if (error == simdjson::BIGINT_ERROR &&
+    if (error == jsonic::BIGINT_ERROR &&
         fillBigIntNumber(impl, rawToken, true, info))
     {
         impl.numberCache = info;
@@ -1330,11 +1330,11 @@ bool JsonReader::asJsonValue(JsonValue &out)
                         return true;
                 }
                 return impl_->fail(
-                    "simdjson bridge: integer out of range");
+                    "jsonic bridge: integer out of range");
             }
             default:
                 return impl_->fail(
-                    "simdjson bridge: unknown element type");
+                    "jsonic bridge: unknown element type");
         }
     }
     if (!convertValueToOwn(impl_->current,
@@ -1367,7 +1367,7 @@ bool JsonReader::enterArray()
     frame.parent = impl_->current;
     frame.parentKind = impl_->currentKind;
     frame.parentDepth = impl_->currentDepth;
-    simdjson::ondemand::array array{};
+    jsonic::ondemand::array array{};
     const auto arrayError =
         std::move(impl_->current.get_array()).get(array);
     if (arrayError)
@@ -1387,7 +1387,7 @@ bool JsonReader::enterArray()
         return impl_->fail(simdErrorString(endError));
     }
     impl_->frames.push_back(std::move(frame));
-    impl_->current = simdjson::ondemand::value{};
+    impl_->current = jsonic::ondemand::value{};
     impl_->currentKind = JsonKind::Unknown;
     impl_->currentFieldName = {};
     impl_->numberCached = false;
@@ -1418,7 +1418,7 @@ bool JsonReader::nextArrayElement()
         return false;
     }
     auto elemResult = *frame.iterator;
-    simdjson::ondemand::value elem{};
+    jsonic::ondemand::value elem{};
     const auto elemError = std::move(elemResult).get(elem);
     if (elemError)
     {
@@ -1454,7 +1454,7 @@ bool JsonReader::enterObject()
     frame.parent = impl_->current;
     frame.parentKind = impl_->currentKind;
     frame.parentDepth = impl_->currentDepth;
-    simdjson::ondemand::object object{};
+    jsonic::ondemand::object object{};
     const auto objectError =
         std::move(impl_->current.get_object()).get(object);
     if (objectError)
@@ -1475,7 +1475,7 @@ bool JsonReader::enterObject()
         return impl_->fail(simdErrorString(endError));
     }
     impl_->frames.push_back(std::move(frame));
-    impl_->current = simdjson::ondemand::value{};
+    impl_->current = jsonic::ondemand::value{};
     impl_->currentKind = JsonKind::Unknown;
     impl_->currentFieldName = {};
     impl_->numberCached = false;
@@ -1513,7 +1513,7 @@ bool JsonReader::nextObjectField()
     {
         return impl_->fail(simdErrorString(keyError));
     }
-    simdjson::ondemand::value fieldValue{};
+    jsonic::ondemand::value fieldValue{};
     const auto valueError = fieldResult.value().get(fieldValue);
     if (valueError)
     {
@@ -1587,7 +1587,7 @@ bool JsonReader::findField(std::string_view name)
     }
     if (!impl_->lookupObjectValid)
     {
-        simdjson::ondemand::object object{};
+        jsonic::ondemand::object object{};
         const auto objectError =
             std::move(impl_->current.get_object()).get(object);
         if (objectError)
@@ -1606,10 +1606,10 @@ bool JsonReader::findField(std::string_view name)
     {
         return impl_->fail(simdErrorString(resetError));
     }
-    simdjson::ondemand::value fieldValue{};
+    jsonic::ondemand::value fieldValue{};
     const auto findError =
         impl_->lookupObject->find_field_unordered(name).get(fieldValue);
-    if (findError == simdjson::NO_SUCH_FIELD)
+    if (findError == jsonic::NO_SUCH_FIELD)
     {
         return false;
     }
@@ -1691,26 +1691,26 @@ bool openJsonReader(std::string_view utf8Json,
     }
     if (reader.isOpen())
     {
-        return failWith(errorOut, "simdjson bridge: reader already open");
+        return failWith(errorOut, "jsonic bridge: reader already open");
     }
     if (utf8Json.empty())
     {
-        return failWith(errorOut, "simdjson bridge: empty JSON input");
+        return failWith(errorOut, "jsonic bridge: empty JSON input");
     }
     const auto bridgeOptions = toBridgeParseOptions(options);
     if (utf8Json.size() > bridgeOptions.maxBytes)
     {
         return failWith(errorOut,
-                        "simdjson bridge: input size limit exceeded");
+                        "jsonic bridge: input size limit exceeded");
     }
     if (onDemandReaderActive)
     {
         return failWith(errorOut,
-                        "simdjson bridge: nested JsonReader is not "
+                        "jsonic bridge: nested JsonReader is not "
                         "supported");
     }
     auto impl = std::make_unique<JsonReader::Impl>(
-        simdjson::padded_string(utf8Json.data(), utf8Json.size()),
+        jsonic::padded_string(utf8Json.data(), utf8Json.size()),
         bridgeOptions);
     onDemandReaderActive = true;
     const auto failOpen = [&]() {
@@ -1724,8 +1724,8 @@ bool openJsonReader(std::string_view utf8Json,
     }
     auto &state = threadLocalOnDemandParserState();
     auto documentResult = state.parser.iterate(
-        static_cast<simdjson::padded_string_view>(impl->input));
-    simdjson::ondemand::document document;
+        static_cast<jsonic::padded_string_view>(impl->input));
+    jsonic::ondemand::document document;
     const auto documentError =
         std::move(documentResult).get(document);
     if (documentError)
@@ -1743,12 +1743,12 @@ bool openJsonReader(std::string_view utf8Json,
         return failOpen();
     }
     auto valueResult = impl->document.get_value();
-    simdjson::ondemand::value root{};
+    jsonic::ondemand::value root{};
     const auto valueError = std::move(valueResult).get(root);
-    if (valueError == simdjson::SCALAR_DOCUMENT_AS_VALUE)
+    if (valueError == jsonic::SCALAR_DOCUMENT_AS_VALUE)
     {
         impl->scalarRoot = true;
-        simdjson::ondemand::json_type dtype{};
+        jsonic::ondemand::json_type dtype{};
         const auto typeError = impl->document.type().get(dtype);
         if (typeError)
         {
@@ -1789,7 +1789,7 @@ bool tryParseJsonFastPadded(const char *data,
                             size_t len,
                             JsonValue &out,
                             std::string *errorOut,
-                            const SimdJsonParseOptions &options)
+                            const JsonicParseOptions &options)
 {
     if (errorOut != nullptr)
     {
@@ -1797,7 +1797,7 @@ bool tryParseJsonFastPadded(const char *data,
     }
     if (data == nullptr || len == 0)
     {
-        return failWith(errorOut, "simdjson bridge: empty JSON input");
+        return failWith(errorOut, "jsonic bridge: empty JSON input");
     }
     return tryParseJsonFastToOwn(std::string_view(data, len),
                                  out,
@@ -1808,14 +1808,14 @@ bool tryParseJsonFastPadded(const char *data,
 bool tryParseJsonFast(std::string_view utf8Json,
                       JsonValue &out,
                       std::string *errorOut,
-                      const SimdJsonParseOptions &options)
+                      const JsonicParseOptions &options)
 {
     return tryParseJsonFastToOwn(utf8Json, out, errorOut, options);
 }
 
 JsonValue parseJsonFast(std::string_view utf8Json,
                           std::string *errorOut,
-                          const SimdJsonParseOptions &options)
+                          const JsonicParseOptions &options)
 {
     JsonValue result;
     (void)tryParseJsonFast(utf8Json, result, errorOut, options);
@@ -1860,10 +1860,10 @@ void appendJsonUInt64(std::string &out, uint64_t value)
     appendJsonInteger(out, value);
 }
 
-SimdJsonParseOptions toBridgeParseOptions(
+JsonicParseOptions toBridgeParseOptions(
     const JsonValueParseOptions &options)
 {
-    SimdJsonParseOptions bridgeOptions;
+    JsonicParseOptions bridgeOptions;
     bridgeOptions.maxDepth = options.maxDepth;
     bridgeOptions.maxElements = options.maxElements;
     bridgeOptions.maxBytes = options.maxBytes;
@@ -1875,12 +1875,12 @@ SimdJsonParseOptions toBridgeParseOptions(
     return bridgeOptions;
 }
 
-std::size_t simdjsonDomParserRetainedCapacity() noexcept
+std::size_t jsonicDomParserRetainedCapacity() noexcept
 {
     return threadLocalDomParserState().parser.capacity();
 }
 
-std::size_t simdjsonOnDemandParserRetainedCapacity() noexcept
+std::size_t jsonicOnDemandParserRetainedCapacity() noexcept
 {
     return threadLocalOnDemandParserState().parser.capacity();
 }
@@ -1888,7 +1888,7 @@ std::size_t simdjsonOnDemandParserRetainedCapacity() noexcept
 bool tryParseJsonFastToOwn(std::string_view utf8Json,
                            JsonValue &out,
                            std::string *errorOut,
-                           const SimdJsonParseOptions &options)
+                           const JsonicParseOptions &options)
 {
     if (errorOut != nullptr)
     {
@@ -1896,18 +1896,18 @@ bool tryParseJsonFastToOwn(std::string_view utf8Json,
     }
     if (utf8Json.empty())
     {
-        return failWith(errorOut, "simdjson bridge: empty JSON input");
+        return failWith(errorOut, "jsonic bridge: empty JSON input");
     }
     if (utf8Json.size() > options.maxBytes)
     {
-        return failWith(errorOut, "simdjson bridge: input size limit exceeded");
+        return failWith(errorOut, "jsonic bridge: input size limit exceeded");
     }
     // Always materialize a padded copy. padded_input(string_view) may
     // return a view into the caller buffer when its page-based padding
     // heuristic passes; stage 1 then reads into the bytes after the
     // input, which are an ASan redzone for heap strings.
-    const simdjson::padded_string input(utf8Json.data(), utf8Json.size());
-    return parseDomToOwn(static_cast<simdjson::padded_string_view>(input),
+    const jsonic::padded_string input(utf8Json.data(), utf8Json.size());
+    return parseDomToOwn(static_cast<jsonic::padded_string_view>(input),
                          out,
                          errorOut,
                          options);
@@ -1915,7 +1915,7 @@ bool tryParseJsonFastToOwn(std::string_view utf8Json,
 
 JsonValue parseJsonFastToOwn(std::string_view utf8Json,
                              std::string *errorOut,
-                             const SimdJsonParseOptions &options)
+                             const JsonicParseOptions &options)
 {
     JsonValue result;
     (void)tryParseJsonFastToOwn(utf8Json, result, errorOut, options);
@@ -1925,7 +1925,7 @@ JsonValue parseJsonFastToOwn(std::string_view utf8Json,
 bool tryParseJsonFastOnDemand(std::string_view utf8Json,
                               JsonValue &out,
                               std::string *errorOut,
-                              const SimdJsonParseOptions &options)
+                              const JsonicParseOptions &options)
 {
     if (errorOut != nullptr)
     {
@@ -1933,27 +1933,27 @@ bool tryParseJsonFastOnDemand(std::string_view utf8Json,
     }
     if (utf8Json.empty())
     {
-        return failWith(errorOut, "simdjson bridge: empty JSON input");
+        return failWith(errorOut, "jsonic bridge: empty JSON input");
     }
     if (utf8Json.size() > options.maxBytes)
     {
-        return failWith(errorOut, "simdjson bridge: input size limit exceeded");
+        return failWith(errorOut, "jsonic bridge: input size limit exceeded");
     }
     // See tryParseJsonFastToOwn: materialize so stage 1 never reads
     // past the caller buffer (ASan redzone on heap strings).
-    const simdjson::padded_string input(utf8Json.data(), utf8Json.size());
+    const jsonic::padded_string input(utf8Json.data(), utf8Json.size());
     return parseOnDemandToOwn(
-        static_cast<simdjson::padded_string_view>(input),
+        static_cast<jsonic::padded_string_view>(input),
         out,
         errorOut,
         options);
 }
 
-unsigned simdjsonBridgeVersion() noexcept
+unsigned jsonicBridgeVersion() noexcept
 {
-    return static_cast<unsigned>(simdjson::SIMDJSON_VERSION_MAJOR) * 10000u +
-           static_cast<unsigned>(simdjson::SIMDJSON_VERSION_MINOR) * 100u +
-           static_cast<unsigned>(simdjson::SIMDJSON_VERSION_REVISION);
+    return static_cast<unsigned>(jsonic::JSONIC_VERSION_MAJOR) * 10000u +
+           static_cast<unsigned>(jsonic::JSONIC_VERSION_MINOR) * 100u +
+           static_cast<unsigned>(jsonic::JSONIC_VERSION_REVISION);
 }
 
 }

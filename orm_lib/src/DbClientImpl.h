@@ -2,7 +2,7 @@
 
 #include "DbConnection.h"
 #include <drogon/orm/DbClient.h>
-#include <trantor/net/EventLoopThreadPool.h>
+#include <ultrantor/net/EventLoopThreadPool.h>
 #include <algorithm>
 #include <chrono>
 #include <optional>
@@ -74,7 +74,7 @@ class DbClientImpl : public DbClient,
 
   private:
     size_t numberOfConnections_;
-    trantor::EventLoopThreadPool loops_;
+    ultrantor::EventLoopThreadPool loops_;
     std::shared_ptr<SharedMutex> sharedMutexPtr_;
     std::vector<std::string> initializationQueries_;
     double timeout_{-1.0};
@@ -82,7 +82,7 @@ class DbClientImpl : public DbClient,
 #if LIBPQ_SUPPORTS_BATCH_MODE
     bool autoBatch_{false};
 #endif
-    DbConnectionPtr newConnection(trantor::EventLoop *loop);
+    DbConnectionPtr newConnection(ultrantor::EventLoop *loop);
 
     void makeTrans(
         const DbConnectionPtr &conn,

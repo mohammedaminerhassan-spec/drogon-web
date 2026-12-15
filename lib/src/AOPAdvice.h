@@ -1,7 +1,7 @@
 #pragma once
 #include "impl_forwards.h"
 #include <drogon/drogon_callbacks.h>
-#include <trantor/net/InetAddress.h>
+#include <ultrantor/net/InetAddress.h>
 #include <functional>
 #include <vector>
 
@@ -30,8 +30,8 @@ class AopAdvice
         return !preHandlingAdvices_.empty();
     }
     void registerNewConnectionAdvice(
-        std::function<bool(const trantor::InetAddress &,
-                           const trantor::InetAddress &)> advice)
+        std::function<bool(const ultrantor::InetAddress &,
+                           const ultrantor::InetAddress &)> advice)
     {
         newConnectionAdvices_.emplace_back(std::move(advice));
     }
@@ -104,7 +104,7 @@ class AopAdvice
     {
         preSendingAdvices_.emplace_back(std::move(advice));
     }
-    bool passNewConnectionAdvices(const trantor::TcpConnectionPtr &conn) const;
+    bool passNewConnectionAdvices(const ultrantor::TcpConnectionPtr &conn) const;
     void passResponseCreationAdvices(const HttpResponsePtr &resp) const;
 
     HttpResponsePtr passSyncAdvices(const HttpRequestPtr &req) const;
@@ -133,8 +133,8 @@ class AopAdvice
     using AsyncAdvice = std::function<void(const HttpRequestPtr &,
                                            AdviceCallback &&,
                                            AdviceChainCallback &&)>;
-    std::vector<std::function<bool(const trantor::InetAddress &,
-                                   const trantor::InetAddress &)>>
+    std::vector<std::function<bool(const ultrantor::InetAddress &,
+                                   const ultrantor::InetAddress &)>>
         newConnectionAdvices_;
     std::vector<std::function<void(const HttpResponsePtr &)>>
         responseCreationAdvices_;

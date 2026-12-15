@@ -1,13 +1,13 @@
 #include <drogon/smtp/SmtpClient.h>
 
-#include <trantor/net/EventLoop.h>
-#include <trantor/net/InetAddress.h>
-#include <trantor/net/Resolver.h>
-#include <trantor/net/TcpClient.h>
-#include <trantor/net/TcpConnection.h>
-#include <trantor/net/TLSPolicy.h>
-#include <trantor/utils/Logger.h>
-#include <trantor/utils/MsgBuffer.h>
+#include <ultrantor/net/EventLoop.h>
+#include <ultrantor/net/InetAddress.h>
+#include <ultrantor/net/Resolver.h>
+#include <ultrantor/net/TcpClient.h>
+#include <ultrantor/net/TcpConnection.h>
+#include <ultrantor/net/TLSPolicy.h>
+#include <ultrantor/utils/Logger.h>
+#include <ultrantor/utils/MsgBuffer.h>
 #include <drogon/utils/Utilities.h>
 
 #include <algorithm>
@@ -113,12 +113,12 @@ struct Session : std::enable_shared_from_this<Session>
 
     std::weak_ptr<SmtpClient::Impl> impl;
     SmtpConfig config;
-    trantor::EventLoop *loop{nullptr};
+    ultrantor::EventLoop *loop{nullptr};
     MailMessage message;
     SmtpCallback callback;
-    std::shared_ptr<trantor::TcpClient> tcpClient;
-    std::shared_ptr<trantor::Resolver> resolver;
-    trantor::TimerId timer{trantor::InvalidTimerId};
+    std::shared_ptr<ultrantor::TcpClient> tcpClient;
+    std::shared_ptr<ultrantor::Resolver> resolver;
+    ultrantor::TimerId timer{ultrantor::InvalidTimerId};
     State state{State::kConnecting};
     std::atomic<bool> finished{false};
     std::string rxBuffer;
@@ -142,7 +142,7 @@ struct Session : std::enable_shared_from_this<Session>
     void finish(std::string error);
     bool sendRaw(std::string_view data);
     void sendCommand(std::string_view command);
-    void onMessage(trantor::MsgBuffer *buffer);
+    void onMessage(ultrantor::MsgBuffer *buffer);
     void handleReply(int code, std::string_view reply);
     void parseExtensions(std::string_view reply);
     void afterEhlo();
@@ -156,7 +156,7 @@ struct Session : std::enable_shared_from_this<Session>
 struct SmtpClient::Impl
 {
     SmtpConfig config;
-    trantor::EventLoop *loop{nullptr};
+    ultrantor::EventLoop *loop{nullptr};
     std::mutex mutex;
     std::unordered_set<std::shared_ptr<Session>> inflight;
 
@@ -192,7 +192,7 @@ void SmtpClient::Impl::abortAll()
     }
 }
 
-SmtpClient::SmtpClient(SmtpConfig config, trantor::EventLoop *loop)
+SmtpClient::SmtpClient(SmtpConfig config, ultrantor::EventLoop *loop)
     : impl_(std::make_shared<Impl>())
 {
     impl_->config = std::move(config);
@@ -200,7 +200,7 @@ SmtpClient::SmtpClient(SmtpConfig config, trantor::EventLoop *loop)
 }
 
 std::shared_ptr<SmtpClient> SmtpClient::create(SmtpConfig config,
-                                               trantor::EventLoop *loop)
+                                               ultrantor::EventLoop *loop)
 {
     return std::shared_ptr<SmtpClient>(
         new SmtpClient(std::move(config), loop));
@@ -221,7 +221,7 @@ void SmtpClient::sendMail(MailMessage message, SmtpCallback callback)
 {
     auto *loop = impl_->loop != nullptr
                      ? impl_->loop
-                     : trantor::EventLoop::getEventLoopOfCurrentThread();
+                     : ultrantor::EventLoop::getEventLoopOfCurrentThread();
     if (loop == nullptr)
     {
         if (callback)
@@ -273,23 +273,23 @@ void Session::start()
     }
 
     const uint16_t port = config.port;
-    auto beginConnect = [this, self, port](const trantor::InetAddress &addr) {
+    auto beginConnect = [this, self, port](const ultrantor::InetAddress &addr) {
         auto address = addr;
         address.setPortNetEndian(
-            trantor::InetAddress("127.0.0.1", port).portNetEndian());
+            ultrantor::InetAddress("127.0.0.1", port).portNetEndian());
         resolver.reset();
-        tcpClient = std::make_shared<trantor::TcpClient>(
+        tcpClient = std::make_shared<ultrantor::TcpClient>(
             loop, address, "smtpClient");
         if (config.useTls)
         {
             auto policy =
-                trantor::TLSPolicy::defaultClientPolicy(config.host);
+                ultrantor::TLSPolicy::defaultClientPolicy(config.host);
             policy->setValidate(config.validateCertificate);
             tcpClient->enableSSL(std::move(policy));
         }
         std::weak_ptr<Session> weakSelf(self);
         tcpClient->setConnectionCallback(
-            [weakSelf](const trantor::TcpConnectionPtr &conn) {
+            [weakSelf](const ultrantor::TcpConnectionPtr &conn) {
                 auto session = weakSelf.lock();
                 if (!session || session->finished.load())
                     return;
@@ -307,12 +307,12 @@ void Session::start()
                 session->fail("connection failed");
         });
         tcpClient->setMessageCallback(
-            [weakSelf](const trantor::TcpConnectionPtr &,
-                       trantor::MsgBuffer *buffer) {
+            [weakSelf](const ultrantor::TcpConnectionPtr &,
+                       ultrantor::MsgBuffer *buffer) {
                 if (auto session = weakSelf.lock())
                     session->onMessage(buffer);
             });
-        tcpClient->setSSLErrorCallback([weakSelf](trantor::SSLError) {
+        tcpClient->setSSLErrorCallback([weakSelf](ultrantor::SSLError) {
             if (auto session = weakSelf.lock())
                 session->fail("TLS handshake or certificate error");
         });
@@ -321,19 +321,19 @@ void Session::start()
 
     if (isIpv4Literal(config.host))
     {
-        beginConnect(trantor::InetAddress(config.host, port, false));
+        beginConnect(ultrantor::InetAddress(config.host, port, false));
         return;
     }
     if (isIpv6Literal(config.host))
     {
-        beginConnect(trantor::InetAddress(config.host, port, true));
+        beginConnect(ultrantor::InetAddress(config.host, port, true));
         return;
     }
-    resolver = trantor::Resolver::newResolver(loop, 60);
+    resolver = ultrantor::Resolver::newResolver(loop, 60);
     std::weak_ptr<Session> weakSelf(self);
     resolver->resolve(
         config.host,
-        [weakSelf, beginConnect](const trantor::InetAddress &addr) {
+        [weakSelf, beginConnect](const ultrantor::InetAddress &addr) {
             auto session = weakSelf.lock();
             if (!session || session->finished.load())
                 return;
@@ -355,10 +355,10 @@ void Session::finish(std::string error)
 {
     if (finished.exchange(true))
         return;
-    if (timer != trantor::InvalidTimerId)
+    if (timer != ultrantor::InvalidTimerId)
     {
         loop->invalidateTimer(timer);
-        timer = trantor::InvalidTimerId;
+        timer = ultrantor::InvalidTimerId;
     }
     if (tcpClient)
     {
@@ -408,7 +408,7 @@ void Session::sendCommand(std::string_view command)
         fail("connection lost while sending");
 }
 
-void Session::onMessage(trantor::MsgBuffer *buffer)
+void Session::onMessage(ultrantor::MsgBuffer *buffer)
 {
     if (finished.load())
     {

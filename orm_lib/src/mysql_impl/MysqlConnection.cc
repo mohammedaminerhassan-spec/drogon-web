@@ -488,7 +488,7 @@ bool fetchAllStmtRows(
 
 }
 
-MysqlConnection::MysqlConnection(trantor::EventLoop *loop,
+MysqlConnection::MysqlConnection(ultrantor::EventLoop *loop,
                                  const std::string &connInfo)
     : DbConnection(loop),
       mysqlPtr_(std::shared_ptr<MYSQL>(new MYSQL, [](MYSQL *p) {
@@ -571,7 +571,7 @@ void MysqlConnection::init()
             return;
         }
         thisPtr->channelPtr_ =
-            std::make_unique<trantor::Channel>(thisPtr->loop_, fd);
+            std::make_unique<ultrantor::Channel>(thisPtr->loop_, fd);
         auto *self = thisPtr.get();
         thisPtr->channelPtr_->setEventCallback(
             [self]() { self->handleEvent(); });

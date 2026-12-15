@@ -647,12 +647,12 @@ void RedisConnection::startConnection()
     });
 }
 
-RedisConnection::RedisConnection(const trantor::InetAddress &serverAddress,
+RedisConnection::RedisConnection(const ultrantor::InetAddress &serverAddress,
                                  const std::string &hostname,
                                  const std::string &username,
                                  const std::string &password,
                                  unsigned int db,
-                                 trantor::EventLoop *loop)
+                                 ultrantor::EventLoop *loop)
     : serverAddr_(serverAddress),
       hostname_(hostname),
       username_(username),
@@ -669,10 +669,10 @@ void RedisConnection::startConnectionInLoop()
     assert(!redisContext_);
 
     if (!resolver_)
-        resolver_ = trantor::Resolver::newResolver(loop_);
+        resolver_ = ultrantor::Resolver::newResolver(loop_);
 
     auto thisPtr = shared_from_this();
-    resolver_->resolve(hostname_, [thisPtr](const trantor::InetAddress &addr) {
+    resolver_->resolve(hostname_, [thisPtr](const ultrantor::InetAddress &addr) {
         thisPtr->loop_->runInLoop([thisPtr, addr]() {
             if (addr.toIp() == "0.0.0.0")
             {
@@ -732,7 +732,7 @@ void RedisConnection::connectWithResolvedIp(const std::string &ip)
     redisContext_->ev.cleanup = cleanup;
     redisContext_->ev.data = this;
 
-    channel_ = std::make_unique<trantor::Channel>(loop_, redisContext_->c.fd);
+    channel_ = std::make_unique<ultrantor::Channel>(loop_, redisContext_->c.fd);
     // Keep this connection alive for the whole Channel event batch:
     // callbacks can drop the last external reference (disconnect path),
     // and handleEventSafely reads Channel/owner state after callbacks.

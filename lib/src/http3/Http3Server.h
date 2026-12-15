@@ -2,10 +2,10 @@
 #ifdef USE_HTTP3
 
 #include "../impl_forwards.h"
-#include <trantor/net/Channel.h>
-#include <trantor/net/EventLoop.h>
-#include <trantor/net/InetAddress.h>
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/net/Channel.h>
+#include <ultrantor/net/EventLoop.h>
+#include <ultrantor/net/InetAddress.h>
+#include <ultrantor/utils/NonCopyable.h>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -18,7 +18,7 @@
 
 namespace drogon
 {
-class Http3Server : public trantor::NonCopyable
+class Http3Server : public ultrantor::NonCopyable
 {
   public:
     struct Config
@@ -30,8 +30,8 @@ class Http3Server : public trantor::NonCopyable
         bool enableZeroRtt{false};
     };
 
-    Http3Server(trantor::EventLoop *loop,
-                const trantor::InetAddress &listenAddr,
+    Http3Server(ultrantor::EventLoop *loop,
+                const ultrantor::InetAddress &listenAddr,
                 std::string name,
                 Config config);
     ~Http3Server();
@@ -39,7 +39,7 @@ class Http3Server : public trantor::NonCopyable
     void start();
     void stop();
 
-    const trantor::InetAddress &address() const
+    const ultrantor::InetAddress &address() const
     {
         return listenAddr_;
     }
@@ -100,13 +100,13 @@ class Http3Server : public trantor::NonCopyable
                             std::size_t datalen,
                             uint32_t ecn);
 
-    trantor::EventLoop *loop_;
-    trantor::InetAddress listenAddr_;
+    ultrantor::EventLoop *loop_;
+    ultrantor::InetAddress listenAddr_;
     std::string name_;
     Config config_;
 
     int udpFd_{-1};
-    std::unique_ptr<trantor::Channel> udpChannel_;
+    std::unique_ptr<ultrantor::Channel> udpChannel_;
     std::unordered_map<std::string, std::shared_ptr<QuicConnection>>
         connsByScid_;
     std::unordered_map<std::string, std::weak_ptr<QuicConnection>>

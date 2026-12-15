@@ -10,11 +10,11 @@
 #include <cctype>
 #include <limits>
 #include <drogon/config.h>
-#include <trantor/net/InetAddress.h>
-#include <trantor/utils/Utilities.h>
+#include <ultrantor/net/InetAddress.h>
+#include <ultrantor/utils/Utilities.h>
 
 using namespace drogon;
-using namespace trantor;
+using namespace ultrantor;
 
 WebSocketClientImpl::~WebSocketClientImpl()
 {
@@ -41,10 +41,10 @@ void WebSocketClientImpl::createTcpClient()
 {
     LOG_TRACE << "New TcpClient," << serverAddr_.toIpPort();
     tcpClientPtr_ =
-        std::make_shared<trantor::TcpClient>(loop_, serverAddr_, "httpClient");
+        std::make_shared<ultrantor::TcpClient>(loop_, serverAddr_, "httpClient");
     if (useSSL_)
     {
-        auto policy = trantor::TLSPolicy::defaultClientPolicy();
+        auto policy = ultrantor::TLSPolicy::defaultClientPolicy();
         policy->setValidate(validateCert_)
             .setHostname(domain_)
             .setConfCmds(sslConfCmds_)
@@ -56,7 +56,7 @@ void WebSocketClientImpl::createTcpClient()
     std::weak_ptr<WebSocketClientImpl> weakPtr = thisPtr;
 
     tcpClientPtr_->setConnectionCallback(
-        [weakPtr](const trantor::TcpConnectionPtr &connPtr) {
+        [weakPtr](const ultrantor::TcpConnectionPtr &connPtr) {
             auto thisPtr = weakPtr.lock();
             if (!thisPtr)
                 return;
@@ -101,8 +101,8 @@ void WebSocketClientImpl::createTcpClient()
         thisPtr->scheduleReconnect();
     });
     tcpClientPtr_->setMessageCallback(
-        [weakPtr](const trantor::TcpConnectionPtr &connPtr,
-                  trantor::MsgBuffer *msg) {
+        [weakPtr](const ultrantor::TcpConnectionPtr &connPtr,
+                  ultrantor::MsgBuffer *msg) {
             auto thisPtr = weakPtr.lock();
             if (thisPtr)
             {
@@ -155,8 +155,8 @@ void WebSocketClientImpl::connectToServerInLoop()
     auto wsKey = wsKey_;
     wsKey.append("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
     unsigned char accKey[20];
-    static_assert(sizeof(accKey) == sizeof(trantor::utils::Hash160));
-    auto sha1 = trantor::utils::sha1(wsKey);
+    static_assert(sizeof(accKey) == sizeof(ultrantor::utils::Hash160));
+    auto sha1 = ultrantor::utils::sha1(wsKey);
     memcpy(accKey, &sha1, sizeof(sha1));
     wsAccept_ = utils::base64Encode(accKey, 20);
 
@@ -182,12 +182,12 @@ void WebSocketClientImpl::connectToServerInLoop()
     {
         if (!resolver_)
         {
-            resolver_ = trantor::Resolver::newResolver(loop_);
+            resolver_ = ultrantor::Resolver::newResolver(loop_);
         }
         resolver_->resolve(
             domain_,
             [thisPtr = shared_from_this(),
-             hasIpv6Address](const trantor::InetAddress &addr) {
+             hasIpv6Address](const ultrantor::InetAddress &addr) {
                 thisPtr->loop_->runInLoop([thisPtr, addr, hasIpv6Address]() {
                     if (thisPtr->stop_.load(std::memory_order_relaxed))
                         return;
@@ -229,8 +229,8 @@ void WebSocketClientImpl::connectToServerInLoop()
 }
 
 void WebSocketClientImpl::onRecvWsMessage(
-    const trantor::TcpConnectionPtr &connPtr,
-    trantor::MsgBuffer *msgBuffer)
+    const ultrantor::TcpConnectionPtr &connPtr,
+    ultrantor::MsgBuffer *msgBuffer)
 {
     if (websockConnPtr_)
     {
@@ -239,8 +239,8 @@ void WebSocketClientImpl::onRecvWsMessage(
 }
 
 void WebSocketClientImpl::onRecvMessage(
-    const trantor::TcpConnectionPtr &connPtr,
-    trantor::MsgBuffer *msgBuffer)
+    const ultrantor::TcpConnectionPtr &connPtr,
+    ultrantor::MsgBuffer *msgBuffer)
 {
     if (upgraded_)
     {
@@ -405,8 +405,8 @@ void WebSocketClientImpl::reconnect()
     connectToServerInLoop();
 }
 
-WebSocketClientImpl::WebSocketClientImpl(trantor::EventLoop *loop,
-                                         const trantor::InetAddress &addr,
+WebSocketClientImpl::WebSocketClientImpl(ultrantor::EventLoop *loop,
+                                         const ultrantor::InetAddress &addr,
                                          bool useSSL,
                                          bool validateCert)
     : loop_(loop),
@@ -424,7 +424,7 @@ WebSocketClientImpl::WebSocketClientImpl(trantor::EventLoop *loop,
     }
 }
 
-WebSocketClientImpl::WebSocketClientImpl(trantor::EventLoop *loop,
+WebSocketClientImpl::WebSocketClientImpl(ultrantor::EventLoop *loop,
                                          const std::string &hostString,
                                          bool validateCert)
     : loop_(loop), validateCert_(validateCert)
@@ -528,9 +528,9 @@ WebSocketClientImpl::WebSocketClientImpl(trantor::EventLoop *loop,
     LOG_TRACE << "userSSL=" << useSSL_ << " domain=" << domain_;
 }
 
-void WebSocketClientImpl::sendReq(const trantor::TcpConnectionPtr &connPtr)
+void WebSocketClientImpl::sendReq(const ultrantor::TcpConnectionPtr &connPtr)
 {
-    trantor::MsgBuffer buffer;
+    ultrantor::MsgBuffer buffer;
     assert(upgradeRequest_);
     auto implPtr = static_cast<HttpRequestImpl *>(upgradeRequest_.get());
     implPtr->appendToBuffer(&buffer);
@@ -620,20 +620,20 @@ void WebSocketClientImpl::addSSLConfigs(
 WebSocketClientPtr WebSocketClient::newWebSocketClient(const std::string &ip,
                                                        uint16_t port,
                                                        bool useSSL,
-                                                       trantor::EventLoop *loop,
+                                                       ultrantor::EventLoop *loop,
                                                        bool validateCert)
 {
     bool isIpv6 = ip.find(':') == std::string::npos ? false : true;
     return std::make_shared<WebSocketClientImpl>(
         loop == nullptr ? HttpAppFrameworkImpl::instance().getLoop() : loop,
-        trantor::InetAddress(ip, port, isIpv6),
+        ultrantor::InetAddress(ip, port, isIpv6),
         useSSL,
         validateCert);
 }
 
 WebSocketClientPtr WebSocketClient::newWebSocketClient(
     const std::string &hostString,
-    trantor::EventLoop *loop,
+    ultrantor::EventLoop *loop,
     bool validateCert)
 {
     return std::make_shared<WebSocketClientImpl>(

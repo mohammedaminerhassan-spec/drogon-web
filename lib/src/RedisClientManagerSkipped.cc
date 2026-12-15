@@ -8,7 +8,7 @@ using namespace drogon::nosql;
 using namespace drogon;
 
 void RedisClientManager::createRedisClients(
-    const std::vector<trantor::EventLoop *> & )
+    const std::vector<ultrantor::EventLoop *> & )
 {
     return;
 }

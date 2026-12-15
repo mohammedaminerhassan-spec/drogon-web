@@ -1,7 +1,7 @@
 #include "HttpServer.h"
 #include <drogon/HttpResponse.h>
 #include <drogon/utils/Utilities.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/utils/Logger.h>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -44,7 +44,7 @@
 
 using namespace std::placeholders;
 using namespace drogon;
-using namespace trantor;
+using namespace ultrantor;
 
 namespace drogon::utils
 {
@@ -140,13 +140,13 @@ std::unordered_set<std::string> &rejectedPeers()
     static std::unordered_set<std::string> peers;
     return peers;
 }
-std::string rejectedPeerKey(const trantor::InetAddress &local,
-                            const trantor::InetAddress &peer)
+std::string rejectedPeerKey(const ultrantor::InetAddress &local,
+                            const ultrantor::InetAddress &peer)
 {
     return local.toIpPort() + "|" + peer.toIpPort();
 }
 bool makeRejectedPeerKeyFromFd(int fd,
-                               const trantor::InetAddress &peer,
+                               const ultrantor::InetAddress &peer,
                                std::string &key)
 {
 #ifndef _WIN32
@@ -154,11 +154,11 @@ bool makeRejectedPeerKeyFromFd(int fd,
     socklen_t len = sizeof(ss);
     if (::getsockname(fd, reinterpret_cast<sockaddr *>(&ss), &len) != 0)
         return false;
-    trantor::InetAddress local{
+    ultrantor::InetAddress local{
         ss.ss_family == AF_INET
-            ? trantor::InetAddress(
+            ? ultrantor::InetAddress(
                   *reinterpret_cast<const sockaddr_in *>(&ss))
-            : trantor::InetAddress(
+            : ultrantor::InetAddress(
                   *reinterpret_cast<const sockaddr_in6 *>(&ss))};
     if (ss.ss_family != AF_INET && ss.ss_family != AF_INET6)
         return false;
@@ -211,12 +211,12 @@ HttpServer::HttpServer(EventLoop *loop,
 #endif
 {
     server_.setConnectionCallback(
-        [this](const trantor::TcpConnectionPtr &conn) {
+        [this](const ultrantor::TcpConnectionPtr &conn) {
             onConnection(conn);
             if (connectionCallback_)
                 connectionCallback_(conn);
         });
-    server_.setAcceptCallback([](int fd, const trantor::InetAddress &peer) {
+    server_.setAcceptCallback([](int fd, const ultrantor::InetAddress &peer) {
         if (!HttpConnectionLimit::instance().tryAddAcceptedConnection(
                 peer.toIp()))
         {
@@ -242,7 +242,7 @@ HttpServer::HttpServer(EventLoop *loop,
 
 HttpServer::~HttpServer() = default;
 
-void HttpServer::enableSSL(trantor::TLSPolicyPtr policy)
+void HttpServer::enableSSL(ultrantor::TLSPolicyPtr policy)
 {
     if (policy && HttpAppFrameworkImpl::instance().isHttp2Enabled())
     {
@@ -299,7 +299,7 @@ void HttpServer::drainRequests(EventLoop *loop, std::function<void()> drained)
 namespace
 {
 void disarmProbeTimer(const std::shared_ptr<HttpConnectionContext> &context,
-                      trantor::EventLoop *loop)
+                      ultrantor::EventLoop *loop)
 {
     if (context && context->probeTimerArmed)
     {
@@ -308,11 +308,11 @@ void disarmProbeTimer(const std::shared_ptr<HttpConnectionContext> &context,
             loop->invalidateTimer(context->probeTimerId);
         }
         context->probeTimerArmed = false;
-        context->probeTimerId = trantor::InvalidTimerId;
+        context->probeTimerId = ultrantor::InvalidTimerId;
     }
 }
 
-void armProbeDeadline(const trantor::TcpConnectionPtr &conn,
+void armProbeDeadline(const ultrantor::TcpConnectionPtr &conn,
                       const std::shared_ptr<HttpConnectionContext> &context)
 {
     if (!HttpAppFrameworkImpl::instance().isHttp2Enabled())
@@ -327,7 +327,7 @@ void armProbeDeadline(const trantor::TcpConnectionPtr &conn,
     }
     context->probeTimerId = conn->getLoop()->runAfter(
         static_cast<double>(timeout),
-        [weakConn = std::weak_ptr<trantor::TcpConnection>(conn)]() {
+        [weakConn = std::weak_ptr<ultrantor::TcpConnection>(conn)]() {
             auto connPtr = weakConn.lock();
             if (!connPtr)
             {
@@ -570,7 +570,7 @@ void HttpServer::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf)
         {
             req->setPeerAddr(conn->peerAddr());
             req->setLocalAddr(conn->localAddr());
-            req->setCreationDate(trantor::Date::date());
+            req->setCreationDate(ultrantor::Date::date());
             req->setSecure(conn->isSSLConnection());
             req->setPeerCertificate(conn->peerCertificate());
             req->setConnectionPtr(conn);
@@ -648,7 +648,7 @@ struct ThreadLocalPoolAllocator
 
 struct CallbackParamPack
 {
-    CallbackParamPack(trantor::TcpConnectionPtr conn,
+    CallbackParamPack(ultrantor::TcpConnectionPtr conn,
                       HttpRequestImplPtr req,
                       std::shared_ptr<bool> loopFlag,
                       std::shared_ptr<HttpRequestParser> requestParser,
@@ -661,7 +661,7 @@ struct CallbackParamPack
     {
     }
 
-    trantor::TcpConnectionPtr conn_;
+    ultrantor::TcpConnectionPtr conn_;
     HttpRequestImplPtr req_;
     std::shared_ptr<bool> loopFlag_;
     std::shared_ptr<HttpRequestParser> requestParser_;
@@ -1087,7 +1087,7 @@ void HttpServer::httpRequestHandling(
     if (cachedResp)
     {
         if (cachedResp->expiredTime() == 0 ||
-            (trantor::Date::now() <
+            (ultrantor::Date::now() <
              cachedResp->creationDate().after(
                  static_cast<double>(cachedResp->expiredTime()))))
         {
@@ -1477,7 +1477,7 @@ static std::size_t chunkingCallback(
 static bool trySendResponseSlices(const TcpConnectionPtr &conn,
                                   HttpResponseImpl *respImplPtr)
 {
-    trantor::IoSlice slices[4];
+    ultrantor::IoSlice slices[4];
     const size_t sliceCount = respImplPtr->appendToIovecs(slices, 4);
     if (sliceCount == 0)
         return false;
@@ -1569,7 +1569,7 @@ void HttpServer::sendResponse(const TcpConnectionPtr &conn,
 void HttpServer::sendResponses(
     const TcpConnectionPtr &conn,
     const std::vector<std::pair<HttpResponsePtr, bool>> &responses,
-    trantor::MsgBuffer &buffer)
+    ultrantor::MsgBuffer &buffer)
 {
     conn->getLoop()->assertInLoopThread();
     if (responses.empty())

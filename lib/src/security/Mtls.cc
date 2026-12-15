@@ -25,15 +25,15 @@ std::string normalizeFingerprint(std::string_view value)
 }
 
 }
-trantor::TLSPolicyPtr makeServerMtlsPolicy(
-    const trantor::TLSPolicyPtr &base,
+ultrantor::TLSPolicyPtr makeServerMtlsPolicy(
+    const ultrantor::TLSPolicyPtr &base,
     const std::string &caPathOrPem)
 {
-    trantor::TLSPolicyPtr policy;
+    ultrantor::TLSPolicyPtr policy;
     if (base)
-        policy = std::make_shared<trantor::TLSPolicy>(*base);
+        policy = std::make_shared<ultrantor::TLSPolicy>(*base);
     else
-        policy = trantor::TLSPolicy::defaultServerPolicy(std::string(),
+        policy = ultrantor::TLSPolicy::defaultServerPolicy(std::string(),
                                                          std::string());
     if (!caPathOrPem.empty())
         policy->setCaPath(caPathOrPem);

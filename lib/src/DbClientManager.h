@@ -5,8 +5,8 @@
 #include <drogon/orm/DbRouting.h>
 #include <drogon/HttpAppFramework.h>
 #include <drogon/IOThreadStorage.h>
-#include <trantor/utils/NonCopyable.h>
-#include <trantor/net/EventLoop.h>
+#include <ultrantor/utils/NonCopyable.h>
+#include <ultrantor/net/EventLoop.h>
 #include <string>
 #include <memory>
 #include <cstdlib>
@@ -15,10 +15,10 @@ namespace drogon
 {
 namespace orm
 {
-class DbClientManager : public trantor::NonCopyable
+class DbClientManager : public ultrantor::NonCopyable
 {
   public:
-    void createDbClients(const std::vector<trantor::EventLoop *> &ioLoops);
+    void createDbClients(const std::vector<ultrantor::EventLoop *> &ioLoops);
 
     DbClientPtr getDbClient(const std::string &name)
     {

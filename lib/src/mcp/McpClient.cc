@@ -3,8 +3,8 @@
 #include <drogon/HttpClient.h>
 #include <drogon/Sse.h>
 #include <drogon/utils/Utilities.h>
-#include <trantor/utils/ConcurrentTaskQueue.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/utils/ConcurrentTaskQueue.h>
+#include <ultrantor/utils/Logger.h>
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -235,7 +235,7 @@ struct HttpMcpTransport::Impl
     HttpClientPtr httpClient;
     // Bounded worker pool for the blocking sync HTTP calls
     // (replaces one detached thread per request).
-    std::shared_ptr<trantor::ConcurrentTaskQueue> taskQueue;
+    std::shared_ptr<ultrantor::ConcurrentTaskQueue> taskQueue;
     mutable std::mutex mutex;
     std::string sessionId;
     std::string protocolVersion;
@@ -431,7 +431,7 @@ HttpMcpTransport::HttpMcpTransport(std::string baseUrl,
     {
         impl_->httpClient->addHeader(field, value);
     }
-    impl_->taskQueue = std::make_shared<trantor::ConcurrentTaskQueue>(
+    impl_->taskQueue = std::make_shared<ultrantor::ConcurrentTaskQueue>(
         4, "mcp-http");
 }
 

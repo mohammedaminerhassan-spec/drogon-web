@@ -736,7 +736,7 @@ HttpClientPtr OidcClient::makeClient(
     else
         client = HttpClient::newHttpClient(
             absoluteUrl,
-            trantor::EventLoop::getEventLoopOfCurrentThread(),
+            ultrantor::EventLoop::getEventLoopOfCurrentThread(),
             true);
     if (client)
         client->setMaxResponseBodySize(config_.maxResponseBodyBytes);

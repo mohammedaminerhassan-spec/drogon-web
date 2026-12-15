@@ -1,6 +1,6 @@
 #include "RabbitConsumerImpl.h"
 
-#include <trantor/utils/Logger.h>
+#include <ultrantor/utils/Logger.h>
 #include <sys/time.h>
 #include <utility>
 
@@ -12,13 +12,13 @@ using namespace rabbit_internal;
 
 std::shared_ptr<RabbitConsumer> RabbitConsumer::newRabbitConsumer(
     const RabbitConsumerConfig &config,
-    trantor::EventLoop *loop)
+    ultrantor::EventLoop *loop)
 {
     return std::make_shared<RabbitConsumerImpl>(config, loop);
 }
 
 RabbitConsumerImpl::RabbitConsumerImpl(const RabbitConsumerConfig &config,
-                                       trantor::EventLoop *loop)
+                                       ultrantor::EventLoop *loop)
     : config_(config), loop_(loop), prefetch_(config.prefetchCount)
 {
     if (config.queue.empty())

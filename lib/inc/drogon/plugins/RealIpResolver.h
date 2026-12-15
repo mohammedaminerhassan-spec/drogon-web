@@ -1,7 +1,7 @@
 #pragma once
 
 #include <drogon/plugins/Plugin.h>
-#include <trantor/net/InetAddress.h>
+#include <ultrantor/net/InetAddress.h>
 #include <drogon/HttpRequest.h>
 #include <cstdint>
 #include <string>
@@ -21,11 +21,11 @@ class DROGON_EXPORT RealIpResolver : public drogon::Plugin<RealIpResolver>
     void initAndStart(const JsonValue &config) override;
     void shutdown() override;
 
-    static const trantor::InetAddress &GetRealAddr(
+    static const ultrantor::InetAddress &GetRealAddr(
         const drogon::HttpRequestPtr &req);
 
   private:
-    const trantor::InetAddress &getRealAddr(
+    const ultrantor::InetAddress &getRealAddr(
         const drogon::HttpRequestPtr &req) const;
 
     struct CIDR
@@ -36,7 +36,7 @@ class DROGON_EXPORT RealIpResolver : public drogon::Plugin<RealIpResolver>
     };
 
     using CIDRs = std::vector<CIDR>;
-    static bool matchCidr(const trantor::InetAddress &addr,
+    static bool matchCidr(const ultrantor::InetAddress &addr,
                           const CIDRs &trustCIDRs);
 
     friend class Hodor;

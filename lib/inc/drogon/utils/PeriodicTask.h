@@ -1,7 +1,7 @@
 #pragma once
 #include <drogon/exports.h>
 #include <drogon/utils/Deadline.h>
-#include <trantor/net/EventLoop.h>
+#include <ultrantor/net/EventLoop.h>
 #include <coroutine>
 
 #include <chrono>
@@ -30,19 +30,19 @@ class DROGON_EXPORT PeriodicTask
         std::optional<Deadline> deadline;
     };
 
-    PeriodicTask(trantor::EventLoop *loop,
+    PeriodicTask(ultrantor::EventLoop *loop,
                  std::chrono::milliseconds interval,
                  std::function<void()> task);
-    PeriodicTask(trantor::EventLoop *loop,
+    PeriodicTask(ultrantor::EventLoop *loop,
                  std::chrono::milliseconds interval,
                  std::function<void()> task,
                  Options options);
 
 #if defined(__cpp_impl_coroutine)
-    PeriodicTask(trantor::EventLoop *loop,
+    PeriodicTask(ultrantor::EventLoop *loop,
                  std::chrono::milliseconds interval,
                  std::function<Task<>()> task);
-    PeriodicTask(trantor::EventLoop *loop,
+    PeriodicTask(ultrantor::EventLoop *loop,
                  std::chrono::milliseconds interval,
                  std::function<Task<>()> task,
                  Options options);
@@ -66,7 +66,7 @@ class DROGON_EXPORT PeriodicTask
   private:
     struct Impl : std::enable_shared_from_this<Impl>
     {
-        trantor::EventLoop *loop{nullptr};
+        ultrantor::EventLoop *loop{nullptr};
         std::chrono::milliseconds interval{0};
         Options options;
         std::function<void()> syncTask;
@@ -77,7 +77,7 @@ class DROGON_EXPORT PeriodicTask
         uint64_t generation{0};
         uint64_t fires{0};
         uint64_t backoffMultiplier{1};
-        trantor::TimerId timer{trantor::InvalidTimerId};
+        ultrantor::TimerId timer{ultrantor::InvalidTimerId};
 
         std::chrono::milliseconds nextDelay(bool success);
         void schedule(bool previousSuccess);

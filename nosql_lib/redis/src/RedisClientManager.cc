@@ -8,7 +8,7 @@ using namespace drogon::nosql;
 using namespace drogon;
 
 void RedisClientManager::createRedisClients(
-    const std::vector<trantor::EventLoop *> &ioLoops)
+    const std::vector<ultrantor::EventLoop *> &ioLoops)
 {
     assert(redisClientsMap_.empty());
     assert(redisFastClientsMap_.empty());
@@ -23,7 +23,7 @@ void RedisClientManager::createRedisClients(
                 assert(idx == ioLoops[idx]->index());
                 LOG_TRACE << "create fast redis client for the thread " << idx;
                 c = std::make_shared<RedisClientLockFree>(
-                    trantor::InetAddress(redisInfo.addr_, redisInfo.port_),
+                    ultrantor::InetAddress(redisInfo.addr_, redisInfo.port_),
                     redisInfo.addr_,
                     redisInfo.connectionNumber_,
                     ioLoops[idx],
@@ -39,7 +39,7 @@ void RedisClientManager::createRedisClients(
         else
         {
             auto clientPtr = std::make_shared<RedisClientImpl>(
-                trantor::InetAddress(redisInfo.addr_, redisInfo.port_),
+                ultrantor::InetAddress(redisInfo.addr_, redisInfo.port_),
                 redisInfo.addr_,
                 redisInfo.connectionNumber_,
                 redisInfo.username_,

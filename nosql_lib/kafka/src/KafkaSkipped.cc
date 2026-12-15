@@ -1,6 +1,6 @@
 #include <drogon/nosql/KafkaConsumer.h>
 #include <drogon/nosql/KafkaProducer.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/utils/Logger.h>
 
 namespace drogon
 {
@@ -29,7 +29,7 @@ void KafkaProducer::flushAsync(KafkaFlushCallback callback)
 
 std::shared_ptr<KafkaConsumer> KafkaConsumer::newKafkaConsumer(
     const KafkaConsumerConfig &,
-    trantor::EventLoop *)
+    ultrantor::EventLoop *)
 {
     LOG_FATAL << "Kafka is not supported by drogon, please install the "
                  "librdkafka library (librdkafka-dev) first.";

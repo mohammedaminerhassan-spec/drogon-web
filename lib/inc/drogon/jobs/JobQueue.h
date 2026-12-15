@@ -17,7 +17,7 @@
 #if defined(__cpp_impl_coroutine)
 #include <drogon/nosql/RedisClient.h>
 #include <drogon/utils/coroutine.h>
-#include <trantor/net/EventLoop.h>
+#include <ultrantor/net/EventLoop.h>
 
 #include <atomic>
 #include <mutex>
@@ -151,7 +151,7 @@ class DROGON_EXPORT JobQueue
   public:
     JobQueue(std::shared_ptr<JobStore> store,
              JobQueueConfig config,
-             trantor::EventLoop *loop);
+             ultrantor::EventLoop *loop);
     ~JobQueue();
 
     JobQueue(const JobQueue &) = delete;

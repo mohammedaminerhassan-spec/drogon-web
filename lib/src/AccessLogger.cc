@@ -53,15 +53,15 @@ namespace
 {
 // One clock reading per log line, shared by the date and
 // processing-time formatters (saved/restored around nested calls).
-thread_local trantor::Date logNowStorage;
+thread_local ultrantor::Date logNowStorage;
 thread_local bool logNowValidStorage{false};
-trantor::Date currentLogNow()
+ultrantor::Date currentLogNow()
 {
-    return logNowValidStorage ? logNowStorage : trantor::Date::now();
+    return logNowValidStorage ? logNowStorage : ultrantor::Date::now();
 }
 // Formats "ip:port" exactly like InetAddress::toIpPort() without
 // allocating a std::string. Returns a view into buf.
-std::string_view formatIpPort(const trantor::InetAddress &addr,
+std::string_view formatIpPort(const ultrantor::InetAddress &addr,
                               char *buf,
                               std::size_t cap)
 {
@@ -134,13 +134,13 @@ void AccessLogger::initAndStart(const JsonValue &config)
     logFunctionMap_ = {{"$request_path", outputReqPath},
                        {"$path", outputReqPath},
                        {"$date",
-                        [this](trantor::LogStream &stream,
+                        [this](ultrantor::LogStream &stream,
                                const drogon::HttpRequestPtr &req,
                                const drogon::HttpResponsePtr &resp) {
                             outputDate(stream, req, resp);
                         }},
                        {"$request_date",
-                        [this](trantor::LogStream &stream,
+                        [this](ultrantor::LogStream &stream,
                                const drogon::HttpRequestPtr &req,
                                const drogon::HttpResponsePtr &resp) {
                             outputReqDate(stream, req, resp);
@@ -226,15 +226,15 @@ void AccessLogger::initAndStart(const JsonValue &config)
     }
 
 #ifdef DROGON_SPDLOG_SUPPORT
-    auto logWithSpdlog = trantor::Logger::hasSpdLogSupport() &&
+    auto logWithSpdlog = ultrantor::Logger::hasSpdLogSupport() &&
                          config.get("use_spdlog", false).asBool();
     if (logWithSpdlog)
     {
         logIndex_ = config.get("log_index", 0).asInt();
-        if (!trantor::Logger::getSpdLogger(logIndex_))
+        if (!ultrantor::Logger::getSpdLogger(logIndex_))
         {
-            trantor::Logger::enableSpdLog(logIndex_);
-            auto logger = trantor::Logger::getSpdLogger(logIndex_);
+            ultrantor::Logger::enableSpdLog(logIndex_);
+            auto logger = ultrantor::Logger::getSpdLogger(logIndex_);
             std::vector<spdlog::sink_ptr> sinks;
             while (!logPath.empty())
             {
@@ -301,7 +301,7 @@ void AccessLogger::initAndStart(const JsonValue &config)
         asyncFileLogger_.setFileName(fileName, extension, logPath);
         asyncFileLogger_.startLogging();
         logIndex_ = config.get("log_index", 0).asInt();
-        trantor::Logger::setOutputFunction(
+        ultrantor::Logger::setOutputFunction(
             [&](const char *msg, const uint64_t len) {
                 asyncFileLogger_.output(msg, len);
             },
@@ -338,7 +338,7 @@ void AccessLogger::shutdown()
 {
 }
 
-void AccessLogger::logging(trantor::LogStream &stream,
+void AccessLogger::logging(ultrantor::LogStream &stream,
                            const drogon::HttpRequestPtr &req,
                            const drogon::HttpResponsePtr &resp)
 {
@@ -346,7 +346,7 @@ void AccessLogger::logging(trantor::LogStream &stream,
     // currentLogNow() instead of calling Date::now() themselves.
     const auto savedNow = logNowStorage;
     const auto savedValid = logNowValidStorage;
-    logNowStorage = trantor::Date::now();
+    logNowStorage = ultrantor::Date::now();
     logNowValidStorage = true;
     const auto restoreNow = [&]() {
         logNowStorage = savedNow;
@@ -482,7 +482,7 @@ void AccessLogger::createLogFunctions(std::string format)
                 if (!rawString.empty())
                 {
                     logFunctions_.emplace_back(
-                        [rawString](trantor::LogStream &stream,
+                        [rawString](ultrantor::LogStream &stream,
                                     const drogon::HttpRequestPtr &,
                                     const drogon::HttpResponsePtr &) {
                             stream << rawString;
@@ -509,7 +509,7 @@ void AccessLogger::createLogFunctions(std::string format)
     {
         logFunctions_.emplace_back(
             [rawString =
-                 std::move(rawString)](trantor::LogStream &stream,
+                 std::move(rawString)](ultrantor::LogStream &stream,
                                        const drogon::HttpRequestPtr &,
                                        const drogon::HttpResponsePtr &) {
                 stream << rawString << "\n";
@@ -518,7 +518,7 @@ void AccessLogger::createLogFunctions(std::string format)
     else
     {
         logFunctions_.emplace_back(
-            [](trantor::LogStream &stream,
+            [](ultrantor::LogStream &stream,
                const drogon::HttpRequestPtr &,
                const drogon::HttpResponsePtr &) { stream << "\n"; });
     }
@@ -536,7 +536,7 @@ AccessLogger::LogFunction AccessLogger::newLogFunction(
     {
         auto headerName = placeholder.substr(6);
         return [headerName =
-                    std::move(headerName)](trantor::LogStream &stream,
+                    std::move(headerName)](ultrantor::LogStream &stream,
                                            const drogon::HttpRequestPtr &req,
                                            const drogon::HttpResponsePtr &) {
             outputReqHeader(stream, req, headerName);
@@ -546,7 +546,7 @@ AccessLogger::LogFunction AccessLogger::newLogFunction(
     {
         auto cookieName = placeholder.substr(8);
         return [cookieName =
-                    std::move(cookieName)](trantor::LogStream &stream,
+                    std::move(cookieName)](ultrantor::LogStream &stream,
                                            const drogon::HttpRequestPtr &req,
                                            const drogon::HttpResponsePtr &) {
             outputReqCookie(stream, req, cookieName);
@@ -556,27 +556,27 @@ AccessLogger::LogFunction AccessLogger::newLogFunction(
     {
         auto headerName = placeholder.substr(15);
         return [headerName = std::move(
-                    headerName)](trantor::LogStream &stream,
+                    headerName)](ultrantor::LogStream &stream,
                                  const drogon::HttpRequestPtr &,
                                  const drogon::HttpResponsePtr &resp) {
             outputRespHeader(stream, resp, headerName);
         };
     }
-    return [placeholder](trantor::LogStream &stream,
+    return [placeholder](ultrantor::LogStream &stream,
                          const drogon::HttpRequestPtr &,
                          const drogon::HttpResponsePtr &) {
         stream << placeholder;
     };
 }
 
-void AccessLogger::outputReqPath(trantor::LogStream &stream,
+void AccessLogger::outputReqPath(ultrantor::LogStream &stream,
                                  const drogon::HttpRequestPtr &req,
                                  const drogon::HttpResponsePtr &)
 {
     stream << req->path();
 }
 
-void AccessLogger::outputDate(trantor::LogStream &stream,
+void AccessLogger::outputDate(ultrantor::LogStream &stream,
                               const drogon::HttpRequestPtr &,
                               const drogon::HttpResponsePtr &) const
 {
@@ -607,7 +607,7 @@ void AccessLogger::outputDate(trantor::LogStream &stream,
     }
 }
 
-void AccessLogger::outputReqDate(trantor::LogStream &stream,
+void AccessLogger::outputReqDate(ultrantor::LogStream &stream,
                                  const drogon::HttpRequestPtr &req,
                                  const drogon::HttpResponsePtr &) const
 {
@@ -637,13 +637,13 @@ void AccessLogger::outputReqDate(trantor::LogStream &stream,
         }
     }
 }
-void AccessLogger::outputReqQuery(trantor::LogStream &stream,
+void AccessLogger::outputReqQuery(ultrantor::LogStream &stream,
                                   const drogon::HttpRequestPtr &req,
                                   const drogon::HttpResponsePtr &)
 {
     stream << req->query();
 }
-void AccessLogger::outputReqURL(trantor::LogStream &stream,
+void AccessLogger::outputReqURL(ultrantor::LogStream &stream,
                                 const drogon::HttpRequestPtr &req,
                                 const drogon::HttpResponsePtr &)
 {
@@ -657,13 +657,13 @@ void AccessLogger::outputReqURL(trantor::LogStream &stream,
         stream << req->path() << '?' << query;
     }
 }
-void AccessLogger::outputVersion(trantor::LogStream &stream,
+void AccessLogger::outputVersion(ultrantor::LogStream &stream,
                                  const drogon::HttpRequestPtr &req,
                                  const drogon::HttpResponsePtr &)
 {
     stream << req->versionString();
 }
-void AccessLogger::outputReqLine(trantor::LogStream &stream,
+void AccessLogger::outputReqLine(ultrantor::LogStream &stream,
                                  const drogon::HttpRequestPtr &req,
                                  const drogon::HttpResponsePtr &)
 {
@@ -680,7 +680,7 @@ void AccessLogger::outputReqLine(trantor::LogStream &stream,
     }
 }
 
-void AccessLogger::outputRemoteAddr(trantor::LogStream &stream,
+void AccessLogger::outputRemoteAddr(ultrantor::LogStream &stream,
                                     const drogon::HttpRequestPtr &req,
                                     const drogon::HttpResponsePtr &)
 {
@@ -693,7 +693,7 @@ void AccessLogger::outputRemoteAddr(trantor::LogStream &stream,
     stream.append(ipPort.data(), ipPort.size());
 }
 
-void AccessLogger::outputLocalAddr(trantor::LogStream &stream,
+void AccessLogger::outputLocalAddr(ultrantor::LogStream &stream,
                                    const drogon::HttpRequestPtr &req,
                                    const drogon::HttpResponsePtr &)
 {
@@ -703,28 +703,28 @@ void AccessLogger::outputLocalAddr(trantor::LogStream &stream,
     stream.append(ipPort.data(), ipPort.size());
 }
 
-void AccessLogger::outputReqLength(trantor::LogStream &stream,
+void AccessLogger::outputReqLength(ultrantor::LogStream &stream,
                                    const drogon::HttpRequestPtr &req,
                                    const drogon::HttpResponsePtr &)
 {
     stream << req->body().length();
 }
 
-void AccessLogger::outputRespLength(trantor::LogStream &stream,
+void AccessLogger::outputRespLength(ultrantor::LogStream &stream,
                                     const drogon::HttpRequestPtr &,
                                     const drogon::HttpResponsePtr &resp)
 {
     stream << resp->body().length();
 }
 
-void AccessLogger::outputMethod(trantor::LogStream &stream,
+void AccessLogger::outputMethod(ultrantor::LogStream &stream,
                                 const drogon::HttpRequestPtr &req,
                                 const drogon::HttpResponsePtr &)
 {
     stream << req->methodString();
 }
 
-void AccessLogger::outputThreadNumber(trantor::LogStream &stream,
+void AccessLogger::outputThreadNumber(ultrantor::LogStream &stream,
                                       const drogon::HttpRequestPtr &,
                                       const drogon::HttpResponsePtr &)
 {
@@ -761,38 +761,38 @@ void AccessLogger::outputThreadNumber(trantor::LogStream &stream,
 #endif
     stream << threadId_;
 }
-void AccessLogger::outputReqHeader(trantor::LogStream &stream,
+void AccessLogger::outputReqHeader(ultrantor::LogStream &stream,
                                    const drogon::HttpRequestPtr &req,
                                    const std::string &headerName)
 {
     stream << headerName << ": " << req->getHeader(headerName);
 }
-void AccessLogger::outputReqCookie(trantor::LogStream &stream,
+void AccessLogger::outputReqCookie(ultrantor::LogStream &stream,
                                    const drogon::HttpRequestPtr &req,
                                    const std::string &cookie)
 {
     stream << "(cookie)" << cookie << "=" << req->getCookie(cookie);
 }
-void AccessLogger::outputRespHeader(trantor::LogStream &stream,
+void AccessLogger::outputRespHeader(ultrantor::LogStream &stream,
                                     const drogon::HttpResponsePtr &resp,
                                     const std::string &headerName)
 {
     stream << headerName << ": " << resp->getHeader(headerName);
 }
-void AccessLogger::outputStatusString(trantor::LogStream &stream,
+void AccessLogger::outputStatusString(ultrantor::LogStream &stream,
                                       const drogon::HttpRequestPtr &,
                                       const drogon::HttpResponsePtr &resp)
 {
     int code = resp->getStatusCode();
     stream << code << " " << statusCodeToString(code);
 }
-void AccessLogger::outputStatusCode(trantor::LogStream &stream,
+void AccessLogger::outputStatusCode(ultrantor::LogStream &stream,
                                     const drogon::HttpRequestPtr &,
                                     const drogon::HttpResponsePtr &resp)
 {
     stream << resp->getStatusCode();
 }
-void AccessLogger::outputProcessingTime(trantor::LogStream &stream,
+void AccessLogger::outputProcessingTime(ultrantor::LogStream &stream,
                                         const drogon::HttpRequestPtr &req,
                                         const drogon::HttpResponsePtr &)
 {
@@ -803,7 +803,7 @@ void AccessLogger::outputProcessingTime(trantor::LogStream &stream,
     auto seconds = static_cast<double>(duration) / 1000000.0;
     stream << seconds;
 }
-void AccessLogger::outputRespContentType(trantor::LogStream &stream,
+void AccessLogger::outputRespContentType(ultrantor::LogStream &stream,
                                          const drogon::HttpRequestPtr &,
                                          const drogon::HttpResponsePtr &resp)
 {

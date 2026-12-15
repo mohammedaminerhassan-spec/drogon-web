@@ -23,7 +23,7 @@ bool hasValidSessionIdChars(std::string_view id)
 }
 
 SessionManager::SessionManager(
-    trantor::EventLoop *loop,
+    ultrantor::EventLoop *loop,
     size_t timeout,
     const std::vector<AdviceStartSessionCallback> &startAdvices,
     const std::vector<AdviceDestroySessionCallback> &destroyAdvices,

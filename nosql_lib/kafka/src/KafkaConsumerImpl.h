@@ -2,8 +2,8 @@
 
 #include "KafkaImplCommon.h"
 #include <drogon/nosql/KafkaConsumer.h>
-#include <trantor/net/EventLoop.h>
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/net/EventLoop.h>
+#include <ultrantor/utils/NonCopyable.h>
 #include <atomic>
 #include <map>
 #include <memory>
@@ -18,7 +18,7 @@ namespace nosql
 {
 class KafkaConsumerImpl final
     : public KafkaConsumer,
-      public trantor::NonCopyable,
+      public ultrantor::NonCopyable,
       public std::enable_shared_from_this<KafkaConsumerImpl>
 {
     friend void kafkaRebalanceTrampoline(
@@ -34,7 +34,7 @@ class KafkaConsumerImpl final
 
   public:
     KafkaConsumerImpl(const KafkaConsumerConfig &config,
-                      trantor::EventLoop *loop);
+                      ultrantor::EventLoop *loop);
     ~KafkaConsumerImpl() override;
 
     void subscribe(const std::vector<std::string> &topics) override;
@@ -72,7 +72,7 @@ class KafkaConsumerImpl final
                          const rd_kafka_topic_partition_list_t *partitions);
 
     kafka_internal::RdKafkaPtr rk_;
-    trantor::EventLoop *loop_{nullptr};
+    ultrantor::EventLoop *loop_{nullptr};
     int pollTimeoutMs_{100};
 
     std::mutex mutex_;

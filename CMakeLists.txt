@@ -146,7 +146,7 @@ endif ()
 target_include_directories(
         ${PROJECT_NAME}
         PUBLIC
-        $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/trantor>)
+        $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/ultrantor>)
 target_include_directories(
     ${PROJECT_NAME}
     PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib/inc>
@@ -173,34 +173,34 @@ if (WIN32)
 endif (WIN32)
 
 add_library(Drogon::Drogon ALIAS ${PROJECT_NAME})
-set(TRANTOR_DIR ${PROJECT_SOURCE_DIR}/trantor)
+set(ULTRANTOR_DIR ${PROJECT_SOURCE_DIR}/ultrantor)
 option(BUILD_C-ARES "Build C-ARES" ON)
-set(TRANTOR_USE_TLS
+set(ULTRANTOR_USE_TLS
     ""
-    CACHE STRING "TLS provider for trantor. Valid options are 'openssl', 'botan', 'none' or '' (auto-detect)"
+    CACHE STRING "TLS provider for ultrantor. Valid options are 'openssl', 'botan', 'none' or '' (auto-detect)"
 )
 set_property(
-  CACHE TRANTOR_USE_TLS
+  CACHE ULTRANTOR_USE_TLS
   PROPERTY STRINGS
            ""
            openssl
            botan
            none
 )
-list(APPEND CMAKE_MODULE_PATH ${TRANTOR_DIR}/cmake_modules/)
+list(APPEND CMAKE_MODULE_PATH ${ULTRANTOR_DIR}/cmake_modules/)
 
-set(TRANTOR_MAJOR_VERSION 1)
-set(TRANTOR_MINOR_VERSION 5)
-set(TRANTOR_PATCH_VERSION 29)
-set(TRANTOR_VERSION ${TRANTOR_MAJOR_VERSION}.${TRANTOR_MINOR_VERSION}.${TRANTOR_PATCH_VERSION})
+set(ULTRANTOR_MAJOR_VERSION 1)
+set(ULTRANTOR_MINOR_VERSION 5)
+set(ULTRANTOR_PATCH_VERSION 29)
+set(ULTRANTOR_VERSION ${ULTRANTOR_MAJOR_VERSION}.${ULTRANTOR_MINOR_VERSION}.${ULTRANTOR_PATCH_VERSION})
 
-set(DEF_INSTALL_TRANTOR_CMAKE_DIR ${CMAKE_INSTALL_LIBDIR}/cmake/Trantor)
-set(INSTALL_TRANTOR_CMAKE_DIR
-    ${DEF_INSTALL_TRANTOR_CMAKE_DIR}
+set(DEF_INSTALL_ULTRANTOR_CMAKE_DIR ${CMAKE_INSTALL_LIBDIR}/cmake/Ulultrantor)
+set(INSTALL_ULTRANTOR_CMAKE_DIR
+    ${DEF_INSTALL_ULTRANTOR_CMAKE_DIR}
     CACHE PATH "Installation directory for cmake files"
 )
 
-add_library(trantor)
+add_library(ultrantor)
 if(BUILD_SHARED_LIBS)
   list(
     FIND
@@ -212,14 +212,14 @@ if(BUILD_SHARED_LIBS)
     set(CMAKE_INSTALL_RPATH "${CMAKE_INSTALL_PREFIX}/${INSTALL_LIB_DIR}")
   endif("${isSystemDir}" STREQUAL "-1")
   set_target_properties(
-    trantor
+    ultrantor
     PROPERTIES VERSION
-               ${TRANTOR_VERSION}
+               ${ULTRANTOR_VERSION}
                SOVERSION
-               ${TRANTOR_MAJOR_VERSION}
+               ${ULTRANTOR_MAJOR_VERSION}
   )
   if(CMAKE_CXX_COMPILER_ID MATCHES MSVC)
-    target_compile_options(trantor PUBLIC /wd4251 /wd4275)
+    target_compile_options(ultrantor PUBLIC /wd4251 /wd4275)
   endif()
 endif(BUILD_SHARED_LIBS)
 if(MSVC AND MSVC_VERSION GREATER_EQUAL 1914)
@@ -232,75 +232,79 @@ if(NOT
    "Windows"
    AND CMAKE_CXX_COMPILER_ID MATCHES Clang|GNU
 )
-  target_compile_options(trantor PRIVATE -Wall -Wextra -Werror)
+  target_compile_options(ultrantor PRIVATE -Wall -Wextra -Werror)
 endif()
 
 if(${CMAKE_SYSTEM_NAME} STREQUAL "Haiku")
-  target_link_libraries(trantor PRIVATE network)
+  target_link_libraries(ultrantor PRIVATE network)
 endif()
 
 include(GenerateExportHeader)
-file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/trantor/exports/trantor)
-generate_export_header(trantor EXPORT_FILE_NAME ${CMAKE_CURRENT_BINARY_DIR}/trantor/exports/trantor/exports.h)
+file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/ultrantor/exports/ultrantor)
+generate_export_header(ultrantor EXPORT_FILE_NAME ${CMAKE_CURRENT_BINARY_DIR}/ultrantor/exports/ultrantor/exports.h)
 target_include_directories(
-  trantor
-  PUBLIC $<BUILD_INTERFACE:${TRANTOR_DIR}> $<INSTALL_INTERFACE:${INSTALL_INCLUDE_DIR}>
-         $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/trantor/exports>
-  PRIVATE ${TRANTOR_DIR}
-          ${TRANTOR_DIR}/trantor/utils
-          ${TRANTOR_DIR}/trantor/net
-          ${TRANTOR_DIR}/trantor/net/inner
+  ultrantor
+  PUBLIC $<BUILD_INTERFACE:${ULTRANTOR_DIR}> $<INSTALL_INTERFACE:${INSTALL_INCLUDE_DIR}>
+         $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/ultrantor/exports>
+  PRIVATE ${ULTRANTOR_DIR}
+          ${ULTRANTOR_DIR}/ultrantor/utils
+          ${ULTRANTOR_DIR}/ultrantor/net
+          ${ULTRANTOR_DIR}/ultrantor/net/inner
 )
 
 if(MINGW)
-  target_compile_definitions(trantor PUBLIC -D_WIN32_WINNT=0x0601)
+  target_compile_definitions(ultrantor PUBLIC -D_WIN32_WINNT=0x0601)
 endif(MINGW)
 
-set(TRANTOR_SOURCES
-    ${TRANTOR_DIR}/trantor/utils/AsyncFileLogger.cc
-    ${TRANTOR_DIR}/trantor/utils/ConcurrentTaskQueue.cc
-    ${TRANTOR_DIR}/trantor/utils/Date.cc
-    ${TRANTOR_DIR}/trantor/utils/LogStream.cc
-    ${TRANTOR_DIR}/trantor/utils/Logger.cc
-    ${TRANTOR_DIR}/trantor/utils/MsgBuffer.cc
-    ${TRANTOR_DIR}/trantor/utils/SerialTaskQueue.cc
-    ${TRANTOR_DIR}/trantor/utils/TimingWheel.cc
-    ${TRANTOR_DIR}/trantor/utils/Utilities.cc
-    ${TRANTOR_DIR}/trantor/net/EventLoop.cc
-    ${TRANTOR_DIR}/trantor/net/EventLoopThread.cc
-    ${TRANTOR_DIR}/trantor/net/EventLoopThreadPool.cc
-    ${TRANTOR_DIR}/trantor/net/InetAddress.cc
-    ${TRANTOR_DIR}/trantor/net/TcpClient.cc
-    ${TRANTOR_DIR}/trantor/net/TcpServer.cc
-    ${TRANTOR_DIR}/trantor/net/Channel.cc
-    ${TRANTOR_DIR}/trantor/net/TcpConnection.cc
-    ${TRANTOR_DIR}/trantor/net/inner/Acceptor.cc
-    ${TRANTOR_DIR}/trantor/net/inner/Connector.cc
-    ${TRANTOR_DIR}/trantor/net/inner/Poller.cc
-    ${TRANTOR_DIR}/trantor/net/inner/Socket.cc
-    ${TRANTOR_DIR}/trantor/net/inner/MemBufferNode.cc
-    ${TRANTOR_DIR}/trantor/net/inner/StreamBufferNode.cc
-    ${TRANTOR_DIR}/trantor/net/inner/AsyncStreamBufferNode.cc
-    ${TRANTOR_DIR}/trantor/net/inner/TcpConnectionImpl.cc
-    ${TRANTOR_DIR}/trantor/net/inner/Timer.cc
-    ${TRANTOR_DIR}/trantor/net/inner/TimerQueue.cc
-    ${TRANTOR_DIR}/trantor/net/inner/poller/EpollPoller.cc
-    ${TRANTOR_DIR}/trantor/net/inner/poller/PollPoller.cc
-    ${TRANTOR_DIR}/trantor/net/inner/poller/KqueuePoller.cc
+set(ULTRANTOR_SOURCES
+    ${ULTRANTOR_DIR}/ultrantor/utils/AsyncFileLogger.cc
+    ${ULTRANTOR_DIR}/ultrantor/utils/ConcurrentTaskQueue.cc
+    ${ULTRANTOR_DIR}/ultrantor/utils/Date.cc
+    ${ULTRANTOR_DIR}/ultrantor/utils/LogStream.cc
+    ${ULTRANTOR_DIR}/ultrantor/utils/Logger.cc
+    ${ULTRANTOR_DIR}/ultrantor/utils/MsgBuffer.cc
+    ${ULTRANTOR_DIR}/ultrantor/utils/SerialTaskQueue.cc
+    ${ULTRANTOR_DIR}/ultrantor/utils/TimingWheel.cc
+    ${ULTRANTOR_DIR}/ultrantor/utils/Utilities.cc
+    ${ULTRANTOR_DIR}/ultrantor/net/EventLoop.cc
+    ${ULTRANTOR_DIR}/ultrantor/net/EventLoopThread.cc
+    ${ULTRANTOR_DIR}/ultrantor/net/EventLoopThreadPool.cc
+    ${ULTRANTOR_DIR}/ultrantor/net/InetAddress.cc
+    ${ULTRANTOR_DIR}/ultrantor/net/TcpClient.cc
+    ${ULTRANTOR_DIR}/ultrantor/net/TcpServer.cc
+    ${ULTRANTOR_DIR}/ultrantor/net/Channel.cc
+    ${ULTRANTOR_DIR}/ultrantor/net/TcpConnection.cc
+    ${ULTRANTOR_DIR}/ultrantor/net/inner/Acceptor.cc
+    ${ULTRANTOR_DIR}/ultrantor/net/inner/Connector.cc
+    ${ULTRANTOR_DIR}/ultrantor/net/inner/Poller.cc
+    ${ULTRANTOR_DIR}/ultrantor/net/inner/Socket.cc
+    ${ULTRANTOR_DIR}/ultrantor/net/inner/MemBufferNode.cc
+    ${ULTRANTOR_DIR}/ultrantor/net/inner/StreamBufferNode.cc
+    ${ULTRANTOR_DIR}/ultrantor/net/inner/AsyncStreamBufferNode.cc
+    ${ULTRANTOR_DIR}/ultrantor/net/inner/TcpConnectionImpl.cc
+    ${ULTRANTOR_DIR}/ultrantor/net/inner/Timer.cc
+    ${ULTRANTOR_DIR}/ultrantor/net/inner/TimerQueue.cc
+    ${ULTRANTOR_DIR}/ultrantor/net/inner/poller/EpollPoller.cc
+    ${ULTRANTOR_DIR}/ultrantor/net/inner/poller/PollPoller.cc
+    ${ULTRANTOR_DIR}/ultrantor/net/inner/poller/KqueuePoller.cc
+    ${ULTRANTOR_DIR}/ultrantor/http/HttpParser.cc
+    ${ULTRANTOR_DIR}/ultrantor/http/HttpServer.cc
+    ${ULTRANTOR_DIR}/ultrantor/http/HttpClient.cc
+    ${ULTRANTOR_DIR}/ultrantor/websocket/WebSocketCodec.cc
 )
-set(trantor_private_headers
-    ${TRANTOR_DIR}/trantor/net/inner/Acceptor.h
-    ${TRANTOR_DIR}/trantor/net/inner/Connector.h
-    ${TRANTOR_DIR}/trantor/net/inner/Poller.h
-    ${TRANTOR_DIR}/trantor/net/inner/Socket.h
-    ${TRANTOR_DIR}/trantor/net/inner/TcpConnectionImpl.h
-    ${TRANTOR_DIR}/trantor/net/inner/Timer.h
-    ${TRANTOR_DIR}/trantor/net/inner/TimerQueue.h
-    ${TRANTOR_DIR}/trantor/net/inner/poller/EpollPoller.h
-    ${TRANTOR_DIR}/trantor/net/inner/poller/PollPoller.h
-    ${TRANTOR_DIR}/trantor/net/inner/poller/KqueuePoller.h
+set(ultrantor_private_headers
+    ${ULTRANTOR_DIR}/ultrantor/net/inner/Acceptor.h
+    ${ULTRANTOR_DIR}/ultrantor/net/inner/Connector.h
+    ${ULTRANTOR_DIR}/ultrantor/net/inner/Poller.h
+    ${ULTRANTOR_DIR}/ultrantor/net/inner/Socket.h
+    ${ULTRANTOR_DIR}/ultrantor/net/inner/TcpConnectionImpl.h
+    ${ULTRANTOR_DIR}/ultrantor/net/inner/Timer.h
+    ${ULTRANTOR_DIR}/ultrantor/net/inner/TimerQueue.h
+    ${ULTRANTOR_DIR}/ultrantor/net/inner/poller/EpollPoller.h
+    ${ULTRANTOR_DIR}/ultrantor/net/inner/poller/PollPoller.h
+    ${ULTRANTOR_DIR}/ultrantor/net/inner/poller/KqueuePoller.h
 )
-set(TRANTOR_SOURCES ${TRANTOR_SOURCES} ${TRANTOR_DIR}/trantor/net/inner/FileBufferNodeUnix.cc)
+set(ULTRANTOR_SOURCES ${ULTRANTOR_SOURCES} ${ULTRANTOR_DIR}/ultrantor/net/inner/FileBufferNodeUnix.cc)
 if(DROGON_USE_IO_URING)
     if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
         message(WARNING "DROGON_USE_IO_URING requires Linux (got ${CMAKE_SYSTEM_NAME}); disabling the io_uring poller")
@@ -333,12 +337,12 @@ if(DROGON_USE_IO_URING)
                 set(_drogon_uring_target drogon_uring_lib)
             endif()
         endif()
-        if(_drogon_uring_target AND EXISTS ${TRANTOR_DIR}/trantor/net/inner/poller/IoUringPoller.cc)
-            target_compile_definitions(trantor PRIVATE TRANTOR_USE_IO_URING)
-            target_link_libraries(trantor PRIVATE ${_drogon_uring_target})
-            set(TRANTOR_SOURCES ${TRANTOR_SOURCES} ${TRANTOR_DIR}/trantor/net/inner/poller/IoUringPoller.cc)
-            if(EXISTS ${TRANTOR_DIR}/trantor/net/inner/poller/IoUringPoller.h)
-                set(trantor_private_headers ${trantor_private_headers} ${TRANTOR_DIR}/trantor/net/inner/poller/IoUringPoller.h)
+        if(_drogon_uring_target AND EXISTS ${ULTRANTOR_DIR}/ultrantor/net/inner/poller/IoUringPoller.cc)
+            target_compile_definitions(ultrantor PRIVATE ULTRANTOR_USE_IO_URING)
+            target_link_libraries(ultrantor PRIVATE ${_drogon_uring_target})
+            set(ULTRANTOR_SOURCES ${ULTRANTOR_SOURCES} ${ULTRANTOR_DIR}/ultrantor/net/inner/poller/IoUringPoller.cc)
+            if(EXISTS ${ULTRANTOR_DIR}/ultrantor/net/inner/poller/IoUringPoller.h)
+                set(ultrantor_private_headers ${ultrantor_private_headers} ${ULTRANTOR_DIR}/ultrantor/net/inner/poller/IoUringPoller.h)
             endif()
             message(STATUS "io_uring poller enabled (liburing via ${_drogon_uring_target})")
         else()
@@ -443,80 +447,80 @@ set(VALID_TLS_PROVIDERS "openssl" "botan" "none")
 list(
   FIND
   VALID_TLS_PROVIDERS
-  "${TRANTOR_USE_TLS}"
+  "${ULTRANTOR_USE_TLS}"
   PREFERED_TLS_IDX
 )
 if(PREFERED_TLS_IDX EQUAL -1
    AND NOT
-       TRANTOR_USE_TLS
+       ULTRANTOR_USE_TLS
        STREQUAL
        ""
 )
-  message(FATAL_ERROR "Invalid TLS provider: ${TRANTOR_USE_TLS}\n" "Valid TLS providers are: ${VALID_TLS_PROVIDERS}")
+  message(FATAL_ERROR "Invalid TLS provider: ${ULTRANTOR_USE_TLS}\n" "Valid TLS providers are: ${VALID_TLS_PROVIDERS}")
 endif()
 
-set(TRANTOR_TLS_PROVIDER "None")
-if(TRANTOR_USE_TLS STREQUAL "openssl" OR TRANTOR_USE_TLS STREQUAL "")
+set(ULTRANTOR_TLS_PROVIDER "None")
+if(ULTRANTOR_USE_TLS STREQUAL "openssl" OR ULTRANTOR_USE_TLS STREQUAL "")
   find_package(OpenSSL)
   if(OpenSSL_FOUND)
-    target_link_libraries(trantor PRIVATE OpenSSL::SSL OpenSSL::Crypto)
-    target_compile_definitions(trantor PRIVATE USE_OPENSSL)
-    set(TRANTOR_TLS_PROVIDER "OpenSSL")
+    target_link_libraries(ultrantor PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    target_compile_definitions(ultrantor PRIVATE USE_OPENSSL)
+    set(ULTRANTOR_TLS_PROVIDER "OpenSSL")
 
-    set(TRANTOR_SOURCES ${TRANTOR_SOURCES} ${TRANTOR_DIR}/trantor/net/inner/tlsprovider/OpenSSLProvider.cc
-                        ${TRANTOR_DIR}/trantor/utils/crypto/openssl.cc
+    set(ULTRANTOR_SOURCES ${ULTRANTOR_SOURCES} ${ULTRANTOR_DIR}/ultrantor/net/inner/tlsprovider/OpenSSLProvider.cc
+                        ${ULTRANTOR_DIR}/ultrantor/utils/crypto/openssl.cc
     )
-  elseif(TRANTOR_USE_TLS STREQUAL "openssl")
+  elseif(ULTRANTOR_USE_TLS STREQUAL "openssl")
     message(FATAL_ERROR "Requested OpenSSL TLS provider but OpenSSL was not found")
   endif()
 endif()
 
-if(TRANTOR_TLS_PROVIDER STREQUAL "None" AND (TRANTOR_USE_TLS STREQUAL "botan" OR TRANTOR_USE_TLS STREQUAL ""))
+if(ULTRANTOR_TLS_PROVIDER STREQUAL "None" AND (ULTRANTOR_USE_TLS STREQUAL "botan" OR ULTRANTOR_USE_TLS STREQUAL ""))
   find_package(Botan)
   if(Botan_FOUND)
-    target_compile_definitions(trantor PRIVATE USE_BOTAN)
-    target_link_libraries(trantor PRIVATE Botan::Botan)
+    target_compile_definitions(ultrantor PRIVATE USE_BOTAN)
+    target_link_libraries(ultrantor PRIVATE Botan::Botan)
     if(CMAKE_CXX_COMPILER_ID MATCHES Clang|GNU)
-      target_compile_options(trantor PRIVATE -Wno-deprecated)
+      target_compile_options(ultrantor PRIVATE -Wno-deprecated)
     endif()
-    set(TRANTOR_TLS_PROVIDER "Botan")
+    set(ULTRANTOR_TLS_PROVIDER "Botan")
 
-    set(TRANTOR_SOURCES ${TRANTOR_SOURCES} ${TRANTOR_DIR}/trantor/net/inner/tlsprovider/BotanTLSProvider.cc
-                        ${TRANTOR_DIR}/trantor/utils/crypto/botan.cc
+    set(ULTRANTOR_SOURCES ${ULTRANTOR_SOURCES} ${ULTRANTOR_DIR}/ultrantor/net/inner/tlsprovider/BotanTLSProvider.cc
+                        ${ULTRANTOR_DIR}/ultrantor/utils/crypto/botan.cc
     )
-  elseif(TRANTOR_USE_TLS STREQUAL "botan")
+  elseif(ULTRANTOR_USE_TLS STREQUAL "botan")
     message(FATAL_ERROR "Requested Botan TLS provider but Botan was not found")
   endif()
 endif()
-set(TRANTOR_SOURCES
-    ${TRANTOR_SOURCES}
-    ${TRANTOR_DIR}/trantor/utils/crypto/blake3.cc
+set(ULTRANTOR_SOURCES
+    ${ULTRANTOR_SOURCES}
+    ${ULTRANTOR_DIR}/ultrantor/utils/crypto/blake3.cc
 )
-set(trantor_private_headers
-    ${trantor_private_headers}
-    ${TRANTOR_DIR}/trantor/utils/crypto/blake3.h
+set(ultrantor_private_headers
+    ${ultrantor_private_headers}
+    ${ULTRANTOR_DIR}/ultrantor/utils/crypto/blake3.h
 )
 
-if(TRANTOR_TLS_PROVIDER STREQUAL "None")
-  set(TRANTOR_SOURCES
-      ${TRANTOR_SOURCES}
-      ${TRANTOR_DIR}/trantor/utils/crypto/sha3.cc
-      ${TRANTOR_DIR}/trantor/utils/crypto/md5.cc
-      ${TRANTOR_DIR}/trantor/utils/crypto/sha1.cc
-      ${TRANTOR_DIR}/trantor/utils/crypto/sha256.cc
-      ${TRANTOR_DIR}/trantor/utils/crypto/blake2.cc
+if(ULTRANTOR_TLS_PROVIDER STREQUAL "None")
+  set(ULTRANTOR_SOURCES
+      ${ULTRANTOR_SOURCES}
+      ${ULTRANTOR_DIR}/ultrantor/utils/crypto/sha3.cc
+      ${ULTRANTOR_DIR}/ultrantor/utils/crypto/md5.cc
+      ${ULTRANTOR_DIR}/ultrantor/utils/crypto/sha1.cc
+      ${ULTRANTOR_DIR}/ultrantor/utils/crypto/sha256.cc
+      ${ULTRANTOR_DIR}/ultrantor/utils/crypto/blake2.cc
   )
-  set(trantor_private_headers
-      ${trantor_private_headers}
-      ${TRANTOR_DIR}/trantor/utils/crypto/sha3.h
-      ${TRANTOR_DIR}/trantor/utils/crypto/md5.h
-      ${TRANTOR_DIR}/trantor/utils/crypto/sha1.h
-      ${TRANTOR_DIR}/trantor/utils/crypto/sha256.h
+  set(ultrantor_private_headers
+      ${ultrantor_private_headers}
+      ${ULTRANTOR_DIR}/ultrantor/utils/crypto/sha3.h
+      ${ULTRANTOR_DIR}/ultrantor/utils/crypto/md5.h
+      ${ULTRANTOR_DIR}/ultrantor/utils/crypto/sha1.h
+      ${ULTRANTOR_DIR}/ultrantor/utils/crypto/sha256.h
   )
 endif()
 
-message(STATUS "Trantor using SSL library: ${TRANTOR_TLS_PROVIDER}")
-target_compile_definitions(trantor PRIVATE TRANTOR_TLS_PROVIDER=${TRANTOR_TLS_PROVIDER})
+message(STATUS "Ulultrantor using SSL library: ${ULTRANTOR_TLS_PROVIDER}")
+target_compile_definitions(ultrantor PRIVATE ULTRANTOR_TLS_PROVIDER=${ULTRANTOR_TLS_PROVIDER})
 
 set(HAVE_SPDLOG NO)
 if(USE_SPDLOG)
@@ -527,8 +531,8 @@ if(USE_SPDLOG)
   endif(spdlog_FOUND)
 endif(USE_SPDLOG)
 if(HAVE_SPDLOG)
-  target_link_libraries(trantor PUBLIC spdlog::spdlog_header_only)
-  target_compile_definitions(trantor PUBLIC TRANTOR_SPDLOG_SUPPORT SPDLOG_FMT_EXTERNAL_HO FMT_HEADER_ONLY)
+  target_link_libraries(ultrantor PUBLIC spdlog::spdlog_header_only)
+  target_compile_definitions(ultrantor PUBLIC ULTRANTOR_SPDLOG_SUPPORT SPDLOG_FMT_EXTERNAL_HO FMT_HEADER_ONLY)
 endif(HAVE_SPDLOG)
 
 set(HAVE_C-ARES NO)
@@ -542,30 +546,30 @@ endif()
 
 if(HAVE_C-ARES)
   if(NOT BUILD_SHARED_LIBS)
-    target_compile_definitions(trantor PRIVATE CARES_STATICLIB)
+    target_compile_definitions(ultrantor PRIVATE CARES_STATICLIB)
   endif()
-  target_link_libraries(trantor PRIVATE c-ares_lib)
-  set(TRANTOR_SOURCES ${TRANTOR_SOURCES} ${TRANTOR_DIR}/trantor/net/inner/AresResolver.cc)
-  set(trantor_private_headers ${trantor_private_headers} ${TRANTOR_DIR}/trantor/net/inner/AresResolver.h)
+  target_link_libraries(ultrantor PRIVATE c-ares_lib)
+  set(ULTRANTOR_SOURCES ${ULTRANTOR_SOURCES} ${ULTRANTOR_DIR}/ultrantor/net/inner/AresResolver.cc)
+  set(ultrantor_private_headers ${ultrantor_private_headers} ${ULTRANTOR_DIR}/ultrantor/net/inner/AresResolver.h)
   if(APPLE)
-    target_link_libraries(trantor PRIVATE resolv)
+    target_link_libraries(ultrantor PRIVATE resolv)
   elseif(WIN32)
-    target_link_libraries(trantor PRIVATE iphlpapi)
+    target_link_libraries(ultrantor PRIVATE iphlpapi)
   endif()
 else()
-  set(TRANTOR_SOURCES ${TRANTOR_SOURCES} ${TRANTOR_DIR}/trantor/net/inner/NormalResolver.cc)
-  set(trantor_private_headers ${trantor_private_headers} ${TRANTOR_DIR}/trantor/net/inner/NormalResolver.h)
+  set(ULTRANTOR_SOURCES ${ULTRANTOR_SOURCES} ${ULTRANTOR_DIR}/ultrantor/net/inner/NormalResolver.cc)
+  set(ultrantor_private_headers ${ultrantor_private_headers} ${ULTRANTOR_DIR}/ultrantor/net/inner/NormalResolver.h)
 endif()
 
 find_package(Threads)
-target_link_libraries(trantor PUBLIC Threads::Threads)
+target_link_libraries(ultrantor PUBLIC Threads::Threads)
 if(WIN32)
-  target_link_libraries(trantor PRIVATE ws2_32 rpcrt4)
+  target_link_libraries(ultrantor PRIVATE ws2_32 rpcrt4)
   if(OpenSSL_FOUND)
-    target_link_libraries(trantor PRIVATE crypt32 secur32)
+    target_link_libraries(ultrantor PRIVATE crypt32 secur32)
   endif(OpenSSL_FOUND)
 elseif(NOT ANDROID)
-  target_link_libraries(trantor PRIVATE pthread $<$<PLATFORM_ID:SunOS>:socket>)
+  target_link_libraries(ultrantor PRIVATE pthread $<$<PLATFORM_ID:SunOS>:socket>)
 endif(WIN32)
 
 file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/test_atomic.cpp "#include <atomic>\n"
@@ -573,102 +577,102 @@ file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/test_atomic.cpp "#include <atomic>\n"
 )
 try_compile(ATOMIC_WITHOUT_LINKING ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_BINARY_DIR}/test_atomic.cpp)
 if(NOT ATOMIC_WITHOUT_LINKING)
-  target_link_libraries(trantor PUBLIC atomic)
+  target_link_libraries(ultrantor PUBLIC atomic)
 endif()
 file(REMOVE ${CMAKE_CURRENT_BINARY_DIR}/test_atomic.cpp)
-set_target_properties(trantor PROPERTIES CXX_STANDARD ${DROGON_CXX_STANDARD})
-set_target_properties(trantor PROPERTIES CXX_STANDARD_REQUIRED ON)
-set_target_properties(trantor PROPERTIES CXX_EXTENSIONS ON)
-set_target_properties(trantor PROPERTIES EXPORT_NAME Trantor)
+set_target_properties(ultrantor PROPERTIES CXX_STANDARD ${DROGON_CXX_STANDARD})
+set_target_properties(ultrantor PROPERTIES CXX_STANDARD_REQUIRED ON)
+set_target_properties(ultrantor PROPERTIES CXX_EXTENSIONS ON)
+set_target_properties(ultrantor PROPERTIES EXPORT_NAME Ulultrantor)
 
-set(trantor_public_net_headers
-    ${TRANTOR_DIR}/trantor/net/EventLoop.h
-    ${TRANTOR_DIR}/trantor/net/EventLoopThread.h
-    ${TRANTOR_DIR}/trantor/net/EventLoopThreadPool.h
-    ${TRANTOR_DIR}/trantor/net/InetAddress.h
-    ${TRANTOR_DIR}/trantor/net/TcpClient.h
-    ${TRANTOR_DIR}/trantor/net/TcpConnection.h
-    ${TRANTOR_DIR}/trantor/net/TcpServer.h
-    ${TRANTOR_DIR}/trantor/net/AsyncStream.h
-    ${TRANTOR_DIR}/trantor/net/callbacks.h
-    ${TRANTOR_DIR}/trantor/net/Resolver.h
-    ${TRANTOR_DIR}/trantor/net/Channel.h
-    ${TRANTOR_DIR}/trantor/net/Certificate.h
-    ${TRANTOR_DIR}/trantor/net/TLSPolicy.h
+set(ultrantor_public_net_headers
+    ${ULTRANTOR_DIR}/ultrantor/net/EventLoop.h
+    ${ULTRANTOR_DIR}/ultrantor/net/EventLoopThread.h
+    ${ULTRANTOR_DIR}/ultrantor/net/EventLoopThreadPool.h
+    ${ULTRANTOR_DIR}/ultrantor/net/InetAddress.h
+    ${ULTRANTOR_DIR}/ultrantor/net/TcpClient.h
+    ${ULTRANTOR_DIR}/ultrantor/net/TcpConnection.h
+    ${ULTRANTOR_DIR}/ultrantor/net/TcpServer.h
+    ${ULTRANTOR_DIR}/ultrantor/net/AsyncStream.h
+    ${ULTRANTOR_DIR}/ultrantor/net/callbacks.h
+    ${ULTRANTOR_DIR}/ultrantor/net/Resolver.h
+    ${ULTRANTOR_DIR}/ultrantor/net/Channel.h
+    ${ULTRANTOR_DIR}/ultrantor/net/Certificate.h
+    ${ULTRANTOR_DIR}/ultrantor/net/TLSPolicy.h
 )
 
-set(trantor_public_utils_headers
-    ${TRANTOR_DIR}/trantor/utils/AsyncFileLogger.h
-    ${TRANTOR_DIR}/trantor/utils/ConcurrentTaskQueue.h
-    ${TRANTOR_DIR}/trantor/utils/Date.h
-    ${TRANTOR_DIR}/trantor/utils/Funcs.h
-    ${TRANTOR_DIR}/trantor/utils/LockFreeQueue.h
-    ${TRANTOR_DIR}/trantor/utils/LogStream.h
-    ${TRANTOR_DIR}/trantor/utils/Logger.h
-    ${TRANTOR_DIR}/trantor/utils/MsgBuffer.h
-    ${TRANTOR_DIR}/trantor/utils/NonCopyable.h
-    ${TRANTOR_DIR}/trantor/utils/ObjectPool.h
-    ${TRANTOR_DIR}/trantor/utils/SerialTaskQueue.h
-    ${TRANTOR_DIR}/trantor/utils/TaskQueue.h
-    ${TRANTOR_DIR}/trantor/utils/TimingWheel.h
-    ${TRANTOR_DIR}/trantor/utils/Utilities.h
+set(ultrantor_public_utils_headers
+    ${ULTRANTOR_DIR}/ultrantor/utils/AsyncFileLogger.h
+    ${ULTRANTOR_DIR}/ultrantor/utils/ConcurrentTaskQueue.h
+    ${ULTRANTOR_DIR}/ultrantor/utils/Date.h
+    ${ULTRANTOR_DIR}/ultrantor/utils/Funcs.h
+    ${ULTRANTOR_DIR}/ultrantor/utils/LockFreeQueue.h
+    ${ULTRANTOR_DIR}/ultrantor/utils/LogStream.h
+    ${ULTRANTOR_DIR}/ultrantor/utils/Logger.h
+    ${ULTRANTOR_DIR}/ultrantor/utils/MsgBuffer.h
+    ${ULTRANTOR_DIR}/ultrantor/utils/NonCopyable.h
+    ${ULTRANTOR_DIR}/ultrantor/utils/ObjectPool.h
+    ${ULTRANTOR_DIR}/ultrantor/utils/SerialTaskQueue.h
+    ${ULTRANTOR_DIR}/ultrantor/utils/TaskQueue.h
+    ${ULTRANTOR_DIR}/ultrantor/utils/TimingWheel.h
+    ${ULTRANTOR_DIR}/ultrantor/utils/Utilities.h
 )
 
 target_sources(
-  trantor
-  PRIVATE ${TRANTOR_SOURCES}
-          ${CMAKE_CURRENT_BINARY_DIR}/trantor/exports/trantor/exports.h
-          ${trantor_public_net_headers}
-          ${trantor_public_utils_headers}
-          ${trantor_private_headers}
+  ultrantor
+  PRIVATE ${ULTRANTOR_SOURCES}
+          ${CMAKE_CURRENT_BINARY_DIR}/ultrantor/exports/ultrantor/exports.h
+          ${ultrantor_public_net_headers}
+          ${ultrantor_public_utils_headers}
+          ${ultrantor_private_headers}
 )
 
 source_group(
-  "Public API" FILES ${CMAKE_CURRENT_BINARY_DIR}/trantor/exports/trantor/exports.h ${trantor_public_net_headers}
-                     ${trantor_public_utils_headers}
+  "Public API" FILES ${CMAKE_CURRENT_BINARY_DIR}/ultrantor/exports/ultrantor/exports.h ${ultrantor_public_net_headers}
+                     ${ultrantor_public_utils_headers}
 )
 
-source_group("Private Headers" FILES ${trantor_private_headers})
+source_group("Private Headers" FILES ${ultrantor_private_headers})
 
 install(
-  TARGETS trantor
-  EXPORT TrantorTargets
+  TARGETS ultrantor
+  EXPORT UlultrantorTargets
   RUNTIME DESTINATION "${INSTALL_BIN_DIR}" COMPONENT bin
   ARCHIVE DESTINATION "${INSTALL_LIB_DIR}" COMPONENT lib
   LIBRARY DESTINATION "${INSTALL_LIB_DIR}" COMPONENT lib
 )
-install(FILES ${CMAKE_CURRENT_BINARY_DIR}/trantor/exports/trantor/exports.h DESTINATION ${INSTALL_INCLUDE_DIR}/trantor)
-install(FILES ${trantor_public_net_headers} DESTINATION ${INSTALL_INCLUDE_DIR}/trantor/net)
-install(FILES ${trantor_public_utils_headers} DESTINATION ${INSTALL_INCLUDE_DIR}/trantor/utils)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/ultrantor/exports/ultrantor/exports.h DESTINATION ${INSTALL_INCLUDE_DIR}/ultrantor)
+install(FILES ${ultrantor_public_net_headers} DESTINATION ${INSTALL_INCLUDE_DIR}/ultrantor/net)
+install(FILES ${ultrantor_public_utils_headers} DESTINATION ${INSTALL_INCLUDE_DIR}/ultrantor/utils)
 
 include(CMakePackageConfigHelpers)
-file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/trantor/CMakeFiles)
+file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/ultrantor/CMakeFiles)
 configure_package_config_file(
-  ${TRANTOR_DIR}/cmake/templates/TrantorConfig.cmake.in ${CMAKE_CURRENT_BINARY_DIR}/trantor/CMakeFiles/TrantorConfig.cmake
-  INSTALL_DESTINATION ${INSTALL_TRANTOR_CMAKE_DIR}
+  ${ULTRANTOR_DIR}/cmake/templates/UlultrantorConfig.cmake.in ${CMAKE_CURRENT_BINARY_DIR}/ultrantor/CMakeFiles/UlultrantorConfig.cmake
+  INSTALL_DESTINATION ${INSTALL_ULTRANTOR_CMAKE_DIR}
 )
 write_basic_package_version_file(
-  ${CMAKE_CURRENT_BINARY_DIR}/trantor/CMakeFiles/TrantorConfigVersion.cmake
-  VERSION ${TRANTOR_VERSION}
+  ${CMAKE_CURRENT_BINARY_DIR}/ultrantor/CMakeFiles/UlultrantorConfigVersion.cmake
+  VERSION ${ULTRANTOR_VERSION}
   COMPATIBILITY SameMajorVersion
 )
 install(
-  FILES "${CMAKE_CURRENT_BINARY_DIR}/trantor/CMakeFiles/TrantorConfig.cmake"
-        "${CMAKE_CURRENT_BINARY_DIR}/trantor/CMakeFiles/TrantorConfigVersion.cmake"
-        "${TRANTOR_DIR}/cmake_modules/Findc-ares.cmake"
-        "${TRANTOR_DIR}/cmake_modules/FindBotan.cmake"
-  DESTINATION "${INSTALL_TRANTOR_CMAKE_DIR}"
+  FILES "${CMAKE_CURRENT_BINARY_DIR}/ultrantor/CMakeFiles/UlultrantorConfig.cmake"
+        "${CMAKE_CURRENT_BINARY_DIR}/ultrantor/CMakeFiles/UlultrantorConfigVersion.cmake"
+        "${ULTRANTOR_DIR}/cmake_modules/Findc-ares.cmake"
+        "${ULTRANTOR_DIR}/cmake_modules/FindBotan.cmake"
+  DESTINATION "${INSTALL_ULTRANTOR_CMAKE_DIR}"
   COMPONENT dev
 )
 install(
-  EXPORT TrantorTargets
-  DESTINATION "${INSTALL_TRANTOR_CMAKE_DIR}"
-  NAMESPACE Trantor::
+  EXPORT UlultrantorTargets
+  DESTINATION "${INSTALL_ULTRANTOR_CMAKE_DIR}"
+  NAMESPACE Ulultrantor::
   COMPONENT dev
 )
 
-target_link_libraries(${PROJECT_NAME} PUBLIC trantor)
-set(_drogon_flag_targets ${PROJECT_NAME} trantor)
+target_link_libraries(${PROJECT_NAME} PUBLIC ultrantor)
+set(_drogon_flag_targets ${PROJECT_NAME} ultrantor)
 
 if(DROGON_ENABLE_BLOCKING_DETECTOR)
     target_compile_definitions(${PROJECT_NAME} PUBLIC DROGON_ENABLE_BLOCKING_DETECTOR=1)
@@ -987,7 +991,7 @@ set(DROGON_SOURCES
     lib/src/JsonValue.cc
     lib/src/Arena.cc
     lib/src/DistLock.cc
-    lib/src/SimdJsonBridge.cc)
+    lib/src/JsonicBridge.cc)
 set(private_headers
     lib/src/AOPAdvice.h
     lib/src/CacheFile.h
@@ -1416,73 +1420,73 @@ if(NOT ARGON2_LIBRARY)
     message(FATAL_ERROR "libargon2 not found (install libargon2-dev)")
 endif()
 target_link_libraries(${PROJECT_NAME} PRIVATE OpenSSL::Crypto ${ARGON2_LIBRARY})
-add_library(drogon_simdjson STATIC ${PROJECT_SOURCE_DIR}/lib/third_party/simdjson/simdjson.cpp)
-target_include_directories(drogon_simdjson
-                           PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib/third_party/simdjson>)
-set_target_properties(drogon_simdjson PROPERTIES
+add_library(drogon_jsonic STATIC ${PROJECT_SOURCE_DIR}/lib/third_party/jsonic/jsonic.cpp)
+target_include_directories(drogon_jsonic
+                           PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib/third_party/jsonic>)
+set_target_properties(drogon_jsonic PROPERTIES
                       CXX_STANDARD 17
                       CXX_STANDARD_REQUIRED ON
                       POSITION_INDEPENDENT_CODE ON)
-# drogon_simdjson is created after the _drogon_flag_targets blocks above
-# (which cover only drogon and trantor), so mirror those option blocks
+# drogon_jsonic is created after the _drogon_flag_targets blocks above
+# (which cover only drogon and ultrantor), so mirror those option blocks
 # here from the same option variables; otherwise this TU would be built
 # without sanitizers/hardening/PGO/native/LTO in such builds.
 # (Phase-1 validated by the permanent ASan/UBSan and fuzz-smoke jobs;
 # full-benchmark samples 2-3 follow for variance-aware comparison.
 # Sample 3 is this comment. Sample 4 confirms ASan m4 stability.)
 if(NOT MSVC)
-    set(_drogon_simdjson_sanitize "")
+    set(_drogon_jsonic_sanitize "")
     if(DROGON_SANITIZE_ASAN)
-        list(APPEND _drogon_simdjson_sanitize "address")
+        list(APPEND _drogon_jsonic_sanitize "address")
     endif()
     if(DROGON_SANITIZE_UBSAN)
-        list(APPEND _drogon_simdjson_sanitize "undefined")
+        list(APPEND _drogon_jsonic_sanitize "undefined")
     endif()
     if(DROGON_SANITIZE_TSAN)
-        set(_drogon_simdjson_sanitize "thread")
+        set(_drogon_jsonic_sanitize "thread")
     endif()
-    foreach(_san IN LISTS _drogon_simdjson_sanitize)
-        target_compile_options(drogon_simdjson PUBLIC -fsanitize=${_san})
-        target_link_options(drogon_simdjson PUBLIC -fsanitize=${_san})
+    foreach(_san IN LISTS _drogon_jsonic_sanitize)
+        target_compile_options(drogon_jsonic PUBLIC -fsanitize=${_san})
+        target_link_options(drogon_jsonic PUBLIC -fsanitize=${_san})
     endforeach()
-    unset(_drogon_simdjson_sanitize)
+    unset(_drogon_jsonic_sanitize)
     unset(_san)
 endif()
 if(DROGON_HARDENED_BUILD
    AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
    AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(drogon_simdjson PRIVATE -fstack-protector-strong -D_FORTIFY_SOURCE=3 -fPIE -Wformat -Wformat-security)
-    target_link_options(drogon_simdjson PRIVATE -pie -Wl,-z,relro,-z,now)
+    target_compile_options(drogon_jsonic PRIVATE -fstack-protector-strong -D_FORTIFY_SOURCE=3 -fPIE -Wformat -Wformat-security)
+    target_link_options(drogon_jsonic PRIVATE -pie -Wl,-z,relro,-z,now)
 endif()
 if(DROGON_PERF_NATIVE AND NOT MSVC)
-    target_compile_options(drogon_simdjson PRIVATE -march=native -O3)
+    target_compile_options(drogon_jsonic PRIVATE -march=native -O3)
 endif()
 if(DROGON_PGO_GENERATE AND NOT MSVC)
-    target_compile_options(drogon_simdjson PRIVATE -fprofile-generate=${DROGON_PGO_GENERATE})
-    target_link_options(drogon_simdjson PRIVATE -fprofile-generate=${DROGON_PGO_GENERATE})
+    target_compile_options(drogon_jsonic PRIVATE -fprofile-generate=${DROGON_PGO_GENERATE})
+    target_link_options(drogon_jsonic PRIVATE -fprofile-generate=${DROGON_PGO_GENERATE})
 endif()
 if(DROGON_PGO_USE AND NOT MSVC)
-    target_compile_options(drogon_simdjson PRIVATE -fprofile-use=${DROGON_PGO_USE} -fprofile-correction)
-    target_link_options(drogon_simdjson PRIVATE -fprofile-use=${DROGON_PGO_USE})
+    target_compile_options(drogon_jsonic PRIVATE -fprofile-use=${DROGON_PGO_USE} -fprofile-correction)
+    target_link_options(drogon_jsonic PRIVATE -fprofile-use=${DROGON_PGO_USE})
 endif()
 if(DROGON_LTO)
     include(CheckIPOSupported)
-    check_ipo_supported(RESULT _drogon_simdjson_ipo_supported OUTPUT _drogon_simdjson_ipo_error LANGUAGES CXX)
-    if(_drogon_simdjson_ipo_supported)
+    check_ipo_supported(RESULT _drogon_jsonic_ipo_supported OUTPUT _drogon_jsonic_ipo_error LANGUAGES CXX)
+    if(_drogon_jsonic_ipo_supported)
         if(CMAKE_CXX_COMPILER_ID MATCHES Clang)
-            target_compile_options(drogon_simdjson PRIVATE -flto=thin)
-            target_link_options(drogon_simdjson PRIVATE -flto=thin)
+            target_compile_options(drogon_jsonic PRIVATE -flto=thin)
+            target_link_options(drogon_jsonic PRIVATE -flto=thin)
         else()
-            set_property(TARGET drogon_simdjson PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+            set_property(TARGET drogon_jsonic PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
         endif()
     else()
-        message(WARNING "LTO requested (DROGON_LTO) but IPO is not supported for drogon_simdjson: ${_drogon_simdjson_ipo_error}; continuing without LTO for that target")
+        message(WARNING "LTO requested (DROGON_LTO) but IPO is not supported for drogon_jsonic: ${_drogon_jsonic_ipo_error}; continuing without LTO for that target")
     endif()
-    unset(_drogon_simdjson_ipo_supported)
-    unset(_drogon_simdjson_ipo_error)
+    unset(_drogon_jsonic_ipo_supported)
+    unset(_drogon_jsonic_ipo_error)
 endif()
-target_link_libraries(${PROJECT_NAME} PRIVATE drogon_simdjson)
-install(TARGETS drogon_simdjson
+target_link_libraries(${PROJECT_NAME} PRIVATE drogon_jsonic)
+install(TARGETS drogon_jsonic
         EXPORT DrogonTargets
         ARCHIVE DESTINATION "${INSTALL_LIB_DIR}" COMPONENT lib
         LIBRARY DESTINATION "${INSTALL_LIB_DIR}" COMPONENT lib

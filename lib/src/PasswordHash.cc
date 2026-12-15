@@ -1,5 +1,5 @@
 #include <drogon/utils/PasswordHash.h>
-#include <trantor/utils/Utilities.h>
+#include <ultrantor/utils/Utilities.h>
 #include <argon2.h>
 #include <openssl/crypto.h>
 #include <array>
@@ -557,7 +557,7 @@ std::string hashPassword(std::string_view password,
     validateOptions(options, true);
 
     ScrubbedBytes salt(options.saltLength);
-    if (!trantor::utils::secureRandomBytes(salt.data(), salt.size()))
+    if (!ultrantor::utils::secureRandomBytes(salt.data(), salt.size()))
     {
         throw std::runtime_error(
             "Failed to generate random salt bytes for hashPassword");

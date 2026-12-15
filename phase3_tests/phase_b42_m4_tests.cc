@@ -42,7 +42,7 @@ constexpr uint16_t kPort = 18242;
 // tiered policy (metadata/link-local still blocked; the redir-ssrf
 // section still exercises BadServerAddress on the redirect hop).
 HttpClientPtr newLoopbackClient(const std::string &url,
-                                trantor::EventLoop *loop)
+                                ultrantor::EventLoop *loop)
 {
     auto client = HttpClient::newHttpClient(url, loop);
     security::SsrfPolicy policy;

@@ -6,7 +6,7 @@ using namespace drogon::orm;
 using namespace drogon;
 
 void DbClientManager::createDbClients(
-    const std::vector<trantor::EventLoop *> & )
+    const std::vector<ultrantor::EventLoop *> & )
 {
     return;
 }

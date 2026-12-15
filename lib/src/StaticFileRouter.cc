@@ -298,7 +298,7 @@ void StaticFileRouter::ensureLocationResolved(Location &location)
     }
 }
 
-void StaticFileRouter::init(const std::vector<trantor::EventLoop *> &ioLoops)
+void StaticFileRouter::init(const std::vector<ultrantor::EventLoop *> &ioLoops)
 {
     documentRootPath_ =
         normalizedRoot(HttpAppFrameworkImpl::instance().getDocumentRoot());
@@ -1393,7 +1393,7 @@ void StaticFileRouter::sendStaticFileResponse(
                             resp->addHeader(
                                 "Expires",
                                 utils::getHttpFullDateStr(
-                                    trantor::Date::date().after(static_cast<
+                                    ultrantor::Date::date().after(static_cast<
                                         double>(staticFilesCacheTime_))));
                         }
                     }
@@ -1647,7 +1647,7 @@ void StaticFileRouter::sendStaticFileResponse(
             {
                 resp->addHeader(
                     "Expires",
-                    utils::getHttpFullDateStr(trantor::Date::date().after(
+                    utils::getHttpFullDateStr(ultrantor::Date::date().after(
                         static_cast<double>(staticFilesCacheTime_))));
             }
         }

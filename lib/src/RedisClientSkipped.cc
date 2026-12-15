@@ -5,7 +5,7 @@ namespace drogon
 namespace nosql
 {
 std::shared_ptr<RedisClient> RedisClient::newRedisClient(
-    const trantor::InetAddress & ,
+    const ultrantor::InetAddress & ,
     size_t ,
     const std::string & ,
     const unsigned int ,

@@ -6,7 +6,7 @@
 #include <drogon/utils/monitoring/Counter.h>
 #include <drogon/utils/monitoring/Gauge.h>
 #include <drogon/utils/monitoring/Histogram.h>
-#include <trantor/utils/Date.h>
+#include <ultrantor/utils/Date.h>
 #include <algorithm>
 #include <utility>
 
@@ -155,10 +155,10 @@ Alerting::~Alerting()
 
 void Alerting::shutdown()
 {
-    if (timerId_ != trantor::InvalidTimerId)
+    if (timerId_ != ultrantor::InvalidTimerId)
     {
         app().getLoop()->invalidateTimer(timerId_);
-        timerId_ = trantor::InvalidTimerId;
+        timerId_ = ultrantor::InvalidTimerId;
     }
     LOG_TRACE << "Alerting plugin is shutdown!";
 }
@@ -268,7 +268,7 @@ void Alerting::initAndStart(const JsonValue &config)
 
 void Alerting::startTimerOnLoop()
 {
-    if (timerId_ != trantor::InvalidTimerId)
+    if (timerId_ != ultrantor::InvalidTimerId)
         return;
     std::weak_ptr<Alerting> weakPtr = shared_from_this();
     timerId_ = app().getLoop()->runEvery(
@@ -435,7 +435,7 @@ void Alerting::evaluate()
         std::lock_guard<std::mutex> guard(rulesMutex_);
         const auto now = std::chrono::steady_clock::now();
         const int64_t nowUnix =
-            trantor::Date::now().microSecondsSinceEpoch() / 1000000;
+            ultrantor::Date::now().microSecondsSinceEpoch() / 1000000;
         for (auto &runtime : rules_)
         {
             const Rule &rule = runtime.rule;

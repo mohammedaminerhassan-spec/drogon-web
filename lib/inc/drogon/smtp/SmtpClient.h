@@ -14,7 +14,7 @@
 #include <drogon/utils/coroutine.h>
 #endif
 
-namespace trantor
+namespace ultrantor
 {
 class EventLoop;
 }
@@ -51,9 +51,9 @@ class DROGON_EXPORT SmtpClient
 {
   public:
     explicit SmtpClient(SmtpConfig config,
-                        trantor::EventLoop *loop = nullptr);
+                        ultrantor::EventLoop *loop = nullptr);
     static std::shared_ptr<SmtpClient> create(SmtpConfig config,
-                                              trantor::EventLoop *loop = nullptr);
+                                              ultrantor::EventLoop *loop = nullptr);
     ~SmtpClient();
 
     SmtpClient(const SmtpClient &) = delete;

@@ -6,8 +6,8 @@
 #include <drogon/drogon.h>
 #include <drogon/orm/DbClient.h>
 #include <drogon/orm/Exception.h>
-#include <trantor/net/EventLoop.h>
-#include <trantor/net/Channel.h>
+#include <ultrantor/net/EventLoop.h>
+#include <ultrantor/net/Channel.h>
 #include <exception>
 #include <memory>
 #include <optional>
@@ -29,7 +29,7 @@
 using namespace drogon::orm;
 
 DbClientLockFree::DbClientLockFree(const std::string &connInfo,
-                                   trantor::EventLoop *loop,
+                                   ultrantor::EventLoop *loop,
                                    ClientType type,
 #if LIBPQ_SUPPORTS_BATCH_MODE
                                    size_t connectionNumberPerLoop,

@@ -5,7 +5,7 @@
 #include <string>
 #include <memory>
 
-namespace trantor
+namespace ultrantor
 {
 class EventLoop;
 }
@@ -23,7 +23,7 @@ class DROGON_EXPORT DbListener
 
     virtual ~DbListener();
     static DbListenerPtr newPgListener(const std::string &connInfo,
-                                       trantor::EventLoop *loop = nullptr);
+                                       ultrantor::EventLoop *loop = nullptr);
     virtual void listen(const std::string &channel,
                         MessageCallback messageCallback) noexcept = 0;
     virtual void unlisten(const std::string &channel) noexcept = 0;

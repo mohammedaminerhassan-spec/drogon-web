@@ -1,7 +1,7 @@
 #include <drogon/Cookie.h>
 #include "HttpUtils.h"
 #include <drogon/utils/Utilities.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/utils/Logger.h>
 using namespace drogon;
 
 std::string Cookie::cookieString() const

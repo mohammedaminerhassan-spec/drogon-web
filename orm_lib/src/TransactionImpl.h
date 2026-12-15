@@ -195,7 +195,7 @@ class TransactionImpl : public Transaction,
     friend class DbClientLockFree;
     void doBegin();
     const char *beginSql() const noexcept;
-    trantor::EventLoop *loop_;
+    ultrantor::EventLoop *loop_;
     std::function<void(bool)> commitCallback_;
     std::shared_ptr<TransactionImpl> thisPtr_;
     double timeout_{-1.0};

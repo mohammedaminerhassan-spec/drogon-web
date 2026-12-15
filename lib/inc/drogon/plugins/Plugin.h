@@ -3,8 +3,8 @@
 #include <drogon/DrObject.h>
 #include <drogon/JsonValue.h>
 #include <memory>
-#include <trantor/utils/Logger.h>
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/utils/Logger.h>
+#include <ultrantor/utils/NonCopyable.h>
 
 namespace drogon
 {
@@ -15,7 +15,7 @@ enum class PluginStatus
     Initialized
 };
 class DROGON_EXPORT PluginBase : public virtual DrObjectBase,
-                                 public trantor::NonCopyable
+                                 public ultrantor::NonCopyable
 {
   public:
     void initialize()

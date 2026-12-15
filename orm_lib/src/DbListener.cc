@@ -1,6 +1,6 @@
 #include <drogon/config.h>
 #include <drogon/orm/DbListener.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/utils/Logger.h>
 #include <mutex>
 
 #if USE_POSTGRESQL
@@ -14,7 +14,7 @@ DbListener::~DbListener() = default;
 
 std::shared_ptr<DbListener> DbListener::newPgListener(
     const std::string &connInfo,
-    trantor::EventLoop *loop)
+    ultrantor::EventLoop *loop)
 {
 #if USE_POSTGRESQL
     std::shared_ptr<PgListener> pgListener =

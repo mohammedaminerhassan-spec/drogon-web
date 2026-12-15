@@ -3,7 +3,7 @@
 #include <drogon/HttpClient.h>
 #include <drogon/plugins/Plugin.h>
 #include <drogon/utils/monitoring/Collector.h>
-#include <trantor/net/EventLoop.h>
+#include <ultrantor/net/EventLoop.h>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -103,7 +103,7 @@ class DROGON_EXPORT Alerting : public drogon::Plugin<Alerting>,
     mutable std::mutex listenersMutex_;
     std::vector<AlertListener> listeners_;
 
-    trantor::TimerId timerId_{trantor::InvalidTimerId};
+    ultrantor::TimerId timerId_{ultrantor::InvalidTimerId};
     std::unordered_map<std::string, drogon::HttpClientPtr> webhookClients_;
 };
 }

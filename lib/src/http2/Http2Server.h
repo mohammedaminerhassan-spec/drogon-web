@@ -1,7 +1,7 @@
 #pragma once
 
-#include <trantor/net/TcpConnection.h>
-#include <trantor/utils/MsgBuffer.h>
+#include <ultrantor/net/TcpConnection.h>
+#include <ultrantor/utils/MsgBuffer.h>
 #include <cstddef>
 #include <memory>
 
@@ -11,10 +11,10 @@ class Http2Session : public std::enable_shared_from_this<Http2Session>
 {
   public:
     static std::shared_ptr<Http2Session> create(
-        const trantor::TcpConnectionPtr &conn);
+        const ultrantor::TcpConnectionPtr &conn);
 
     ~Http2Session();
-    void onMessage(trantor::MsgBuffer *buf);
+    void onMessage(ultrantor::MsgBuffer *buf);
     void onDisconnect();
     struct Impl;
     Http2Session() = default;

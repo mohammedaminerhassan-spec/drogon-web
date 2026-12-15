@@ -1,6 +1,6 @@
 #include "KafkaConsumerImpl.h"
 
-#include <trantor/utils/Logger.h>
+#include <ultrantor/utils/Logger.h>
 #include <algorithm>
 #include <utility>
 #include <vector>
@@ -53,13 +53,13 @@ void kafkaOffsetCommitTrampoline(
 
 std::shared_ptr<KafkaConsumer> KafkaConsumer::newKafkaConsumer(
     const KafkaConsumerConfig &config,
-    trantor::EventLoop *loop)
+    ultrantor::EventLoop *loop)
 {
     return std::make_shared<KafkaConsumerImpl>(config, loop);
 }
 
 KafkaConsumerImpl::KafkaConsumerImpl(const KafkaConsumerConfig &config,
-                                     trantor::EventLoop *loop)
+                                     ultrantor::EventLoop *loop)
     : loop_(loop),
       pollTimeoutMs_(std::clamp(config.pollTimeoutMs, 1, 1000))
 {

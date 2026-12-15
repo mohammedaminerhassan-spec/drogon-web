@@ -12,10 +12,10 @@
 #include <vector>
 #ifdef __cpp_impl_coroutine
 #include <drogon/utils/coroutine.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/utils/Logger.h>
 #endif
 
-namespace trantor
+namespace ultrantor
 {
 class EventLoop;
 }
@@ -73,7 +73,7 @@ struct ClickHouseOptions
     // executor queue bounds this client (the B4-2 behavior).
     size_t maxInFlight{0};
     bool validateCert{true};
-    trantor::EventLoop *loop{nullptr};
+    ultrantor::EventLoop *loop{nullptr};
 };
 using ClickHouseRowCallback = std::function<void(const JsonValue &row)>;
 class DROGON_EXPORT ClickHouseClient

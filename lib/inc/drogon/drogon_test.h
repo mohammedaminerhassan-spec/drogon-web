@@ -1,5 +1,5 @@
 #pragma once
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/utils/NonCopyable.h>
 #include <drogon/DrObject.h>
 #include <drogon/exports.h>
 
@@ -267,7 +267,7 @@ class DROGON_EXPORT ThreadSafeStream final
 DROGON_EXPORT ThreadSafeStream print();
 DROGON_EXPORT ThreadSafeStream printErr();
 
-class CaseBase : public trantor::NonCopyable
+class CaseBase : public ultrantor::NonCopyable
 {
   public:
     CaseBase() = default;

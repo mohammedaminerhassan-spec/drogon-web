@@ -1,7 +1,7 @@
 #include "HttpRequestParser.h"
 #include <drogon/HttpTypes.h>
-#include <trantor/utils/Logger.h>
-#include <trantor/utils/MsgBuffer.h>
+#include <ultrantor/utils/Logger.h>
+#include <ultrantor/utils/MsgBuffer.h>
 #include <algorithm>
 #include <cerrno>
 #include <cctype>
@@ -14,7 +14,7 @@
 #include "HttpResponseImpl.h"
 #include "HttpUtils.h"
 
-using namespace trantor;
+using namespace ultrantor;
 using namespace drogon;
 
 static constexpr size_t CRLF_LEN = 2;
@@ -197,7 +197,7 @@ static const char *findCRLFRange(const char *begin, const char *end)
     }
     return nullptr;
 }
-static const char *findCRLFInBuffer(const trantor::MsgBuffer *buf)
+static const char *findCRLFInBuffer(const ultrantor::MsgBuffer *buf)
 {
     return findCRLFRange(buf->peek(), buf->beginWrite());
 }
@@ -333,7 +333,7 @@ static bool isValidTrailerLine(std::string_view line)
     return true;
 }
 
-HttpRequestParser::HttpRequestParser(const trantor::TcpConnectionPtr &connPtr)
+HttpRequestParser::HttpRequestParser(const ultrantor::TcpConnectionPtr &connPtr)
     : status_(HttpRequestParseStatus::kExpectMethod),
       loop_(connPtr->getLoop()),
       conn_(connPtr)
@@ -461,7 +461,7 @@ void HttpRequestParser::reset()
         auto req = std::move(requestsPool_.back());
         requestsPool_.pop_back();
         request_ = std::move(req);
-        request_->setCreationDate(trantor::Date::now());
+        request_->setCreationDate(ultrantor::Date::now());
     }
 }
 int HttpRequestParser::parseRequest(MsgBuffer *buf)

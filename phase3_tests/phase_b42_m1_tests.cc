@@ -5,11 +5,11 @@
 // Standalone executable (own main); parent registers the target.
 // Style mirrors phase4_tests.cc (CHECK macro + runSection).
 
-#include <trantor/net/EventLoop.h>
-#include <trantor/net/EventLoopThread.h>
-#include <trantor/net/EventLoopThreadPool.h>
-#include <trantor/net/TcpClient.h>
-#include <trantor/utils/LockFreeQueue.h>
+#include <ultrantor/net/EventLoop.h>
+#include <ultrantor/net/EventLoopThread.h>
+#include <ultrantor/net/EventLoopThreadPool.h>
+#include <ultrantor/net/TcpClient.h>
+#include <ultrantor/utils/LockFreeQueue.h>
 
 #include <atomic>
 #include <chrono>
@@ -66,7 +66,7 @@ void runSection(const char *name, Fn &&fn)
 
 void boundedMpmcQueueUnitTests()
 {
-    trantor::BoundedMpmcQueue<int> queue(4);
+    ultrantor::BoundedMpmcQueue<int> queue(4);
     CHECK(queue.capacity() == 4);
     int out = -1;
     CHECK(!queue.tryDequeue(out));
@@ -108,20 +108,20 @@ void boundedMpmcQueueUnitTests()
     CHECK(out == 42);
 
     // Capacity is rounded up to a power of two.
-    trantor::BoundedMpmcQueue<int> oddQueue(5);
+    ultrantor::BoundedMpmcQueue<int> oddQueue(5);
     CHECK(oddQueue.capacity() == 8);
 
     // Func-valued ring (the EventLoop use): order and execution.
-    trantor::BoundedMpmcQueue<trantor::Func> funcQueue(4);
+    ultrantor::BoundedMpmcQueue<ultrantor::Func> funcQueue(4);
     std::vector<int> ran;
     for (int i = 0; i < 4; ++i)
     {
-        trantor::Func fn([&ran, i]() { ran.push_back(i); });
+        ultrantor::Func fn([&ran, i]() { ran.push_back(i); });
         CHECK(funcQueue.tryEnqueue(std::move(fn)));
     }
-    trantor::Func extra([]() {});
+    ultrantor::Func extra([]() {});
     CHECK(!funcQueue.tryEnqueue(std::move(extra)));
-    trantor::Func task;
+    ultrantor::Func task;
     for (int i = 0; i < 4; ++i)
     {
         CHECK(funcQueue.tryDequeue(task));
@@ -137,7 +137,7 @@ void boundedMpmcQueueStressTests()
     const long long kPerProducer = 50000;
     const int kProducers = 4;
     const long long kTotal = kPerProducer * kProducers;
-    trantor::BoundedMpmcQueue<long long> queue(1024);
+    ultrantor::BoundedMpmcQueue<long long> queue(1024);
 
     std::vector<std::thread> producers;
     for (int p = 0; p < kProducers; ++p)
@@ -198,7 +198,7 @@ void eventLoopFloodTests()
     bool inLoopRan = false;
 
     std::thread th([&]() {
-        trantor::EventLoop loop;
+        ultrantor::EventLoop loop;
         loop.runInLoop([&]() { inLoopRan = true; });
         loop.runAfter(0.002, [&]() { doneAtTimer = done.load(); });
 
@@ -251,9 +251,9 @@ void timerHuskReuseTests()
     std::atomic<int> repeatFired{0};
 
     std::thread th([&]() {
-        trantor::EventLoop loop;
+        ultrantor::EventLoop loop;
         const int kFirst = 1000;
-        std::vector<trantor::TimerId> toCancel;
+        std::vector<ultrantor::TimerId> toCancel;
         for (int i = 0; i < kFirst; ++i)
         {
             const auto id =
@@ -272,7 +272,7 @@ void timerHuskReuseTests()
         // and must behave exactly like fresh timers.
         loop.runAfter(0.05, [&loop, &firedSecond, &cancelledSecond]() {
             const int kSecond = 500;
-            std::vector<trantor::TimerId> cancelSecond;
+            std::vector<ultrantor::TimerId> cancelSecond;
             for (int i = 0; i < kSecond; ++i)
             {
                 const auto id =
@@ -318,9 +318,9 @@ void timerHuskReuseTests()
 
 void sslContextInjectionTests()
 {
-    trantor::EventLoopThread loopThread("m1-ssl-test");
+    ultrantor::EventLoopThread loopThread("m1-ssl-test");
     loopThread.run();
-    trantor::EventLoop *loop = loopThread.getLoop();
+    ultrantor::EventLoop *loop = loopThread.getLoop();
     CHECK(loop != nullptr);
     if (loop == nullptr)
         return;
@@ -329,11 +329,11 @@ void sslContextInjectionTests()
     // newSSLContext throws for validate-without-hostname policies,
     // hence the hostname below. Builds without a TLS provider that
     // can create one simply skip the sequence.
-    auto policy = trantor::TLSPolicy::defaultClientPolicy("127.0.0.1");
-    trantor::SSLContextPtr ctx;
+    auto policy = ultrantor::TLSPolicy::defaultClientPolicy("127.0.0.1");
+    ultrantor::SSLContextPtr ctx;
     try
     {
-        ctx = trantor::newSSLContext(*policy, false);
+        ctx = ultrantor::newSSLContext(*policy, false);
     }
     catch (...)
     {
@@ -348,8 +348,8 @@ void sslContextInjectionTests()
 
     bool sequenceOk = true;
     {
-        auto client = std::make_shared<trantor::TcpClient>(
-            loop, trantor::InetAddress("127.0.0.1", 9), "m1-ssl");
+        auto client = std::make_shared<ultrantor::TcpClient>(
+            loop, ultrantor::InetAddress("127.0.0.1", 9), "m1-ssl");
         // Explicit context: stored, no creation.
         client->enableSSL(policy, ctx);
         // Override installed afterwards, then policy-only enableSSL
@@ -377,7 +377,7 @@ void resetAfterForkTests()
     // before the loop ever runs, then fork: the child reinitializes
     // the overflow state and must reach its timer (exit code 42)
     // instead of deadlocking on a producer-held overflow mutex.
-    trantor::EventLoop loop;
+    ultrantor::EventLoop loop;
     std::atomic<int> ran{0};
     const int kTasks = 5000;
     for (int i = 0; i < kTasks; ++i)
@@ -401,14 +401,14 @@ void resetAfterForkTests()
 
 void poolCacheTests()
 {
-    trantor::EventLoopThreadPool pool(3, "m1-pool-test");
+    ultrantor::EventLoopThreadPool pool(3, "m1-pool-test");
     pool.start();
 
-    std::set<trantor::EventLoop *> seen;
+    std::set<ultrantor::EventLoop *> seen;
     bool allNonNull = true;
     for (int i = 0; i < 6; ++i)
     {
-        trantor::EventLoop *next = pool.getNextLoop();
+        ultrantor::EventLoop *next = pool.getNextLoop();
         if (next == nullptr)
             allNonNull = false;
         else
@@ -417,7 +417,7 @@ void poolCacheTests()
     CHECK(allNonNull);
     CHECK(seen.size() == 3);
 
-    std::vector<trantor::EventLoop *> loops = pool.getLoops();
+    std::vector<ultrantor::EventLoop *> loops = pool.getLoops();
     CHECK(loops.size() == 3);
     CHECK(pool.getLoop(0) == loops[0]);
     CHECK(pool.getLoop(2) == loops[2]);

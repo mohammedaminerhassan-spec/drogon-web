@@ -1,7 +1,7 @@
 #pragma once
 
-#include <trantor/utils/NonCopyable.h>
-#include <trantor/net/EventLoop.h>
+#include <ultrantor/utils/NonCopyable.h>
+#include <ultrantor/net/EventLoop.h>
 #include <chrono>
 #include <functional>
 #include <atomic>
@@ -9,11 +9,11 @@
 
 namespace drogon
 {
-class TaskTimeoutFlag : public trantor::NonCopyable,
+class TaskTimeoutFlag : public ultrantor::NonCopyable,
                         public std::enable_shared_from_this<TaskTimeoutFlag>
 {
   public:
-    TaskTimeoutFlag(trantor::EventLoop *loop,
+    TaskTimeoutFlag(ultrantor::EventLoop *loop,
                     const std::chrono::duration<double> &timeout,
                     std::function<void()> timeoutCallback);
     bool done();
@@ -21,7 +21,7 @@ class TaskTimeoutFlag : public trantor::NonCopyable,
 
   private:
     std::atomic<bool> isDone_{false};
-    trantor::EventLoop *loop_;
+    ultrantor::EventLoop *loop_;
     std::chrono::duration<double> timeout_;
     std::function<void()> timeoutFunc_;
 };

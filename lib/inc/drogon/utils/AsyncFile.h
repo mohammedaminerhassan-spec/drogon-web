@@ -10,7 +10,7 @@
 #include <string_view>
 #include <vector>
 
-namespace trantor
+namespace ultrantor
 {
 class EventLoop;
 }
@@ -34,7 +34,7 @@ class DROGON_EXPORT AsyncFile
         std::function<void(std::string_view data, std::string error)>;
     using StatCallback = std::function<void(
         std::optional<AsyncFileStat> stat, std::string error)>;
-    explicit AsyncFile(trantor::EventLoop *loop = nullptr,
+    explicit AsyncFile(ultrantor::EventLoop *loop = nullptr,
                        std::size_t workerCount = 0);
     ~AsyncFile();
 

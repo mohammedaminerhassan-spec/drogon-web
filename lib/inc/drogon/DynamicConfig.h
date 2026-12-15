@@ -2,7 +2,7 @@
 
 #include <drogon/exports.h>
 #include <drogon/JsonValue.h>
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/utils/NonCopyable.h>
 
 #include <atomic>
 #include <cstdint>
@@ -22,7 +22,7 @@
 
 namespace drogon
 {
-class DROGON_EXPORT DynamicConfig : public trantor::NonCopyable
+class DROGON_EXPORT DynamicConfig : public ultrantor::NonCopyable
 {
   public:
     using Snapshot = std::shared_ptr<const JsonValue>;

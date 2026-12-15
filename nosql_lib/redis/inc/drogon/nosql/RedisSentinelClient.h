@@ -4,8 +4,8 @@
 #include <drogon/nosql/RedisException.h>
 #include <drogon/nosql/RedisResult.h>
 #include <drogon/orm/QueryDeadline.h>
-#include <trantor/net/InetAddress.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/net/InetAddress.h>
+#include <ultrantor/utils/Logger.h>
 
 #include <atomic>
 #include <chrono>
@@ -65,7 +65,7 @@ class RedisSentinelClient
     using RefreshCallback =
         std::function<void(bool ok, const std::string &errorMessage)>;
 
-    RedisSentinelClient(std::vector<trantor::InetAddress> sentinelNodes,
+    RedisSentinelClient(std::vector<ultrantor::InetAddress> sentinelNodes,
                         std::string masterName,
                         Options options = {})
         : sentinels_(std::move(sentinelNodes)),
@@ -100,7 +100,7 @@ class RedisSentinelClient
     RedisSentinelClient(const RedisSentinelClient &) = delete;
     RedisSentinelClient &operator=(const RedisSentinelClient &) = delete;
     static std::shared_ptr<RedisSentinelClient> newSentinelClient(
-        std::vector<trantor::InetAddress> sentinelNodes,
+        std::vector<ultrantor::InetAddress> sentinelNodes,
         std::string masterName,
         Options options = {})
     {
@@ -118,7 +118,7 @@ class RedisSentinelClient
         std::string masterName,
         Options options = {})
     {
-        std::vector<trantor::InetAddress> sentinels;
+        std::vector<ultrantor::InetAddress> sentinels;
         sentinels.reserve(sentinelEndpoints.size());
         for (const auto &endpoint : sentinelEndpoints)
         {
@@ -128,7 +128,7 @@ class RedisSentinelClient
                                  std::move(masterName),
                                  std::move(options));
     }
-    static trantor::InetAddress parseEndpoint(const std::string &endpoint)
+    static ultrantor::InetAddress parseEndpoint(const std::string &endpoint)
     {
         bool ipv6 = false;
         std::string host;
@@ -167,7 +167,7 @@ class RedisSentinelClient
             throw std::invalid_argument(
                 "malformed port in sentinel endpoint: " + endpoint);
         }
-        trantor::InetAddress addr{host, port, ipv6};
+        ultrantor::InetAddress addr{host, port, ipv6};
         if (addr.isUnspecified())
         {
             throw std::invalid_argument(
@@ -511,7 +511,7 @@ class RedisSentinelClient
         std::function<void(const RedisException &)> fail;
     };
 
-    std::vector<trantor::InetAddress> sentinels_;
+    std::vector<ultrantor::InetAddress> sentinels_;
     std::string masterName_;
     Options options_;
 
@@ -1061,7 +1061,7 @@ class RedisSentinelClient
     bool installMaster(const std::string &ip, uint16_t port)
     {
         const bool ipv6 = ip.find(':') != std::string::npos;
-        trantor::InetAddress addr{ip, port, ipv6};
+        ultrantor::InetAddress addr{ip, port, ipv6};
         if (addr.isUnspecified())
         {
             recordDiscoveryError("SENTINEL returned an unparseable master "

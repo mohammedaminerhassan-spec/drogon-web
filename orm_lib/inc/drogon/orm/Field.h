@@ -5,7 +5,7 @@
 #include <drogon/orm/ArrayParser.h>
 #include <drogon/orm/Result.h>
 #include <drogon/orm/Row.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/utils/Logger.h>
 #if __cplusplus >= 201703L
 #include <charconv>
 #endif

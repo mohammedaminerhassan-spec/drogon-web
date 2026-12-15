@@ -2,7 +2,7 @@
 
 #include <drogon/HttpClient.h>
 #include <drogon/nosql/ClickHouseClient.h>
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/utils/NonCopyable.h>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -14,7 +14,7 @@ namespace nosql
 {
 class ClickHouseClientImpl final
     : public ClickHouseClient,
-      public trantor::NonCopyable,
+      public ultrantor::NonCopyable,
       public std::enable_shared_from_this<ClickHouseClientImpl>
 {
   public:

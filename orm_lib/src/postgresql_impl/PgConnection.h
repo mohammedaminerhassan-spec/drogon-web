@@ -2,9 +2,9 @@
 
 #include "../DbConnection.h"
 #include <drogon/orm/DbClient.h>
-#include <trantor/net/EventLoop.h>
-#include <trantor/net/Channel.h>
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/net/EventLoop.h>
+#include <ultrantor/net/Channel.h>
+#include <ultrantor/utils/NonCopyable.h>
 #include <drogon/orm/Exception.h>
 #include <libpq-fe.h>
 #include <algorithm>
@@ -134,7 +134,7 @@ class PgConnection : public DbConnection,
   public:
     using MessageCallback =
         std::function<void(const std::string &, const std::string &)>;
-    PgConnection(trantor::EventLoop *loop,
+    PgConnection(ultrantor::EventLoop *loop,
                  const std::string &connInfo,
                  bool autoBatch);
 
@@ -226,7 +226,7 @@ class PgConnection : public DbConnection,
 
   private:
     std::shared_ptr<PGconn> connectionPtr_;
-    trantor::Channel channel_;
+    ultrantor::Channel channel_;
     bool isPreparingStatement_{false};
     size_t preparedStatementsID_{0};
 
@@ -242,7 +242,7 @@ class PgConnection : public DbConnection,
 
     bool consumeInput()
     {
-        if constexpr (detail::hasRemoveAfterClose<trantor::Channel>)
+        if constexpr (detail::hasRemoveAfterClose<ultrantor::Channel>)
         {
             return PQconsumeInput(connectionPtr_.get()) != 0;
         }

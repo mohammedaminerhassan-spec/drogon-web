@@ -147,8 +147,8 @@ const std::string &[[className]]::getColumnName(size_t index) noexcept(false)
                 $$<<"            stm.tm_isdst = -1;\n";
                 $$<<"            strptime(daysStr.c_str(),\"%Y-%m-%d\",&stm);\n";
                 $$<<"            time_t t = mktime(&stm);\n";
-//                $$<<"            "<<col.colValName_<<"_=std::make_shared<::trantor::Date>(::trantor::Date(946656000000000).after(daysNum*86400));\n";
-                $$<<"            "<<col.colValName_<<"_=std::make_shared<::trantor::Date>(t*1000000);\n";
+//                $$<<"            "<<col.colValName_<<"_=std::make_shared<::ultrantor::Date>(::ultrantor::Date(946656000000000).after(daysNum*86400));\n";
+                $$<<"            "<<col.colValName_<<"_=std::make_shared<::ultrantor::Date>(t*1000000);\n";
                 auto convertMethod=std::find_if(convertMethods.begin(),convertMethods.end(),[col](const ConvertMethod& c){ return c.shouldConvert("*", col.colName_); });
                 if (convertMethod != convertMethods.end() && convertMethod->methodAfterDbRead() != "" ) {
                     $$<<"            "<< convertMethod->methodAfterDbRead() << "(" << col.colValName_ << "_);\n";
@@ -176,8 +176,8 @@ const std::string &[[className]]::getColumnName(size_t index) noexcept(false)
                 $$<<"                    }\n";
                 $$<<"                    decimalNum = (size_t)atol(decimals.c_str());\n";
                 $$<<"                }\n";
- //               $$<<"            "<<col.colValName_<<"_=std::make_shared<::trantor::Date>(::trantor::Date(946656000000000).after(daysNum*86400));\n";
-                $$<<"                "<<col.colValName_<<"_=std::make_shared<::trantor::Date>(t*1000000+decimalNum);\n";
+ //               $$<<"            "<<col.colValName_<<"_=std::make_shared<::ultrantor::Date>(::ultrantor::Date(946656000000000).after(daysNum*86400));\n";
+                $$<<"                "<<col.colValName_<<"_=std::make_shared<::ultrantor::Date>(t*1000000+decimalNum);\n";
                 auto convertMethod=std::find_if(convertMethods.begin(),convertMethods.end(),[col](const ConvertMethod& c){return c.shouldConvert("*", col.colName_); });
                 if (convertMethod != convertMethods.end() && convertMethod->methodAfterDbRead() != "") {
                     $$<<"            "<< convertMethod->methodAfterDbRead() << "(" << col.colValName_ << "_);\n";
@@ -240,8 +240,8 @@ const std::string &[[className]]::getColumnName(size_t index) noexcept(false)
                 $$<<"            stm.tm_isdst = -1;\n";
                 $$<<"            strptime(daysStr.c_str(),\"%Y-%m-%d\",&stm);\n";
                 $$<<"            time_t t = mktime(&stm);\n";
- //               $$<<"            "<<col.colValName_<<"_=std::make_shared<::trantor::Date>(::trantor::Date(946656000000000).after(daysNum*86400));\n";
-                $$<<"            "<<col.colValName_<<"_=std::make_shared<::trantor::Date>(t*1000000);\n";
+ //               $$<<"            "<<col.colValName_<<"_=std::make_shared<::ultrantor::Date>(::ultrantor::Date(946656000000000).after(daysNum*86400));\n";
+                $$<<"            "<<col.colValName_<<"_=std::make_shared<::ultrantor::Date>(t*1000000);\n";
                 auto convertMethod=std::find_if(convertMethods.begin(),convertMethods.end(),[col](const ConvertMethod& c){ return c.shouldConvert("*", col.colName_); });
                 if (convertMethod != convertMethods.end() && convertMethod->methodAfterDbRead() != "") {
                     $$<<"            "<< convertMethod->methodAfterDbRead() << "(" << col.colValName_ << "_);\n";
@@ -269,8 +269,8 @@ const std::string &[[className]]::getColumnName(size_t index) noexcept(false)
                 $$<<"                    }\n";
                 $$<<"                    decimalNum = (size_t)atol(decimals.c_str());\n";
                 $$<<"                }\n";
- //               $$<<"            "<<col.colValName_<<"_=std::make_shared<::trantor::Date>(::trantor::Date(946656000000000).after(daysNum*86400));\n";
-                $$<<"                "<<col.colValName_<<"_=std::make_shared<::trantor::Date>(t*1000000+decimalNum);\n";
+ //               $$<<"            "<<col.colValName_<<"_=std::make_shared<::ultrantor::Date>(::ultrantor::Date(946656000000000).after(daysNum*86400));\n";
+                $$<<"                "<<col.colValName_<<"_=std::make_shared<::ultrantor::Date>(t*1000000+decimalNum);\n";
                 auto convertMethod=std::find_if(convertMethods.begin(),convertMethods.end(),[col](const ConvertMethod& c){ return c.shouldConvert("*", col.colName_); });
                 if (convertMethod != convertMethods.end() && convertMethod->methodAfterDbRead() != "") {
                     $$<<"            "<< convertMethod->methodAfterDbRead() << "(" << col.colValName_ << "_);\n";
@@ -349,8 +349,8 @@ const std::string &[[className]]::getColumnName(size_t index) noexcept(false)
                 $$<<"            stm.tm_isdst = -1;\n";
                 $$<<"            strptime(daysStr.c_str(),\"%Y-%m-%d\",&stm);\n";
                 $$<<"            time_t t = mktime(&stm);\n";
- //               $$<<"            "<<col.colValName_<<"_=std::make_shared<::trantor::Date>(::trantor::Date(946656000000000).after(daysNum*86400));\n";
-                $$<<"            "<<col.colValName_<<"_=std::make_shared<::trantor::Date>(t*1000000);\n";
+ //               $$<<"            "<<col.colValName_<<"_=std::make_shared<::ultrantor::Date>(::ultrantor::Date(946656000000000).after(daysNum*86400));\n";
+                $$<<"            "<<col.colValName_<<"_=std::make_shared<::ultrantor::Date>(t*1000000);\n";
                 auto convertMethod=std::find_if(convertMethods.begin(),convertMethods.end(),[col](const ConvertMethod& c){ return c.shouldConvert("*", col.colName_); });
                 if (convertMethod != convertMethods.end() && convertMethod->methodBeforeDbWrite() != "") {
                     $$<<"            "<< convertMethod->methodBeforeDbWrite() << "(" << col.colValName_ << "_);\n";
@@ -381,8 +381,8 @@ const std::string &[[className]]::getColumnName(size_t index) noexcept(false)
                 $$<<"                    }\n";
                 $$<<"                    decimalNum = (size_t)atol(decimals.c_str());\n";
                 $$<<"                }\n";
- //               $$<<"            "<<col.colValName_<<"_=std::make_shared<::trantor::Date>(::trantor::Date(946656000000000).after(daysNum*86400));\n";
-                $$<<"                "<<col.colValName_<<"_=std::make_shared<::trantor::Date>(t*1000000+decimalNum);\n";
+ //               $$<<"            "<<col.colValName_<<"_=std::make_shared<::ultrantor::Date>(::ultrantor::Date(946656000000000).after(daysNum*86400));\n";
+                $$<<"                "<<col.colValName_<<"_=std::make_shared<::ultrantor::Date>(t*1000000+decimalNum);\n";
                 auto convertMethod=std::find_if(convertMethods.begin(),convertMethods.end(),[col](const ConvertMethod& c){ return c.shouldConvert("*", col.colName_); });
                 if (convertMethod != convertMethods.end() && convertMethod->methodBeforeDbWrite() != "") {
                     $$<<"            "<< convertMethod->methodBeforeDbWrite() << "(" << col.colValName_ << "_);\n";
@@ -514,8 +514,8 @@ const std::string &[[className]]::getColumnName(size_t index) noexcept(false)
                 $$<<"            stm.tm_isdst = -1;\n";
                 $$<<"            strptime(daysStr.c_str(),\"%Y-%m-%d\",&stm);\n";
                 $$<<"            time_t t = mktime(&stm);\n";
- //               $$<<"            "<<col.colValName_<<"_=std::make_shared<::trantor::Date>(::trantor::Date(946656000000000).after(daysNum*86400));\n";
-                $$<<"            "<<col.colValName_<<"_=std::make_shared<::trantor::Date>(t*1000000);\n";
+ //               $$<<"            "<<col.colValName_<<"_=std::make_shared<::ultrantor::Date>(::ultrantor::Date(946656000000000).after(daysNum*86400));\n";
+                $$<<"            "<<col.colValName_<<"_=std::make_shared<::ultrantor::Date>(t*1000000);\n";
                 auto convertMethod=std::find_if(convertMethods.begin(),convertMethods.end(),[col](const ConvertMethod& c){ return c.shouldConvert("*", col.colName_); });
                 if (convertMethod != convertMethods.end() && convertMethod->methodBeforeDbWrite() != "") {
                     $$<<"            "<< convertMethod->methodBeforeDbWrite() << "(" << col.colValName_ << "_);\n";
@@ -546,8 +546,8 @@ const std::string &[[className]]::getColumnName(size_t index) noexcept(false)
                 $$<<"                    }\n";
                 $$<<"                    decimalNum = (size_t)atol(decimals.c_str());\n";
                 $$<<"                }\n";
- //               $$<<"            "<<col.colValName_<<"_=std::make_shared<::trantor::Date>(::trantor::Date(946656000000000).after(daysNum*86400));\n";
-                $$<<"                "<<col.colValName_<<"_=std::make_shared<::trantor::Date>(t*1000000+decimalNum);\n";
+ //               $$<<"            "<<col.colValName_<<"_=std::make_shared<::ultrantor::Date>(::ultrantor::Date(946656000000000).after(daysNum*86400));\n";
+                $$<<"                "<<col.colValName_<<"_=std::make_shared<::ultrantor::Date>(t*1000000+decimalNum);\n";
                 auto convertMethod=std::find_if(convertMethods.begin(),convertMethods.end(),[col](const ConvertMethod& c){ return c.shouldConvert("*", col.colName_); });
                 if (convertMethod != convertMethods.end() && convertMethod->methodBeforeDbWrite() != "") {
                     $$<<"            "<< convertMethod->methodBeforeDbWrite() << "(" << col.colValName_ << "_);\n";
@@ -688,8 +688,8 @@ void [[className]]::updateByMasqueradedJson(const JsonValue &pJson,
                 $$<<"            stm.tm_isdst = -1;\n";
                 $$<<"            strptime(daysStr.c_str(),\"%Y-%m-%d\",&stm);\n";
                 $$<<"            time_t t = mktime(&stm);\n";
- //               $$<<"            "<<col.colValName_<<"_=std::make_shared<::trantor::Date>(::trantor::Date(946656000000000).after(daysNum*86400));\n";
-                $$<<"            "<<col.colValName_<<"_=std::make_shared<::trantor::Date>(t*1000000);\n";
+ //               $$<<"            "<<col.colValName_<<"_=std::make_shared<::ultrantor::Date>(::ultrantor::Date(946656000000000).after(daysNum*86400));\n";
+                $$<<"            "<<col.colValName_<<"_=std::make_shared<::ultrantor::Date>(t*1000000);\n";
                 auto convertMethod=std::find_if(convertMethods.begin(),convertMethods.end(),[col](const ConvertMethod& c){ return c.shouldConvert("*", col.colName_); });
                 if (convertMethod != convertMethods.end() && convertMethod->methodBeforeDbWrite() != "") {
                     $$<<"            "<< convertMethod->methodBeforeDbWrite() << "(" << col.colValName_ << "_);\n";
@@ -720,8 +720,8 @@ void [[className]]::updateByMasqueradedJson(const JsonValue &pJson,
                 $$<<"                    }\n";
                 $$<<"                    decimalNum = (size_t)atol(decimals.c_str());\n";
                 $$<<"                }\n";
- //               $$<<"            "<<col.colValName_<<"_=std::make_shared<::trantor::Date>(::trantor::Date(946656000000000).after(daysNum*86400));\n";
-                $$<<"                "<<col.colValName_<<"_=std::make_shared<::trantor::Date>(t*1000000+decimalNum);\n";
+ //               $$<<"            "<<col.colValName_<<"_=std::make_shared<::ultrantor::Date>(::ultrantor::Date(946656000000000).after(daysNum*86400));\n";
+                $$<<"                "<<col.colValName_<<"_=std::make_shared<::ultrantor::Date>(t*1000000+decimalNum);\n";
                 auto convertMethod=std::find_if(convertMethods.begin(),convertMethods.end(),[col](const ConvertMethod& c){ return c.shouldConvert("*", col.colName_); });
                 if (convertMethod != convertMethods.end() && convertMethod->methodBeforeDbWrite() != "") {
                     $$<<"            "<< convertMethod->methodBeforeDbWrite() << "(" << col.colValName_ << "_);\n";
@@ -856,8 +856,8 @@ void [[className]]::updateByJson(const JsonValue &pJson) noexcept(false)
                 $$<<"            stm.tm_isdst = -1;\n";
                 $$<<"            strptime(daysStr.c_str(),\"%Y-%m-%d\",&stm);\n";
                 $$<<"            time_t t = mktime(&stm);\n";
- //               $$<<"            "<<col.colValName_<<"_=std::make_shared<::trantor::Date>(::trantor::Date(946656000000000).after(daysNum*86400));\n";
-                $$<<"            "<<col.colValName_<<"_=std::make_shared<::trantor::Date>(t*1000000);\n";
+ //               $$<<"            "<<col.colValName_<<"_=std::make_shared<::ultrantor::Date>(::ultrantor::Date(946656000000000).after(daysNum*86400));\n";
+                $$<<"            "<<col.colValName_<<"_=std::make_shared<::ultrantor::Date>(t*1000000);\n";
                 auto convertMethod=std::find_if(convertMethods.begin(),convertMethods.end(),[col](const ConvertMethod& c){ return c.shouldConvert("*", col.colName_); });
                 if (convertMethod != convertMethods.end() && convertMethod->methodBeforeDbWrite() != "") {
                     $$<<"            "<< convertMethod->methodBeforeDbWrite() << "(" << col.colValName_ << "_);\n";
@@ -888,8 +888,8 @@ void [[className]]::updateByJson(const JsonValue &pJson) noexcept(false)
                 $$<<"                    }\n";
                 $$<<"                    decimalNum = (size_t)atol(decimals.c_str());\n";
                 $$<<"                }\n";
- //               $$<<"            "<<col.colValName_<<"_=std::make_shared<::trantor::Date>(::trantor::Date(946656000000000).after(daysNum*86400));\n";
-                $$<<"                "<<col.colValName_<<"_=std::make_shared<::trantor::Date>(t*1000000+decimalNum);\n";
+ //               $$<<"            "<<col.colValName_<<"_=std::make_shared<::ultrantor::Date>(::ultrantor::Date(946656000000000).after(daysNum*86400));\n";
+                $$<<"                "<<col.colValName_<<"_=std::make_shared<::ultrantor::Date>(t*1000000+decimalNum);\n";
                 auto convertMethod=std::find_if(convertMethods.begin(),convertMethods.end(),[col](const ConvertMethod& c){ return c.shouldConvert("*", col.colName_); });
                 if (convertMethod != convertMethods.end() && convertMethod->methodBeforeDbWrite() != "") {
                     $$<<"            "<< convertMethod->methodBeforeDbWrite() << "(" << col.colValName_ << "_);\n";

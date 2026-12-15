@@ -8,7 +8,7 @@
 using namespace drogon::nosql;
 
 std::shared_ptr<RedisClient> RedisClient::newRedisClient(
-    const trantor::InetAddress &serverAddress,
+    const ultrantor::InetAddress &serverAddress,
     size_t connectionNumber,
     const std::string &password,
     unsigned int db,
@@ -41,7 +41,7 @@ void RedisClientImpl::setPendingLimits(size_t maxPendingCommands,
     }
 }
 
-RedisClientImpl::RedisClientImpl(const trantor::InetAddress &serverAddress,
+RedisClientImpl::RedisClientImpl(const ultrantor::InetAddress &serverAddress,
                                  std::string hostname,
                                  size_t numberOfConnections,
                                  std::string username,
@@ -73,7 +73,7 @@ void RedisClientImpl::init()
     }
 }
 
-RedisConnectionPtr RedisClientImpl::newConnection(trantor::EventLoop *loop)
+RedisConnectionPtr RedisClientImpl::newConnection(ultrantor::EventLoop *loop)
 {
     auto conn = std::make_shared<RedisConnection>(
         serverAddr_, hostname_, username_, password_, db_, loop);
@@ -108,7 +108,7 @@ RedisConnectionPtr RedisClientImpl::newConnection(trantor::EventLoop *loop)
                     break;
                 }
             }
-            auto loop = trantor::EventLoop::getEventLoopOfCurrentThread();
+            auto loop = ultrantor::EventLoop::getEventLoopOfCurrentThread();
             assert(loop);
             loop->runAfter(2.0, [thisPtr, loop, conn]() {
                 std::lock_guard<std::mutex> lock(thisPtr->connectionsMutex_);
@@ -128,7 +128,7 @@ RedisConnectionPtr RedisClientImpl::newConnection(trantor::EventLoop *loop)
 }
 
 RedisConnectionPtr RedisClientImpl::newSubscribeConnection(
-    trantor::EventLoop *loop,
+    ultrantor::EventLoop *loop,
     const std::shared_ptr<RedisSubscriberImpl> &subscriber)
 {
     auto conn = std::make_shared<RedisConnection>(
@@ -166,7 +166,7 @@ RedisConnectionPtr RedisClientImpl::newSubscribeConnection(
             return;
         subPtr->clearConnection();
 
-        auto loop = trantor::EventLoop::getEventLoopOfCurrentThread();
+        auto loop = ultrantor::EventLoop::getEventLoopOfCurrentThread();
         assert(loop);
         loop->runAfter(2.0, [thisPtr, loop, subPtr]() {
             std::lock_guard<std::mutex> lock(thisPtr->connectionsMutex_);

@@ -1,7 +1,7 @@
 #pragma once
 
-#include <trantor/net/EventLoopThread.h>
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/net/EventLoopThread.h>
+#include <ultrantor/utils/NonCopyable.h>
 
 #include <atomic>
 #include <memory>
@@ -11,14 +11,14 @@
 #include <vector>
 #include <sys/stat.h>
 
-namespace trantor
+namespace ultrantor
 {
 class Channel;
 }
 
 namespace drogon
 {
-class SharedLibManager : public trantor::NonCopyable
+class SharedLibManager : public ultrantor::NonCopyable
 {
   public:
     SharedLibManager(const std::vector<std::string> &libPaths,
@@ -48,19 +48,19 @@ class SharedLibManager : public trantor::NonCopyable
     void *loadLib(const std::string &soFile, void *oldHld);
     bool shouldCompileLib(const std::string &soFile,
                           const struct stat &sourceStat);
-    trantor::TimerId timeId_;
-    trantor::EventLoopThread workingThread_;
+    ultrantor::TimerId timeId_;
+    ultrantor::EventLoopThread workingThread_;
     std::atomic<bool> devHotReloadEnabled_{false};
     std::vector<std::string> soDirs_;
     double debounceSeconds_{0.5};
     int inotifyFd_{-1};
-    std::unique_ptr<trantor::Channel> inotifyChannel_;
+    std::unique_ptr<ultrantor::Channel> inotifyChannel_;
     std::unordered_map<int, std::string> watchDirs_;
     std::unordered_map<std::string, DLStat> soMap_;
     std::unordered_set<std::string> dirtyDirs_;
     bool scanScheduled_{false};
-    trantor::TimerId debounceTimerId_{0};
-    trantor::TimerId pollTimerId_{0};
+    ultrantor::TimerId debounceTimerId_{0};
+    ultrantor::TimerId pollTimerId_{0};
     uint64_t reloadCounter_{0};
 
     void setupHotReloadOnLoop();

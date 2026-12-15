@@ -9,8 +9,8 @@
 #include <drogon/orm/RowIterator.h>
 #include <string_view>
 #include <drogon/JsonValue.h>
-#include <trantor/utils/Logger.h>
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/utils/Logger.h>
+#include <ultrantor/utils/NonCopyable.h>
 #include <functional>
 #include <iostream>
 #include <map>
@@ -317,7 +317,7 @@ struct ParamArena
     }
 };
 
-class DROGON_EXPORT SqlBinder : public trantor::NonCopyable
+class DROGON_EXPORT SqlBinder : public ultrantor::NonCopyable
 {
     using self = SqlBinder;
 
@@ -577,7 +577,7 @@ class DROGON_EXPORT SqlBinder : public trantor::NonCopyable
 
     self &operator<<(std::string &&str);
 
-    self &operator<<(trantor::Date date)
+    self &operator<<(ultrantor::Date date)
     {
         return operator<<(date.toDbStringLocal());
     }

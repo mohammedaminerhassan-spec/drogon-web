@@ -7,7 +7,7 @@
 #include "../HttpUtils.h"
 #include <drogon/HttpResponse.h>
 #include <drogon/utils/Utilities.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/utils/Logger.h>
 #include <limits>
 #include <mutex>
 
@@ -57,14 +57,14 @@ struct Http2ClientStreamState
     size_t streamedBytes{0};
     size_t windowPending{0};
     std::string body;
-    trantor::TimerId timerId{trantor::InvalidTimerId};
+    ultrantor::TimerId timerId{ultrantor::InvalidTimerId};
     bool timerArmed{false};
     uint64_t generation{0};
 };
 
 struct Http2ClientSession::Impl
 {
-    trantor::TcpConnectionPtr conn;
+    ultrantor::TcpConnectionPtr conn;
     std::string authority;
     nghttp2_session *session{nullptr};
     nghttp2_session_callbacks *callbacks{nullptr};
@@ -205,7 +205,7 @@ struct Http2ClientSession::Impl
                 conn->getLoop()->invalidateTimer(state->timerId);
             }
             state->timerArmed = false;
-            state->timerId = trantor::InvalidTimerId;
+            state->timerId = ultrantor::InvalidTimerId;
         }
     }
 
@@ -1001,7 +1001,7 @@ int http2ClientOnStreamClose(nghttp2_session *session,
 }
 
 std::shared_ptr<drogon::Http2ClientSession> drogon::Http2ClientSession::create(
-    const trantor::TcpConnectionPtr &conn,
+    const ultrantor::TcpConnectionPtr &conn,
     const std::string &authority)
 {
     static constexpr uint32_t kInitialWindowSize = 1u << 20;
@@ -1097,7 +1097,7 @@ bool drogon::Http2ClientSession::sendRequest(const HttpRequestPtr &req,
     return impl_ && impl_->submitRequest(req, timeoutSeconds, streamIdOut);
 }
 
-void drogon::Http2ClientSession::onMessage(trantor::MsgBuffer *buf)
+void drogon::Http2ClientSession::onMessage(ultrantor::MsgBuffer *buf)
 {
     auto impl = impl_;
     if (!impl || impl->closed)
@@ -1232,7 +1232,7 @@ struct Http2ClientSession::Impl
 }
 
 std::shared_ptr<drogon::Http2ClientSession> drogon::Http2ClientSession::create(
-    const trantor::TcpConnectionPtr &conn,
+    const ultrantor::TcpConnectionPtr &conn,
     const std::string &authority)
 {
     (void)conn;
@@ -1268,7 +1268,7 @@ bool drogon::Http2ClientSession::sendRequest(const HttpRequestPtr &req,
     return false;
 }
 
-void drogon::Http2ClientSession::onMessage(trantor::MsgBuffer *buf)
+void drogon::Http2ClientSession::onMessage(ultrantor::MsgBuffer *buf)
 {
     (void)buf;
 }

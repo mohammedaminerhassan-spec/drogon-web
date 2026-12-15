@@ -6,9 +6,9 @@
 #include "../HttpUtils.h"
 #include <drogon/HttpResponse.h>
 #include <drogon/utils/Utilities.h>
-#include <trantor/net/Channel.h>
-#include <trantor/net/Resolver.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/net/Channel.h>
+#include <ultrantor/net/Resolver.h>
+#include <ultrantor/utils/Logger.h>
 
 #include <algorithm>
 #include <array>
@@ -142,7 +142,7 @@ struct Http3RequestState
     std::coroutine_handle<> handle{};
     HttpResponsePtr result;
     bool done{false};
-    trantor::TimerId timeoutTimer{trantor::InvalidTimerId};
+    ultrantor::TimerId timeoutTimer{ultrantor::InvalidTimerId};
     bool timerArmed{false};
     uint64_t generation{0};
 };
@@ -184,13 +184,13 @@ struct Http3ClientConn : public std::enable_shared_from_this<Http3ClientConn>
     ngtcp2_conn *quicConn{nullptr};
     nghttp3_conn *http3Conn{nullptr};
     std::shared_ptr<Http3Client::Impl> core;
-    trantor::EventLoop *loop{nullptr};
-    trantor::TLSPolicyPtr tlsPolicy;
+    ultrantor::EventLoop *loop{nullptr};
+    ultrantor::TLSPolicyPtr tlsPolicy;
     std::string hostForVerify;
     uint64_t connId{0};
 
     int fd{-1};
-    std::unique_ptr<trantor::Channel> channel;
+    std::unique_ptr<ultrantor::Channel> channel;
     gnutls_session_t tlsSession{nullptr};
     gnutls_certificate_credentials_t tlsCred{nullptr};
     ngtcp2_crypto_conn_ref cryptoRef{};
@@ -199,7 +199,7 @@ struct Http3ClientConn : public std::enable_shared_from_this<Http3ClientConn>
     unsigned int peerRawLen{0};
     unsigned char localRaw[sizeof(struct sockaddr_storage)]{};
     unsigned int localRawLen{0};
-    trantor::InetAddress peerAddr;
+    ultrantor::InetAddress peerAddr;
 
     // Requests accepted by this connection but not yet submitted on
     // a stream (still handshaking, or waiting for a free stream
@@ -207,7 +207,7 @@ struct Http3ClientConn : public std::enable_shared_from_this<Http3ClientConn>
     std::deque<std::shared_ptr<Http3RequestState>> pendingRequests;
     std::string poolKey;
     bool drainDeferred{false};
-    trantor::TimerId idleTimerId{trantor::InvalidTimerId};
+    ultrantor::TimerId idleTimerId{ultrantor::InvalidTimerId};
     bool idleArmed{false};
     uint64_t idleGeneration{0};
     std::array<unsigned char, kPacketBufSize> packetBuf{};
@@ -229,7 +229,7 @@ struct Http3ClientConn : public std::enable_shared_from_this<Http3ClientConn>
 
     uint64_t expiryGeneration{0};
     uint64_t scheduledExpiryNs{0};
-    trantor::TimerId expiryTimer{trantor::InvalidTimerId};
+    ultrantor::TimerId expiryTimer{ultrantor::InvalidTimerId};
     bool expiryArmed{false};
 
     std::unordered_map<int64_t, std::shared_ptr<Http3StreamState>> streams;
@@ -237,9 +237,9 @@ struct Http3ClientConn : public std::enable_shared_from_this<Http3ClientConn>
 
 struct Http3Client::Impl
 {
-    trantor::EventLoop *loop{nullptr};
-    trantor::TLSPolicyPtr tlsPolicy;
-    std::shared_ptr<trantor::Resolver> resolver;
+    ultrantor::EventLoop *loop{nullptr};
+    ultrantor::TLSPolicyPtr tlsPolicy;
+    std::shared_ptr<ultrantor::Resolver> resolver;
     std::unordered_map<uint64_t, std::shared_ptr<Http3ClientConn>> conns;
     // Reusable connections by origin key (host-for-verify, port and
     // TLS policy fingerprint; see poolKeyFor). Holds connecting and
@@ -291,7 +291,7 @@ void disarmRequestTimeout(Http3RequestState &state)
     if (state.core && state.core->loop)
         state.core->loop->invalidateTimer(state.timeoutTimer);
     state.timerArmed = false;
-    state.timeoutTimer = trantor::InvalidTimerId;
+    state.timeoutTimer = ultrantor::InvalidTimerId;
 }
 
 void completeRequest(const std::shared_ptr<Http3RequestState> &state,
@@ -345,7 +345,7 @@ void destroyClientConnection(const std::shared_ptr<Http3ClientConn> &conn)
     {
         conn->loop->invalidateTimer(conn->expiryTimer);
         conn->expiryArmed = false;
-        conn->expiryTimer = trantor::InvalidTimerId;
+        conn->expiryTimer = ultrantor::InvalidTimerId;
     }
     ++conn->expiryGeneration;
     if (conn->core)
@@ -409,7 +409,7 @@ void disarmIdleTimer(Http3ClientConn &conn)
         if (conn.loop)
             conn.loop->invalidateTimer(conn.idleTimerId);
         conn.idleArmed = false;
-        conn.idleTimerId = trantor::InvalidTimerId;
+        conn.idleTimerId = ultrantor::InvalidTimerId;
     }
 }
 
@@ -427,7 +427,7 @@ void armIdleTimer(const std::shared_ptr<Http3ClientConn> &conn)
                 locked->idleGeneration != generation)
                 return;
             locked->idleArmed = false;
-            locked->idleTimerId = trantor::InvalidTimerId;
+            locked->idleTimerId = ultrantor::InvalidTimerId;
             if (locked->streams.empty() && locked->pendingRequests.empty())
                 destroyClientConnection(locked);
         });
@@ -904,7 +904,7 @@ void scheduleClientExpiry(Http3ClientConn &conn)
         {
             conn.loop->invalidateTimer(conn.expiryTimer);
             conn.expiryArmed = false;
-            conn.expiryTimer = trantor::InvalidTimerId;
+            conn.expiryTimer = ultrantor::InvalidTimerId;
             conn.scheduledExpiryNs = 0;
         }
         return;
@@ -915,7 +915,7 @@ void scheduleClientExpiry(Http3ClientConn &conn)
     {
         conn.loop->invalidateTimer(conn.expiryTimer);
         conn.expiryArmed = false;
-        conn.expiryTimer = trantor::InvalidTimerId;
+        conn.expiryTimer = ultrantor::InvalidTimerId;
     }
     const uint64_t now = nowNs();
     double delaySec = 0.001;
@@ -932,7 +932,7 @@ void scheduleClientExpiry(Http3ClientConn &conn)
                     locked->expiryGeneration != generation)
                     return;
                 locked->expiryArmed = false;
-                locked->expiryTimer = trantor::InvalidTimerId;
+                locked->expiryTimer = ultrantor::InvalidTimerId;
                 const int rc =
                     ngtcp2_conn_handle_expiry(locked->quicConn, nowNs());
                 if (rc == NGTCP2_ERR_IDLE_CLOSE ||
@@ -2082,14 +2082,14 @@ void armRequestTimeout(const std::shared_ptr<Http3RequestState> &state)
             if (state->done || state->generation != generation)
                 return;
             state->timerArmed = false;
-            state->timeoutTimer = trantor::InvalidTimerId;
+            state->timeoutTimer = ultrantor::InvalidTimerId;
             failRequest(state, "request timeout");
         });
     state->timerArmed = true;
 }
 
 void startClientConnection(const std::shared_ptr<Http3RequestState> &state,
-                           const trantor::InetAddress &addr,
+                           const ultrantor::InetAddress &addr,
                            const std::string &poolKey)
 {
 #if !defined(__linux__)
@@ -2162,7 +2162,7 @@ void startClientConnection(const std::shared_ptr<Http3RequestState> &state,
         std::memcpy(conn->peerRaw, addr.getSockAddr(), peerLen);
         conn->peerRawLen = static_cast<unsigned int>(peerLen);
     }
-    conn->channel = std::make_unique<trantor::Channel>(core->loop, fd);
+    conn->channel = std::make_unique<ultrantor::Channel>(core->loop, fd);
     std::weak_ptr<Http3ClientConn> weakSelf = conn;
     conn->channel->setReadCallback(
         [weakSelf]() { onClientUdpReadable(weakSelf); });
@@ -2170,9 +2170,9 @@ void startClientConnection(const std::shared_ptr<Http3RequestState> &state,
         [weakSelf]() { onClientUdpWritable(weakSelf); });
     conn->channel->enableReading();
 
-    trantor::TLSPolicyPtr policy = core->tlsPolicy;
+    ultrantor::TLSPolicyPtr policy = core->tlsPolicy;
     if (!policy)
-        policy = trantor::TLSPolicy::defaultClientPolicy(state->host);
+        policy = ultrantor::TLSPolicy::defaultClientPolicy(state->host);
     conn->tlsPolicy = policy;
     conn->hostForVerify =
         policy->getHostname().empty() ? state->host : policy->getHostname();
@@ -2445,7 +2445,7 @@ void startClientConnection(const std::shared_ptr<Http3RequestState> &state,
 // changes. The peer IP is deliberately not part of the key: a
 // pooled connection stays pinned to the address it connected to,
 // matching standard connection-pool semantics.
-std::string poolKeyFor(const trantor::TLSPolicyPtr &policy,
+std::string poolKeyFor(const ultrantor::TLSPolicyPtr &policy,
                        const Http3RequestState &state)
 {
     std::string key = policy->getHostname().empty() ? state.host
@@ -2478,7 +2478,7 @@ std::string poolKeyFor(const trantor::TLSPolicyPtr &policy,
 // connection queue in pendingRequests and are submitted by
 // drainPendingRequests at handshake completion / stream close.
 void dispatchRequestOnLoop(const std::shared_ptr<Http3RequestState> &state,
-                           const trantor::InetAddress &addr)
+                           const ultrantor::InetAddress &addr)
 {
     auto core = state->core;
     if (!core || core->destroyed || !core->loop)
@@ -2486,9 +2486,9 @@ void dispatchRequestOnLoop(const std::shared_ptr<Http3RequestState> &state,
         failRequest(state, "client is shutting down");
         return;
     }
-    trantor::TLSPolicyPtr policy = core->tlsPolicy;
+    ultrantor::TLSPolicyPtr policy = core->tlsPolicy;
     if (!policy)
-        policy = trantor::TLSPolicy::defaultClientPolicy(state->host);
+        policy = ultrantor::TLSPolicy::defaultClientPolicy(state->host);
     const std::string key = poolKeyFor(policy, *state);
     auto it = core->reusableConns.find(key);
     if (it != core->reusableConns.end())
@@ -2534,10 +2534,10 @@ void startScheduledRequest(const std::shared_ptr<Http3RequestState> &state)
         return;
     }
     if (!core->resolver)
-        core->resolver = trantor::Resolver::newResolver(core->loop);
+        core->resolver = ultrantor::Resolver::newResolver(core->loop);
     auto weakCore = std::weak_ptr<Http3Client::Impl>(core);
     core->resolver->resolve(
-        state->host, [state, weakCore](const trantor::InetAddress &addr) {
+        state->host, [state, weakCore](const ultrantor::InetAddress &addr) {
             if (state->done)
                 return;
             auto lockedCore = weakCore.lock();
@@ -2553,7 +2553,7 @@ void startScheduledRequest(const std::shared_ptr<Http3RequestState> &state)
                 return;
             }
             auto resolved = addr;
-            trantor::InetAddress portRef(state->host, state->port,
+            ultrantor::InetAddress portRef(state->host, state->port,
                                          addr.isIpV6());
             resolved.setPortNetEndian(portRef.portNetEndian());
             if (lockedCore->loop && !lockedCore->loop->isInLoopThread())
@@ -2588,7 +2588,7 @@ struct Http3ClientAwaiter
 
 }
 
-Http3Client::Http3Client(trantor::EventLoop *loop)
+Http3Client::Http3Client(ultrantor::EventLoop *loop)
     : impl_(std::make_shared<Impl>())
 {
     impl_->loop = loop;
@@ -2631,7 +2631,7 @@ utils::Task<HttpResponsePtr> Http3Client::sendRequest(
     co_return co_await Http3ClientAwaiter{state};
 }
 
-void Http3Client::setTlsPolicy(const trantor::TLSPolicyPtr &policy)
+void Http3Client::setTlsPolicy(const ultrantor::TLSPolicyPtr &policy)
 {
     if (impl_)
         impl_->tlsPolicy = policy;
@@ -2643,7 +2643,7 @@ void Http3Client::setMaxResponseBodySize(std::size_t maxSize)
         impl_->maxResponseBodySize = maxSize;
 }
 
-std::shared_ptr<Http3Client> makeHttp3Client(trantor::EventLoop *loop)
+std::shared_ptr<Http3Client> makeHttp3Client(ultrantor::EventLoop *loop)
 {
     return std::make_shared<Http3Client>(loop);
 }

@@ -6,12 +6,12 @@
 #include <drogon/nosql/RedisException.h>
 #include <drogon/nosql/RedisResult.h>
 #include <drogon/utils/Utilities.h>
-#include <trantor/utils/Logger.h>
-#include <trantor/utils/NonCopyable.h>
-#include <trantor/net/InetAddress.h>
-#include <trantor/net/EventLoop.h>
-#include <trantor/net/Channel.h>
-#include <trantor/net/Resolver.h>
+#include <ultrantor/utils/Logger.h>
+#include <ultrantor/utils/NonCopyable.h>
+#include <ultrantor/net/InetAddress.h>
+#include <ultrantor/net/EventLoop.h>
+#include <ultrantor/net/Channel.h>
+#include <ultrantor/net/Resolver.h>
 #include <hiredis/async.h>
 #include <hiredis/hiredis.h>
 #include <memory>
@@ -34,7 +34,7 @@ enum class ConnectStatus
     kEnd
 };
 
-class RedisConnection : public trantor::NonCopyable,
+class RedisConnection : public ultrantor::NonCopyable,
                         public std::enable_shared_from_this<RedisConnection>
 {
   public:
@@ -58,12 +58,12 @@ class RedisConnection : public trantor::NonCopyable,
     static constexpr size_t kDefaultMaxQueuedBytes = 16 * 1024 * 1024;
     static constexpr size_t kDefaultMaxCommandBytes = 64 * 1024 * 1024;
     static constexpr size_t kDefaultMaxBufferedBytes = 16 * 1024 * 1024;
-    RedisConnection(const trantor::InetAddress &serverAddress,
+    RedisConnection(const ultrantor::InetAddress &serverAddress,
                     const std::string &hostname,
                     const std::string &username,
                     const std::string &password,
                     unsigned int db,
-                    trantor::EventLoop *loop);
+                    ultrantor::EventLoop *loop);
 
     void setConnectCallback(
         const std::function<void(std::shared_ptr<RedisConnection> &&)>
@@ -243,7 +243,7 @@ class RedisConnection : public trantor::NonCopyable,
         va_end(args);
     }
 
-    trantor::EventLoop *getLoop() const
+    ultrantor::EventLoop *getLoop() const
     {
         return loop_;
     }
@@ -262,14 +262,14 @@ class RedisConnection : public trantor::NonCopyable,
 
   private:
     redisAsyncContext *redisContext_{nullptr};
-    const trantor::InetAddress serverAddr_;
+    const ultrantor::InetAddress serverAddr_;
     const std::string hostname_;
-    std::shared_ptr<trantor::Resolver> resolver_;
+    std::shared_ptr<ultrantor::Resolver> resolver_;
     const std::string username_;
     const std::string password_;
     const unsigned int db_;
-    trantor::EventLoop *loop_{nullptr};
-    std::unique_ptr<trantor::Channel> channel_{nullptr};
+    ultrantor::EventLoop *loop_{nullptr};
+    std::unique_ptr<ultrantor::Channel> channel_{nullptr};
     std::function<void(std::shared_ptr<RedisConnection> &&)> connectCallback_;
     std::function<void(std::shared_ptr<RedisConnection> &&)>
         disconnectCallback_;

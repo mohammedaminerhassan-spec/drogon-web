@@ -8,7 +8,7 @@
 #include <memory>
 #include <string>
 
-namespace trantor
+namespace ultrantor
 {
 class EventLoop;
 }
@@ -47,7 +47,7 @@ class DROGON_EXPORT RabbitConsumer
   public:
     static std::shared_ptr<RabbitConsumer> newRabbitConsumer(
         const RabbitConsumerConfig &config,
-        trantor::EventLoop *loop = nullptr);
+        ultrantor::EventLoop *loop = nullptr);
     virtual void start(RabbitMessageCallback &&callback) = 0;
     virtual void stop() = 0;
     virtual void ack(const RabbitMessage &message) = 0;

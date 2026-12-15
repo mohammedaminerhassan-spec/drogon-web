@@ -1,7 +1,7 @@
 #include "AOPAdvice.h"
 #include "HttpRequestImpl.h"
 #include "HttpResponseImpl.h"
-#include <trantor/net/TcpConnection.h>
+#include <ultrantor/net/TcpConnection.h>
 
 #include <atomic>
 #include <stdexcept>
@@ -44,7 +44,7 @@ static void doAdviceChain(
         &&callbackPtr);
 
 bool AopAdvice::passNewConnectionAdvices(
-    const trantor::TcpConnectionPtr &conn) const
+    const ultrantor::TcpConnectionPtr &conn) const
 {
     for (auto &advice : newConnectionAdvices_)
     {

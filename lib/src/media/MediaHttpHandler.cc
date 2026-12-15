@@ -111,7 +111,7 @@ void addNoStoreHeaders(HttpResponsePtr &response)
     response->addHeader("Cache-Control", "no-store");
 }
 
-std::string formatUtcIso8601(const trantor::Date &date)
+std::string formatUtcIso8601(const ultrantor::Date &date)
 {
     const struct tm value = date.tmStruct();
     char buf[64];
@@ -394,7 +394,7 @@ void handleDashManifest(
             segments.size() > 1
                 ? segments.back().startPtsUs - segments.front().startPtsUs
                 : 0;
-        const auto publish = trantor::Date::now();
+        const auto publish = ultrantor::Date::now();
         manifestOptions.publishTime = formatUtcIso8601(publish);
         manifestOptions.availabilityStartTime =
             formatUtcIso8601(publish.after(-static_cast<double>(spanUs) /
@@ -550,8 +550,8 @@ struct LiveStreamState
     MediaCongestionController::AdmissionToken token;
     LiveStreamEngine::Subscription subscription;
     ResponseStreamPtr stream;
-    trantor::EventLoop *loop{nullptr};
-    trantor::TimerId timerId{0};
+    ultrantor::EventLoop *loop{nullptr};
+    ultrantor::TimerId timerId{0};
     MediaPriority priority{MediaPriority::Normal};
     MediaHttpHandlerOptions options;
     std::atomic<bool> closed{false};
@@ -842,7 +842,7 @@ void MediaCongestionController::removePendingBytes(std::size_t bytes)
 }
 
 void MediaCongestionController::startLoopLagProbe(
-    trantor::EventLoop *loop,
+    ultrantor::EventLoop *loop,
     double intervalSeconds)
 {
     if (!loop || !(intervalSeconds > 0.0))
@@ -856,7 +856,7 @@ void MediaCongestionController::startLoopLagProbe(
         std::chrono::steady_clock::now() +
         std::chrono::duration_cast<std::chrono::steady_clock::duration>(
             std::chrono::duration<double>(intervalSeconds)));
-    const trantor::TimerId timer = loop->runEvery(
+    const ultrantor::TimerId timer = loop->runEvery(
         intervalSeconds,
         [self, deadline, intervalSeconds]() {
             const auto now = std::chrono::steady_clock::now();
@@ -874,9 +874,9 @@ void MediaCongestionController::startLoopLagProbe(
     lagProbeTimer_.store(timer, std::memory_order_release);
 }
 
-void MediaCongestionController::stopLoopLagProbe(trantor::EventLoop *loop)
+void MediaCongestionController::stopLoopLagProbe(ultrantor::EventLoop *loop)
 {
-    const trantor::TimerId timer =
+    const ultrantor::TimerId timer =
         lagProbeTimer_.exchange(0, std::memory_order_acq_rel);
     if (loop && timer != 0)
         loop->invalidateTimer(timer);
@@ -1047,7 +1047,7 @@ MediaHttpHandler::MediaHttpHandler(
 void MediaHttpHandler::registerHandlers(drogon::HttpAppFramework &app)
 {
     const std::string base = escapeRegex(options_.basePath);
-    trantor::EventLoop *loop = app.getLoop();
+    ultrantor::EventLoop *loop = app.getLoop();
 
     if (options_.enableHls)
     {

@@ -2,7 +2,7 @@
 
 #include "KafkaImplCommon.h"
 #include <drogon/nosql/KafkaProducer.h>
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/utils/NonCopyable.h>
 #include <atomic>
 #include <iterator>
 #include <list>
@@ -19,7 +19,7 @@ namespace nosql
 {
 class KafkaProducerImpl final
     : public KafkaProducer,
-      public trantor::NonCopyable,
+      public ultrantor::NonCopyable,
       public std::enable_shared_from_this<KafkaProducerImpl>
 {
   public:

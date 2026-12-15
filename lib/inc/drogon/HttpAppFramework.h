@@ -19,9 +19,9 @@
 #include <drogon/orm/DbConfig.h>
 #include <drogon/nosql/RedisClient.h>
 #include <drogon/Cookie.h>
-#include <trantor/net/Resolver.h>
-#include <trantor/net/EventLoop.h>
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/net/Resolver.h>
+#include <ultrantor/net/EventLoop.h>
+#include <ultrantor/utils/NonCopyable.h>
 #include <functional>
 #include <memory>
 #include <string>
@@ -92,7 +92,7 @@ struct [[nodiscard]] ForwardAwaiter
 };
 }
 #endif
-class DROGON_EXPORT HttpAppFramework : public trantor::NonCopyable
+class DROGON_EXPORT HttpAppFramework : public ultrantor::NonCopyable
 {
   public:
     virtual ~HttpAppFramework() = default;
@@ -100,8 +100,8 @@ class DROGON_EXPORT HttpAppFramework : public trantor::NonCopyable
     virtual void run() = 0;
     virtual bool isRunning() = 0;
     virtual void quit() = 0;
-    virtual trantor::EventLoop *getLoop() const = 0;
-    virtual trantor::EventLoop *getIOLoop(size_t id) const = 0;
+    virtual ultrantor::EventLoop *getLoop() const = 0;
+    virtual ultrantor::EventLoop *getIOLoop(size_t id) const = 0;
     virtual HttpAppFramework &setCustom404Page(const HttpResponsePtr &resp,
                                                bool set404 = true) = 0;
     virtual HttpAppFramework &setCustomErrorHandler(
@@ -149,8 +149,8 @@ class DROGON_EXPORT HttpAppFramework : public trantor::NonCopyable
     virtual HttpAppFramework &registerBeginningAdvice(
         const std::function<void()> &advice) = 0;
     virtual HttpAppFramework &registerNewConnectionAdvice(
-        const std::function<bool(const trantor::InetAddress &,
-                                 const trantor::InetAddress &)> &advice) = 0;
+        const std::function<bool(const ultrantor::InetAddress &,
+                                 const ultrantor::InetAddress &)> &advice) = 0;
     virtual HttpAppFramework &registerHttpResponseCreationAdvice(
         const std::function<void(const HttpResponsePtr &)> &advice) = 0;
     virtual HttpAppFramework &registerSyncAdvice(
@@ -410,7 +410,7 @@ class DROGON_EXPORT HttpAppFramework : public trantor::NonCopyable
         size_t logSize = 100000000,
         size_t maxFiles = 0,
         bool useSpdlog = false) = 0;
-    virtual HttpAppFramework &setLogLevel(trantor::Logger::LogLevel level) = 0;
+    virtual HttpAppFramework &setLogLevel(ultrantor::Logger::LogLevel level) = 0;
     virtual HttpAppFramework &setLogLocalTime(bool on) = 0;
     virtual HttpAppFramework &enableSendfile(bool sendFile) = 0;
     virtual HttpAppFramework &enableGzip(bool useGzip) = 0;
@@ -510,10 +510,10 @@ class DROGON_EXPORT HttpAppFramework : public trantor::NonCopyable
         double timeout = -1.0,
         unsigned int db = 0,
         const std::string &username = "") = 0;
-    virtual const std::shared_ptr<trantor::Resolver> &getResolver() const = 0;
+    virtual const std::shared_ptr<ultrantor::Resolver> &getResolver() const = 0;
     virtual bool supportSSL() const = 0;
     virtual size_t getCurrentThreadIndex() const = 0;
-    virtual std::vector<trantor::InetAddress> getListeners() const = 0;
+    virtual std::vector<ultrantor::InetAddress> getListeners() const = 0;
     virtual void enableReusePort(bool enable = true) = 0;
     virtual bool reusePort() const = 0;
     virtual HttpAppFramework &setExceptionHandler(ExceptionHandler handler) = 0;
@@ -530,7 +530,7 @@ class DROGON_EXPORT HttpAppFramework : public trantor::NonCopyable
     virtual HttpAppFramework &setAfterAcceptSockOptCallback(
         std::function<void(int)> cb) = 0;
     virtual HttpAppFramework &setConnectionCallback(
-        std::function<void(const trantor::TcpConnectionPtr &)> cb) = 0;
+        std::function<void(const ultrantor::TcpConnectionPtr &)> cb) = 0;
 
     virtual HttpAppFramework &enableRequestStream(bool enable = true) = 0;
     virtual bool isRequestStreamEnabled() const = 0;

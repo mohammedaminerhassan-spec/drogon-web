@@ -6,8 +6,8 @@
 #include <drogon/HttpResponse.h>
 #include <drogon/HttpRequest.h>
 #include <drogon/security/SsrfGuard.h>
-#include <trantor/utils/NonCopyable.h>
-#include <trantor/net/EventLoop.h>
+#include <ultrantor/utils/NonCopyable.h>
+#include <ultrantor/net/EventLoop.h>
 #include <chrono>
 #include <cstddef>
 #include <functional>
@@ -63,7 +63,7 @@ struct SyncRequestState
 };
 }
 #endif
-class DROGON_EXPORT HttpClient : public trantor::NonCopyable
+class DROGON_EXPORT HttpClient : public ultrantor::NonCopyable
 {
   public:
     virtual void sendRequest(const HttpRequestPtr &req,
@@ -126,9 +126,9 @@ class DROGON_EXPORT HttpClient : public trantor::NonCopyable
     static HttpClientPtr newHttpClient(const std::string &ip,
                                        uint16_t port,
                                        bool useSSL = false,
-                                       trantor::EventLoop *loop = nullptr,
+                                       ultrantor::EventLoop *loop = nullptr,
                                        bool validateCert = true);
-    virtual trantor::EventLoop *getLoop() = 0;
+    virtual ultrantor::EventLoop *getLoop() = 0;
     virtual size_t bytesSent() const = 0;
     virtual size_t bytesReceived() const = 0;
 
@@ -263,12 +263,12 @@ class DROGON_EXPORT HttpClient : public trantor::NonCopyable
         return 0;
     }
     static HttpClientPtr newHttpClient(const std::string &hostString,
-                                       trantor::EventLoop *loop = nullptr,
+                                       ultrantor::EventLoop *loop = nullptr,
                                        bool validateCert = true);
     static HttpClientPtr newHttpClientWithProxy(
         const std::string &hostString,
         const std::string &proxyUrl,
-        trantor::EventLoop *loop = nullptr,
+        ultrantor::EventLoop *loop = nullptr,
         bool validateCert = true);
 
     virtual ~HttpClient()

@@ -10,7 +10,7 @@
 #include <functional>
 #include <memory>
 #include <string>
-#include <trantor/net/EventLoop.h>
+#include <ultrantor/net/EventLoop.h>
 
 namespace drogon
 {
@@ -87,17 +87,17 @@ class DROGON_EXPORT WebSocketClient
         return internal::WebSocketConnectionAwaiter(this, request);
     }
 #endif
-    virtual trantor::EventLoop *getLoop() = 0;
+    virtual ultrantor::EventLoop *getLoop() = 0;
     virtual void stop() = 0;
     static WebSocketClientPtr newWebSocketClient(
         const std::string &ip,
         uint16_t port,
         bool useSSL = false,
-        trantor::EventLoop *loop = nullptr,
+        ultrantor::EventLoop *loop = nullptr,
         bool validateCert = true);
     static WebSocketClientPtr newWebSocketClient(
         const std::string &hostString,
-        trantor::EventLoop *loop = nullptr,
+        ultrantor::EventLoop *loop = nullptr,
         bool validateCert = true);
 
     virtual ~WebSocketClient() = default;

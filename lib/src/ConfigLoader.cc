@@ -5,7 +5,7 @@
 #include <iostream>
 #include <sstream>
 #include <thread>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/utils/Logger.h>
 #if !defined(_WIN32)
 #include <unistd.h>
 #define os_access access
@@ -153,22 +153,22 @@ static void loadLogSetting(const JsonValue &log)
     auto logLevel = log.get("log_level", "DEBUG").asString();
     if (logLevel == "TRACE")
     {
-        trantor::Logger::setLogLevel(trantor::Logger::kTrace);
+        ultrantor::Logger::setLogLevel(ultrantor::Logger::kTrace);
     }
     else if (logLevel == "DEBUG")
     {
-        trantor::Logger::setLogLevel(trantor::Logger::kDebug);
+        ultrantor::Logger::setLogLevel(ultrantor::Logger::kDebug);
     }
     else if (logLevel == "INFO")
     {
-        trantor::Logger::setLogLevel(trantor::Logger::kInfo);
+        ultrantor::Logger::setLogLevel(ultrantor::Logger::kInfo);
     }
     else if (logLevel == "WARN")
     {
-        trantor::Logger::setLogLevel(trantor::Logger::kWarn);
+        ultrantor::Logger::setLogLevel(ultrantor::Logger::kWarn);
     }
     auto localTime = log.get("display_local_time", false).asBool();
-    trantor::Logger::setDisplayLocalTime(localTime);
+    ultrantor::Logger::setDisplayLocalTime(localTime);
 }
 
 static void loadControllers(const JsonValue &controllers)

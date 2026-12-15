@@ -5,7 +5,7 @@
 #include <drogon/utils/Utilities.h>
 #include <drogon/version.h>
 #include <drogon/JsonValue.h>
-#include <trantor/utils/AsyncFileLogger.h>
+#include <ultrantor/utils/AsyncFileLogger.h>
 #include <algorithm>
 #include <atomic>
 #include <shared_mutex>
@@ -480,7 +480,7 @@ HttpAppFramework &HttpAppFrameworkImpl::setLogPath(
     bool useSpdlog)
 {
 #ifdef DROGON_SPDLOG_SUPPORT
-    logWithSpdlog_ = trantor::Logger::hasSpdLogSupport() && useSpdlog;
+    logWithSpdlog_ = ultrantor::Logger::hasSpdLogSupport() && useSpdlog;
 #endif
     if (logPath.empty())
         return *this;
@@ -502,15 +502,15 @@ HttpAppFramework &HttpAppFrameworkImpl::setLogPath(
 }
 
 HttpAppFramework &HttpAppFrameworkImpl::setLogLevel(
-    trantor::Logger::LogLevel level)
+    ultrantor::Logger::LogLevel level)
 {
-    trantor::Logger::setLogLevel(level);
+    ultrantor::Logger::setLogLevel(level);
     return *this;
 }
 
 HttpAppFramework &HttpAppFrameworkImpl::setLogLocalTime(bool on)
 {
-    trantor::Logger::setDisplayLocalTime(on);
+    ultrantor::Logger::setDisplayLocalTime(on);
     return *this;
 }
 
@@ -630,9 +630,9 @@ void HttpAppFrameworkImpl::run()
     }
 #endif
     ioLoopThreadPool_ =
-        std::make_unique<trantor::EventLoopThreadPool>(threadNum_,
+        std::make_unique<ultrantor::EventLoopThreadPool>(threadNum_,
                                                        "DrogonIoLoop");
-    std::vector<trantor::EventLoop *> ioLoops = ioLoopThreadPool_->getLoops();
+    std::vector<ultrantor::EventLoop *> ioLoops = ioLoopThreadPool_->getLoops();
     for (size_t i = 0; i < threadNum_; ++i)
     {
         ioLoops[i]->setIndex(i);
@@ -836,13 +836,13 @@ HttpResponsePtr HttpAppFrameworkImpl::handleSessionForResponse(
     }
 }
 
-trantor::EventLoop *HttpAppFrameworkImpl::getLoop() const
+ultrantor::EventLoop *HttpAppFrameworkImpl::getLoop() const
 {
-    static trantor::EventLoop loop;
+    static ultrantor::EventLoop loop;
     return &loop;
 }
 
-trantor::EventLoop *HttpAppFrameworkImpl::getIOLoop(size_t id) const
+ultrantor::EventLoop *HttpAppFrameworkImpl::getIOLoop(size_t id) const
 {
     if (!ioLoopThreadPool_)
     {
@@ -910,8 +910,8 @@ void HttpAppFrameworkImpl::forward(
             else
             {
                 clientPtr = std::make_shared<HttpClientImpl>(
-                    trantor::EventLoop::getEventLoopOfCurrentThread()
-                        ? trantor::EventLoop::getEventLoopOfCurrentThread()
+                    ultrantor::EventLoop::getEventLoopOfCurrentThread()
+                        ? ultrantor::EventLoop::getEventLoopOfCurrentThread()
                         : getLoop(),
                     hostString);
                 clientsMap[hostString] = clientPtr;
@@ -1149,7 +1149,7 @@ const HttpResponsePtr &HttpAppFrameworkImpl::getCustom404Page()
     {
         return custom404_;
     }
-    auto loop = trantor::EventLoop::getEventLoopOfCurrentThread();
+    auto loop = ultrantor::EventLoop::getEventLoopOfCurrentThread();
     if (loop && loop->index() < app().getThreadNum())
     {
         static IOThreadStorage<HttpResponsePtr> thread404Pages;
@@ -1216,7 +1216,7 @@ HttpAppFrameworkImpl::getCustomErrorHandler() const
     return customErrorHandler_;
 }
 
-std::vector<trantor::InetAddress> HttpAppFrameworkImpl::getListeners() const
+std::vector<ultrantor::InetAddress> HttpAppFrameworkImpl::getListeners() const
 {
     return listenerManagerPtr_->getListeners();
 }
@@ -1233,10 +1233,10 @@ HttpAppFramework &HttpAppFrameworkImpl::setupFileLogger()
 #ifdef DROGON_SPDLOG_SUPPORT
     if (logWithSpdlog_)
     {
-        if (!trantor::Logger::getSpdLogger())
+        if (!ultrantor::Logger::getSpdLogger())
         {
-            trantor::Logger::enableSpdLog();
-            auto logger = trantor::Logger::getSpdLogger();
+            ultrantor::Logger::enableSpdLog();
+            auto logger = ultrantor::Logger::getSpdLogger();
             std::vector<spdlog::sink_ptr> sinks;
             if (!logPath_.empty())
             {
@@ -1296,12 +1296,12 @@ HttpAppFramework &HttpAppFrameworkImpl::setupFileLogger()
             {
                 baseName = "drogon";
             }
-            asyncFileLoggerPtr_ = std::make_shared<trantor::AsyncFileLogger>();
+            asyncFileLoggerPtr_ = std::make_shared<ultrantor::AsyncFileLogger>();
             asyncFileLoggerPtr_->setFileName(baseName, ".log", logPath_);
             asyncFileLoggerPtr_->startLogging();
             asyncFileLoggerPtr_->setFileSizeLimit(logfileSize_);
             asyncFileLoggerPtr_->setMaxFiles(logfileMaxNum_);
-            trantor::Logger::setOutputFunction(
+            ultrantor::Logger::setOutputFunction(
                 [loggerPtr = asyncFileLoggerPtr_](const char *msg,
                                                   const uint64_t len) {
                     loggerPtr->output(msg, len);
@@ -1373,8 +1373,8 @@ bool HttpAppFrameworkImpl::isWebSocketPermessageDeflateEnabled() const
     return webSocketPermessageDeflateEnabled_;
 }
 HttpAppFramework &HttpAppFrameworkImpl::registerNewConnectionAdvice(
-    const std::function<bool(const trantor::InetAddress &,
-                             const trantor::InetAddress &)> &advice)
+    const std::function<bool(const ultrantor::InetAddress &,
+                             const ultrantor::InetAddress &)> &advice)
 {
     AopAdvice::instance().registerNewConnectionAdvice(advice);
     return *this;
@@ -1474,7 +1474,7 @@ HttpAppFramework &HttpAppFrameworkImpl::setAfterAcceptSockOptCallback(
 }
 
 HttpAppFramework &HttpAppFrameworkImpl::setConnectionCallback(
-    std::function<void(const trantor::TcpConnectionPtr &)> cb)
+    std::function<void(const ultrantor::TcpConnectionPtr &)> cb)
 {
     listenerManagerPtr_->setConnectionCallback(std::move(cb));
     return *this;

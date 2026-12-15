@@ -31,8 +31,8 @@
 #include <unistd.h>
 #endif
 #include <thread>
-#include <trantor/net/EventLoop.h>
-#include <trantor/net/Channel.h>
+#include <ultrantor/net/EventLoop.h>
+#include <ultrantor/net/Channel.h>
 #include <unordered_set>
 #include <vector>
 
@@ -614,7 +614,7 @@ void DbClientImpl::handleNewTask(const DbConnectionPtr &connPtr)
                                  cmd->deadline_);
 }
 
-DbConnectionPtr DbClientImpl::newConnection(trantor::EventLoop *loop)
+DbConnectionPtr DbClientImpl::newConnection(ultrantor::EventLoop *loop)
 {
     DbConnectionPtr connPtr;
     if (type_ == ClientType::PostgreSQL)

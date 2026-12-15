@@ -1,6 +1,6 @@
 #include <drogon/jobs/JobQueue.h>
 
-#include <trantor/utils/Logger.h>
+#include <ultrantor/utils/Logger.h>
 
 #include <algorithm>
 #include <cmath>
@@ -813,7 +813,7 @@ struct JobQueue::Impl : std::enable_shared_from_this<JobQueue::Impl>
 {
     std::shared_ptr<JobStore> store_;
     JobQueueConfig config_;
-    trantor::EventLoop *loop_{nullptr};
+    ultrantor::EventLoop *loop_{nullptr};
     std::vector<std::string> claimTypes_;
 
     using Registry =
@@ -838,7 +838,7 @@ struct JobQueue::Impl : std::enable_shared_from_this<JobQueue::Impl>
 
 JobQueue::JobQueue(std::shared_ptr<JobStore> store,
                    JobQueueConfig config,
-                   trantor::EventLoop *loop)
+                   ultrantor::EventLoop *loop)
     : impl_(std::make_shared<Impl>())
 {
     impl_->store_ = std::move(store);

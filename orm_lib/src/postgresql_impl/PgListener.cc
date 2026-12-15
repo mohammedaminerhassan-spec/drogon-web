@@ -7,12 +7,12 @@ using namespace drogon::orm;
 #define MAX_UNLISTEN_RETRY 3
 #define MAX_LISTEN_RETRY 10
 
-PgListener::PgListener(std::string connInfo, trantor::EventLoop *loop)
+PgListener::PgListener(std::string connInfo, ultrantor::EventLoop *loop)
     : connectionInfo_(std::move(connInfo)), loop_(loop)
 {
     if (!loop)
     {
-        threadPtr_ = std::make_unique<trantor::EventLoopThread>();
+        threadPtr_ = std::make_unique<ultrantor::EventLoopThread>();
         threadPtr_->run();
         loop_ = threadPtr_->getLoop();
     }

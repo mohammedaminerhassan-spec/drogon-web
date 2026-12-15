@@ -29,12 +29,12 @@ DROGON_EXPORT std::size_t defaultJsonMaxRetainedBytes() noexcept;
 
 struct JsonValueParseOptions
 {
-    // simdjson allocates depth-proportional stack buffers from this
+    // jsonic allocates depth-proportional stack buffers from this
     // value, capped at 65536 inside the bridge (its own hard limit is
     // far higher). Raising that cap would let a caller force large
     // allocations through options alone, so it is a deliberate
     // denial-of-service decision, not a constant to tune casually.
-    // Documents nested deeper than the cap fail inside simdjson even
+    // Documents nested deeper than the cap fail inside jsonic even
     // when maxDepth allows more.
     std::size_t maxDepth = 512;
     std::size_t maxElements = 1000000;

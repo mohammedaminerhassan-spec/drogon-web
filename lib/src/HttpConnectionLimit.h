@@ -5,7 +5,7 @@
 #include <atomic>
 #include <cstddef>
 #include <mutex>
-#include <trantor/net/TcpConnection.h>
+#include <ultrantor/net/TcpConnection.h>
 
 namespace drogon
 {
@@ -25,9 +25,9 @@ class HttpConnectionLimit
     void setMaxConnectionNum(size_t num);
     void setMaxConnectionNumPerIP(size_t num);
 
-    bool tryAddConnection(const trantor::TcpConnectionPtr &conn,
+    bool tryAddConnection(const ultrantor::TcpConnectionPtr &conn,
                           bool *transferredFromAccept = nullptr);
-    void releaseConnection(const trantor::TcpConnectionPtr &conn);
+    void releaseConnection(const ultrantor::TcpConnectionPtr &conn);
     bool tryAddAcceptedConnection(const std::string &peerIp);
     void releaseAcceptedConnection(const std::string &peerIp);
 
@@ -42,7 +42,7 @@ class HttpConnectionLimit
 
     size_t maxConnectionNumPerIP_{0};
     std::unordered_map<std::string, size_t> ipConnectionsMap_;
-    std::unordered_map<trantor::TcpConnectionPtr, std::string>
+    std::unordered_map<ultrantor::TcpConnectionPtr, std::string>
         admittedConnections_;
     std::unordered_map<std::string, size_t> acceptedPending_;
 };

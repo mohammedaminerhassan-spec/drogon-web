@@ -18,10 +18,10 @@
 #include <vector>
 #ifdef __cpp_impl_coroutine
 #include <drogon/utils/coroutine.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/utils/Logger.h>
 #endif
 
-namespace trantor
+namespace ultrantor
 {
 class EventLoop;
 class ConcurrentTaskQueue;
@@ -185,7 +185,7 @@ struct LlmClientOptions
     double retryBaseDelaySeconds{0.2};
     size_t maxResponseBytes{16 * 1024 * 1024};
     bool validateCert{true};
-    trantor::EventLoop *loop{nullptr};
+    ultrantor::EventLoop *loop{nullptr};
     std::map<std::string, std::string> headers;
     bool enableCircuitBreaker{true};
     CircuitBreakerConfig circuitBreaker{};
@@ -238,7 +238,7 @@ class DROGON_EXPORT LlmClient
     // shared one (LlmGateway installs its own). Default is a no-op
     // for clients that do not dispatch through a queue.
     virtual void setTaskQueue(
-        std::shared_ptr<trantor::ConcurrentTaskQueue> /*queue*/)
+        std::shared_ptr<ultrantor::ConcurrentTaskQueue> /*queue*/)
     {
     }
     virtual ~LlmClient() = default;

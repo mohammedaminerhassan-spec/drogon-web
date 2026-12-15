@@ -29,7 +29,7 @@
 #include <type_traits>
 #include <utility>
 
-using namespace trantor;
+using namespace ultrantor;
 using namespace drogon;
 using namespace std::placeholders;
 
@@ -43,7 +43,7 @@ template <typename ReqImpl>
 struct AppendToIovecs4Trait<
     ReqImpl,
     std::void_t<decltype(std::declval<const ReqImpl &>().appendToIovecs(
-        std::declval<std::vector<trantor::IoSlice> &>(),
+        std::declval<std::vector<ultrantor::IoSlice> &>(),
         std::declval<std::string_view>(),
         std::declval<bool>(),
         std::declval<const std::string *>()))>> : std::true_type
@@ -57,7 +57,7 @@ template <typename ReqImpl>
 struct AppendToIovecs1Trait<
     ReqImpl,
     std::void_t<decltype(std::declval<const ReqImpl &>().appendToIovecs(
-        std::declval<std::vector<trantor::IoSlice> &>()))>> : std::true_type
+        std::declval<std::vector<ultrantor::IoSlice> &>()))>> : std::true_type
 {
 };
 
@@ -68,7 +68,7 @@ bool trySendRequestGathered(ReqImpl *reqImpl,
                             bool tunneled,
                             const std::string *proxyAuthorization,
                             size_t &totalBytes,
-                            std::vector<trantor::IoSlice> &slices)
+                            std::vector<ultrantor::IoSlice> &slices)
 {
     totalBytes = 0;
     slices.clear();
@@ -170,8 +170,8 @@ std::string HttpClientImpl::sslContextFingerprint() const
 // the files behind clientCertPath_ and clientKeyPath_. Replacing a
 // certificate file in place keeps the cached context until the
 // configuration changes or the client is recreated.
-trantor::SSLContextPtr HttpClientImpl::cachedSslContextFor(
-    const trantor::TLSPolicyPtr &policy)
+ultrantor::SSLContextPtr HttpClientImpl::cachedSslContextFor(
+    const ultrantor::TLSPolicyPtr &policy)
 {
     loop_->assertInLoopThread();
     auto fingerprint = sslContextFingerprint();
@@ -384,11 +384,11 @@ HttpClientImpl::ConnectionPtr HttpClientImpl::createConnection(
         auto [thisPtr, conn] = resolve();
         if (!thisPtr)
             return;
-        if (err == trantor::SSLError::kSSLHandshakeError)
+        if (err == ultrantor::SSLError::kSSLHandshakeError)
             thisPtr->failConnection(conn, ReqResult::HandshakeError);
-        else if (err == trantor::SSLError::kSSLInvalidCertificate)
+        else if (err == ultrantor::SSLError::kSSLInvalidCertificate)
             thisPtr->failConnection(conn, ReqResult::InvalidCertificate);
-        else if (err == trantor::SSLError::kSSLProtocolError)
+        else if (err == ultrantor::SSLError::kSSLProtocolError)
             thisPtr->failConnection(conn, ReqResult::EncryptionFailure);
         else
         {
@@ -468,8 +468,8 @@ void HttpClientImpl::onProxyConnectResponse(const ConnectionPtr &conn,
     }
 }
 
-HttpClientImpl::HttpClientImpl(trantor::EventLoop *loop,
-                               const trantor::InetAddress &addr,
+HttpClientImpl::HttpClientImpl(ultrantor::EventLoop *loop,
+                               const ultrantor::InetAddress &addr,
                                bool useSSL,
                                bool validateCert)
     : loop_(loop),
@@ -485,7 +485,7 @@ HttpClientImpl::HttpClientImpl(trantor::EventLoop *loop,
     refreshHostCache();
 }
 
-HttpClientImpl::HttpClientImpl(trantor::EventLoop *loop,
+HttpClientImpl::HttpClientImpl(ultrantor::EventLoop *loop,
                                const std::string &hostString,
                                bool validateCert)
     : loop_(loop), validateCert_(validateCert)
@@ -659,7 +659,7 @@ HttpEndpoint parseHttpEndpoint(std::string url, bool allowHttps)
 }
 }
 
-HttpClientImpl::HttpClientImpl(trantor::EventLoop *loop,
+HttpClientImpl::HttpClientImpl(ultrantor::EventLoop *loop,
                                const std::string &hostString,
                                const std::string &proxyUrl,
                                bool validateCert)
@@ -738,7 +738,7 @@ std::shared_ptr<const security::SsrfPolicy> ssrfPolicySnapshot(
 }
 bool ssrfBlocksDestination(std::mutex &mutex,
                            const std::shared_ptr<const security::SsrfPolicy> &slot,
-                           const trantor::InetAddress &address,
+                           const ultrantor::InetAddress &address,
                            const std::string &configuredHost)
 {
     const auto snapshot = ssrfPolicySnapshot(mutex, slot);
@@ -1245,7 +1245,7 @@ struct TimedRequestCallback
         callback(result, response);
     }
 };
-static bool isValidIpAddr(const trantor::InetAddress &addr)
+static bool isValidIpAddr(const ultrantor::InetAddress &addr)
 {
     if (addr.portNetEndian() == 0)
     {
@@ -1273,12 +1273,12 @@ void HttpClientImpl::armDeadlineTimer()
         return;
     const auto earliest = deadlines_.begin()->deadline;
     if (requestDeadlineTimerArmed_ &&
-        requestDeadlineTimerId_ != trantor::InvalidTimerId &&
+        requestDeadlineTimerId_ != ultrantor::InvalidTimerId &&
         requestDeadlineTimerAt_ == earliest)
     {
         return;
     }
-    if (requestDeadlineTimerId_ != trantor::InvalidTimerId)
+    if (requestDeadlineTimerId_ != ultrantor::InvalidTimerId)
         loop_->invalidateTimer(requestDeadlineTimerId_);
     double delay = std::chrono::duration<double>(
                        earliest - std::chrono::steady_clock::now())
@@ -1292,7 +1292,7 @@ void HttpClientImpl::armDeadlineTimer()
             auto self = weakPtr.lock();
             if (!self)
                 return;
-            self->requestDeadlineTimerId_ = trantor::InvalidTimerId;
+            self->requestDeadlineTimerId_ = ultrantor::InvalidTimerId;
             self->requestDeadlineTimerArmed_ = false;
             self->drainDeadlines();
         });
@@ -1536,7 +1536,7 @@ void HttpClientImpl::sendRequestInLoopImpl(const drogon::HttpRequestPtr &req,
         }
     }
 
-    const auto cookieNow = trantor::Date::now();
+    const auto cookieNow = ultrantor::Date::now();
     for (auto &cookie : validCookies_)
     {
         if ((cookie.expiresDate().microSecondsSinceEpoch() == 0 ||
@@ -1581,7 +1581,7 @@ void HttpClientImpl::sendRequestInLoopImpl(const drogon::HttpRequestPtr &req,
                    uint16_t h3Port,
                    double h3Timeout,
                    HttpReqCallback h3Callback,
-                   trantor::EventLoop *h3Loop,
+                   ultrantor::EventLoop *h3Loop,
                    std::weak_ptr<HttpClientImpl> weakSelf,
                    bool h3Idempotent,
                    std::string h3Key) mutable -> drogon::AsyncTask {
@@ -1697,7 +1697,7 @@ void HttpClientImpl::connectToEndpoint()
     }
     if (!resolverPtr_)
     {
-        resolverPtr_ = trantor::Resolver::newResolver(loop_, dnsTtl);
+        resolverPtr_ = ultrantor::Resolver::newResolver(loop_, dnsTtl);
     }
     auto thisPtr = shared_from_this();
     const std::string resolveHost = connectHost;
@@ -1854,10 +1854,10 @@ void HttpClientImpl::launchHappyEyeballsAttempt(
                 race->nextIndex >= race->candidates.size())
             {
                 race->finished = true;
-                if (race->staggerTimer != trantor::InvalidTimerId)
+                if (race->staggerTimer != ultrantor::InvalidTimerId)
                 {
                     loop_->invalidateTimer(race->staggerTimer);
-                    race->staggerTimer = trantor::InvalidTimerId;
+                    race->staggerTimer = ultrantor::InvalidTimerId;
                 }
                 if (happyEyeballsRace_ == race)
                     happyEyeballsRace_.reset();
@@ -1880,10 +1880,10 @@ void HttpClientImpl::launchHappyEyeballsAttempt(
         race->nextIndex < race->candidates.size() &&
         !requestsBuffer_.empty())
     {
-        if (race->staggerTimer != trantor::InvalidTimerId)
+        if (race->staggerTimer != ultrantor::InvalidTimerId)
         {
             loop_->invalidateTimer(race->staggerTimer);
-            race->staggerTimer = trantor::InvalidTimerId;
+            race->staggerTimer = ultrantor::InvalidTimerId;
         }
         race->staggerTimer = loop_->runAfter(
             0.25, [weakPtr = weak_from_this(), race]() {
@@ -1925,10 +1925,10 @@ bool HttpClientImpl::handleHappyEyeballsEstablished(
     }
     race->winnerChosen = true;
     race->finished = true;
-    if (race->staggerTimer != trantor::InvalidTimerId)
+    if (race->staggerTimer != ultrantor::InvalidTimerId)
     {
         loop_->invalidateTimer(race->staggerTimer);
-        race->staggerTimer = trantor::InvalidTimerId;
+        race->staggerTimer = ultrantor::InvalidTimerId;
     }
     for (const auto &attempt : race->attempts)
     {
@@ -1957,10 +1957,10 @@ bool HttpClientImpl::handleHappyEyeballsAttemptFailed(
     if (requestsBuffer_.empty())
     {
         race->finished = true;
-        if (race->staggerTimer != trantor::InvalidTimerId)
+        if (race->staggerTimer != ultrantor::InvalidTimerId)
         {
             loop_->invalidateTimer(race->staggerTimer);
-            race->staggerTimer = trantor::InvalidTimerId;
+            race->staggerTimer = ultrantor::InvalidTimerId;
         }
         happyEyeballsRace_.reset();
         return true;
@@ -1973,10 +1973,10 @@ bool HttpClientImpl::handleHappyEyeballsAttemptFailed(
     if (!race->attempts.empty())
         return true;
     race->finished = true;
-    if (race->staggerTimer != trantor::InvalidTimerId)
+    if (race->staggerTimer != ultrantor::InvalidTimerId)
     {
         loop_->invalidateTimer(race->staggerTimer);
-        race->staggerTimer = trantor::InvalidTimerId;
+        race->staggerTimer = ultrantor::InvalidTimerId;
     }
     happyEyeballsRace_.reset();
     failPendingRequests(result);
@@ -2208,7 +2208,7 @@ void HttpClientImpl::releaseConnection(const ConnectionPtr &conn)
 void HttpClientImpl::schedulePoolTimer()
 {
     loop_->assertInLoopThread();
-    if (poolTimerId_ != trantor::InvalidTimerId || idleConns_.empty())
+    if (poolTimerId_ != ultrantor::InvalidTimerId || idleConns_.empty())
         return;
     const auto timeoutSeconds =
         poolIdleTimeoutSeconds_.load(std::memory_order_relaxed);
@@ -2227,7 +2227,7 @@ void HttpClientImpl::schedulePoolTimer()
             auto self = weakPtr.lock();
             if (!self)
                 return;
-            self->poolTimerId_ = trantor::InvalidTimerId;
+            self->poolTimerId_ = ultrantor::InvalidTimerId;
             self->sweepIdleConnections();
         });
 }
@@ -2458,7 +2458,7 @@ void HttpClientImpl::failConnection(const ConnectionPtr &conn,
 }
 
 void HttpClientImpl::onConnectionClosed(const ConnectionPtr &conn,
-                                        const trantor::TcpConnectionPtr &connPtr)
+                                        const ultrantor::TcpConnectionPtr &connPtr)
 {
     loop_->assertInLoopThread();
     if (conn->http2Session)
@@ -2559,7 +2559,7 @@ std::string redactCredentialHeadersForLog(std::string_view buf)
 }
 }
 
-void HttpClientImpl::sendReq(const trantor::TcpConnectionPtr &connPtr,
+void HttpClientImpl::sendReq(const ultrantor::TcpConnectionPtr &connPtr,
                              const HttpRequestPtr &req)
 {
     assert(req);
@@ -2621,7 +2621,7 @@ void HttpClientImpl::sendReq(const trantor::TcpConnectionPtr &connPtr,
 bool HttpClientImpl::handleResponse(const HttpResponseImplPtr &resp,
                                     InflightRequest &&entry,
                                     const ConnectionPtr &conn,
-                                    const trantor::TcpConnectionPtr &connPtr)
+                                    const ultrantor::TcpConnectionPtr &connPtr)
 {
     loop_->assertInLoopThread();
     [[maybe_unused]] auto selfGuard = weak_from_this().lock();
@@ -2677,8 +2677,8 @@ bool HttpClientImpl::handleResponse(const HttpResponseImplPtr &resp,
 }
 
 void HttpClientImpl::onRecvMessage(const ConnectionPtr &conn,
-                                   const trantor::TcpConnectionPtr &connPtr,
-                                   trantor::MsgBuffer *msg)
+                                   const ultrantor::TcpConnectionPtr &connPtr,
+                                   ultrantor::MsgBuffer *msg)
 {
     loop_->assertInLoopThread();
     if (usesTunnel() && !conn->tunnelReady)
@@ -2801,19 +2801,19 @@ void HttpClientImpl::onRecvMessage(const ConnectionPtr &conn,
 HttpClientPtr HttpClient::newHttpClient(const std::string &ip,
                                         uint16_t port,
                                         bool useSSL,
-                                        trantor::EventLoop *loop,
+                                        ultrantor::EventLoop *loop,
                                         bool validateCert)
 {
     bool isIpv6 = ip.find(':') == std::string::npos ? false : true;
     return std::make_shared<HttpClientImpl>(
         loop == nullptr ? HttpAppFrameworkImpl::instance().getLoop() : loop,
-        trantor::InetAddress(ip, port, isIpv6),
+        ultrantor::InetAddress(ip, port, isIpv6),
         useSSL,
         validateCert);
 }
 
 HttpClientPtr HttpClient::newHttpClient(const std::string &hostString,
-                                        trantor::EventLoop *loop,
+                                        ultrantor::EventLoop *loop,
                                         bool validateCert)
 {
     return std::make_shared<HttpClientImpl>(
@@ -2824,7 +2824,7 @@ HttpClientPtr HttpClient::newHttpClient(const std::string &hostString,
 
 HttpClientPtr HttpClient::newHttpClientWithProxy(const std::string &hostString,
                                                  const std::string &proxyUrl,
-                                                 trantor::EventLoop *loop,
+                                                 ultrantor::EventLoop *loop,
                                                  bool validateCert)
 {
     return std::make_shared<HttpClientImpl>(
@@ -2858,7 +2858,7 @@ size_t cookieStoredBytes(const Cookie &cookie)
 
 void HttpClientImpl::pruneExpiredCookies()
 {
-    const auto now = trantor::Date::now();
+    const auto now = ultrantor::Date::now();
     size_t expiredBytes = 0;
     for (const auto &cookie : validCookies_)
     {
@@ -3026,7 +3026,7 @@ void HttpClientImpl::teardownHttp2Connection(const ConnectionPtr &conn)
 
 bool HttpClientImpl::installHttp2Session(
     const ConnectionPtr &conn,
-    const trantor::TcpConnectionPtr &connPtr)
+    const ultrantor::TcpConnectionPtr &connPtr)
 {
     std::string authority;
     if (proxy_)
@@ -3177,7 +3177,7 @@ HttpClientImpl::ConnectionPtr HttpClientImpl::findHttp2Connection(bool &full)
 }
 
 void HttpClientImpl::sendHttp2Request(const ConnectionPtr &conn,
-                                      const trantor::TcpConnectionPtr &connPtr,
+                                      const ultrantor::TcpConnectionPtr &connPtr,
                                       PendingRequest &&pending,
                                       bool fromPool)
 {
@@ -3255,7 +3255,7 @@ bool HttpClientImpl::prepareClientResponse(const HttpResponseImplPtr &resp,
 }
 
 void HttpClientImpl::completeHttp2Request(const ConnectionPtr &conn,
-                                          const trantor::TcpConnectionPtr &connPtr,
+                                          const ultrantor::TcpConnectionPtr &connPtr,
                                           InflightRequest &&entry,
                                           ReqResult result,
                                           const HttpResponseImplPtr &resp,
@@ -3319,7 +3319,7 @@ void HttpClientImpl::completeHttp2Request(const ConnectionPtr &conn,
 
 void HttpClientImpl::drainHttp2Entries(
     const ConnectionPtr &conn,
-    const trantor::TcpConnectionPtr &connPtr,
+    const ultrantor::TcpConnectionPtr &connPtr,
     std::vector<Http2ClientSession::DrainedStream> &&drained,
     std::unordered_map<int32_t, InflightRequest> &&entries,
     ReqResult fallback)
@@ -3459,10 +3459,10 @@ bool HttpClientImpl::sharingEligible() const
 }
 
 std::unordered_map<std::string, std::deque<HttpClientImpl::SharedPoolEntry>> &
-HttpClientImpl::sharedPoolForLoop(trantor::EventLoop *loop)
+HttpClientImpl::sharedPoolForLoop(ultrantor::EventLoop *loop)
 {
     static thread_local std::unordered_map<
-        trantor::EventLoop *,
+        ultrantor::EventLoop *,
         std::unordered_map<std::string, std::deque<SharedPoolEntry>>>
         pools;
     return pools[loop];
@@ -4282,10 +4282,10 @@ void HttpClientImpl::trimIdlePool()
         idleConns_.erase(oldest);
     }
     evictIdleByBytes();
-    if (idleConns_.empty() && poolTimerId_ != trantor::InvalidTimerId)
+    if (idleConns_.empty() && poolTimerId_ != ultrantor::InvalidTimerId)
     {
         loop_->invalidateTimer(poolTimerId_);
-        poolTimerId_ = trantor::InvalidTimerId;
+        poolTimerId_ = ultrantor::InvalidTimerId;
     }
 }
 
@@ -4328,7 +4328,7 @@ size_t HttpClientImpl::idlePooledBytesEstimate() const
     // pooled connection) so evictIdleByBytes() sees their retained
     // capacity without multiplying it by the idle-conn count.
     size_t total = sendScratch_.capacityBytes() +
-                   sendSlices_.capacity() * sizeof(trantor::IoSlice);
+                   sendSlices_.capacity() * sizeof(ultrantor::IoSlice);
     for (const auto &conn : idleConns_)
     {
         total += conn->retainedBytes != 0

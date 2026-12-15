@@ -2,7 +2,7 @@
 
 #include <drogon/HttpClient.h>
 #include <drogon/nosql/MeilisearchClient.h>
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/utils/NonCopyable.h>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -16,7 +16,7 @@ namespace nosql
 {
 class MeilisearchClientImpl final
     : public MeilisearchClient,
-      public trantor::NonCopyable,
+      public ultrantor::NonCopyable,
       public std::enable_shared_from_this<MeilisearchClientImpl>
 {
   public:

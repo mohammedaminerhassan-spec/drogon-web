@@ -1,8 +1,8 @@
 #pragma once
 
 #include <drogon/exports.h>
-#include <trantor/utils/Date.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/utils/Date.h>
+#include <ultrantor/utils/Logger.h>
 #include <drogon/utils/Utilities.h>
 #include <cctype>
 #include <string>
@@ -28,7 +28,7 @@ class DROGON_EXPORT Cookie
         kStrict,
         kNone
     };
-    void setExpiresDate(const trantor::Date &date)
+    void setExpiresDate(const ultrantor::Date &date)
     {
         expiresDate_ = date;
     }
@@ -93,11 +93,11 @@ class DROGON_EXPORT Cookie
     {
         return cookieString();
     }
-    const trantor::Date &expiresDate() const
+    const ultrantor::Date &expiresDate() const
     {
         return expiresDate_;
     }
-    const trantor::Date &getExpiresDate() const
+    const ultrantor::Date &getExpiresDate() const
     {
         return expiresDate_;
     }
@@ -219,7 +219,7 @@ class DROGON_EXPORT Cookie
     }
 
   private:
-    trantor::Date expiresDate_{(std::numeric_limits<int64_t>::max)()};
+    ultrantor::Date expiresDate_{(std::numeric_limits<int64_t>::max)()};
     bool httpOnly_{true};
     bool secure_{false};
     bool partitioned_{false};

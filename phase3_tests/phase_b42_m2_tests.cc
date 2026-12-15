@@ -6,13 +6,13 @@
 // executable and call phaseB42M2TestsMain() from its main.
 // Returns 0 on success, 1 on any failed check.
 
-#include <trantor/net/EventLoop.h>
-#include <trantor/net/InetAddress.h>
-#include <trantor/net/TcpClient.h>
-#include <trantor/net/TcpServer.h>
-#include <trantor/utils/MsgBuffer.h>
+#include <ultrantor/net/EventLoop.h>
+#include <ultrantor/net/InetAddress.h>
+#include <ultrantor/net/TcpClient.h>
+#include <ultrantor/net/TcpServer.h>
+#include <ultrantor/utils/MsgBuffer.h>
 
-#include "../trantor/trantor/net/inner/BufferNode.h"
+#include "../ultrantor/ultrantor/net/inner/BufferNode.h"
 
 #include <algorithm>
 #include <chrono>
@@ -73,7 +73,7 @@ void fileBufferNodeOffsetTest(const std::string &path,
     const long long offset = 1000;
     const long long length = 40000;
     auto node =
-        trantor::BufferNode::newFileBufferNode(path.c_str(), offset, length);
+        ultrantor::BufferNode::newFileBufferNode(path.c_str(), offset, length);
     CHECK_PHASE_B42_M2(node->available());
     CHECK_PHASE_B42_M2(node->remainingBytes() == length);
     // B4-3: the cached next-send offset starts at the window offset
@@ -147,18 +147,18 @@ void loopbackTransferTest(const std::string &path,
     };
     State state;
 
-    trantor::EventLoop loop;
-    auto server = std::make_shared<trantor::TcpServer>(
-        &loop, trantor::InetAddress("127.0.0.1", 18247), "phase-b42-m2");
+    ultrantor::EventLoop loop;
+    auto server = std::make_shared<ultrantor::TcpServer>(
+        &loop, ultrantor::InetAddress("127.0.0.1", 18247), "phase-b42-m2");
     server->setZeroCopyEnabled(true);
     server->setConnectionCallback(
-        [&loop](const trantor::TcpConnectionPtr &conn) {
+        [&loop](const ultrantor::TcpConnectionPtr &conn) {
             conn->pauseReading();
             loop.runAfter(0.8, [conn]() { conn->resumeReading(); });
         });
     server->setRecvMessageCallback(
-        [&state, &path](const trantor::TcpConnectionPtr &conn,
-                        trantor::MsgBuffer *buf) {
+        [&state, &path](const ultrantor::TcpConnectionPtr &conn,
+                        ultrantor::MsgBuffer *buf) {
             state.serverReceived.append(buf->peek(), buf->readableBytes());
             buf->retrieveAll();
             if (!state.fileSent &&
@@ -171,12 +171,12 @@ void loopbackTransferTest(const std::string &path,
         });
     server->start();
 
-    auto client = std::make_shared<trantor::TcpClient>(
-        &loop, trantor::InetAddress("127.0.0.1", 18247), "phase-b42-m2-client");
+    auto client = std::make_shared<ultrantor::TcpClient>(
+        &loop, ultrantor::InetAddress("127.0.0.1", 18247), "phase-b42-m2-client");
     client->setZeroCopyEnabled(true);
     client->setConnectionCallback(
         [&loop, &state, &chunkA, &chunkB, &chunkC](
-            const trantor::TcpConnectionPtr &conn) {
+            const ultrantor::TcpConnectionPtr &conn) {
             if (!conn->connected())
                 return;
             loop.runAfter(0.3, [&state, conn, &chunkA, &chunkB, &chunkC]() {
@@ -187,7 +187,7 @@ void loopbackTransferTest(const std::string &path,
             });
         });
     client->setMessageCallback(
-        [&state](const trantor::TcpConnectionPtr &, trantor::MsgBuffer *buf) {
+        [&state](const ultrantor::TcpConnectionPtr &, ultrantor::MsgBuffer *buf) {
             state.clientReceived.append(buf->peek(), buf->readableBytes());
             buf->retrieveAll();
         });
@@ -223,22 +223,22 @@ void loopbackTransferTest(const std::string &path,
 void specSignatureTest()
 {
     using StartEncryption4 =
-        void (trantor::TcpConnection::*)(trantor::TLSPolicyPtr,
+        void (ultrantor::TcpConnection::*)(ultrantor::TLSPolicyPtr,
                                          bool,
-                                         trantor::SSLContextPtr,
+                                         ultrantor::SSLContextPtr,
                                          std::function<void(
-                                             const trantor::TcpConnectionPtr &)>);
+                                             const ultrantor::TcpConnectionPtr &)>);
     auto startEncryption4 =
-        static_cast<StartEncryption4>(&trantor::TcpConnection::startEncryption);
+        static_cast<StartEncryption4>(&ultrantor::TcpConnection::startEncryption);
     CHECK_PHASE_B42_M2(startEncryption4 != nullptr);
     using SendvPtrCount =
-        void (trantor::TcpConnection::*)(const trantor::IoSlice *, std::size_t);
+        void (ultrantor::TcpConnection::*)(const ultrantor::IoSlice *, std::size_t);
     auto sendvPtrCount =
-        static_cast<SendvPtrCount>(&trantor::TcpConnection::sendv);
+        static_cast<SendvPtrCount>(&ultrantor::TcpConnection::sendv);
     CHECK_PHASE_B42_M2(sendvPtrCount != nullptr);
 }
 
-std::string concatSlices(const std::vector<trantor::IoSlice> &slices)
+std::string concatSlices(const std::vector<ultrantor::IoSlice> &slices)
 {
     std::string out;
     for (const auto &slice : slices)
@@ -252,7 +252,7 @@ std::string concatSlices(const std::vector<trantor::IoSlice> &slices)
 // and pool reuse must reset cleanly.
 void memBufferNodeSlabTest()
 {
-    auto node = trantor::BufferNode::newMemBufferNode();
+    auto node = ultrantor::BufferNode::newMemBufferNode();
     const std::string part1 = patternedBytes(70000, 'a');
     const std::string part2 = patternedBytes(100000, 'A');
     const std::string part3 = patternedBytes(34568, '0');
@@ -332,24 +332,24 @@ void sendvPtrCountTest()
     };
     State state;
 
-    trantor::EventLoop loop;
-    auto server = std::make_shared<trantor::TcpServer>(
-        &loop, trantor::InetAddress("127.0.0.1", 18248), "phase-b43-m2-sendv");
+    ultrantor::EventLoop loop;
+    auto server = std::make_shared<ultrantor::TcpServer>(
+        &loop, ultrantor::InetAddress("127.0.0.1", 18248), "phase-b43-m2-sendv");
     server->setRecvMessageCallback(
-        [&state](const trantor::TcpConnectionPtr &, trantor::MsgBuffer *buf) {
+        [&state](const ultrantor::TcpConnectionPtr &, ultrantor::MsgBuffer *buf) {
             state.serverReceived.append(buf->peek(), buf->readableBytes());
             buf->retrieveAll();
         });
     server->start();
 
-    auto client = std::make_shared<trantor::TcpClient>(
+    auto client = std::make_shared<ultrantor::TcpClient>(
         &loop,
-        trantor::InetAddress("127.0.0.1", 18248),
+        ultrantor::InetAddress("127.0.0.1", 18248),
         "phase-b43-m2-sendv-client");
     std::thread offLoopThread;
     client->setConnectionCallback(
         [&loop, &state, &inLoopA, &inLoopB, &inLoopC, &offLoop,
-         &offLoopThread](const trantor::TcpConnectionPtr &conn) {
+         &offLoopThread](const ultrantor::TcpConnectionPtr &conn) {
             if (!conn->connected())
                 return;
             loop.runAfter(0.3, [&state, conn, &inLoopA, &inLoopB, &inLoopC,
@@ -357,7 +357,7 @@ void sendvPtrCountTest()
                 std::string bufA = inLoopA;
                 std::string bufB = inLoopB;
                 std::string bufC = inLoopC;
-                const trantor::IoSlice slices[3] = {
+                const ultrantor::IoSlice slices[3] = {
                     {bufA.data(), bufA.size()},
                     {bufB.data(), bufB.size()},
                     {bufC.data(), bufC.size()}};
@@ -374,7 +374,7 @@ void sendvPtrCountTest()
                 offLoopThread = std::thread([conn, offLoop]() {
                     std::this_thread::sleep_for(std::chrono::milliseconds(600));
                     std::string buf = offLoop;
-                    const trantor::IoSlice slice{buf.data(), buf.size()};
+                    const ultrantor::IoSlice slice{buf.data(), buf.size()};
                     conn->sendv(&slice, 1);
                 });
             });
@@ -413,20 +413,20 @@ void asyncStreamPendingTest()
 
     struct State
     {
-        trantor::AsyncStreamPtr stream;
+        ultrantor::AsyncStreamPtr stream;
         std::string clientReceived;
         bool sawPending{false};
         bool finished{false};
     };
     State state;
 
-    trantor::EventLoop loop;
-    auto server = std::make_shared<trantor::TcpServer>(
+    ultrantor::EventLoop loop;
+    auto server = std::make_shared<ultrantor::TcpServer>(
         &loop,
-        trantor::InetAddress("127.0.0.1", 18249),
+        ultrantor::InetAddress("127.0.0.1", 18249),
         "phase-b43-m2-async");
     server->setConnectionCallback(
-        [&loop, &state, &expected](const trantor::TcpConnectionPtr &conn) {
+        [&loop, &state, &expected](const ultrantor::TcpConnectionPtr &conn) {
             if (!conn->connected())
                 return;
             state.stream = conn->sendAsyncStream();
@@ -437,19 +437,19 @@ void asyncStreamPendingTest()
         });
     server->start();
 
-    auto client = std::make_shared<trantor::TcpClient>(
+    auto client = std::make_shared<ultrantor::TcpClient>(
         &loop,
-        trantor::InetAddress("127.0.0.1", 18249),
+        ultrantor::InetAddress("127.0.0.1", 18249),
         "phase-b43-m2-async-client");
     client->setConnectionCallback(
-        [&loop](const trantor::TcpConnectionPtr &conn) {
+        [&loop](const ultrantor::TcpConnectionPtr &conn) {
             if (!conn->connected())
                 return;
             conn->pauseReading();
             loop.runAfter(2.0, [conn]() { conn->resumeReading(); });
         });
     client->setMessageCallback(
-        [&state](const trantor::TcpConnectionPtr &, trantor::MsgBuffer *buf) {
+        [&state](const ultrantor::TcpConnectionPtr &, ultrantor::MsgBuffer *buf) {
             state.clientReceived.append(buf->peek(), buf->readableBytes());
             buf->retrieveAll();
         });
@@ -500,7 +500,7 @@ int phaseB42M2TestsMain()
 #ifndef _WIN32
     // Exercise the io_uring send path when the poller supports it;
     // harmless no-op on builds/rings without it.
-    ::setenv("TRANTOR_IO_URING_SEND_ZC", "1", 1);
+    ::setenv("ULTRANTOR_IO_URING_SEND_ZC", "1", 1);
 #endif
     const std::string content = patternedBytes(300 * 1024, 'a');
     const std::string path = writeTempFile(content);

@@ -32,11 +32,11 @@
 #include <drogon/utils/PasswordHash.h>
 #include <drogon/utils/SchemaValidator.h>
 #include <drogon/utils/Utilities.h>
-#include <trantor/net/EventLoop.h>
+#include <ultrantor/net/EventLoop.h>
 
 #include "../lib/src/HttpResponseImpl.h"
 #include "../lib/src/RangeParser.h"
-#include "../trantor/trantor/net/inner/BufferNode.h"
+#include "../ultrantor/ultrantor/net/inner/BufferNode.h"
 
 #include <atomic>
 #include <chrono>
@@ -561,9 +561,9 @@ void cacheTests()
     // CacheMap needs an EventLoop. The main test thread may already own
     // the framework main loop (earlier sections call app()), and two
     // loops in one thread are forbidden, so run this part on a dedicated
-    // thread like trantorTests does.
+    // thread like ultrantorTests does.
     std::thread cacheThread([]() {
-        trantor::EventLoop loop;
+        ultrantor::EventLoop loop;
         drogon::CacheMap<std::string, int> cache(&loop);
         int value = 42;
         cache.insert(std::string("k"), value);
@@ -757,9 +757,9 @@ void jsonDepthTests()
     CHECK(drogon::json::toJsonString(2.0) == "2.0");
 }
 
-void trantorTests()
+void ultrantorTests()
 {
-    trantor::MsgBuffer buf;
+    ultrantor::MsgBuffer buf;
     buf.append("hello", 5);
     CHECK(buf.readableBytes() == 5);
     CHECK(std::string(buf.peek(), 5) == "hello");
@@ -773,7 +773,7 @@ void trantorTests()
     CHECK(buf.readableBytes() == 0);
     CHECK(buf.capacityBytes() == capBefore);
 
-    auto node = trantor::BufferNode::newMemBufferNode();
+    auto node = ultrantor::BufferNode::newMemBufferNode();
     node->append("abc", 3);
     CHECK(node->remainingBytes() == 3);
     CHECK(node->capacityBytes() >= 3);
@@ -787,7 +787,7 @@ void trantorTests()
     std::atomic<int> cancelledFired{0};
     std::atomic<bool> inLoopRan{false};
     std::thread th([&]() {
-        trantor::EventLoop loop;
+        ultrantor::EventLoop loop;
         // Cancel before the loop starts running: the erase is queued
         // and must still win over the 50ms timer below.
         const auto cancelId =
@@ -906,7 +906,7 @@ std::pair<int, int> runPhase4Tests()
     runSection("passwordAndEncoding", passwordAndEncodingTests);
     runSection("multipartAndUpload", multipartAndUploadTests);
     runSection("jsonDepth", jsonDepthTests);
-    runSection("trantor", trantorTests);
+    runSection("ultrantor", ultrantorTests);
 #if USE_SQLITE3
     runSection("ormSqlite", ormSqliteTests);
 #else

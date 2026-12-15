@@ -1,22 +1,22 @@
 #pragma once
 
-#include <trantor/net/EventLoopThreadPool.h>
-#include <trantor/net/callbacks.h>
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/net/EventLoopThreadPool.h>
+#include <ultrantor/net/callbacks.h>
+#include <ultrantor/utils/NonCopyable.h>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 #include "impl_forwards.h"
 
-namespace trantor
+namespace ultrantor
 {
 class InetAddress;
 }
 
 namespace drogon
 {
-class ListenerManager : public trantor::NonCopyable
+class ListenerManager : public ultrantor::NonCopyable
 {
   public:
     ~ListenerManager() = default;
@@ -27,14 +27,14 @@ class ListenerManager : public trantor::NonCopyable
                      const std::string &keyFile = "",
                      const std::vector<std::pair<std::string, std::string>>
                          &sslConfCmds = {});
-    std::vector<trantor::InetAddress> getListeners() const;
+    std::vector<ultrantor::InetAddress> getListeners() const;
     void createListeners(
         const std::string &globalCertFile,
         const std::string &globalKeyFile,
         const std::vector<std::pair<std::string, std::string>> &sslConfCmds,
-        const std::vector<trantor::EventLoop *> &ioLoops);
+        const std::vector<ultrantor::EventLoop *> &ioLoops);
     void startListening();
-    void stopListening(const std::vector<trantor::EventLoop *> &ioLoops);
+    void stopListening(const std::vector<ultrantor::EventLoop *> &ioLoops);
 
     void setBeforeListenSockOptCallback(std::function<void(int)> cb)
     {
@@ -47,7 +47,7 @@ class ListenerManager : public trantor::NonCopyable
     }
 
     void setConnectionCallback(
-        std::function<void(const trantor::TcpConnectionPtr &)> cb)
+        std::function<void(const ultrantor::TcpConnectionPtr &)> cb)
     {
         connectionCallback_ = std::move(cb);
     }
@@ -83,11 +83,11 @@ class ListenerManager : public trantor::NonCopyable
 
     std::vector<ListenerInfo> listeners_;
     std::vector<std::shared_ptr<HttpServer>> servers_;
-    std::vector<trantor::InetAddress> addresses_;
-    std::unique_ptr<trantor::EventLoopThread> listeningThread_;
+    std::vector<ultrantor::InetAddress> addresses_;
+    std::unique_ptr<ultrantor::EventLoopThread> listeningThread_;
     std::function<void(int)> beforeListenSetSockOptCallback_;
     std::function<void(int)> afterAcceptSetSockOptCallback_;
-    std::function<void(const trantor::TcpConnectionPtr &)> connectionCallback_;
+    std::function<void(const ultrantor::TcpConnectionPtr &)> connectionCallback_;
 };
 
 }

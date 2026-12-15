@@ -1,7 +1,7 @@
 #pragma once
 #include <drogon/exports.h>
 #include <drogon/utils/monitoring/Metric.h>
-#include <trantor/net/EventLoopThread.h>
+#include <ultrantor/net/EventLoopThread.h>
 #include <string_view>
 #include <atomic>
 #include <mutex>
@@ -32,7 +32,7 @@ class DROGON_EXPORT Histogram : public Metric
               const std::vector<double> &bucketBoundaries,
               const std::chrono::duration<double> &maxAge,
               uint64_t timeBucketsCount,
-              trantor::EventLoop *loop = nullptr) noexcept(false)
+              ultrantor::EventLoop *loop = nullptr) noexcept(false)
         : Metric(name, labelNames, labelValues),
           maxAge_(maxAge),
           timeBucketCount_(timeBucketsCount),
@@ -40,7 +40,7 @@ class DROGON_EXPORT Histogram : public Metric
     {
         if (loop == nullptr)
         {
-            loopThreadPtr_ = std::make_unique<trantor::EventLoopThread>();
+            loopThreadPtr_ = std::make_unique<ultrantor::EventLoopThread>();
             loopPtr_ = loopThreadPtr_->getLoop();
             loopThreadPtr_->run();
         }
@@ -73,7 +73,7 @@ class DROGON_EXPORT Histogram : public Metric
 
     ~Histogram() override
     {
-        if (timerId_ != trantor::InvalidTimerId)
+        if (timerId_ != ultrantor::InvalidTimerId)
         {
             loopPtr_->invalidateTimer(timerId_);
         }
@@ -86,11 +86,11 @@ class DROGON_EXPORT Histogram : public Metric
 
   private:
     std::deque<TimeBucket> timeBuckets_;
-    std::unique_ptr<trantor::EventLoopThread> loopThreadPtr_;
-    trantor::EventLoop *loopPtr_{nullptr};
+    std::unique_ptr<ultrantor::EventLoopThread> loopThreadPtr_;
+    ultrantor::EventLoop *loopPtr_{nullptr};
     mutable std::mutex mutex_;
     std::chrono::duration<double> maxAge_;
-    trantor::TimerId timerId_{trantor::InvalidTimerId};
+    ultrantor::TimerId timerId_{ultrantor::InvalidTimerId};
     size_t timeBucketCount_{0};
     const std::vector<double> bucketBoundaries_;
 

@@ -6,9 +6,9 @@
 #include "../HttpServer.h"
 #include <drogon/HttpResponse.h>
 #include <drogon/utils/Utilities.h>
-#include <trantor/net/AsyncStream.h>
-#include <trantor/net/EventLoop.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/net/AsyncStream.h>
+#include <ultrantor/net/EventLoop.h>
+#include <ultrantor/utils/Logger.h>
 #include <limits>
 #include <mutex>
 
@@ -58,11 +58,11 @@ struct Http2ResponseHolder
     std::string headerArena;
     std::vector<nghttp2_nv> nvs;
 };
-class Http2AsyncStream final : public trantor::AsyncStream
+class Http2AsyncStream final : public ultrantor::AsyncStream
 {
   public:
     Http2AsyncStream(std::shared_ptr<Http2ResponseHolder> holder,
-                     trantor::EventLoop *loop,
+                     ultrantor::EventLoop *loop,
                      std::function<void()> wake)
         : holder_(std::move(holder)), loop_(loop), wake_(std::move(wake))
     {
@@ -111,7 +111,7 @@ class Http2AsyncStream final : public trantor::AsyncStream
     }
 
     std::shared_ptr<Http2ResponseHolder> holder_;
-    trantor::EventLoop *loop_;
+    ultrantor::EventLoop *loop_;
     std::function<void()> wake_;
 };
 
@@ -133,7 +133,7 @@ struct Http2StreamState
     size_t retainedBytes{0};
     std::string coalesce;
     std::string headerScratch;
-    trantor::TimerId deadlineTimerId{trantor::InvalidTimerId};
+    ultrantor::TimerId deadlineTimerId{ultrantor::InvalidTimerId};
     bool deadlineArmed{false};
     uint64_t deadlineGeneration{0};
     size_t headerCount{0};
@@ -147,7 +147,7 @@ struct Http2StreamState
 
 struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
 {
-    trantor::TcpConnectionPtr conn;
+    ultrantor::TcpConnectionPtr conn;
     nghttp2_session *session{nullptr};
     nghttp2_session_callbacks *callbacks{nullptr};
     std::weak_ptr<Http2Session> self;
@@ -158,7 +158,7 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
     bool teardownPending{false};
     bool blockedOnSend{false};
     bool blockedRetryArmed{false};
-    trantor::TimerId blockedTimerId{trantor::InvalidTimerId};
+    ultrantor::TimerId blockedTimerId{ultrantor::InvalidTimerId};
     size_t sendProgress{0};
     size_t connWindowPending{0};
     size_t maxConcurrentStreams{100};
@@ -431,7 +431,7 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
                 conn->getLoop()->invalidateTimer(state->deadlineTimerId);
             }
             state->deadlineArmed = false;
-            state->deadlineTimerId = trantor::InvalidTimerId;
+            state->deadlineTimerId = ultrantor::InvalidTimerId;
         }
     }
     void armStreamDeadline(const std::shared_ptr<Http2StreamState> &state)
@@ -465,7 +465,7 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
             return;
         }
         state->deadlineArmed = false;
-        state->deadlineTimerId = trantor::InvalidTimerId;
+        state->deadlineTimerId = ultrantor::InvalidTimerId;
         LOG_TRACE << "HTTP/2 stream " << streamId
                   << " request deadline exceeded";
         setStreamError(state, k408RequestTimeout);
@@ -505,7 +505,7 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
                 conn->getLoop()->invalidateTimer(blockedTimerId);
             }
             blockedRetryArmed = false;
-            blockedTimerId = trantor::InvalidTimerId;
+            blockedTimerId = ultrantor::InvalidTimerId;
         }
         destroySession();
     }
@@ -534,7 +534,7 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
                 {
                     auto *impl = sessionPtr->impl_.get();
                     impl->blockedRetryArmed = false;
-                    impl->blockedTimerId = trantor::InvalidTimerId;
+                    impl->blockedTimerId = ultrantor::InvalidTimerId;
                     impl->flushWrites();
                 }
             });
@@ -1124,7 +1124,7 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
         if (framework.sendDateHeader())
         {
             appendField("date",
-                        utils::getHttpFullDateStr(trantor::Date::date()));
+                        utils::getHttpFullDateStr(ultrantor::Date::date()));
         }
 
         // Fix up nv pointers only now that the arena will not grow
@@ -1346,7 +1346,7 @@ int http2OnBeginHeaders(nghttp2_session *session,
     auto req = std::make_shared<HttpRequestImpl>(impl->conn->getLoop());
     req->setPeerAddr(impl->conn->peerAddr());
     req->setLocalAddr(impl->conn->localAddr());
-    req->setCreationDate(trantor::Date::date());
+    req->setCreationDate(ultrantor::Date::date());
     req->setSecure(impl->conn->isSSLConnection());
     req->setPeerCertificate(impl->conn->peerCertificate());
     req->setConnectionPtr(impl->conn);
@@ -1744,7 +1744,7 @@ int http2OnStreamClose(nghttp2_session *session,
 }
 
 std::shared_ptr<drogon::Http2Session> drogon::Http2Session::create(
-    const trantor::TcpConnectionPtr &conn)
+    const ultrantor::TcpConnectionPtr &conn)
 {
     static constexpr uint32_t kInitialWindowSize = 1u << 20;
     auto sessionObj = std::make_shared<Http2Session>();
@@ -1877,7 +1877,7 @@ std::shared_ptr<drogon::Http2Session> drogon::Http2Session::create(
 
 drogon::Http2Session::~Http2Session() = default;
 
-void drogon::Http2Session::onMessage(trantor::MsgBuffer *buf)
+void drogon::Http2Session::onMessage(ultrantor::MsgBuffer *buf)
 {
     auto impl = impl_;
     if (!impl || impl->closed || !impl->session)
@@ -1958,7 +1958,7 @@ struct Http2Session::Impl
 }
 
 std::shared_ptr<drogon::Http2Session> drogon::Http2Session::create(
-    const trantor::TcpConnectionPtr &conn)
+    const ultrantor::TcpConnectionPtr &conn)
 {
     (void)conn;
     static std::once_flag once;
@@ -1972,7 +1972,7 @@ std::shared_ptr<drogon::Http2Session> drogon::Http2Session::create(
 
 drogon::Http2Session::~Http2Session() = default;
 
-void drogon::Http2Session::onMessage(trantor::MsgBuffer *buf)
+void drogon::Http2Session::onMessage(ultrantor::MsgBuffer *buf)
 {
     (void)buf;
 }

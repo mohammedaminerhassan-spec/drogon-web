@@ -1,6 +1,6 @@
 #include <drogon/nosql/RabbitConsumer.h>
 #include <drogon/nosql/RabbitProducer.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/utils/Logger.h>
 
 namespace drogon
 {
@@ -16,7 +16,7 @@ std::shared_ptr<RabbitProducer> RabbitProducer::newRabbitProducer(
 
 std::shared_ptr<RabbitConsumer> RabbitConsumer::newRabbitConsumer(
     const RabbitConsumerConfig &,
-    trantor::EventLoop *)
+    ultrantor::EventLoop *)
 {
     LOG_FATAL << "RabbitMQ is not supported by drogon, please install "
                  "the librabbitmq library (librabbitmq-dev) first.";

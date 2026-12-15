@@ -3,8 +3,8 @@
 #include <drogon/Session.h>
 #include <drogon/drogon_callbacks.h>
 #include <drogon/CacheMap.h>
-#include <trantor/utils/NonCopyable.h>
-#include <trantor/net/EventLoop.h>
+#include <ultrantor/utils/NonCopyable.h>
+#include <ultrantor/net/EventLoop.h>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -14,13 +14,13 @@
 
 namespace drogon
 {
-class SessionManager : public trantor::NonCopyable
+class SessionManager : public ultrantor::NonCopyable
 {
   public:
     using IdGeneratorCallback = std::function<std::string()>;
 
     SessionManager(
-        trantor::EventLoop *loop,
+        ultrantor::EventLoop *loop,
         size_t timeout,
         const std::vector<AdviceStartSessionCallback> &startAdvices,
         const std::vector<AdviceDestroySessionCallback> &destroyAdvices,
@@ -39,7 +39,7 @@ class SessionManager : public trantor::NonCopyable
     std::string generateSessionId(const std::string &excludeId);
 
     std::unique_ptr<CacheMap<std::string, SessionPtr>> sessionMapPtr_;
-    trantor::EventLoop *loop_;
+    ultrantor::EventLoop *loop_;
     size_t timeout_;
     const std::vector<AdviceStartSessionCallback> &sessionStartAdvices_;
     const std::vector<AdviceDestroySessionCallback> &sessionDestroyAdvices_;

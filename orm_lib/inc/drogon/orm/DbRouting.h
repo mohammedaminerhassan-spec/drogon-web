@@ -2,7 +2,7 @@
 
 #include <drogon/exports.h>
 #include <drogon/orm/DbClient.h>
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/utils/NonCopyable.h>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -17,7 +17,7 @@ namespace drogon
 {
 namespace orm
 {
-class DROGON_EXPORT DbRouting : public trantor::NonCopyable
+class DROGON_EXPORT DbRouting : public ultrantor::NonCopyable
 {
   public:
     using ShardRouter =

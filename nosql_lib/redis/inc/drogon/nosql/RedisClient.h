@@ -6,8 +6,8 @@
 #include <drogon/nosql/RedisException.h>
 #include <drogon/nosql/RedisSubscriber.h>
 #include <string>
-#include <trantor/net/InetAddress.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/net/InetAddress.h>
+#include <ultrantor/utils/Logger.h>
 #include <memory>
 #include <functional>
 #include <future>
@@ -132,7 +132,7 @@ class DROGON_EXPORT RedisClient
 {
   public:
     static std::shared_ptr<RedisClient> newRedisClient(
-        const trantor::InetAddress &serverAddress,
+        const ultrantor::InetAddress &serverAddress,
         size_t numberOfConnections = 1,
         const std::string &password = "",
         unsigned int db = 0,

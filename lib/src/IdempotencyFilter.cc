@@ -6,11 +6,11 @@
 #include <drogon/security/TenantFilter.h>
 #include <drogon/nosql/RedisClient.h>
 #include <drogon/security/Crypto.h>
-#include <trantor/utils/crypto/blake3.h>
+#include <ultrantor/utils/crypto/blake3.h>
 #include <drogon/utils/LruCache.h>
 #include <drogon/utils/Utilities.h>
-#include <trantor/net/EventLoop.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/net/EventLoop.h>
+#include <ultrantor/utils/Logger.h>
 
 #include <algorithm>
 #include <array>
@@ -179,7 +179,7 @@ std::string scopedKey(const HttpRequestPtr &req, const std::string &key)
 
 std::string requestFingerprint(const HttpRequestPtr &req)
 {
-    trantor::Blake3 hasher;
+    ultrantor::Blake3 hasher;
     const char *method = req->methodString();
     if (method != nullptr)
         hasher.update(method, std::strlen(method));
@@ -390,7 +390,7 @@ Task<HttpResponsePtr> IdempotencyFilter::invoke(
     const std::string scope = scopedKey(req, key);
     const std::string fingerprint = requestFingerprint(req);
     const std::string redisKey = std::string(kRedisKeyPrefix) + scope;
-    auto *loop = trantor::EventLoop::getEventLoopOfCurrentThread();
+    auto *loop = ultrantor::EventLoop::getEventLoopOfCurrentThread();
     const auto waitDeadline =
         std::chrono::steady_clock::now() + cfg->inFlightWaitTimeout;
     auto &store = memoryStore(*cfg);

@@ -1,6 +1,6 @@
 #include <drogon/utils/PeriodicTask.h>
 
-#include <trantor/utils/Logger.h>
+#include <ultrantor/utils/Logger.h>
 
 #include <algorithm>
 #include <random>
@@ -114,14 +114,14 @@ void PeriodicTask::Impl::fire(uint64_t gen)
     }
 }
 
-PeriodicTask::PeriodicTask(trantor::EventLoop *loop,
+PeriodicTask::PeriodicTask(ultrantor::EventLoop *loop,
                            std::chrono::milliseconds interval,
                            std::function<void()> task)
     : PeriodicTask(loop, interval, std::move(task), Options{})
 {
 }
 
-PeriodicTask::PeriodicTask(trantor::EventLoop *loop,
+PeriodicTask::PeriodicTask(ultrantor::EventLoop *loop,
                            std::chrono::milliseconds interval,
                            std::function<void()> task,
                            Options options)
@@ -135,14 +135,14 @@ PeriodicTask::PeriodicTask(trantor::EventLoop *loop,
 }
 
 #if defined(__cpp_impl_coroutine)
-PeriodicTask::PeriodicTask(trantor::EventLoop *loop,
+PeriodicTask::PeriodicTask(ultrantor::EventLoop *loop,
                            std::chrono::milliseconds interval,
                            std::function<Task<>()> task)
     : PeriodicTask(loop, interval, std::move(task), Options{})
 {
 }
 
-PeriodicTask::PeriodicTask(trantor::EventLoop *loop,
+PeriodicTask::PeriodicTask(ultrantor::EventLoop *loop,
                            std::chrono::milliseconds interval,
                            std::function<Task<>()> task,
                            Options options)
@@ -169,10 +169,10 @@ void PeriodicTask::stop()
         return;
     impl_->running = false;
     ++impl_->generation;
-    if (impl_->timer != trantor::InvalidTimerId && impl_->loop != nullptr)
+    if (impl_->timer != ultrantor::InvalidTimerId && impl_->loop != nullptr)
     {
         impl_->loop->invalidateTimer(impl_->timer);
-        impl_->timer = trantor::InvalidTimerId;
+        impl_->timer = ultrantor::InvalidTimerId;
     }
 }
 

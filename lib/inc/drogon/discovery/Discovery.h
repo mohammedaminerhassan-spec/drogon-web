@@ -4,7 +4,7 @@
 #include <drogon/HttpResponse.h>
 #include <drogon/JsonValue.h>
 #include <drogon/exports.h>
-#include <trantor/net/EventLoop.h>
+#include <ultrantor/net/EventLoop.h>
 
 #include <atomic>
 #include <chrono>
@@ -209,7 +209,7 @@ class DROGON_EXPORT DiscoveryAutoRefresher
         std::chrono::milliseconds ttl);
     ~DiscoveryAutoRefresher();
 
-    void start(trantor::EventLoop *loop);
+    void start(ultrantor::EventLoop *loop);
     void stop();
     void refreshOnce();
     bool running() const;
@@ -221,7 +221,7 @@ class DROGON_EXPORT DiscoveryAutoRefresher
     std::vector<std::string> services_;
     std::chrono::milliseconds interval_;
     std::chrono::milliseconds ttl_;
-    trantor::EventLoop *loop_{nullptr};
+    ultrantor::EventLoop *loop_{nullptr};
     uint64_t timerId_{0};
     std::atomic<bool> running_{false};
     std::atomic<bool> refreshInFlight_{false};

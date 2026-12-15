@@ -6,7 +6,7 @@
 // loopback ports, so no live server is required.
 
 #include "../nosql_lib/BoundedExecutor.h"
-#include <trantor/net/EventLoopThread.h>
+#include <ultrantor/net/EventLoopThread.h>
 #include <drogon/nosql/ClickHouseClient.h>
 #include <drogon/nosql/ElasticsearchClient.h>
 #include <drogon/nosql/KafkaProducer.h>
@@ -250,7 +250,7 @@ static void redisBufferedCapTests()
 {
     using namespace drogon::nosql;
     auto client = RedisClient::newRedisClient(
-        trantor::InetAddress("127.0.0.1", 6399), 1);
+        ultrantor::InetAddress("127.0.0.1", 6399), 1);
     // Raise limits to the hard ceilings so the buffered-TASK count
     // (not the Phase-1 sane byte defaults) is what rejects below.
     client->setPendingLimits(RedisConnection::kMaxBufferedTasks,
@@ -460,7 +460,7 @@ static void redisBatchDeadlineAndTunablesTests()
 {
     using namespace drogon::nosql;
     auto client = RedisClient::newRedisClient(
-        trantor::InetAddress("127.0.0.1", 6399), 1);
+        ultrantor::InetAddress("127.0.0.1", 6399), 1);
     {
         std::vector<size_t> errorIdx;
         client->execCommandsBatchWithDeadline(
@@ -667,8 +667,8 @@ static void clusterSentinelLifecycleTests()
         options.slotsRefreshTimeoutSeconds = 0.2;
         options.slotsRefreshPeriodSeconds = 0.05;
         auto client = RedisClusterClient::newClusterClient(
-            std::vector<trantor::InetAddress>{
-                trantor::InetAddress("127.0.0.1", 6399)},
+            std::vector<ultrantor::InetAddress>{
+                ultrantor::InetAddress("127.0.0.1", 6399)},
             options);
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
         CHECK(client != nullptr);
@@ -679,8 +679,8 @@ static void clusterSentinelLifecycleTests()
         options.discoveryTimeoutSeconds = 0.2;
         options.rediscoveryPeriodSeconds = 0.05;
         auto client = RedisSentinelClient::newSentinelClient(
-            std::vector<trantor::InetAddress>{
-                trantor::InetAddress("127.0.0.1", 26399)},
+            std::vector<ultrantor::InetAddress>{
+                ultrantor::InetAddress("127.0.0.1", 26399)},
             "mymaster",
             options);
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
@@ -695,8 +695,8 @@ static void clusterSentinelLifecycleTests()
         options.rediscoveryPeriodSeconds = 0.05;
         options.enableSwitchMasterWatch = false;
         auto client = RedisSentinelClient::newSentinelClient(
-            std::vector<trantor::InetAddress>{
-                trantor::InetAddress("127.0.0.1", 26399)},
+            std::vector<ultrantor::InetAddress>{
+                ultrantor::InetAddress("127.0.0.1", 26399)},
             "mymaster",
             options);
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
@@ -733,7 +733,7 @@ static void httpClientOverloadTests()
     }
     CHECK(queuedAccepted == executor.maxQueued());
 
-    trantor::EventLoopThread elt{"m8-overload-test"};
+    ultrantor::EventLoopThread elt{"m8-overload-test"};
     elt.run();
     drogon::nosql::ClickHouseOptions options;
     options.loop = elt.getLoop();

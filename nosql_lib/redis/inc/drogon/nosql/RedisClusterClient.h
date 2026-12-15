@@ -4,8 +4,8 @@
 #include <drogon/nosql/RedisException.h>
 #include <drogon/nosql/RedisResult.h>
 #include <drogon/orm/QueryDeadline.h>
-#include <trantor/net/InetAddress.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/net/InetAddress.h>
+#include <ultrantor/utils/Logger.h>
 
 #include <array>
 #include <atomic>
@@ -89,7 +89,7 @@ class RedisClusterClient
         }
         return static_cast<uint16_t>(crc16(hashed) % kSlotCount);
     }
-    static trantor::InetAddress parseEndpoint(const std::string &endpoint)
+    static ultrantor::InetAddress parseEndpoint(const std::string &endpoint)
     {
         bool ipv6 = false;
         std::string host;
@@ -128,7 +128,7 @@ class RedisClusterClient
             throw std::invalid_argument(
                 "malformed port in cluster endpoint: " + endpoint);
         }
-        trantor::InetAddress addr{host, port, ipv6};
+        ultrantor::InetAddress addr{host, port, ipv6};
         if (addr.isUnspecified())
         {
             throw std::invalid_argument(
@@ -139,7 +139,7 @@ class RedisClusterClient
         return addr;
     }
 
-    explicit RedisClusterClient(std::vector<trantor::InetAddress> seedNodes,
+    explicit RedisClusterClient(std::vector<ultrantor::InetAddress> seedNodes,
                                 Options options = {})
         : seeds_(std::move(seedNodes)), options_(std::move(options))
     {
@@ -171,7 +171,7 @@ class RedisClusterClient
     RedisClusterClient(const RedisClusterClient &) = delete;
     RedisClusterClient &operator=(const RedisClusterClient &) = delete;
     static std::shared_ptr<RedisClusterClient> newClusterClient(
-        std::vector<trantor::InetAddress> seedNodes, Options options = {})
+        std::vector<ultrantor::InetAddress> seedNodes, Options options = {})
     {
         auto client = std::make_shared<RedisClusterClient>(
             std::move(seedNodes), std::move(options));
@@ -183,7 +183,7 @@ class RedisClusterClient
     static std::shared_ptr<RedisClusterClient> newClusterClient(
         const std::vector<std::string> &seedEndpoints, Options options = {})
     {
-        std::vector<trantor::InetAddress> seeds;
+        std::vector<ultrantor::InetAddress> seeds;
         seeds.reserve(seedEndpoints.size());
         for (const auto &endpoint : seedEndpoints)
         {
@@ -711,7 +711,7 @@ class RedisClusterClient
         std::function<void(const RedisException &)> fail;
     };
 
-    std::vector<trantor::InetAddress> seeds_;
+    std::vector<ultrantor::InetAddress> seeds_;
     Options options_;
 
     mutable std::shared_mutex slotsMutex_;
@@ -772,13 +772,13 @@ class RedisClusterClient
     static bool makeInetAddress(std::string_view ip,
                                 uint16_t port,
                                 bool ipv6,
-                                trantor::InetAddress &addr)
+                                ultrantor::InetAddress &addr)
     {
         if (ip.empty() || port == 0)
         {
             return false;
         }
-        addr = trantor::InetAddress{
+        addr = ultrantor::InetAddress{
             std::string{ip.data(), ip.size()}, port, ipv6};
         return !addr.isUnspecified();
     }
@@ -914,7 +914,7 @@ class RedisClusterClient
         (*slots_)[slot] = node;
     }
 
-    RedisClientPtr getOrCreateNodeByAddr(const trantor::InetAddress &addr)
+    RedisClientPtr getOrCreateNodeByAddr(const ultrantor::InetAddress &addr)
     {
         const bool ipv6 = addr.isIpV6();
         const std::string ip = addr.toIp();
@@ -924,7 +924,7 @@ class RedisClusterClient
                                    uint16_t port,
                                    bool ipv6)
     {
-        trantor::InetAddress addr;
+        ultrantor::InetAddress addr;
         if (!makeInetAddress(ip, port, ipv6, addr))
         {
             LOG_WARN << "RedisClusterClient: ignoring unparseable node "

@@ -4,8 +4,8 @@
 #include <drogon/plugins/Plugin.h>
 #include <drogon/plugins/Tracing.h>
 #include <drogon/utils/monitoring/Collector.h>
-#include <trantor/utils/Date.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/utils/Date.h>
+#include <ultrantor/utils/Logger.h>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -48,7 +48,7 @@ class DROGON_EXPORT OtlpExporter
                    std::string body,
                    std::vector<std::pair<std::string, JsonValue>>
                        attributes = {});
-    void logMessage(trantor::Logger::LogLevel level, std::string body);
+    void logMessage(ultrantor::Logger::LogLevel level, std::string body);
     void registerCollector(
         const std::shared_ptr<monitoring::CollectorBase> &collector);
     std::shared_ptr<monitoring::CollectorBase> getCollector(

@@ -9,7 +9,7 @@
 
 namespace drogon::detail
 {
-struct SimdJsonParseOptions
+struct JsonicParseOptions
 {
     size_t maxDepth = 512;
     size_t maxElements = 1000000;
@@ -17,34 +17,34 @@ struct SimdJsonParseOptions
     bool bigintAsDouble = true;
     size_t maxRetainedBytes = kJsonDefaultMaxRetainedBytes;
 };
-SimdJsonParseOptions toBridgeParseOptions(
+JsonicParseOptions toBridgeParseOptions(
     const JsonValueParseOptions &options);
 JsonValue parseJsonFast(std::string_view utf8Json,
                         std::string *errorOut = nullptr,
-                        const SimdJsonParseOptions &options = {});
+                        const JsonicParseOptions &options = {});
 bool tryParseJsonFast(std::string_view utf8Json,
                       JsonValue &out,
                       std::string *errorOut = nullptr,
-                      const SimdJsonParseOptions &options = {});
+                      const JsonicParseOptions &options = {});
 bool tryParseJsonFastPadded(const char *data,
                             size_t len,
                             JsonValue &out,
                             std::string *errorOut = nullptr,
-                            const SimdJsonParseOptions &options = {});
-unsigned simdjsonBridgeVersion() noexcept;
+                            const JsonicParseOptions &options = {});
+unsigned jsonicBridgeVersion() noexcept;
 void writeJsonFast(const JsonValue &value, std::string &out);
 std::string writeJsonFast(const JsonValue &value);
 bool tryParseJsonFastToOwn(std::string_view utf8Json,
                            JsonValue &out,
                            std::string *errorOut = nullptr,
-                           const SimdJsonParseOptions &options = {});
+                           const JsonicParseOptions &options = {});
 JsonValue parseJsonFastToOwn(std::string_view utf8Json,
                              std::string *errorOut = nullptr,
-                             const SimdJsonParseOptions &options = {});
+                             const JsonicParseOptions &options = {});
 bool tryParseJsonFastOnDemand(std::string_view utf8Json,
                               JsonValue &out,
                               std::string *errorOut = nullptr,
-                              const SimdJsonParseOptions &options = {});
+                              const JsonicParseOptions &options = {});
 void appendJsonDouble(std::string &out,
                       double value,
                       unsigned precision,
@@ -55,7 +55,7 @@ void appendJsonQuotedString(std::string &out,
                             bool emitUTF8);
 void appendJsonInt64(std::string &out, int64_t value);
 void appendJsonUInt64(std::string &out, uint64_t value);
-std::size_t simdjsonDomParserRetainedCapacity() noexcept;
-std::size_t simdjsonOnDemandParserRetainedCapacity() noexcept;
+std::size_t jsonicDomParserRetainedCapacity() noexcept;
+std::size_t jsonicOnDemandParserRetainedCapacity() noexcept;
 
 }

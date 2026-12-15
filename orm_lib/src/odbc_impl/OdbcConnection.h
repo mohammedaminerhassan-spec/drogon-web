@@ -3,8 +3,8 @@
 #include "../DbConnection.h"
 #include "OdbcResultImpl.h"
 #include <drogon/orm/DbClient.h>
-#include <trantor/net/EventLoopThread.h>
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/net/EventLoopThread.h>
+#include <ultrantor/utils/NonCopyable.h>
 #include <deque>
 #include <list>
 #include <memory>
@@ -28,7 +28,7 @@ class OdbcConnection : public DbConnection,
                        public std::enable_shared_from_this<OdbcConnection>
 {
   public:
-    OdbcConnection(trantor::EventLoop *loop,
+    OdbcConnection(ultrantor::EventLoop *loop,
                    const std::string &connInfo,
                    ClientType type);
 
@@ -119,7 +119,7 @@ class OdbcConnection : public DbConnection,
         stmtCache_.clear();
         stmtCacheOrder_.clear();
     }
-    trantor::EventLoopThread loopThread_;
+    ultrantor::EventLoopThread loopThread_;
     std::shared_ptr<EnvHolder> envHolder_;
     std::shared_ptr<DbcHolder> dbcHolder_;
     std::string connInfo_;

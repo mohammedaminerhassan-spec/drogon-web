@@ -1,10 +1,10 @@
 #pragma once
 
 #include <drogon/exports.h>
-#include <trantor/utils/Date.h>
-#include <trantor/utils/Funcs.h>
-#include <trantor/utils/Utilities.h>
-#include <trantor/utils/LogStream.h>
+#include <ultrantor/utils/Date.h>
+#include <ultrantor/utils/Funcs.h>
+#include <ultrantor/utils/Utilities.h>
+#include <ultrantor/utils/LogStream.h>
 #include <memory>
 #include <string>
 #include <vector>
@@ -77,7 +77,7 @@ inline std::vector<std::string> splitString(const std::string &str,
                                             const std::string &separator,
                                             bool acceptEmptyString = false)
 {
-    return trantor::splitString(str, separator, acceptEmptyString);
+    return ultrantor::splitString(str, separator, acceptEmptyString);
 }
 inline size_t utf8Length(std::string_view str)
 {
@@ -376,53 +376,53 @@ DROGON_EXPORT bool zstdDecompressLimited(const char *data,
                                          const size_t maxOutputSize,
                                          std::string &out);
 DROGON_EXPORT char *getHttpFullDate(
-    const trantor::Date &date = trantor::Date::now());
+    const ultrantor::Date &date = ultrantor::Date::now());
 
 DROGON_EXPORT const std::string &getHttpFullDateStr(
-    const trantor::Date &date = trantor::Date::now());
+    const ultrantor::Date &date = ultrantor::Date::now());
 
 DROGON_EXPORT void dateToCustomFormattedString(const std::string &fmtStr,
                                                std::string &str,
-                                               const trantor::Date &date);
-DROGON_EXPORT trantor::Date getHttpDate(const std::string &httpFullDateString);
+                                               const ultrantor::Date &date);
+DROGON_EXPORT ultrantor::Date getHttpDate(const std::string &httpFullDateString);
 DROGON_EXPORT std::string formattedString(const char *format, ...);
 DROGON_EXPORT int createPath(const std::string &path);
 inline std::string fromWidePath(const std::wstring &strPath)
 {
-    return trantor::utils::fromWidePath(strPath);
+    return ultrantor::utils::fromWidePath(strPath);
 }
 inline std::wstring toWidePath(const std::string &strUtf8Path)
 {
-    return trantor::utils::toWidePath(strUtf8Path);
+    return ultrantor::utils::toWidePath(strUtf8Path);
 }
 #if defined(_WIN32) && !defined(__MINGW32__)
 inline std::wstring toNativePath(const std::string &strPath)
 {
-    return trantor::utils::toNativePath(strPath);
+    return ultrantor::utils::toNativePath(strPath);
 }
 
 inline const std::wstring &toNativePath(const std::wstring &strPath)
 {
-    return trantor::utils::toNativePath(strPath);
+    return ultrantor::utils::toNativePath(strPath);
 }
 #else
 inline const std::string &toNativePath(const std::string &strPath)
 {
-    return trantor::utils::toNativePath(strPath);
+    return ultrantor::utils::toNativePath(strPath);
 }
 
 inline std::string toNativePath(const std::wstring &strPath)
 {
-    return trantor::utils::toNativePath(strPath);
+    return ultrantor::utils::toNativePath(strPath);
 }
 #endif
 inline const std::string &fromNativePath(const std::string &strPath)
 {
-    return trantor::utils::fromNativePath(strPath);
+    return ultrantor::utils::fromNativePath(strPath);
 }
 inline std::string fromNativePath(const std::wstring &strPath)
 {
-    return trantor::utils::fromNativePath(strPath);
+    return ultrantor::utils::fromNativePath(strPath);
 }
 DROGON_EXPORT void replaceAll(std::string &s,
                               const std::string &from,
@@ -977,7 +977,7 @@ class SafeStringMap
 };
 }
 
-namespace trantor
+namespace ultrantor
 {
 inline LogStream &operator<<(LogStream &ls, const std::filesystem::path &p)
 {

@@ -3,8 +3,8 @@
 #include <drogon/nosql/RedisClient.h>
 #include <drogon/utils/LruCache.h>
 #include <drogon/utils/Utilities.h>
-#include <trantor/utils/Logger.h>
-#include <trantor/utils/crypto/blake3.h>
+#include <ultrantor/utils/Logger.h>
+#include <ultrantor/utils/crypto/blake3.h>
 #include <array>
 #include <atomic>
 #include <cctype>
@@ -747,7 +747,7 @@ std::string QueryCache::makeCacheKey(
     std::string_view sql,
     const std::vector<JsonValue> &parameters)
 {
-    trantor::Blake3 hasher;
+    ultrantor::Blake3 hasher;
     auto addField = [&hasher](char tag, std::string_view data) {
         const char header[9] = {tag,
                                 static_cast<char>(data.size() & 0xff),

@@ -2,7 +2,7 @@
 
 #include "impl_forwards.h"
 #include "ControllerBinderBase.h"
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/utils/NonCopyable.h>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -18,7 +18,7 @@ class HttpControllerBinder;
 class HttpSimpleControllerBinder;
 struct WebsocketControllerBinder;
 
-class HttpControllersRouter : public trantor::NonCopyable
+class HttpControllersRouter : public ultrantor::NonCopyable
 {
   public:
     static HttpControllersRouter &instance()
@@ -27,7 +27,7 @@ class HttpControllersRouter : public trantor::NonCopyable
         return inst;
     }
 
-    void init(const std::vector<trantor::EventLoop *> &ioLoops);
+    void init(const std::vector<ultrantor::EventLoop *> &ioLoops);
     void reset();
 
     void registerHttpSimpleController(

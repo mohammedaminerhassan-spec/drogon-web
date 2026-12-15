@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-namespace trantor
+namespace ultrantor
 {
 class EventLoop;
 }
@@ -37,7 +37,7 @@ class DROGON_EXPORT KafkaConsumer
   public:
     static std::shared_ptr<KafkaConsumer> newKafkaConsumer(
         const KafkaConsumerConfig &config,
-        trantor::EventLoop *loop = nullptr);
+        ultrantor::EventLoop *loop = nullptr);
     virtual void subscribe(const std::vector<std::string> &topics) = 0;
     virtual void start(KafkaMessageCallback &&callback) = 0;
     virtual void stop() = 0;

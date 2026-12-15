@@ -1,7 +1,7 @@
 #pragma once
 
 #include <drogon/HttpAppFramework.h>
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/utils/NonCopyable.h>
 #include <memory>
 #include <vector>
 #include <limits>
@@ -10,7 +10,7 @@
 namespace drogon
 {
 template <typename C>
-class IOThreadStorage : public trantor::NonCopyable
+class IOThreadStorage : public ultrantor::NonCopyable
 {
   public:
     using ValueType = C;
@@ -94,7 +94,7 @@ class IOThreadStorage : public trantor::NonCopyable
     std::vector<ValueType> storage_;
 };
 
-inline trantor::EventLoop *getIOThreadStorageLoop(size_t index) noexcept(false)
+inline ultrantor::EventLoop *getIOThreadStorageLoop(size_t index) noexcept(false)
 {
     if (index > drogon::app().getThreadNum())
     {

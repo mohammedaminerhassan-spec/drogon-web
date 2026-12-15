@@ -6,8 +6,8 @@
 #include "../HttpServer.h"
 #include <drogon/HttpResponse.h>
 #include <drogon/utils/Utilities.h>
-#include <trantor/net/AsyncStream.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/net/AsyncStream.h>
+#include <ultrantor/utils/Logger.h>
 
 #include <algorithm>
 #include <array>
@@ -164,11 +164,11 @@ struct Http3ResponseHolder
     std::vector<nghttp3_nv> nvs;
 };
 
-class Http3AsyncStream final : public trantor::AsyncStream
+class Http3AsyncStream final : public ultrantor::AsyncStream
 {
   public:
     Http3AsyncStream(std::shared_ptr<Http3ResponseHolder> holder,
-                     trantor::EventLoop *loop,
+                     ultrantor::EventLoop *loop,
                      std::function<void()> wake)
         : holder_(std::move(holder)), loop_(loop), wake_(std::move(wake))
     {
@@ -226,7 +226,7 @@ class Http3AsyncStream final : public trantor::AsyncStream
     }
 
     std::shared_ptr<Http3ResponseHolder> holder_;
-    trantor::EventLoop *loop_;
+    ultrantor::EventLoop *loop_;
     std::function<void()> wake_;
 };
 
@@ -253,7 +253,7 @@ struct Http3Server::Http3StreamState
     std::size_t headerCount{0};
     std::size_t headerBytes{0};
     std::string headerScratch;
-    trantor::TimerId deadlineTimerId{trantor::InvalidTimerId};
+    ultrantor::TimerId deadlineTimerId{ultrantor::InvalidTimerId};
     bool deadlineArmed{false};
     uint64_t deadlineGeneration{0};
     std::shared_ptr<Http3ResponseHolder> dataHolder;
@@ -271,15 +271,15 @@ struct Http3Server::QuicConnection
     ngtcp2_conn *quicConn{nullptr};
     nghttp3_conn *http3Conn{nullptr};
     Http3Server *owner{nullptr};
-    trantor::EventLoop *loop{nullptr};
-    trantor::InetAddress listenAddr;
+    ultrantor::EventLoop *loop{nullptr};
+    ultrantor::InetAddress listenAddr;
 
     gnutls_session_t tlsSession{nullptr};
     ngtcp2_crypto_conn_ref cryptoRef{};
     ngtcp2_path_storage pathStorage{};
     unsigned char peerRaw[sizeof(struct sockaddr_storage)]{};
     unsigned int peerRawLen{0};
-    trantor::InetAddress peerAddr;
+    ultrantor::InetAddress peerAddr;
     bool peerSet{false};
 
     std::string scidKey;
@@ -303,7 +303,7 @@ struct Http3Server::QuicConnection
 
     uint64_t expiryGeneration{0};
     uint64_t scheduledExpiryNs{0};
-    trantor::TimerId expiryTimer{trantor::InvalidTimerId};
+    ultrantor::TimerId expiryTimer{ultrantor::InvalidTimerId};
     bool expiryArmed{false};
 
     std::size_t aggregateBodyBytes{0};
@@ -742,7 +742,7 @@ void buildResponseHeaders(HttpResponseImpl *respPtr,
     if (framework.sendDateHeader())
     {
         appendField("date",
-                    utils::getHttpFullDateStr(trantor::Date::date()));
+                    utils::getHttpFullDateStr(ultrantor::Date::date()));
     }
 
     // Fix up nv pointers only now that the arena will not grow
@@ -1111,7 +1111,7 @@ int http3BeginHeaders(nghttp3_conn *conn,
     auto req = std::make_shared<HttpRequestImpl>(qc->loop);
     req->setPeerAddr(qc->peerAddr);
     req->setLocalAddr(qc->listenAddr);
-    req->setCreationDate(trantor::Date::date());
+    req->setCreationDate(ultrantor::Date::date());
     req->setSecure(true);
     req->setVersion(Version::kHttp11);
     state->req = req;
@@ -1834,8 +1834,8 @@ ngtcp2_conn *getConnFromCryptoRef(ngtcp2_crypto_conn_ref *ref)
 
 }
 
-Http3Server::Http3Server(trantor::EventLoop *loop,
-                         const trantor::InetAddress &listenAddr,
+Http3Server::Http3Server(ultrantor::EventLoop *loop,
+                         const ultrantor::InetAddress &listenAddr,
                          std::string name,
                          Config config)
     : loop_(loop), listenAddr_(listenAddr), name_(std::move(name)),
@@ -1947,7 +1947,7 @@ void Http3Server::start()
                     "early data is rejected";
     }
 
-    udpChannel_ = std::make_unique<trantor::Channel>(loop_, udpFd_);
+    udpChannel_ = std::make_unique<ultrantor::Channel>(loop_, udpFd_);
     udpChannel_->setReadCallback([this]() { onUdpReadable(); });
     udpChannel_->setWriteCallback([this]() { onUdpWritable(); });
     udpChannel_->enableReading();
@@ -2064,7 +2064,7 @@ void Http3Server::destroyConnection(
     {
         loop_->invalidateTimer(conn->expiryTimer);
         conn->expiryArmed = false;
-        conn->expiryTimer = trantor::InvalidTimerId;
+        conn->expiryTimer = ultrantor::InvalidTimerId;
     }
     ++conn->expiryGeneration;
 
@@ -2078,7 +2078,7 @@ void Http3Server::destroyConnection(
                 loop_->invalidateTimer(state->deadlineTimerId);
             }
             state->deadlineArmed = false;
-            state->deadlineTimerId = trantor::InvalidTimerId;
+            state->deadlineTimerId = ultrantor::InvalidTimerId;
         }
     }
 
@@ -2214,14 +2214,14 @@ std::shared_ptr<Http3Server::QuicConnection> Http3Server::createConnection(
             reinterpret_cast<const struct sockaddr *>(senderAddr);
         if (sa->sa_family == AF_INET && senderAddrLen >= sizeof(sockaddr_in))
         {
-            conn->peerAddr = trantor::InetAddress(
+            conn->peerAddr = ultrantor::InetAddress(
                 *reinterpret_cast<const struct sockaddr_in *>(sa));
             conn->peerSet = true;
         }
         else if (sa->sa_family == AF_INET6 &&
                  senderAddrLen >= sizeof(sockaddr_in6))
         {
-            conn->peerAddr = trantor::InetAddress(
+            conn->peerAddr = ultrantor::InetAddress(
                 *reinterpret_cast<const struct sockaddr_in6 *>(sa));
             conn->peerSet = true;
         }
@@ -2570,14 +2570,14 @@ bool Http3Server::handleIncomingDatagram(const unsigned char *senderAddr,
             if (sa->sa_family == AF_INET &&
                 senderAddrLen >= sizeof(sockaddr_in))
             {
-                conn->peerAddr = trantor::InetAddress(
+                conn->peerAddr = ultrantor::InetAddress(
                     *reinterpret_cast<const struct sockaddr_in *>(sa));
                 conn->peerSet = true;
             }
             else if (sa->sa_family == AF_INET6 &&
                      senderAddrLen >= sizeof(sockaddr_in6))
             {
-                conn->peerAddr = trantor::InetAddress(
+                conn->peerAddr = ultrantor::InetAddress(
                     *reinterpret_cast<const struct sockaddr_in6 *>(sa));
                 conn->peerSet = true;
             }
@@ -3040,7 +3040,7 @@ void Http3Server::scheduleExpiry(QuicConnection &conn)
         {
             loop_->invalidateTimer(conn.expiryTimer);
             conn.expiryArmed = false;
-            conn.expiryTimer = trantor::InvalidTimerId;
+            conn.expiryTimer = ultrantor::InvalidTimerId;
             conn.scheduledExpiryNs = 0;
         }
         return;
@@ -3053,7 +3053,7 @@ void Http3Server::scheduleExpiry(QuicConnection &conn)
     {
         loop_->invalidateTimer(conn.expiryTimer);
         conn.expiryArmed = false;
-        conn.expiryTimer = trantor::InvalidTimerId;
+        conn.expiryTimer = ultrantor::InvalidTimerId;
     }
     const uint64_t now = nowNs();
     double delaySec = 0.0;
@@ -3088,7 +3088,7 @@ void Http3Server::onExpiry(const std::shared_ptr<QuicConnection> &conn,
         return;
     }
     conn->expiryArmed = false;
-    conn->expiryTimer = trantor::InvalidTimerId;
+    conn->expiryTimer = ultrantor::InvalidTimerId;
     const int rc = ngtcp2_conn_handle_expiry(conn->quicConn, nowNs());
     if (rc == NGTCP2_ERR_IDLE_CLOSE ||
         rc == NGTCP2_ERR_HANDSHAKE_TIMEOUT ||
@@ -3197,7 +3197,7 @@ void Http3Server::disarmStreamDeadline(
         loop_->invalidateTimer(state->deadlineTimerId);
     }
     state->deadlineArmed = false;
-    state->deadlineTimerId = trantor::InvalidTimerId;
+    state->deadlineTimerId = ultrantor::InvalidTimerId;
 }
 
 void Http3Server::onStreamDeadline(
@@ -3216,7 +3216,7 @@ void Http3Server::onStreamDeadline(
         return;
     }
     state->deadlineArmed = false;
-    state->deadlineTimerId = trantor::InvalidTimerId;
+    state->deadlineTimerId = ultrantor::InvalidTimerId;
     LOG_TRACE << "HTTP/3 stream " << streamId
               << " request deadline exceeded";
     setStreamError(state, k408RequestTimeout);

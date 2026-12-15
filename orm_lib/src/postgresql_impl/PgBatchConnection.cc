@@ -2,7 +2,7 @@
 #include "PostgreSQLResultImpl.h"
 #include <drogon/orm/Exception.h>
 #include <drogon/utils/Utilities.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/utils/Logger.h>
 #include <exception>
 #include <memory>
 #include <optional>
@@ -83,7 +83,7 @@ int PgConnection::flush()
     return ret;
 }
 
-PgConnection::PgConnection(trantor::EventLoop *loop,
+PgConnection::PgConnection(ultrantor::EventLoop *loop,
                            const std::string &connInfo,
                            bool autoBatch)
     : DbConnection(loop),

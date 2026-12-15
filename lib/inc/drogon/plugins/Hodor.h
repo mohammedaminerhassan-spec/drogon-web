@@ -65,7 +65,7 @@ class DROGON_EXPORT Hodor : public drogon::Plugin<Hodor>,
                        AdviceChainCallback &&);
     bool checkLimit(const drogon::HttpRequestPtr &req,
                     const LimitStrategy &strategy,
-                    const trantor::InetAddress &ip,
+                    const ultrantor::InetAddress &ip,
                     const std::optional<std::string> &userId,
                     bool pathMatched);
     HttpResponsePtr rejectResponse_;

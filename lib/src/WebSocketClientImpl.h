@@ -2,9 +2,9 @@
 
 #include "impl_forwards.h"
 #include <drogon/WebSocketClient.h>
-#include <trantor/net/EventLoop.h>
-#include <trantor/net/TcpClient.h>
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/net/EventLoop.h>
+#include <ultrantor/net/TcpClient.h>
+#include <ultrantor/utils/NonCopyable.h>
 
 #include <memory>
 #include <atomic>
@@ -43,17 +43,17 @@ class WebSocketClientImpl
     void addSSLConfigs(const std::vector<std::pair<std::string, std::string>>
                            &sslConfCmds) override;
 
-    trantor::EventLoop *getLoop() override
+    ultrantor::EventLoop *getLoop() override
     {
         return loop_;
     }
 
-    WebSocketClientImpl(trantor::EventLoop *loop,
-                        const trantor::InetAddress &addr,
+    WebSocketClientImpl(ultrantor::EventLoop *loop,
+                        const ultrantor::InetAddress &addr,
                         bool useSSL = false,
                         bool validateCert = true);
 
-    WebSocketClientImpl(trantor::EventLoop *loop,
+    WebSocketClientImpl(ultrantor::EventLoop *loop,
                         const std::string &hostString,
                         bool validateCert = true);
 
@@ -62,9 +62,9 @@ class WebSocketClientImpl
     ~WebSocketClientImpl() override;
 
   private:
-    std::shared_ptr<trantor::TcpClient> tcpClientPtr_;
-    trantor::EventLoop *loop_;
-    trantor::InetAddress serverAddr_;
+    std::shared_ptr<ultrantor::TcpClient> tcpClientPtr_;
+    ultrantor::EventLoop *loop_;
+    ultrantor::InetAddress serverAddr_;
     std::string domain_;
     bool useSSL_{false};
     bool validateCert_{true};
@@ -91,15 +91,15 @@ class WebSocketClientImpl
     WebSocketConnectionImplPtr websockConnPtr_;
 
     void connectToServerInLoop();
-    void sendReq(const trantor::TcpConnectionPtr &connPtr);
-    void onRecvMessage(const trantor::TcpConnectionPtr &, trantor::MsgBuffer *);
-    void onRecvWsMessage(const trantor::TcpConnectionPtr &,
-                         trantor::MsgBuffer *);
+    void sendReq(const ultrantor::TcpConnectionPtr &connPtr);
+    void onRecvMessage(const ultrantor::TcpConnectionPtr &, ultrantor::MsgBuffer *);
+    void onRecvWsMessage(const ultrantor::TcpConnectionPtr &,
+                         ultrantor::MsgBuffer *);
     void reconnect();
     void scheduleReconnect();
     double reconnectDelaySeconds();
     void createTcpClient();
-    std::shared_ptr<trantor::Resolver> resolver_;
+    std::shared_ptr<ultrantor::Resolver> resolver_;
 };
 
 }

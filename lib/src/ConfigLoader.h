@@ -2,11 +2,11 @@
 
 #include <drogon/JsonValue.h>
 #include <string>
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/utils/NonCopyable.h>
 
 namespace drogon
 {
-class ConfigLoader : public trantor::NonCopyable
+class ConfigLoader : public ultrantor::NonCopyable
 {
   public:
     explicit ConfigLoader(const std::string &configFile) noexcept(false);

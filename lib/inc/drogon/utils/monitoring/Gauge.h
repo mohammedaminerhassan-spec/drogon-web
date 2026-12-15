@@ -69,13 +69,13 @@ class Gauge : public Metric
     void setToCurrentTime()
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        timestamp_ = trantor::Date::now();
+        timestamp_ = ultrantor::Date::now();
     }
 
   private:
     mutable std::mutex mutex_;
     double value_{0};
-    trantor::Date timestamp_{0};
+    ultrantor::Date timestamp_{0};
 };
 }
 }

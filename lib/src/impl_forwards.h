@@ -49,7 +49,7 @@ class RedisClientManager;
 }
 }
 
-namespace trantor
+namespace ultrantor
 {
 class EventLoop;
 class TcpConnection;

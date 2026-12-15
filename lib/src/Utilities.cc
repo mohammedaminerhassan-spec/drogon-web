@@ -1,6 +1,6 @@
 #include <drogon/utils/Utilities.h>
-#include <trantor/utils/Logger.h>
-#include <trantor/utils/Utilities.h>
+#include <ultrantor/utils/Logger.h>
+#include <ultrantor/utils/Utilities.h>
 #include <drogon/config.h>
 #ifdef USE_BROTLI
 #include <brotli/decode.h>
@@ -1294,7 +1294,7 @@ bool gzipDecompressLimited(const char *data,
     return true;
 }
 
-static int formatHttpDate(char *buf, size_t len, const trantor::Date &date)
+static int formatHttpDate(char *buf, size_t len, const ultrantor::Date &date)
 {
     static const char *const weekdays[] = {
         "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
@@ -1323,12 +1323,12 @@ static int formatHttpDate(char *buf, size_t len, const trantor::Date &date)
                     tm.tm_sec);
 }
 
-char *getHttpFullDate(const trantor::Date &date)
+char *getHttpFullDate(const ultrantor::Date &date)
 {
     static thread_local int64_t lastSecond = 0;
     static thread_local char lastTimeString[128] = {0};
     auto nowSecond =
-        date.microSecondsSinceEpoch() / trantor::Date::MICRO_SECONDS_PER_SEC;
+        date.microSecondsSinceEpoch() / ultrantor::Date::MICRO_SECONDS_PER_SEC;
     if (nowSecond == lastSecond)
     {
         return lastTimeString;
@@ -1340,7 +1340,7 @@ char *getHttpFullDate(const trantor::Date &date)
 
 void dateToCustomFormattedString(const std::string &fmtStr,
                                  std::string &str,
-                                 const trantor::Date &date)
+                                 const ultrantor::Date &date)
 {
     struct tm tm_LValue = date.tmStruct();
     std::stringstream Out;
@@ -1349,12 +1349,12 @@ void dateToCustomFormattedString(const std::string &fmtStr,
     str = Out.str();
 }
 
-const std::string &getHttpFullDateStr(const trantor::Date &date)
+const std::string &getHttpFullDateStr(const ultrantor::Date &date)
 {
     static thread_local int64_t lastSecond = 0;
     static thread_local std::string lastTimeString;
     auto nowSecond =
-        date.microSecondsSinceEpoch() / trantor::Date::MICRO_SECONDS_PER_SEC;
+        date.microSecondsSinceEpoch() / ultrantor::Date::MICRO_SECONDS_PER_SEC;
     if (nowSecond == lastSecond)
     {
         return lastTimeString;
@@ -1367,7 +1367,7 @@ const std::string &getHttpFullDateStr(const trantor::Date &date)
     return lastTimeString;
 }
 
-trantor::Date getHttpDate(const std::string &httpFullDateString)
+ultrantor::Date getHttpDate(const std::string &httpFullDateString)
 {
     static const std::array<const char *, 4> formats = {
         "%a, %d %b %Y %H:%M:%S",
@@ -1381,11 +1381,11 @@ trantor::Date getHttpDate(const std::string &httpFullDateString)
         if (strptime(httpFullDateString.c_str(), format, &tmptm) != NULL)
         {
             auto epoch = timegm(&tmptm);
-            return trantor::Date(epoch * trantor::Date::MICRO_SECONDS_PER_SEC);
+            return ultrantor::Date(epoch * ultrantor::Date::MICRO_SECONDS_PER_SEC);
         }
     }
     LOG_WARN << "invalid datetime format: '" << httpFullDateString << "'";
-    return trantor::Date((std::numeric_limits<int64_t>::max)());
+    return ultrantor::Date((std::numeric_limits<int64_t>::max)());
 }
 
 std::string formattedString(const char *format, ...)
@@ -1751,27 +1751,27 @@ bool zstdDecompressLimited(const char *,
 
 std::string getMd5(const char *data, const size_t dataLen)
 {
-    return trantor::utils::toHexString(trantor::utils::md5(data, dataLen));
+    return ultrantor::utils::toHexString(ultrantor::utils::md5(data, dataLen));
 }
 
 std::string getSha1(const char *data, const size_t dataLen)
 {
-    return trantor::utils::toHexString(trantor::utils::sha1(data, dataLen));
+    return ultrantor::utils::toHexString(ultrantor::utils::sha1(data, dataLen));
 }
 
 std::string getSha256(const char *data, const size_t dataLen)
 {
-    return trantor::utils::toHexString(trantor::utils::sha256(data, dataLen));
+    return ultrantor::utils::toHexString(ultrantor::utils::sha256(data, dataLen));
 }
 
 std::string getSha3(const char *data, const size_t dataLen)
 {
-    return trantor::utils::toHexString(trantor::utils::sha3(data, dataLen));
+    return ultrantor::utils::toHexString(ultrantor::utils::sha3(data, dataLen));
 }
 
 std::string getBlake2b(const char *data, const size_t dataLen)
 {
-    return trantor::utils::toHexString(trantor::utils::blake2b(data, dataLen));
+    return ultrantor::utils::toHexString(ultrantor::utils::blake2b(data, dataLen));
 }
 
 void replaceAll(std::string &s, const std::string &from, const std::string &to)
@@ -1786,12 +1786,12 @@ void replaceAll(std::string &s, const std::string &from, const std::string &to)
 
 bool supportsTls() noexcept
 {
-    return trantor::utils::tlsBackend() != "None";
+    return ultrantor::utils::tlsBackend() != "None";
 }
 
 bool secureRandomBytes(void *ptr, size_t size)
 {
-    return trantor::utils::secureRandomBytes(ptr, size);
+    return ultrantor::utils::secureRandomBytes(ptr, size);
 }
 
 std::string secureRandomString(size_t size)
@@ -1806,12 +1806,12 @@ std::string secureRandomString(size_t size)
         "abcdefghijklmnopqrstuvwxyz"
         "+-";
     assert(chars.size() == 64);
-    thread_local trantor::utils::Hash256 hash;
+    thread_local ultrantor::utils::Hash256 hash;
     thread_local size_t i = 0;
     auto randByte = []() {
         if (i == 0)
         {
-            bool ok = trantor::utils::secureRandomBytes(&hash, sizeof(hash));
+            bool ok = ultrantor::utils::secureRandomBytes(&hash, sizeof(hash));
             if (!ok)
                 throw std::runtime_error(
                     "Failed to generate random bytes for secureRandomString");
@@ -1834,7 +1834,7 @@ constexpr size_t kMaxSecureTokenBytes = 1024;
 std::string makeSecureRandomBytes(size_t byteCount, const char *context)
 {
     std::string bytes(byteCount, '\0');
-    if (!trantor::utils::secureRandomBytes(bytes.data(), bytes.size()))
+    if (!ultrantor::utils::secureRandomBytes(bytes.data(), bytes.size()))
     {
         throw std::runtime_error(
             std::string("Failed to generate random bytes for ") + context);

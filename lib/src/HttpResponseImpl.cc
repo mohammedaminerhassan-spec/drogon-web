@@ -2,7 +2,7 @@
 #include "AOPAdvice.h"
 #include "HttpAppFrameworkImpl.h"
 #include "HttpUtils.h"
-#include "SimdJsonBridge.h"
+#include "JsonicBridge.h"
 #include <drogon/HttpViewData.h>
 #include <drogon/IOThreadStorage.h>
 #include <charconv>
@@ -20,10 +20,10 @@
 #include <fcntl.h>
 #include <cerrno>
 #endif
-#include <trantor/utils/Logger.h>
-#include <trantor/net/TcpConnection.h>
+#include <ultrantor/utils/Logger.h>
+#include <ultrantor/net/TcpConnection.h>
 
-using namespace trantor;
+using namespace ultrantor;
 using namespace drogon;
 using namespace std::literals::string_literals;
 using namespace std::placeholders;
@@ -159,7 +159,7 @@ void HttpResponseImpl::generateBodyFromJson() const
 
 HttpResponsePtr HttpResponse::newNotFoundResponse(const HttpRequestPtr &req)
 {
-    auto loop = trantor::EventLoop::getEventLoopOfCurrentThread();
+    auto loop = ultrantor::EventLoop::getEventLoopOfCurrentThread();
     auto &resp = HttpAppFrameworkImpl::instance().getCustom404Page();
     if (resp)
     {
@@ -912,7 +912,7 @@ std::string_view statusLinePrefix(Version version, int code)
 }
 }
 
-void HttpResponseImpl::makeHeaderString(trantor::MsgBuffer &buffer)
+void HttpResponseImpl::makeHeaderString(ultrantor::MsgBuffer &buffer)
 {
     buffer.ensureWritableBytes(128);
     int len{0};
@@ -1029,7 +1029,7 @@ void HttpResponseImpl::makeHeaderString(trantor::MsgBuffer &buffer)
     }
 }
 
-void HttpResponseImpl::appendCookiesToBuffer(trantor::MsgBuffer &buffer)
+void HttpResponseImpl::appendCookiesToBuffer(ultrantor::MsgBuffer &buffer)
 {
     for (auto it = cookies_.begin(); it != cookies_.end(); ++it)
     {
@@ -1037,7 +1037,7 @@ void HttpResponseImpl::appendCookiesToBuffer(trantor::MsgBuffer &buffer)
     }
 }
 
-void HttpResponseImpl::renderToBuffer(trantor::MsgBuffer &buffer)
+void HttpResponseImpl::renderToBuffer(ultrantor::MsgBuffer &buffer)
 {
     if (expriedTime_ >= 0)
     {
@@ -1059,7 +1059,7 @@ void HttpResponseImpl::renderToBuffer(trantor::MsgBuffer &buffer)
         drogon::HttpAppFrameworkImpl::instance().sendDateHeader())
     {
         buffer.append("date: ");
-        buffer.append(utils::getHttpFullDateStr(trantor::Date::date()));
+        buffer.append(utils::getHttpFullDateStr(ultrantor::Date::date()));
         buffer.append("\r\n\r\n");
     }
     else
@@ -1070,7 +1070,7 @@ void HttpResponseImpl::renderToBuffer(trantor::MsgBuffer &buffer)
         buffer.append(bodyPtr_->data(), bodyPtr_->length());
 }
 
-std::shared_ptr<trantor::MsgBuffer> HttpResponseImpl::renderToBuffer()
+std::shared_ptr<ultrantor::MsgBuffer> HttpResponseImpl::renderToBuffer()
 {
     if (expriedTime_ >= 0)
     {
@@ -1079,15 +1079,15 @@ std::shared_ptr<trantor::MsgBuffer> HttpResponseImpl::renderToBuffer()
         {
             if (datePos_ != static_cast<size_t>(-1))
             {
-                auto now = trantor::Date::now();
+                auto now = ultrantor::Date::now();
                 bool isDateChanged =
                     ((now.microSecondsSinceEpoch() /
-                      trantor::Date::MICRO_SECONDS_PER_SEC) != httpStringDate_);
+                      ultrantor::Date::MICRO_SECONDS_PER_SEC) != httpStringDate_);
                 assert(httpString_);
                 if (isDateChanged)
                 {
                     httpStringDate_ = now.microSecondsSinceEpoch() /
-                                      trantor::Date::MICRO_SECONDS_PER_SEC;
+                                      ultrantor::Date::MICRO_SECONDS_PER_SEC;
                     auto newDate = utils::getHttpFullDate(now);
                     if (httpString_.unique())
                     {
@@ -1097,7 +1097,7 @@ std::shared_ptr<trantor::MsgBuffer> HttpResponseImpl::renderToBuffer()
                         return httpString_;
                     }
                     httpString_ =
-                        std::make_shared<trantor::MsgBuffer>(*httpString_);
+                        std::make_shared<ultrantor::MsgBuffer>(*httpString_);
                     memcpy((void *)&(*httpString_)[datePos_],
                            newDate,
                            httpFullDateStringLength);
@@ -1113,7 +1113,7 @@ std::shared_ptr<trantor::MsgBuffer> HttpResponseImpl::renderToBuffer()
                 return httpString_;
         }
     }
-    auto httpString = std::make_shared<trantor::MsgBuffer>(256);
+    auto httpString = std::make_shared<ultrantor::MsgBuffer>(256);
     if (!fullHeaderString_)
     {
         makeHeaderString(*httpString);
@@ -1128,7 +1128,7 @@ std::shared_ptr<trantor::MsgBuffer> HttpResponseImpl::renderToBuffer()
     {
         httpString->append("date: ");
         auto datePos = httpString->readableBytes();
-        httpString->append(utils::getHttpFullDateStr(trantor::Date::date()));
+        httpString->append(utils::getHttpFullDateStr(ultrantor::Date::date()));
         httpString->append("\r\n\r\n");
         datePos_ = datePos;
     }
@@ -1149,7 +1149,7 @@ std::shared_ptr<trantor::MsgBuffer> HttpResponseImpl::renderToBuffer()
     return httpString;
 }
 
-void HttpResponseImpl::renderHeaderForHeadMethod(trantor::MsgBuffer &buffer)
+void HttpResponseImpl::renderHeaderForHeadMethod(ultrantor::MsgBuffer &buffer)
 {
     if (!fullHeaderString_)
     {
@@ -1164,7 +1164,7 @@ void HttpResponseImpl::renderHeaderForHeadMethod(trantor::MsgBuffer &buffer)
         drogon::HttpAppFrameworkImpl::instance().sendDateHeader())
     {
         buffer.append("date: ");
-        buffer.append(utils::getHttpFullDate(trantor::Date::date()),
+        buffer.append(utils::getHttpFullDate(ultrantor::Date::date()),
                       httpFullDateStringLength);
         buffer.append("\r\n\r\n");
     }
@@ -1174,15 +1174,15 @@ void HttpResponseImpl::renderHeaderForHeadMethod(trantor::MsgBuffer &buffer)
     }
 }
 
-std::shared_ptr<trantor::MsgBuffer> HttpResponseImpl::
+std::shared_ptr<ultrantor::MsgBuffer> HttpResponseImpl::
     renderHeaderForHeadMethod()
 {
-    auto httpString = std::make_shared<trantor::MsgBuffer>(256);
+    auto httpString = std::make_shared<ultrantor::MsgBuffer>(256);
     renderHeaderForHeadMethod(*httpString);
     return httpString;
 }
 
-void HttpResponseImpl::appendToIovecs(std::vector<trantor::IoSlice> &out)
+void HttpResponseImpl::appendToIovecs(std::vector<ultrantor::IoSlice> &out)
 {
     if (expriedTime_ >= 0 || streamCallback_ || asyncStreamCallback_ ||
         !sendfileName_.empty())
@@ -1190,12 +1190,12 @@ void HttpResponseImpl::appendToIovecs(std::vector<trantor::IoSlice> &out)
         auto httpString = renderToBuffer();
         if (httpString && httpString->readableBytes() > 0)
         {
-            out.push_back(trantor::IoSlice{httpString->peek(),
+            out.push_back(ultrantor::IoSlice{httpString->peek(),
                                            httpString->readableBytes()});
         }
         return;
     }
-    trantor::IoSlice slices[2];
+    ultrantor::IoSlice slices[2];
     const size_t sliceCount = appendToIovecs(slices, 2);
     for (size_t i = 0; i < sliceCount; ++i)
     {
@@ -1203,7 +1203,7 @@ void HttpResponseImpl::appendToIovecs(std::vector<trantor::IoSlice> &out)
     }
 }
 
-size_t HttpResponseImpl::appendToIovecs(trantor::IoSlice *out,
+size_t HttpResponseImpl::appendToIovecs(ultrantor::IoSlice *out,
                                         size_t capacity)
 {
     if (out == nullptr || capacity == 0 || expriedTime_ >= 0 ||
@@ -1214,14 +1214,14 @@ size_t HttpResponseImpl::appendToIovecs(trantor::IoSlice *out,
     size_t sliceCount = 0;
     if (iovHeaderBuffer_.readableBytes() > 0)
     {
-        out[sliceCount++] = trantor::IoSlice{iovHeaderBuffer_.peek(),
+        out[sliceCount++] = ultrantor::IoSlice{iovHeaderBuffer_.peek(),
                                              iovHeaderBuffer_.readableBytes()};
     }
     if (bodyPtr_ && contentLengthIsAllowed() && bodyPtr_->length() > 0 &&
         sliceCount < capacity)
     {
         out[sliceCount++] =
-            trantor::IoSlice{bodyPtr_->data(), bodyPtr_->length()};
+            ultrantor::IoSlice{bodyPtr_->data(), bodyPtr_->length()};
     }
     return sliceCount;
 }
@@ -1528,7 +1528,7 @@ void HttpResponseImpl::clear()
     passThrough_ = false;
     allowCompression_ = true;
     asyncStreamDisableKickoff_ = false;
-    creationDate_ = trantor::Date::now();
+    creationDate_ = ultrantor::Date::now();
     peerCertificate_.reset();
     contentType_ = CT_TEXT_PLAIN;
     contentTypeString_ = "text/html; charset=utf-8";
@@ -1563,7 +1563,7 @@ void HttpResponseImpl::parseJson() const
     if (bodyPtr_)
     {
         jsonPtr_ = std::make_shared<JsonValue>();
-        drogon::detail::SimdJsonParseOptions options;
+        drogon::detail::JsonicParseOptions options;
         const size_t stackLimit = drogon::app().getJsonParserStackLimit();
         if (stackLimit != 0)
         {

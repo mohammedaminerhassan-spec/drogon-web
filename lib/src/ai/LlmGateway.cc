@@ -3,8 +3,8 @@
 #include <drogon/HttpClient.h>
 #include <drogon/Sse.h>
 #include <drogon/utils/Utilities.h>
-#include <trantor/utils/ConcurrentTaskQueue.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/utils/ConcurrentTaskQueue.h>
+#include <ultrantor/utils/Logger.h>
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -356,12 +356,12 @@ class ProviderBase : public LlmClient,
         {
             http_->setMaxResponseBodySize(options_.maxResponseBytes);
         }
-        taskQueue_ = std::make_shared<trantor::ConcurrentTaskQueue>(
+        taskQueue_ = std::make_shared<ultrantor::ConcurrentTaskQueue>(
             4, "llm-client");
     }
 
     void setTaskQueue(
-        std::shared_ptr<trantor::ConcurrentTaskQueue> queue) override
+        std::shared_ptr<ultrantor::ConcurrentTaskQueue> queue) override
     {
         if (queue)
             taskQueue_ = std::move(queue);
@@ -433,7 +433,7 @@ class ProviderBase : public LlmClient,
     HttpClientPtr http_;
     HttpClientPtr streamHttp_;
     std::mutex streamMutex_;
-    std::shared_ptr<trantor::ConcurrentTaskQueue> taskQueue_;
+    std::shared_ptr<ultrantor::ConcurrentTaskQueue> taskQueue_;
     CircuitBreaker breaker_;
 
     void requireModel(const ChatRequest &request)
@@ -1584,7 +1584,7 @@ struct LlmGateway::Impl
     std::map<LlmProvider, std::shared_ptr<LlmClient>> clients;
     // One bounded queue (4 workers) shared by every client this
     // gateway registers; replaces thread-per-request dispatch.
-    std::shared_ptr<trantor::ConcurrentTaskQueue> taskQueue;
+    std::shared_ptr<ultrantor::ConcurrentTaskQueue> taskQueue;
     std::atomic<int64_t> promptTokens{0};
     std::atomic<int64_t> completionTokens{0};
     std::atomic<int64_t> totalTokens{0};
@@ -1778,7 +1778,7 @@ void LlmGateway::addClient(LlmProvider provider,
         if (!impl_->taskQueue)
         {
             impl_->taskQueue =
-                std::make_shared<trantor::ConcurrentTaskQueue>(
+                std::make_shared<ultrantor::ConcurrentTaskQueue>(
                     4, "llm-gateway");
         }
         client->setTaskQueue(impl_->taskQueue);

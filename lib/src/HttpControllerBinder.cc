@@ -60,7 +60,7 @@ void WebsocketControllerBinder::handleRequest(
     std::string wsKey = req->getHeaderBy("sec-websocket-key");
     wsKey.append("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
     unsigned char accKey[20];
-    auto sha1 = trantor::utils::sha1(wsKey.c_str(), wsKey.length());
+    auto sha1 = ultrantor::utils::sha1(wsKey.c_str(), wsKey.length());
     memcpy(accKey, &sha1, sizeof(sha1));
     auto base64Key = utils::base64Encode(accKey, sizeof(accKey));
     auto resp = HttpResponse::newHttpResponse();

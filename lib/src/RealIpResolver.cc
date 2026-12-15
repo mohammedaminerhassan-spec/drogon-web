@@ -1,5 +1,5 @@
 #include <drogon/drogon.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/utils/Logger.h>
 #include <drogon/plugins/RealIpResolver.h>
 #include <cstdlib>
 #include <cstring>
@@ -7,7 +7,7 @@
 using namespace drogon;
 using namespace drogon::plugin;
 
-struct XForwardedForParser : public trantor::NonCopyable
+struct XForwardedForParser : public ultrantor::NonCopyable
 {
     explicit XForwardedForParser(std::string value)
         : value_(std::move(value)), start_(value_.c_str()), len_(value_.size())
@@ -46,7 +46,7 @@ struct XForwardedForParser : public trantor::NonCopyable
     const char *start_;
     size_t len_;
 };
-static trantor::InetAddress parseAddress(const std::string &addr)
+static ultrantor::InetAddress parseAddress(const std::string &addr)
 {
     std::string ip = addr;
     uint16_t port = 0;
@@ -56,7 +56,7 @@ static trantor::InetAddress parseAddress(const std::string &addr)
         auto close = ip.find(']');
         if (close == std::string::npos)
         {
-            return trantor::InetAddress(ip, 0, true);
+            return ultrantor::InetAddress(ip, 0, true);
         }
         std::string host = ip.substr(1, close - 1);
         if (close + 1 < ip.size() && ip[close + 1] == ':')
@@ -64,7 +64,7 @@ static trantor::InetAddress parseAddress(const std::string &addr)
             port = static_cast<uint16_t>(
                 std::strtoul(ip.c_str() + close + 2, nullptr, 10));
         }
-        return trantor::InetAddress(host, port, true);
+        return ultrantor::InetAddress(host, port, true);
     }
 
     auto firstColon = ip.find(':');
@@ -76,14 +76,14 @@ static trantor::InetAddress parseAddress(const std::string &addr)
     }
     else if (firstColon != std::string::npos)
     {
-        return trantor::InetAddress(ip, 0, true);
+        return ultrantor::InetAddress(ip, 0, true);
     }
-    trantor::InetAddress v4(ip, port);
+    ultrantor::InetAddress v4(ip, port);
     if (!v4.isUnspecified())
     {
         return v4;
     }
-    return trantor::InetAddress(ip, port, true);
+    return ultrantor::InetAddress(ip, port, true);
 }
 
 void RealIpResolver::initAndStart(const JsonValue &config)
@@ -113,7 +113,7 @@ void RealIpResolver::initAndStart(const JsonValue &config)
     drogon::app().registerPreRoutingAdvice([this](const HttpRequestPtr &req) {
         const auto &headers = req->headers();
         auto ipHeaderFind = headers.find(fromHeader_);
-        const trantor::InetAddress &peerAddr = req->getPeerAddr();
+        const ultrantor::InetAddress &peerAddr = req->getPeerAddr();
         if (ipHeaderFind == headers.end() || !matchCidr(peerAddr, trustCIDRs_))
         {
             req->attributes()->insert(attributeKey_, peerAddr);
@@ -122,7 +122,7 @@ void RealIpResolver::initAndStart(const JsonValue &config)
         const std::string &ipHeader = ipHeaderFind->second;
         if (!useXForwardedFor_)
         {
-            trantor::InetAddress addr = parseAddress(ipHeader);
+            ultrantor::InetAddress addr = parseAddress(ipHeader);
             if (addr.isUnspecified())
             {
                 req->attributes()->insert(attributeKey_, peerAddr);
@@ -137,7 +137,7 @@ void RealIpResolver::initAndStart(const JsonValue &config)
         std::string ip;
         while (!(ip = parser.getNext()).empty())
         {
-            trantor::InetAddress addr = parseAddress(ip);
+            ultrantor::InetAddress addr = parseAddress(ip);
             if (addr.isUnspecified() || matchCidr(addr, trustCIDRs_))
             {
                 continue;
@@ -153,7 +153,7 @@ void RealIpResolver::shutdown()
 {
 }
 
-const trantor::InetAddress &RealIpResolver::GetRealAddr(
+const ultrantor::InetAddress &RealIpResolver::GetRealAddr(
     const HttpRequestPtr &req)
 {
     auto *plugin = app().getPlugin<drogon::plugin::RealIpResolver>();
@@ -164,7 +164,7 @@ const trantor::InetAddress &RealIpResolver::GetRealAddr(
     return plugin->getRealAddr(req);
 }
 
-const trantor::InetAddress &RealIpResolver::getRealAddr(
+const ultrantor::InetAddress &RealIpResolver::getRealAddr(
     const HttpRequestPtr &req) const
 {
     const std::shared_ptr<Attributes> &attributesPtr = req->getAttributes();
@@ -172,7 +172,7 @@ const trantor::InetAddress &RealIpResolver::getRealAddr(
     {
         return req->getPeerAddr();
     }
-    return attributesPtr->get<trantor::InetAddress>(attributeKey_);
+    return attributesPtr->get<ultrantor::InetAddress>(attributeKey_);
 }
 static bool comparePrefix(const std::string &addr,
                           const std::string &network,
@@ -198,7 +198,7 @@ static bool comparePrefix(const std::string &addr,
            (static_cast<uint8_t>(network[fullBytes]) & mask);
 }
 
-bool RealIpResolver::matchCidr(const trantor::InetAddress &addr,
+bool RealIpResolver::matchCidr(const ultrantor::InetAddress &addr,
                                const CIDRs &trustCIDRs)
 {
     const std::string ip = addr.toIpNetEndian();
@@ -226,10 +226,10 @@ RealIpResolver::CIDR::CIDR(const std::string &ipOrCidr)
         prefixLen_ = static_cast<uint16_t>(std::stoi(ipOrCidr.substr(pos + 1)));
     }
 
-    trantor::InetAddress addr(ip, 0);
+    ultrantor::InetAddress addr(ip, 0);
     if (addr.isUnspecified())
     {
-        addr = trantor::InetAddress(ip, 0, true);
+        addr = ultrantor::InetAddress(ip, 0, true);
         if (addr.isUnspecified())
         {
             throw std::runtime_error("Bad ip address: " + ip);

@@ -3,8 +3,8 @@
 #include <drogon/nosql/RedisClient.h>
 #include <drogon/HttpAppFramework.h>
 #include <drogon/IOThreadStorage.h>
-#include <trantor/utils/NonCopyable.h>
-#include <trantor/net/EventLoop.h>
+#include <ultrantor/utils/NonCopyable.h>
+#include <ultrantor/net/EventLoop.h>
 #include <string>
 #include <memory>
 #include <cstdlib>
@@ -13,10 +13,10 @@ namespace drogon
 {
 namespace nosql
 {
-class RedisClientManager : public trantor::NonCopyable
+class RedisClientManager : public ultrantor::NonCopyable
 {
   public:
-    void createRedisClients(const std::vector<trantor::EventLoop *> &ioLoops);
+    void createRedisClients(const std::vector<ultrantor::EventLoop *> &ioLoops);
 
     RedisClientPtr getRedisClient(const std::string &name)
     {

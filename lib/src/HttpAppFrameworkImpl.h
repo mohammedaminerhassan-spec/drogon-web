@@ -12,7 +12,7 @@
 #include "drogon/utils/Utilities.h"
 #include "impl_forwards.h"
 
-namespace trantor
+namespace ultrantor
 {
 class EventLoopThreadPool;
 }
@@ -123,8 +123,8 @@ class HttpAppFrameworkImpl final : public HttpAppFramework
     }
 
     HttpAppFramework &registerNewConnectionAdvice(
-        const std::function<bool(const trantor::InetAddress &,
-                                 const trantor::InetAddress &)> &advice)
+        const std::function<bool(const ultrantor::InetAddress &,
+                                 const ultrantor::InetAddress &)> &advice)
         override;
 
     HttpAppFramework &registerHttpResponseCreationAdvice(
@@ -246,9 +246,9 @@ class HttpAppFrameworkImpl final : public HttpAppFramework
         return uploadPath_;
     }
 
-    const std::shared_ptr<trantor::Resolver> &getResolver() const override
+    const std::shared_ptr<ultrantor::Resolver> &getResolver() const override
     {
-        static auto resolver = trantor::Resolver::newResolver(getLoop());
+        static auto resolver = ultrantor::Resolver::newResolver(getLoop());
         return resolver;
     }
 
@@ -293,7 +293,7 @@ class HttpAppFrameworkImpl final : public HttpAppFramework
                                  size_t logfileSize,
                                  size_t maxFiles,
                                  bool useSpdlog) override;
-    HttpAppFramework &setLogLevel(trantor::Logger::LogLevel level) override;
+    HttpAppFramework &setLogLevel(ultrantor::Logger::LogLevel level) override;
     HttpAppFramework &setLogLocalTime(bool on) override;
 
     HttpAppFramework &enableSendfile(bool sendFile) override
@@ -526,9 +526,9 @@ class HttpAppFrameworkImpl final : public HttpAppFramework
         return floatPrecisionInJson_;
     }
 
-    trantor::EventLoop *getLoop() const override;
+    ultrantor::EventLoop *getLoop() const override;
 
-    trantor::EventLoop *getIOLoop(size_t id) const override;
+    ultrantor::EventLoop *getIOLoop(size_t id) const override;
 
     void quit() override;
 
@@ -615,7 +615,7 @@ class HttpAppFrameworkImpl final : public HttpAppFramework
     nosql::RedisClientPtr getRedisClient(const std::string &name) override;
     nosql::RedisClientPtr getFastRedisClient(const std::string &name) override;
     bool hasRedisClient(const std::string &name) const override;
-    std::vector<trantor::InetAddress> getListeners() const override;
+    std::vector<ultrantor::InetAddress> getListeners() const override;
 
     inline static HttpAppFrameworkImpl &instance()
     {
@@ -630,12 +630,12 @@ class HttpAppFrameworkImpl final : public HttpAppFramework
 
     bool supportSSL() const override
     {
-        return trantor::utils::tlsBackend() != "None";
+        return ultrantor::utils::tlsBackend() != "None";
     }
 
     size_t getCurrentThreadIndex() const override
     {
-        auto *loop = trantor::EventLoop::getEventLoopOfCurrentThread();
+        auto *loop = ultrantor::EventLoop::getEventLoopOfCurrentThread();
         if (loop)
         {
             return loop->index();
@@ -698,7 +698,7 @@ class HttpAppFrameworkImpl final : public HttpAppFramework
     HttpAppFramework &setAfterAcceptSockOptCallback(
         std::function<void(int)> cb) override;
     HttpAppFramework &setConnectionCallback(
-        std::function<void(const trantor::TcpConnectionPtr &)> cb) override;
+        std::function<void(const ultrantor::TcpConnectionPtr &)> cb) override;
 
     HttpAppFramework &enableRequestStream(bool enable) override;
     bool isRequestStreamEnabled() const override;
@@ -758,7 +758,7 @@ class HttpAppFrameworkImpl final : public HttpAppFramework
     std::atomic_bool routersInit_{false};
 
     size_t threadNum_{1};
-    std::unique_ptr<trantor::EventLoopThreadPool> ioLoopThreadPool_;
+    std::unique_ptr<ultrantor::EventLoopThreadPool> ioLoopThreadPool_;
     std::thread listenerShutdownThread_;
 
 #if !defined(_WIN32) && !TARGET_OS_IOS
@@ -806,7 +806,7 @@ class HttpAppFrameworkImpl final : public HttpAppFramework
     std::vector<AdviceStartSessionCallback> sessionStartAdvices_;
     std::vector<AdviceDestroySessionCallback> sessionDestroyAdvices_;
     SessionManager::IdGeneratorCallback sessionIdGeneratorCallback_;
-    std::shared_ptr<trantor::AsyncFileLogger> asyncFileLoggerPtr_;
+    std::shared_ptr<ultrantor::AsyncFileLogger> asyncFileLoggerPtr_;
     JsonValue jsonConfig_;
     JsonValue jsonRuntimeConfig_;
     HttpResponsePtr custom404_;

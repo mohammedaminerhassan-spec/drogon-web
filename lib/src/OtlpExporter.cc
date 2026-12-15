@@ -17,27 +17,27 @@ using namespace drogon::plugin;
 
 namespace
 {
-int severityNumberForLevel(trantor::Logger::LogLevel level,
+int severityNumberForLevel(ultrantor::Logger::LogLevel level,
                            const char *&text)
 {
     switch (level)
     {
-        case trantor::Logger::kTrace:
+        case ultrantor::Logger::kTrace:
             text = "TRACE";
             return 1;
-        case trantor::Logger::kDebug:
+        case ultrantor::Logger::kDebug:
             text = "DEBUG";
             return 5;
-        case trantor::Logger::kInfo:
+        case ultrantor::Logger::kInfo:
             text = "INFO";
             return 9;
-        case trantor::Logger::kWarn:
+        case ultrantor::Logger::kWarn:
             text = "WARN";
             return 13;
-        case trantor::Logger::kError:
+        case ultrantor::Logger::kError:
             text = "ERROR";
             return 17;
-        case trantor::Logger::kFatal:
+        case ultrantor::Logger::kFatal:
             text = "FATAL";
             return 21;
         default:
@@ -83,7 +83,7 @@ std::string severityTextForNumber(int number)
 
 int64_t nowUnixNano()
 {
-    return trantor::Date::now().microSecondsSinceEpoch() * 1000;
+    return ultrantor::Date::now().microSecondsSinceEpoch() * 1000;
 }
 
 double readDouble(const JsonValue &config,
@@ -507,7 +507,7 @@ void OtlpExporter::logRecord(int severityNumber,
         queueCv_.notify_one();
 }
 
-void OtlpExporter::logMessage(trantor::Logger::LogLevel level,
+void OtlpExporter::logMessage(ultrantor::Logger::LogLevel level,
                               std::string body)
 {
     const char *text = nullptr;

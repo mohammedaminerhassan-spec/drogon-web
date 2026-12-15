@@ -10,7 +10,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
-#include <trantor/net/EventLoop.h>
+#include <ultrantor/net/EventLoop.h>
 
 namespace drogon
 {
@@ -126,9 +126,9 @@ class DROGON_EXPORT MediaCongestionController
     {
         loopLagMs_.store(milliseconds, std::memory_order_release);
     }
-    void startLoopLagProbe(trantor::EventLoop *loop,
+    void startLoopLagProbe(ultrantor::EventLoop *loop,
                            double intervalSeconds = 1.0);
-    void stopLoopLagProbe(trantor::EventLoop *loop);
+    void stopLoopLagProbe(ultrantor::EventLoop *loop);
     const MediaCongestionOptions &options() const
     {
         return options_;
@@ -162,7 +162,7 @@ class DROGON_EXPORT MediaCongestionController
     std::array<AlignedCounter, 4> activeByPriority_{};
     std::array<AlignedCounter, 4> rejectedByPriority_{};
     alignas(64) std::atomic<double> loopLagMs_{0.0};
-    std::atomic<trantor::TimerId> lagProbeTimer_{0};
+    std::atomic<ultrantor::TimerId> lagProbeTimer_{0};
 };
 
 struct SingleRange

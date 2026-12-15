@@ -1,6 +1,6 @@
 #include <drogon/orm/Field.h>
 #include <drogon/utils/Utilities.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/utils/Logger.h>
 #include <stdlib.h>
 
 using namespace drogon::orm;

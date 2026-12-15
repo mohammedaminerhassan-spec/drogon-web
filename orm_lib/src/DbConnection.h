@@ -4,8 +4,8 @@
 #include <drogon/orm/DbClient.h>
 #include <drogon/orm/QueryDeadline.h>
 #include <string_view>
-#include <trantor/net/EventLoop.h>
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/net/EventLoop.h>
+#include <ultrantor/utils/NonCopyable.h>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -106,12 +106,12 @@ inline size_t sqlCmdApproxBytes(const SqlCmd &cmd) noexcept
 class DbConnection;
 using DbConnectionPtr = std::shared_ptr<DbConnection>;
 
-class DbConnection : public trantor::NonCopyable
+class DbConnection : public ultrantor::NonCopyable
 {
   public:
     using DbConnectionCallback = std::function<void(const DbConnectionPtr &)>;
 
-    explicit DbConnection(trantor::EventLoop *loop) : loop_(loop)
+    explicit DbConnection(ultrantor::EventLoop *loop) : loop_(loop)
     {
     }
 
@@ -176,7 +176,7 @@ class DbConnection : public trantor::NonCopyable
         return status_;
     }
 
-    trantor::EventLoop *loop()
+    ultrantor::EventLoop *loop()
     {
         return loop_;
     }
@@ -190,7 +190,7 @@ class DbConnection : public trantor::NonCopyable
 
   protected:
     QueryCallback callback_;
-    trantor::EventLoop *loop_;
+    ultrantor::EventLoop *loop_;
     std::function<void()> idleCb_;
     ConnectStatus status_{ConnectStatus::None};
     DbConnectionCallback closeCallback_{[](const DbConnectionPtr &) {}};

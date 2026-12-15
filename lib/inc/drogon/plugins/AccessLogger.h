@@ -3,7 +3,7 @@
 #include <drogon/HttpRequest.h>
 #include <drogon/HttpResponse.h>
 #include <drogon/plugins/Plugin.h>
-#include <trantor/utils/AsyncFileLogger.h>
+#include <ultrantor/utils/AsyncFileLogger.h>
 #include <vector>
 #include <regex>
 
@@ -22,7 +22,7 @@ class DROGON_EXPORT AccessLogger : public drogon::Plugin<AccessLogger>
     void shutdown() override;
 
   private:
-    trantor::AsyncFileLogger asyncFileLogger_;
+    ultrantor::AsyncFileLogger asyncFileLogger_;
     int logIndex_{0};
     bool useLocalTime_{true};
     bool showMicroseconds_{true};
@@ -37,74 +37,74 @@ class DROGON_EXPORT AccessLogger : public drogon::Plugin<AccessLogger>
     // so exact equality preserves the original semantics.
     std::vector<std::string> exemptExact_;
 
-    using LogFunction = std::function<void(trantor::LogStream &,
+    using LogFunction = std::function<void(ultrantor::LogStream &,
                                            const drogon::HttpRequestPtr &,
                                            const drogon::HttpResponsePtr &)>;
     std::vector<LogFunction> logFunctions_;
-    void logging(trantor::LogStream &stream,
+    void logging(ultrantor::LogStream &stream,
                  const drogon::HttpRequestPtr &req,
                  const drogon::HttpResponsePtr &resp);
     void createLogFunctions(std::string format);
     LogFunction newLogFunction(const std::string &placeholder);
     std::map<std::string, LogFunction> logFunctionMap_;
-    static void outputReqPath(trantor::LogStream &,
+    static void outputReqPath(ultrantor::LogStream &,
                               const drogon::HttpRequestPtr &,
                               const drogon::HttpResponsePtr &);
-    static void outputReqQuery(trantor::LogStream &,
+    static void outputReqQuery(ultrantor::LogStream &,
                                const drogon::HttpRequestPtr &,
                                const drogon::HttpResponsePtr &);
-    static void outputReqURL(trantor::LogStream &,
+    static void outputReqURL(ultrantor::LogStream &,
                              const drogon::HttpRequestPtr &,
                              const drogon::HttpResponsePtr &);
-    static void outputVersion(trantor::LogStream &,
+    static void outputVersion(ultrantor::LogStream &,
                               const drogon::HttpRequestPtr &,
                               const drogon::HttpResponsePtr &);
-    static void outputReqLine(trantor::LogStream &,
+    static void outputReqLine(ultrantor::LogStream &,
                               const drogon::HttpRequestPtr &,
                               const drogon::HttpResponsePtr &);
-    void outputDate(trantor::LogStream &,
+    void outputDate(ultrantor::LogStream &,
                     const drogon::HttpRequestPtr &,
                     const drogon::HttpResponsePtr &) const;
-    void outputReqDate(trantor::LogStream &,
+    void outputReqDate(ultrantor::LogStream &,
                        const drogon::HttpRequestPtr &,
                        const drogon::HttpResponsePtr &) const;
-    static void outputRemoteAddr(trantor::LogStream &,
+    static void outputRemoteAddr(ultrantor::LogStream &,
                                  const drogon::HttpRequestPtr &,
                                  const drogon::HttpResponsePtr &);
-    static void outputLocalAddr(trantor::LogStream &,
+    static void outputLocalAddr(ultrantor::LogStream &,
                                 const drogon::HttpRequestPtr &,
                                 const drogon::HttpResponsePtr &);
-    static void outputReqLength(trantor::LogStream &,
+    static void outputReqLength(ultrantor::LogStream &,
                                 const drogon::HttpRequestPtr &,
                                 const drogon::HttpResponsePtr &);
-    static void outputRespLength(trantor::LogStream &,
+    static void outputRespLength(ultrantor::LogStream &,
                                  const drogon::HttpRequestPtr &,
                                  const drogon::HttpResponsePtr &);
-    static void outputMethod(trantor::LogStream &,
+    static void outputMethod(ultrantor::LogStream &,
                              const drogon::HttpRequestPtr &,
                              const drogon::HttpResponsePtr &);
-    static void outputThreadNumber(trantor::LogStream &,
+    static void outputThreadNumber(ultrantor::LogStream &,
                                    const drogon::HttpRequestPtr &,
                                    const drogon::HttpResponsePtr &);
-    static void outputReqHeader(trantor::LogStream &stream,
+    static void outputReqHeader(ultrantor::LogStream &stream,
                                 const drogon::HttpRequestPtr &req,
                                 const std::string &headerName);
-    static void outputReqCookie(trantor::LogStream &stream,
+    static void outputReqCookie(ultrantor::LogStream &stream,
                                 const drogon::HttpRequestPtr &req,
                                 const std::string &cookie);
-    static void outputRespHeader(trantor::LogStream &stream,
+    static void outputRespHeader(ultrantor::LogStream &stream,
                                  const drogon::HttpResponsePtr &resp,
                                  const std::string &headerName);
-    static void outputStatusString(trantor::LogStream &,
+    static void outputStatusString(ultrantor::LogStream &,
                                    const drogon::HttpRequestPtr &,
                                    const drogon::HttpResponsePtr &);
-    static void outputStatusCode(trantor::LogStream &,
+    static void outputStatusCode(ultrantor::LogStream &,
                                  const drogon::HttpRequestPtr &,
                                  const drogon::HttpResponsePtr &);
-    static void outputProcessingTime(trantor::LogStream &,
+    static void outputProcessingTime(ultrantor::LogStream &,
                                      const drogon::HttpRequestPtr &,
                                      const drogon::HttpResponsePtr &);
-    static void outputRespContentType(trantor::LogStream &,
+    static void outputRespContentType(ultrantor::LogStream &,
                                       const drogon::HttpRequestPtr &,
                                       const drogon::HttpResponsePtr &);
 };

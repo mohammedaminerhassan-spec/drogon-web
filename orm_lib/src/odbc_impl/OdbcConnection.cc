@@ -364,7 +364,7 @@ std::exception_ptr OdbcConnection::makeError(SQLSMALLINT handleType,
         SqlError(fullMessage, queryString, state.c_str()));
 }
 
-OdbcConnection::OdbcConnection(trantor::EventLoop *loop,
+OdbcConnection::OdbcConnection(ultrantor::EventLoop *loop,
                                const std::string &connInfo,
                                ClientType type)
     : DbConnection(loop), connInfo_(connInfo), type_(type)

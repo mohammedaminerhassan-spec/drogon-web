@@ -266,7 +266,7 @@ struct HedgedAwaiter : public CallbackAwaiter<std::optional<T>>
         State(std::decay_t<Factory> factoryValue,
               Deadline deadlineValue,
               std::chrono::milliseconds hedgeDelayValue,
-              trantor::EventLoop *loopValue)
+              ultrantor::EventLoop *loopValue)
             : factory(std::move(factoryValue)),
               deadline(deadlineValue),
               hedgeDelay(hedgeDelayValue),
@@ -277,7 +277,7 @@ struct HedgedAwaiter : public CallbackAwaiter<std::optional<T>>
         std::decay_t<Factory> factory;
         Deadline deadline;
         std::chrono::milliseconds hedgeDelay{0};
-        trantor::EventLoop *loop{nullptr};
+        ultrantor::EventLoop *loop{nullptr};
         std::coroutine_handle<> parent{};
         std::mutex mutex;
         bool done{false};
@@ -413,7 +413,7 @@ struct HedgedAwaiter : public CallbackAwaiter<std::optional<T>>
     HedgedAwaiter(Factory factory,
                   Deadline deadline,
                   std::chrono::milliseconds hedgeDelay,
-                  trantor::EventLoop *loop)
+                  ultrantor::EventLoop *loop)
         : state_(std::make_shared<State>(std::move(factory),
                                          deadline,
                                          hedgeDelay,
@@ -430,7 +430,7 @@ struct HedgedAwaiter : public CallbackAwaiter<std::optional<T>>
     {
         auto *loop = state_->loop != nullptr
                          ? state_->loop
-                         : trantor::EventLoop::getEventLoopOfCurrentThread();
+                         : ultrantor::EventLoop::getEventLoopOfCurrentThread();
         state_->loop = loop;
         state_->parent = handle;
         if (loop == nullptr)
@@ -486,7 +486,7 @@ inline internal::HedgedAwaiter<T, std::decay_t<Factory>> hedged(
     Factory &&factory,
     Deadline deadline,
     std::chrono::milliseconds hedgeDelay,
-    trantor::EventLoop *loop = nullptr)
+    ultrantor::EventLoop *loop = nullptr)
 {
     return internal::HedgedAwaiter<T, std::decay_t<Factory>>(
         std::forward<Factory>(factory),

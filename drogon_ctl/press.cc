@@ -311,7 +311,7 @@ void press::doTesting()
     {
         outputErrorAndExit("No connection!");
     }
-    statistics_.startDate_ = trantor::Date::now();
+    statistics_.startDate_ = ultrantor::Date::now();
     for (auto &client : clients_)
     {
         sendRequest(client);
@@ -321,7 +321,7 @@ void press::doTesting()
 
 void press::createRequestAndClients()
 {
-    loopPool_ = std::make_unique<trantor::EventLoopThreadPool>(numOfThreads_);
+    loopPool_ = std::make_unique<ultrantor::EventLoopThreadPool>(numOfThreads_);
     loopPool_->start();
     for (size_t i = 0; i < numOfConnections_; ++i)
     {
@@ -361,7 +361,7 @@ void press::sendRequest(const HttpClientPtr &client)
                 goodNum = ++statistics_.numOfGoodResponse_;
                 badNum = statistics_.numOfBadResponse_;
                 statistics_.bytesRecieved_ += resp->body().length();
-                auto delay = trantor::Date::now().microSecondsSinceEpoch() -
+                auto delay = ultrantor::Date::now().microSecondsSinceEpoch() -
                              request->creationDate().microSecondsSinceEpoch();
                 statistics_.totalDelay_ += delay;
             }
@@ -408,7 +408,7 @@ void press::outputResults()
         totalSent += client->bytesSent();
         totalRecv += client->bytesReceived();
     }
-    auto now = trantor::Date::now();
+    auto now = ultrantor::Date::now();
     auto microSecs = now.microSecondsSinceEpoch() -
                      statistics_.startDate_.microSecondsSinceEpoch();
     double seconds = (double)microSecs / 1000000.0;

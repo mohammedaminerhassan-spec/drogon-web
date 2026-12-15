@@ -13,10 +13,10 @@
 #include <vector>
 #ifdef __cpp_impl_coroutine
 #include <drogon/utils/coroutine.h>
-#include <trantor/utils/Logger.h>
+#include <ultrantor/utils/Logger.h>
 #endif
 
-namespace trantor
+namespace ultrantor
 {
 class EventLoop;
 }
@@ -148,7 +148,7 @@ struct HttpMcpTransportOptions
     double timeout{30.0};
     std::map<std::string, std::string> headers;
     bool validateCert{true};
-    trantor::EventLoop *loop{nullptr};
+    ultrantor::EventLoop *loop{nullptr};
     std::string endpointPath{"/mcp"};
 };
 class DROGON_EXPORT HttpMcpTransport : public McpTransport

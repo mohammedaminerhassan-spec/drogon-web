@@ -110,7 +110,7 @@ class DROGON_EXPORT JsonReader
     bool leaveObject();
     std::string_view fieldName() const;
     // Random access: rescans the current object for the field through
-    // simdjson find_field_unordered and positions the cursor on its
+    // jsonic find_field_unordered and positions the cursor on its
     // value, pushing the parent object so leaveField() restores it
     // for the next lookup. Returns false without setting the failure
     // state when the field is absent. Do not mix with sequential

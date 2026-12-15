@@ -1,7 +1,7 @@
 #pragma once
 
 #include <drogon/orm/Result.h>
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/utils/NonCopyable.h>
 #include <cstddef>
 #include <string>
 #include <string_view>
@@ -69,7 +69,7 @@ using ColumnIndexMap =
                        CaseInsensitiveEq>;
 }  // namespace detail
 
-class ResultImpl : public trantor::NonCopyable
+class ResultImpl : public ultrantor::NonCopyable
 {
   public:
     ResultImpl() = default;

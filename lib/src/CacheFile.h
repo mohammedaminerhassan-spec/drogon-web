@@ -1,13 +1,13 @@
 #pragma once
 
-#include <trantor/utils/NonCopyable.h>
+#include <ultrantor/utils/NonCopyable.h>
 #include <string>
 #include <string_view>
 #include <stdio.h>
 
 namespace drogon
 {
-class CacheFile : public trantor::NonCopyable
+class CacheFile : public ultrantor::NonCopyable
 {
   public:
     explicit CacheFile(const std::string &path, bool autoDelete = true);
