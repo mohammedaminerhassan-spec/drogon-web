@@ -15,6 +15,7 @@
 #include <vector>
 
 using namespace drogon::orm;
+using drogon::Deadline;
 
 static int g_m7Checks = 0;
 static int g_m7Failures = 0;
