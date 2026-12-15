@@ -780,7 +780,13 @@ void webAuthnCoseCacheTests()
     params.publicKey.y = hexDecodeRaw(
         "6de7073b896af7e94c065ab2b4c9c604700e17bb33723a4ac68e323d53a2c1691b");
     params.storedSignCount = 1;
-    CHECK(verifyWebAuthnAssertion(params).ok);
+    const auto firstVerify = verifyWebAuthnAssertion(params);
+    if (!firstVerify.ok)
+    {
+        std::cerr << "m9 webauthn first verify error: "
+                  << firstVerify.error << "\n";
+    }
+    CHECK(firstVerify.ok);
     CHECK(verifyWebAuthnAssertion(params).ok);
 
     auto tampered = params;

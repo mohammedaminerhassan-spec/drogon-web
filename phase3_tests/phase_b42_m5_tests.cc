@@ -14,6 +14,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 static int g_checks = 0;
@@ -791,7 +792,7 @@ bool roundTripWire(const std::string &wire,
     return parseOne(parser, buffer, serverSide, out, type);
 }
 
-void webSocketSendTests()
+void webSocketSendTestsImpl()
 {
     runSection("ws-masked-gather-roundtrip", [] {
         trantor::EventLoop loop;
@@ -863,6 +864,15 @@ void webSocketSendTests()
         CHECK(roundTripWire(fake->wire, false, out, type));
         CHECK(out == payload);
     });
+}
+
+void webSocketSendTests()
+{
+    // Earlier sections may have lazily created an EventLoop in the
+    // main thread (drogon internals); trantor allows one EventLoop
+    // per thread, so these sections run on a fresh thread.
+    std::thread worker([]() { webSocketSendTestsImpl(); });
+    worker.join();
 }
 
 }  // namespace

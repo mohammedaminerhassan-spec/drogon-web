@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
 #include <utility>
 
 namespace drogon::detail
@@ -790,6 +791,8 @@ struct JsonReader::Impl
         simdjson::ondemand::object object{};
         simdjson::ondemand::object_iterator objectIterator{};
         simdjson::ondemand::object_iterator objectEndIterator{};
+        std::optional<simdjson::ondemand::object> lookupObject{};
+        bool lookupObjectValid{false};
     };
     explicit Impl(simdjson::padded_string in,
                   const SimdJsonParseOptions &opts)
@@ -811,6 +814,8 @@ struct JsonReader::Impl
     std::string error;
     bool numberCached{false};
     JsonNumberInfo numberCache{};
+    std::optional<simdjson::ondemand::object> lookupObject{};
+    bool lookupObjectValid{false};
     bool fail(std::string message)
     {
         if (error.empty())
@@ -835,13 +840,19 @@ struct JsonReader::Impl
     }
     void setCurrent(simdjson::ondemand::value value,
                     JsonKind kind,
-                    std::size_t depth)
+                    std::size_t depth,
+                    bool preserveLookupObject = false)
     {
         current = value;
         currentKind = kind;
         currentDepth = depth;
         numberCached = false;
         currentFieldName = {};
+        if (!preserveLookupObject)
+        {
+            lookupObjectValid = false;
+            lookupObject.reset();
+        }
     }
     void closeAndTrim()
     {
@@ -851,6 +862,8 @@ struct JsonReader::Impl
         }
         closed = true;
         frames.clear();
+        lookupObjectValid = false;
+        lookupObject.reset();
         current = simdjson::ondemand::value{};
         currentFieldName = {};
         document = simdjson::ondemand::document{};
@@ -1516,16 +1529,30 @@ bool JsonReader::findField(std::string_view name)
     {
         return failJsonTypeMismatch(*this, "object");
     }
-    simdjson::ondemand::object object{};
-    const auto objectError =
-        std::move(impl_->current.get_object()).get(object);
-    if (objectError)
+    if (!impl_->lookupObjectValid)
     {
-        return impl_->fail(simdErrorString(objectError));
+        simdjson::ondemand::object object{};
+        const auto objectError =
+            std::move(impl_->current.get_object()).get(object);
+        if (objectError)
+        {
+            return impl_->fail(simdErrorString(objectError));
+        }
+        impl_->lookupObject = object;
+        impl_->lookupObjectValid = true;
+    }
+    // Restart the scan: a previous find_field_unordered advanced the
+    // shared json_iterator past fields already visited. reset()
+    // repositions the cached object handle at its first field.
+    bool resetOk = false;
+    const auto resetError = impl_->lookupObject->reset().get(resetOk);
+    if (resetError)
+    {
+        return impl_->fail(simdErrorString(resetError));
     }
     simdjson::ondemand::value fieldValue{};
     const auto findError =
-        object.find_field_unordered(name).get(fieldValue);
+        impl_->lookupObject->find_field_unordered(name).get(fieldValue);
     if (findError == simdjson::NO_SUCH_FIELD)
     {
         return false;
@@ -1550,6 +1577,8 @@ bool JsonReader::findField(std::string_view name)
     frame.parent = impl_->current;
     frame.parentKind = impl_->currentKind;
     frame.parentDepth = impl_->currentDepth;
+    frame.lookupObject = impl_->lookupObject;
+    frame.lookupObjectValid = impl_->lookupObjectValid;
     impl_->frames.push_back(std::move(frame));
     impl_->setCurrent(fieldValue, kind, childDepth);
     impl_->currentFieldName = name;
@@ -1568,7 +1597,12 @@ bool JsonReader::leaveField()
     }
     Impl::Frame frame = std::move(impl_->frames.back());
     impl_->frames.pop_back();
-    impl_->setCurrent(frame.parent, frame.parentKind, frame.parentDepth);
+    impl_->setCurrent(frame.parent,
+                      frame.parentKind,
+                      frame.parentDepth,
+                      true);
+    impl_->lookupObject = std::move(frame.lookupObject);
+    impl_->lookupObjectValid = frame.lookupObjectValid;
     return true;
 }
 
