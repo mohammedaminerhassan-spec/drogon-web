@@ -1,8 +1,11 @@
 # drogon-web — Test and Benchmark Results Record
 
 Last updated: 2026-12-15
-Code tip: `c93fe92` (Batch B4-3, on `main` and `codex/drogonx-runtime-foundation`)
-CI run: drogon-web-ci #66 (all jobs green), main promotion run #57+ (see below)
+Code tip: `62a694b` (Phase-1 deep optimization, on
+`codex/drogonx-runtime-foundation`; earlier record below at `c93fe92`)
+CI runs: Phase-1 full-benchmark samples 49661613109 / 49662950579 /
+49663020948 / 49665502358 (all FULL jobs green, errors=0; one ASan
+m4 flake in sample 3, green on re-run), plus the #66 record below
 
 ## How to read this document (honesty rules)
 
@@ -98,6 +101,10 @@ CPU ticks utime 487 + stime 1539 (HZ=100).
 | #51 | Batch B4-2 | 167.2k | 162.3k | 145.7k | 46.2k (3.03 GB/s) | 93.5k | 38.7 MB |
 | #56 | Batch B4-2 final | 126.8k | 136.1k | 97.3k | 30.9k (2.02 GB/s) | 80.8k | 39.7 MB |
 | #66 | Batch B4-3 | 115.2k | 134.9k | 114.6k | 37.0k (2.43 GB/s) | 81.1k | 39.0 MB |
+| P1-S1 | Phase-1 (10-agent audit fixes) | 81.9k | 95.5k | 84.0k | 21.8k (1.43 GB/s) | 63.3k | 48.0 MB |
+| P1-S2 | Phase-1 sample 2 | 84.4k | 88.0k | 73.6k | 20.7k (1.36 GB/s) | 70.5k | 47.2 MB |
+| P1-S3 | Phase-1 sample 3 | 189.4k | 213.6k | 179.4k | 45.8k (3.01 GB/s) | 135.1k | 48.1 MB |
+| P1-S4 | Phase-1 sample 4 | 178.1k | 190.4k | 177.3k | 39.5k (2.60 GB/s) | 100.9k | 48.0 MB |
 
 Reading: the shared runner varies by roughly +/-40% between runs, so
 single-run deltas are not regression evidence. Across B4-2/B4-3 runs the
@@ -105,6 +112,35 @@ framework sits in the ~115-167k rps /json band on this hardware with
 zero errors; bulk transfer improved from ~1.5 GB/s (B4-1 era) to the
 ~2.0-3.0 GB/s band. Server RSS grew from ~34 MB to ~39 MB (retained
 parser ceilings and pools account for a few MB; still bounded).
+
+### Phase-1 four-sample record (runs 49661613109 / 49662950579 /
+### 49663020948 / 49665502358, all FULL jobs green, errors=0)
+
+Methodology changed with Phase-1: drogon_bench now runs a warmup
+phase (--warmup, default min(1000, requests/10)) excluded from the
+timed window and stamps latency after request construction, and
+the client-side request-deadline entry leak (retained for the full
+30 s timeout per request) was fixed. Phase-1 numbers are therefore
+not directly comparable to #66 methodology.
+
+Medians across the four Phase-1 samples (identical code; only
+comment-only commits differ): /json c50 131k (samples 82k/84k/189k/
+178k), c200 143k, c1000 131k, GET / 149k, /big 30.7k (2.0 GB/s),
+upload 1MiB 2.78k rps (2.9 GB/s), upload 64KiB 37.4k, echo 1KiB
+135k, WS 85.7k msg/s, SQLite insert-sync 40.2k / select 46.5k /
+tx-batch 45.6k ops/s, Redis SET 12.3k / GET 12.9k ops/s. Server
+VmHWM ~48 MB across all four samples (was 39.0 MB at #66).
+
+Honest reading: identical code swung 82k -> 189k rps on /json c50
+between samples, i.e. this runner's load variance (~2x) dwarfs any
+code delta. Phase-1 medians sit inside the historical band (HTTP
+medians modestly above the single #66 sample, Redis/SQLite below
+it). No improvement or regression claim is made from these runs;
+the Phase-1 wins that are provable are structural (deadline-leak
+removal, zero-copy/slab/alloc fixes) and functional (10/10 suites
+in Release and ASan/UBSan, fuzz smoke clean, zero compiler
+warnings in the Release job). One ASan m4 first-request flake
+(sample 3) passed on re-run (sample 4) with unchanged code.
 
 ## Bugs found by the new permanent sanitizer/fuzz coverage (B4-3 cycles)
 
