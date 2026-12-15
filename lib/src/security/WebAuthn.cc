@@ -139,31 +139,8 @@ struct CborValue
         return false;
     }
 
-    const CborValue *findIntKey(int64_t key) const
-    {
-        if (type != Type::Map)
-            return nullptr;
-        for (const auto &member : members)
-        {
-            int64_t candidate = 0;
-            if (member.key.asInt64(candidate) && candidate == key)
-                return &member.value;
-        }
-        return nullptr;
-    }
-
-    const CborValue *findTextKey(std::string_view key) const
-    {
-        if (type != Type::Map)
-            return nullptr;
-        for (const auto &member : members)
-        {
-            if (member.key.type == Type::Text &&
-                member.key.stringValue == key)
-                return &member.value;
-        }
-        return nullptr;
-    }
+    const CborValue *findIntKey(int64_t key) const;
+    const CborValue *findTextKey(std::string_view key) const;
 };
 
 struct CborMember
@@ -171,6 +148,32 @@ struct CborMember
     CborValue key;
     CborValue value;
 };
+
+inline const CborValue *CborValue::findIntKey(int64_t key) const
+{
+    if (type != Type::Map)
+        return nullptr;
+    for (const auto &member : members)
+    {
+        int64_t candidate = 0;
+        if (member.key.asInt64(candidate) && candidate == key)
+            return &member.value;
+    }
+    return nullptr;
+}
+
+inline const CborValue *CborValue::findTextKey(std::string_view key) const
+{
+    if (type != Type::Map)
+        return nullptr;
+    for (const auto &member : members)
+    {
+        if (member.key.type == Type::Text &&
+            member.key.stringValue == key)
+            return &member.value;
+    }
+    return nullptr;
+}
 
 class CborDecoder
 {
