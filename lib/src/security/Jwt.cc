@@ -216,6 +216,8 @@ std::optional<std::string> evpKeyCacheKey(const JwtKey &key,
     EvpMdCtxPtr ctx(EVP_MD_CTX_new());
     if (!ctx)
         return std::nullopt;
+    if (EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) != 1)
+        return std::nullopt;
     auto updateBytes = [&ctx](const void *data, std::size_t size) {
         return size == 0 || EVP_DigestUpdate(ctx.get(), data, size) == 1;
     };

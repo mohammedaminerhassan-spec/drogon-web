@@ -127,7 +127,7 @@ void loopbackTransferTest(const std::string &path,
     State state;
 
     trantor::EventLoop loop;
-    auto server = std::make_unique<trantor::TcpServer>(
+    auto server = std::make_shared<trantor::TcpServer>(
         &loop, trantor::InetAddress("127.0.0.1", 18247), "phase-b42-m2");
     server->setZeroCopyEnabled(true);
     server->setConnectionCallback(
@@ -150,7 +150,7 @@ void loopbackTransferTest(const std::string &path,
         });
     server->start();
 
-    auto client = std::make_unique<trantor::TcpClient>(
+    auto client = std::make_shared<trantor::TcpClient>(
         &loop, trantor::InetAddress("127.0.0.1", 18247), "phase-b42-m2-client");
     client->setZeroCopyEnabled(true);
     client->setConnectionCallback(

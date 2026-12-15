@@ -163,7 +163,17 @@ void networkTests()
            std::function<void(const HttpResponsePtr &)> &&cb) {
             auto resp = HttpResponse::newHttpResponse(k200OK,
                                                       CT_TEXT_PLAIN);
-            resp->setBody(req->getHeader("cookie"));
+            // The Cookie header is parsed into the cookies map, never
+            // stored as a regular header (getHeader("cookie") is empty).
+            std::string body;
+            for (const auto &kv : req->getCookies())
+            {
+                body += kv.first;
+                body += '=';
+                body += kv.second;
+                body += ';';
+            }
+            resp->setBody(body);
             cb(resp);
         });
     app().registerHandler(
