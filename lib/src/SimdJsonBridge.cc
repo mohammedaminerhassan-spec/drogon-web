@@ -870,9 +870,7 @@ bool tryParseJsonFastToOwn(std::string_view utf8Json,
     // heuristic passes; stage 1 then reads into the bytes after the
     // input, which are an ASan redzone for heap strings.
     const simdjson::padded_string input(utf8Json.data(), utf8Json.size());
-    return parseDomToOwn(simdjson::padded_string_view(input.data(),
-                                                      input.size(),
-                                                      input.capacity()),
+    return parseDomToOwn(static_cast<simdjson::padded_string_view>(input),
                          out,
                          errorOut,
                          options);
@@ -907,12 +905,11 @@ bool tryParseJsonFastOnDemand(std::string_view utf8Json,
     // See tryParseJsonFastToOwn: materialize so stage 1 never reads
     // past the caller buffer (ASan redzone on heap strings).
     const simdjson::padded_string input(utf8Json.data(), utf8Json.size());
-    return parseOnDemandToOwn(simdjson::padded_string_view(input.data(),
-                                                           input.size(),
-                                                           input.capacity()),
-                              out,
-                              errorOut,
-                              options);
+    return parseOnDemandToOwn(
+        static_cast<simdjson::padded_string_view>(input),
+        out,
+        errorOut,
+        options);
 }
 
 unsigned simdjsonBridgeVersion() noexcept
