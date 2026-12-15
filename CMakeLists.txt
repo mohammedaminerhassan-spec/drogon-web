@@ -1427,7 +1427,8 @@ set_target_properties(drogon_simdjson PROPERTIES
 # (which cover only drogon and trantor), so mirror those option blocks
 # here from the same option variables; otherwise this TU would be built
 # without sanitizers/hardening/PGO/native/LTO in such builds.
-# (Phase-1 validated by the permanent ASan/UBSan and fuzz-smoke jobs.)
+# (Phase-1 validated by the permanent ASan/UBSan and fuzz-smoke jobs;
+# full-benchmark samples 2-3 follow for variance-aware comparison.)
 if(NOT MSVC)
     set(_drogon_simdjson_sanitize "")
     if(DROGON_SANITIZE_ASAN)
