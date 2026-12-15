@@ -706,6 +706,10 @@ void RedisConnection::connectWithResolvedIp(const std::string &ip)
     redisContext_->ev.data = this;
 
     channel_ = std::make_unique<trantor::Channel>(loop_, redisContext_->c.fd);
+    // Keep this connection alive for the whole Channel event batch:
+    // callbacks can drop the last external reference (disconnect path),
+    // and handleEventSafely reads Channel/owner state after callbacks.
+    channel_->tie(shared_from_this());
     channel_->setReadCallback([this]() { handleRedisRead(); });
     channel_->setWriteCallback([this]() { handleRedisWrite(); });
     channel_->setErrorCallback([this]() { handleRedisError(); });
