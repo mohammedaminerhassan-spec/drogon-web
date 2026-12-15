@@ -2052,7 +2052,11 @@ class Executor
                 }
                 else
                 {
-                    variables_[def.name] = &value;
+                    // Borrow the caller's JsonValue without owning
+                    // it: aliasing shared_ptr with a no-op deleter.
+                    variables_[def.name] =
+                        std::shared_ptr<const JsonValue>(
+                            &value, [](const JsonValue *) {});
                 }
                 continue;
             }

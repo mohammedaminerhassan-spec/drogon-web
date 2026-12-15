@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <queue>
 #include <random>
 #include <stdexcept>
@@ -541,7 +542,9 @@ Task<void> evalScript(const nosql::RedisClientPtr &client,
     // a fixed-shape dispatch on total arity (keys+args counts used by
     // the scripts above are 4..9). This keeps every call site typed
     // exactly like the existing %b usages in this file.
-    nosql::RedisResult result;
+    // RedisResult has no default constructor; the arity dispatch
+    // below always assigns (or throws) before the value is read.
+    std::optional<nosql::RedisResult> result;
     const size_t total = flat.size();
     auto arg2 = [&flat](size_t i) {
         return std::pair<const char *, size_t>(flat[i].data(),
@@ -654,7 +657,7 @@ Task<void> evalScript(const nosql::RedisClientPtr &client,
         throw std::runtime_error("RedisJobStore: unsupported EVAL arity");
     }
     if (out != nullptr)
-        *out = result;
+        *out = *result;
     co_return;
 }
 }
@@ -703,7 +706,10 @@ Task<std::optional<Job>> RedisJobStore::claimNext(
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 visibilityTimeout_)
                 .count();
-        nosql::RedisResult claimed;
+        // Assigned by evalScript below before any read (its call
+        // throws on unsupported arity, so claimed is never read
+        // while null).
+        nosql::RedisResult claimed{nullptr};
         co_await evalScript(client_,
                             kClaimScript,
                             {keys.scheduled,

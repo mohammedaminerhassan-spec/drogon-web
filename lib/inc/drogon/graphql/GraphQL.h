@@ -112,6 +112,18 @@ struct GraphQLField
     GraphQLTypeRef typeRef;
 };
 
+// Transparent string_view hash: libstdc++'s std::hash<string_view>
+// has no is_transparent typedef, so heterogeneous lookup needs
+// this wrapper (same content hash for string and string_view).
+struct GraphQLStringViewHash
+{
+    using is_transparent = void;
+    std::size_t operator()(std::string_view value) const noexcept
+    {
+        return std::hash<std::string_view>{}(value);
+    }
+};
+
 struct GraphQLObjectType
 {
     std::string name;
@@ -123,7 +135,7 @@ struct GraphQLObjectType
     // nothing.
     std::unordered_map<std::string,
                        std::size_t,
-                       std::hash<std::string_view>,
+                       GraphQLStringViewHash,
                        std::equal_to<>>
         fieldIndex_;
     void buildFieldIndex()
