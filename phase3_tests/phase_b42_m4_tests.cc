@@ -366,9 +366,14 @@ void networkTests()
             auto resp = HttpResponse::newAsyncStreamResponse(
                 [](ResponseStreamPtr stream) {
                     stream->send(std::string_view{"chunk1"});
+                    // ResponseStreamPtr is unique_ptr (move-only) and
+                    // cannot be captured into the std::function timer
+                    // callback; hold it in a shared_ptr holder instead.
+                    auto holder = std::make_shared<ResponseStreamPtr>(
+                        std::move(stream));
                     app().getLoop()->runAfter(
-                        3.0, [stream = std::move(stream)]() mutable {
-                            stream->send(std::string_view{"chunk2"});
+                        3.0, [holder]() mutable {
+                            (*holder)->send(std::string_view{"chunk2"});
                         });
                 });
             cb(resp);
