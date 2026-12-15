@@ -1390,6 +1390,10 @@ trantor::Date getHttpDate(const std::string &httpFullDateString)
 
 std::string formattedString(const char *format, ...)
 {
+    if (format == nullptr)
+    {
+        return {};
+    }
     std::string strBuffer(128, 0);
     va_list ap, backup_ap;
     va_start(ap, format);

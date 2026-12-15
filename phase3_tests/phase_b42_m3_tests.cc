@@ -367,8 +367,8 @@ void stackSlicesTests()
                                      : "",
                                  slices[0].size};
         CHECK(header.rfind("HTTP/1.1 200", 0) == 0);
-        CHECK(std::string_view{static_cast<const char *>(slices[1].data),
-                               slices[1].size} == "hello");
+        CHECK((std::string_view{static_cast<const char *>(slices[1].data),
+                                slices[1].size} == "hello"));
     }
     // Expired-cache responses signal the renderToBuffer fallback.
     resp->setExpiredTime(60);

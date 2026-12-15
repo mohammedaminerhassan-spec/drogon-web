@@ -98,6 +98,7 @@ std::string hexEncode(std::string_view bytes)
     }
     return out;
 }
+struct CborMember;
 struct CborValue
 {
     enum class Type
@@ -117,7 +118,7 @@ struct CborValue
     bool boolValue{false};
     std::string stringValue;
     std::vector<CborValue> items;
-    std::vector<std::pair<CborValue, CborValue>> members;
+    std::vector<CborMember> members;
 
     bool asInt64(int64_t &out) const noexcept
     {
@@ -145,8 +146,8 @@ struct CborValue
         for (const auto &member : members)
         {
             int64_t candidate = 0;
-            if (member.first.asInt64(candidate) && candidate == key)
-                return &member.second;
+            if (member.key.asInt64(candidate) && candidate == key)
+                return &member.value;
         }
         return nullptr;
     }
@@ -157,12 +158,18 @@ struct CborValue
             return nullptr;
         for (const auto &member : members)
         {
-            if (member.first.type == Type::Text &&
-                member.first.stringValue == key)
-                return &member.second;
+            if (member.key.type == Type::Text &&
+                member.key.stringValue == key)
+                return &member.value;
         }
         return nullptr;
     }
+};
+
+struct CborMember
+{
+    CborValue key;
+    CborValue value;
 };
 
 class CborDecoder
@@ -310,8 +317,8 @@ class CborDecoder
                     if (!decodeValue(key, depth + 1) ||
                         !decodeValue(value, depth + 1))
                         return false;
-                    out.members.emplace_back(std::move(key),
-                                             std::move(value));
+                    out.members.push_back(
+                        CborMember{std::move(key), std::move(value)});
                 }
                 return true;
             }
