@@ -650,8 +650,13 @@ GrpcUnaryCallState::GrpcUnaryCallState(
 bool GrpcUnaryCallState::start(std::string requestBytes)
 {
     requestBytes_ = std::move(requestBytes);
-    ::grpc::Slice requestSlice = ::grpc::Slice::FromStaticBuffer(
-        requestBytes_.data(), requestBytes_.size());
+    // Static slice over requestBytes_ (owned by this state until
+    // the call finishes): grpc::Slice::FromStaticBuffer does not
+    // exist in older grpc++ headers; the STATIC_SLICE tag
+    // constructor is the portable spelling.
+    ::grpc::Slice requestSlice(requestBytes_.data(),
+                               requestBytes_.size(),
+                               ::grpc::Slice::STATIC_SLICE);
     requestBuffer_ = ::grpc::ByteBuffer(&requestSlice, 1);
     context_ = makeGrpcClientContext(options_, defaultTimeout_);
     ::grpc::GenericStub stub(channel_);
