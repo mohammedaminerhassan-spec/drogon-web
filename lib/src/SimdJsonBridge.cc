@@ -865,8 +865,14 @@ bool tryParseJsonFastToOwn(std::string_view utf8Json,
     {
         return failWith(errorOut, "simdjson bridge: input size limit exceeded");
     }
-    const simdjson::padded_input input(utf8Json);
-    return parseDomToOwn(static_cast<simdjson::padded_string_view>(input),
+    // Always materialize a padded copy. padded_input(string_view) may
+    // return a view into the caller buffer when its page-based padding
+    // heuristic passes; stage 1 then reads into the bytes after the
+    // input, which are an ASan redzone for heap strings.
+    const simdjson::padded_string input(utf8Json.data(), utf8Json.size());
+    return parseDomToOwn(simdjson::padded_string_view(input.data(),
+                                                      input.size(),
+                                                      input.capacity()),
                          out,
                          errorOut,
                          options);
@@ -898,8 +904,12 @@ bool tryParseJsonFastOnDemand(std::string_view utf8Json,
     {
         return failWith(errorOut, "simdjson bridge: input size limit exceeded");
     }
-    const simdjson::padded_input input(utf8Json);
-    return parseOnDemandToOwn(static_cast<simdjson::padded_string_view>(input),
+    // See tryParseJsonFastToOwn: materialize so stage 1 never reads
+    // past the caller buffer (ASan redzone on heap strings).
+    const simdjson::padded_string input(utf8Json.data(), utf8Json.size());
+    return parseOnDemandToOwn(simdjson::padded_string_view(input.data(),
+                                                           input.size(),
+                                                           input.capacity()),
                               out,
                               errorOut,
                               options);
