@@ -193,7 +193,8 @@ class DROGON_EXPORT ServiceRegistryCache
         bool stale{false};
     };
     mutable std::mutex mutex_;
-    std::unordered_map<std::string, Entry> entries_;
+    // Mutable: const getSnapshot() evicts expired entries on access.
+    mutable std::unordered_map<std::string, Entry> entries_;
     std::string lastError_;
 };
 class DROGON_EXPORT DiscoveryAutoRefresher

@@ -735,6 +735,9 @@ void EtcdClient::watchStep(
             }
             if (handle->cancelled())
                 return;
+            // deadline is a const-ref parameter; re-arm into a
+            // mutable local that the next step captures instead.
+            auto effectiveDeadline = deadline;
             if (std::chrono::steady_clock::now() >= deadline)
             {
                 // Re-arm a fresh watch window and keep polling
@@ -743,7 +746,7 @@ void EtcdClient::watchStep(
                     config_.watchPollSeconds > 0.0
                         ? config_.watchPollSeconds
                         : 30.0;
-                deadline =
+                effectiveDeadline =
                     std::chrono::steady_clock::now() +
                     std::chrono::duration_cast<
                         std::chrono::steady_clock::duration>(
@@ -764,10 +767,16 @@ void EtcdClient::watchStep(
             double interval = config_.watchPollIntervalSeconds;
             if (!(interval > 0.0))
                 interval = 1.0;
-            loop->runAfter(interval, [this, key, handle, nextKnown, deadline,
-                                      onChange]() mutable {
-                watchStep(key, handle, nextKnown, deadline, onChange, 0.0);
-            });
+            loop->runAfter(interval,
+                           [this, key, handle, nextKnown, effectiveDeadline,
+                            onChange]() mutable {
+                               watchStep(key,
+                                         handle,
+                                         nextKnown,
+                                         effectiveDeadline,
+                                         onChange,
+                                         0.0);
+                           });
         });
 }
 
