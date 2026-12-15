@@ -1428,7 +1428,8 @@ set_target_properties(drogon_simdjson PROPERTIES
 # here from the same option variables; otherwise this TU would be built
 # without sanitizers/hardening/PGO/native/LTO in such builds.
 # (Phase-1 validated by the permanent ASan/UBSan and fuzz-smoke jobs;
-# full-benchmark samples 2-3 follow for variance-aware comparison.)
+# full-benchmark samples 2-3 follow for variance-aware comparison.
+# Sample 3 is this comment.)
 if(NOT MSVC)
     set(_drogon_simdjson_sanitize "")
     if(DROGON_SANITIZE_ASAN)
