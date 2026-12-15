@@ -656,7 +656,7 @@ void redisInvalidateTagAsync(const std::shared_ptr<QueryCache::Impl> &impl,
 
 void storeEntry(const std::shared_ptr<QueryCache::Impl> &impl,
                 const std::string &key,
-                const Impl::CachedPtr &result,
+                const QueryCache::Impl::CachedPtr &result,
                 const std::vector<std::string> &tags,
                 std::chrono::milliseconds ttl)
 {
