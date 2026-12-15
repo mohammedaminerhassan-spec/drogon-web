@@ -23,6 +23,7 @@ class EpollPoller : public Poller
     virtual void removeChannel(Channel *channel, bool fdClosed) override;
 #if defined __linux__ || defined _WIN32
     void resetAfterFork() override;
+    void onChannelDestroyed(Channel *channel) override;
 #endif
 #ifdef _WIN32
     virtual void postEvent(uint64_t event) override;

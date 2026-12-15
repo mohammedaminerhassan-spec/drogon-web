@@ -198,18 +198,11 @@ EventLoop::~EventLoop()
 #endif
     }
 
-#if defined(__linux__) || !defined(_WIN32)
-    // Unlink the wakeup channel from the poller BEFORE members are
-    // destroyed: wakeupChannelPtr_ is declared after timerQueue_,
-    // so it would otherwise be freed first (while still linked in
-    // the poller's registry), and TimerQueue's later removeChannel
-    // would write through the dangling prev/next pointers.
-    if (wakeupChannelPtr_)
-    {
-        wakeupChannelPtr_->disableAll();
-        wakeupChannelPtr_->remove();
-    }
-#endif
+    // NOTE: no wakeup-channel removal here. ~Channel unlinks
+    // itself from the poller's intrusive registry, and calling
+    // remove() here would trip assertInLoopThread when the loop
+    // is destroyed from a non-loop thread (the common test and
+    // EventLoopThread teardown pattern).
 #ifdef __linux__
     close(wakeupFd_);
 #elif defined _WIN32

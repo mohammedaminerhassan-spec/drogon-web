@@ -15,6 +15,7 @@ class TRANTOR_EXPORT Channel : NonCopyable
   public:
     using EventCallback = std::function<void()>;
     Channel(EventLoop *loop, int fd);
+    ~Channel();
     void setReadCallback(const EventCallback &cb)
     {
         readCallback_ = cb;

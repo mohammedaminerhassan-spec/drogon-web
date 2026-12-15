@@ -1,5 +1,6 @@
 #include "Channel.h"
 #include <trantor/net/EventLoop.h>
+#include <trantor/net/inner/Poller.h>
 #include <poll.h>
 #include <iostream>
 namespace trantor
@@ -12,6 +13,25 @@ const int Channel::kWriteEvent = POLLOUT;
 Channel::Channel(EventLoop *loop, int fd)
     : loop_(loop), fd_(fd), events_(0), revents_(0), index_(-1), tied_(false)
 {
+}
+
+Channel::~Channel()
+{
+    // Drop this channel from the poller's intrusive registry (if
+    // any) so neighbors never dereference a dangling node when a
+    // channel is destroyed without a prior removeChannel() — e.g.
+    // member destruction order in ~EventLoop, or a connection
+    // destroyed without handleClose. List-only bookkeeping: no
+    // epoll_ctl and no loop-thread assertion, so it is safe from
+    // any destroying thread while the poller itself is alive
+    // (poller_ is declared before owned channels' containers in
+    // EventLoop and outlives TcpConnectionImpl channels by the
+    // usual loop-outlives-connections contract).
+    if (loop_ != nullptr)
+    {
+        if (auto *poller = loop_->poller())
+            poller->onChannelDestroyed(this);
+    }
 }
 
 void Channel::remove()

@@ -4,6 +4,7 @@
 #include "IoUringPoller.h"
 
 #include <poll.h>
+#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -413,6 +414,29 @@ bool IoUringPoller::takeMultishotEof(Channel *channel)
         return false;
     multishotEofPending_.erase(it);
     return true;
+}
+
+void IoUringPoller::onChannelDestroyed(Channel *channel)
+{
+    // Registry cleanup only (see Poller::onChannelDestroyed): on
+    // the normal path removeChannel already erased these; this
+    // covers destruction without a prior remove so the dirty list
+    // and fd map never hold a dangling Channel*.
+    const auto it = channelsByFd_.find(channel->fd());
+    if (it != channelsByFd_.end() && it->second.channel == channel)
+    {
+        if (it->second.inflightEvents != 0 && inflightChannelCount_ > 0)
+            --inflightChannelCount_;
+        channelsByFd_.erase(it);
+    }
+    dirtyChannels_.erase(
+        std::remove(dirtyChannels_.begin(), dirtyChannels_.end(), channel),
+        dirtyChannels_.end());
+    multishotArmed_.erase(channel);
+    multishotCancelAwaiting_.erase(channel);
+    removeAwaiting_.erase(channel);
+    multishotExcluded_.erase(channel);
+    multishotEofPending_.erase(channel);
 }
 
 void IoUringPoller::resetAfterFork()

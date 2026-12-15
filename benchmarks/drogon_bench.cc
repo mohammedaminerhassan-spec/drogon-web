@@ -24,6 +24,7 @@
 #include <drogon/WebSocketClient.h>
 #include <drogon/WebSocketConnection.h>
 #include <drogon/WebSocketController.h>
+#include <drogon/security/SsrfGuard.h>
 #include <drogon/config.h>
 #include <trantor/net/EventLoopThread.h>
 #include <trantor/net/InetAddress.h>
@@ -509,6 +510,15 @@ int runClient(const Options &opt)
             const auto pooled = static_cast<size_t>(
                 (std::max)(8LL, windowPerWorker + 4));
             st->client->setMaxPooledConnections(pooled);
+            // Benchmark targets are operator-configured loopback
+            // servers; opt into the tiered policy explicitly (the
+            // strict SSRF default would block every request).
+            {
+                drogon::security::SsrfPolicy benchPolicy;
+                benchPolicy.blockPrivate = false;
+                benchPolicy.blockLoopback = false;
+                st->client->setSsrfPolicy(benchPolicy);
+            }
             st->client->setMaxIdleConnections((std::max)(size_t{4},
                                                          pooled / 2));
             // One full run (warmup or timed) on this worker's loop:

@@ -24,6 +24,7 @@ class IoUringPoller : public Poller
     void updateChannel(Channel *channel) override;
     void removeChannel(Channel *channel, bool fdClosed) override;
     void resetAfterFork() override;
+    void onChannelDestroyed(Channel *channel) override;
     bool isValid() const
     {
         return ringValid_;

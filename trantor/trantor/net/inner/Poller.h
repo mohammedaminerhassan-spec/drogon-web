@@ -37,6 +37,15 @@ class Poller : NonCopyable
     virtual void resetAfterFork()
     {
     }
+    // Called from ~Channel so pollers can drop any registry node
+    // pointing at the dying channel. Default: no-op (pollers that
+    // keep no intrusive registry). Must not touch the fd or the
+    // loop thread: destruction may happen on any thread, and the
+    // normal removeChannel path already unregistered the fd.
+    virtual void onChannelDestroyed(Channel *channel)
+    {
+        (void)channel;
+    }
     using SendCompletion = std::function<void(std::int64_t)>;
     // Result of prepareIoUringSend(). kDuplicatePending means the
     // exact (fd, buffer, length) is already owned by an outstanding

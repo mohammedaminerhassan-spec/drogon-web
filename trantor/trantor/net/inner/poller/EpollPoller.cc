@@ -233,6 +233,18 @@ void EpollPoller::unlinkChannel(Channel *channel)
     channel->epollPrev_ = nullptr;
     channel->epollListed_ = false;
 }
+void EpollPoller::onChannelDestroyed(Channel *channel)
+{
+    // List-only cleanup (see Poller::onChannelDestroyed): the fd
+    // was already unregistered by removeChannel on the normal
+    // path; this covers destruction without a prior remove.
+    unlinkChannel(channel);
+#ifndef NDEBUG
+    auto it = channels_.find(channel->fd());
+    if (it != channels_.end() && it->second == channel)
+        channels_.erase(it);
+#endif
+}
 void EpollPoller::resetAfterFork()
 {
     // The inherited epoll instance is shared with the parent
