@@ -138,7 +138,7 @@ std::optional<security::JwtKey> keyFromConfigObject(const JsonValue &object)
                     "discouraged; use secret_env instead";
         security::JwtKey result =
             security::JwtKey::symmetricSecret(*secret);
-        wipeStdString(*secret);
+        security::wipeStdString(*secret);
         return result;
     }
     std::optional<std::string> pem = jsonString(object, "public_key_pem");

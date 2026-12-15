@@ -21,7 +21,7 @@ constexpr std::size_t kChunkLen = 1024;
 
 constexpr std::uint32_t kChunkStart = 1u << 0;
 constexpr std::uint32_t kChunkEnd = 1u << 1;
-constexpr std::uint32_t kParent = 1u << 2;
+[[maybe_unused]] constexpr std::uint32_t kParent = 1u << 2;
 constexpr std::uint32_t kRoot = 1u << 3;
 constexpr std::uint32_t kKeyedHash = 1u << 4;
 constexpr std::uint32_t kDeriveKeyContext = 1u << 5;
