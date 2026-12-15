@@ -42,6 +42,7 @@ struct CallState
 {
     std::atomic<int> calls{0};
     std::atomic<int> resultCode{-1};
+    std::atomic<int> statusCode{0};
     std::string body;
     std::promise<void> done;
 };
@@ -52,17 +53,14 @@ struct TrackedCall
     std::future<void> completed;
 };
 
-TrackedCall sendTracked(const HttpClientPtr &client,
-                        const std::string &path,
-                        double timeout)
+TrackedCall sendTrackedWithReq(const HttpClientPtr &client,
+                               const HttpRequestPtr &req,
+                               double timeout)
 {
     auto state = std::make_shared<CallState>();
     TrackedCall tracked;
     tracked.state = state;
     tracked.completed = state->done.get_future();
-    auto req = HttpRequest::newHttpRequest();
-    req->setMethod(Get);
-    req->setPath(path);
     client->sendRequest(
         req,
         [state](ReqResult result, const HttpResponsePtr &resp) {
@@ -70,6 +68,8 @@ TrackedCall sendTracked(const HttpClientPtr &client,
             if (previous == 0)
             {
                 state->resultCode.store(static_cast<int>(result));
+                state->statusCode.store(
+                    resp ? static_cast<int>(resp->statusCode()) : 0);
                 state->body = resp ? std::string(resp->getBody())
                                    : std::string();
                 state->done.set_value();
@@ -79,9 +79,20 @@ TrackedCall sendTracked(const HttpClientPtr &client,
     return tracked;
 }
 
+TrackedCall sendTracked(const HttpClientPtr &client,
+                        const std::string &path,
+                        double timeout)
+{
+    auto req = HttpRequest::newHttpRequest();
+    req->setMethod(Get);
+    req->setPath(path);
+    return sendTrackedWithReq(client, req, timeout);
+}
+
 struct GetOutcome
 {
     ReqResult result{ReqResult::NetworkFailure};
+    int status{0};
     std::string body;
     int calls{0};
     double elapsed{0};
@@ -108,9 +119,58 @@ GetOutcome doGet(const HttpClientPtr &client,
     {
         outcome.result =
             static_cast<ReqResult>(tracked.state->resultCode.load());
+        outcome.status = tracked.state->statusCode.load();
         outcome.body = tracked.state->body;
     }
     return outcome;
+}
+
+GetOutcome doSend(const HttpClientPtr &client,
+                  const HttpRequestPtr &req,
+                  double timeout,
+                  double waitSeconds)
+{
+    const auto start = std::chrono::steady_clock::now();
+    auto tracked = sendTrackedWithReq(client, req, timeout);
+    GetOutcome outcome;
+    outcome.completed =
+        tracked.completed.wait_for(
+            std::chrono::duration<double>(waitSeconds)) ==
+        std::future_status::ready;
+    outcome.elapsed = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - start)
+                          .count();
+    outcome.calls = tracked.state->calls.load();
+    if (outcome.completed)
+    {
+        outcome.result =
+            static_cast<ReqResult>(tracked.state->resultCode.load());
+        outcome.status = tracked.state->statusCode.load();
+        outcome.body = tracked.state->body;
+    }
+    return outcome;
+}
+
+HttpRequestPtr makeRequest(HttpMethod method,
+                           const std::string &path,
+                           const std::string &body)
+{
+    auto req = HttpRequest::newHttpRequest();
+    req->setMethod(method);
+    req->setPath(path);
+    if (!body.empty())
+        req->setBody(body);
+    return req;
+}
+
+HttpResponsePtr redirectResponse(HttpStatusCode code,
+                                 const char *location)
+{
+    auto resp = HttpResponse::newHttpResponse(code, CT_TEXT_PLAIN);
+    if (location != nullptr)
+        resp->addHeader("location", location);
+    resp->setBody("redirect-body");
+    return resp;
 }
 
 void releaseSlow()
@@ -198,6 +258,120 @@ void networkTests()
         [](const HttpRequestPtr &,
            std::function<void(const HttpResponsePtr &)> &&cb) {
             g_slowCallbacks.push_back(cb);
+        });
+    app().registerHandler(
+        "/m4/echo-method-body",
+        [](const HttpRequestPtr &req,
+           std::function<void(const HttpResponsePtr &)> &&cb) {
+            auto resp = HttpResponse::newHttpResponse(k200OK,
+                                                      CT_TEXT_PLAIN);
+            resp->setBody(std::string(req->methodString()) + "|" +
+                          std::string(req->body()));
+            cb(resp);
+        });
+    app().registerHandler(
+        "/m4/echo-headers",
+        [](const HttpRequestPtr &req,
+           std::function<void(const HttpResponsePtr &)> &&cb) {
+            auto resp = HttpResponse::newHttpResponse(k200OK,
+                                                      CT_TEXT_PLAIN);
+            std::string body = "auth=" + req->getHeader("authorization") +
+                               ";cookies=";
+            for (const auto &kv : req->getCookies())
+            {
+                body += kv.first;
+                body += '=';
+                body += kv.second;
+                body += ';';
+            }
+            resp->setBody(body);
+            cb(resp);
+        });
+    app().registerHandler(
+        "/m4/redir301-post",
+        [](const HttpRequestPtr &,
+           std::function<void(const HttpResponsePtr &)> &&cb) {
+            cb(redirectResponse(k301MovedPermanently,
+                                "/m4/echo-method-body"));
+        });
+    app().registerHandler(
+        "/m4/redir303",
+        [](const HttpRequestPtr &,
+           std::function<void(const HttpResponsePtr &)> &&cb) {
+            cb(redirectResponse(k303SeeOther, "/m4/echo-method-body"));
+        });
+    app().registerHandler(
+        "/m4/redir307",
+        [](const HttpRequestPtr &,
+           std::function<void(const HttpResponsePtr &)> &&cb) {
+            cb(redirectResponse(k307TemporaryRedirect,
+                                "/m4/echo-method-body"));
+        });
+    app().registerHandler(
+        "/m4/redir302-relative",
+        [](const HttpRequestPtr &,
+           std::function<void(const HttpResponsePtr &)> &&cb) {
+            cb(redirectResponse(k302Found, "echo-method-body"));
+        });
+    app().registerHandler(
+        "/m4/redir-loop",
+        [](const HttpRequestPtr &,
+           std::function<void(const HttpResponsePtr &)> &&cb) {
+            cb(redirectResponse(k302Found, "/m4/redir-loop"));
+        });
+    app().registerHandler(
+        "/m4/redir-step1",
+        [](const HttpRequestPtr &,
+           std::function<void(const HttpResponsePtr &)> &&cb) {
+            cb(redirectResponse(k302Found, "/m4/redir-step2"));
+        });
+    app().registerHandler(
+        "/m4/redir-step2",
+        [](const HttpRequestPtr &,
+           std::function<void(const HttpResponsePtr &)> &&cb) {
+            cb(redirectResponse(k302Found, "/m4/hello"));
+        });
+    app().registerHandler(
+        "/m4/redir-abs",
+        [](const HttpRequestPtr &,
+           std::function<void(const HttpResponsePtr &)> &&cb) {
+            cb(redirectResponse(
+                k302Found,
+                "http://127.0.0.1:18242/m4/echo-headers"));
+        });
+    app().registerHandler(
+        "/m4/redir-cross",
+        [](const HttpRequestPtr &,
+           std::function<void(const HttpResponsePtr &)> &&cb) {
+            cb(redirectResponse(k302Found,
+                                "http://localhost:18242/m4/echo-headers"));
+        });
+    app().registerHandler(
+        "/m4/redir-ssrf",
+        [](const HttpRequestPtr &,
+           std::function<void(const HttpResponsePtr &)> &&cb) {
+            cb(redirectResponse(k302Found,
+                                "http://169.254.169.254/latest/meta-data"));
+        });
+    app().registerHandler(
+        "/m4/redir-nolocation",
+        [](const HttpRequestPtr &,
+           std::function<void(const HttpResponsePtr &)> &&cb) {
+            cb(redirectResponse(k302Found, nullptr));
+        });
+    app().registerHandler(
+        "/m4/drip",
+        [](const HttpRequestPtr &,
+           std::function<void(const HttpResponsePtr &)> &&cb) {
+            auto resp = HttpResponse::newAsyncStreamResponse(
+                [](ResponseStreamPtr stream) {
+                    stream->send("chunk1");
+                    app().getLoop()->runAfter(
+                        3.0, [stream = std::move(stream)]() mutable {
+                            stream->send("chunk2");
+                        });
+                });
+            cb(resp);
         });
     app().addListener("127.0.0.1", kPort);
 
@@ -381,6 +555,205 @@ void networkTests()
         CHECK(outcome.result == ReqResult::Ok);
         CHECK(outcome.body == "hello");
     }
+
+    {
+        auto client = HttpClient::newHttpClient(
+            "http://127.0.0.1:" + std::to_string(kPort), app().getLoop());
+        client->setStreamDeadlines(HttpClient::StreamDeadlineConfig{
+            std::chrono::seconds(1), std::chrono::seconds(0)});
+        const auto outcome = doGet(client, "/m4/slow", 0, 6.0);
+        CHECK(outcome.completed);
+        CHECK(outcome.result == ReqResult::Timeout);
+        CHECK(outcome.calls == 1);
+        CHECK(client->outstandingRequests() == 0);
+    }
+
+    {
+        auto client = HttpClient::newHttpClient(
+            "http://127.0.0.1:" + std::to_string(kPort), app().getLoop());
+        auto collected = std::make_shared<std::string>();
+        auto collectedMutex = std::make_shared<std::mutex>();
+        client->setStreamCallback(
+            [collected, collectedMutex](const char *data, size_t length) {
+                std::lock_guard<std::mutex> lock(*collectedMutex);
+                collected->append(data, length);
+            });
+        client->setStreamDeadlines(HttpClient::StreamDeadlineConfig{
+            std::chrono::seconds(0), std::chrono::seconds(1)});
+        const auto outcome = doGet(client, "/m4/drip", 0, 8.0);
+        CHECK(outcome.completed);
+        CHECK(outcome.result == ReqResult::Timeout);
+        CHECK(outcome.calls == 1);
+        {
+            std::lock_guard<std::mutex> lock(*collectedMutex);
+            CHECK(collected->find("chunk1") != std::string::npos);
+        }
+        sleepMs(200);
+        CHECK(client->outstandingRequests() == 0);
+    }
+
+    {
+        auto client = HttpClient::newHttpClient(
+            "http://127.0.0.1:" + std::to_string(kPort), app().getLoop());
+        CHECK(!client->followRedirectsEnabled());
+        const auto outcome = doSend(
+            client,
+            makeRequest(Post, "/m4/redir301-post", "payload"),
+            5.0,
+            5.0);
+        CHECK(outcome.completed);
+        CHECK(outcome.result == ReqResult::Ok);
+        CHECK(outcome.status == 301);
+    }
+
+    {
+        auto client = HttpClient::newHttpClient(
+            "http://127.0.0.1:" + std::to_string(kPort), app().getLoop());
+        client->setFollowRedirects(true, 5);
+        CHECK(client->followRedirectsEnabled());
+        CHECK(client->followRedirectMaxHops() == 5);
+
+        auto outcome = doSend(
+            client,
+            makeRequest(Post, "/m4/redir301-post", "payload"),
+            5.0,
+            5.0);
+        CHECK(outcome.completed);
+        CHECK(outcome.result == ReqResult::Ok);
+        CHECK(outcome.status == 200);
+        CHECK(outcome.body == "GET|");
+
+        outcome = doSend(client,
+                         makeRequest(Put, "/m4/redir303", "x"),
+                         5.0,
+                         5.0);
+        CHECK(outcome.completed);
+        CHECK(outcome.result == ReqResult::Ok);
+        CHECK(outcome.body == "GET|");
+
+        outcome = doSend(
+            client,
+            makeRequest(Post, "/m4/redir307", "payload"),
+            5.0,
+            5.0);
+        CHECK(outcome.completed);
+        CHECK(outcome.result == ReqResult::Ok);
+        CHECK(outcome.body == "POST|payload");
+
+        outcome = doGet(client, "/m4/redir302-relative", 5.0, 5.0);
+        CHECK(outcome.completed);
+        CHECK(outcome.result == ReqResult::Ok);
+        CHECK(outcome.body == "GET|");
+
+        auto authReq = makeRequest(Get, "/m4/redir-abs", "");
+        authReq->addHeader("authorization", "Bearer secret");
+        outcome = doSend(client, authReq, 5.0, 5.0);
+        CHECK(outcome.completed);
+        CHECK(outcome.result == ReqResult::Ok);
+        CHECK(outcome.body.find("auth=Bearer secret;") !=
+              std::string::npos);
+
+        outcome = doGet(client, "/m4/redir-step1", 5.0, 5.0);
+        CHECK(outcome.completed);
+        CHECK(outcome.result == ReqResult::Ok);
+        CHECK(outcome.body == "hello");
+
+        outcome = doGet(client, "/m4/redir-nolocation", 5.0, 5.0);
+        CHECK(outcome.completed);
+        CHECK(outcome.result == ReqResult::Ok);
+        CHECK(outcome.status == 302);
+
+        outcome = doGet(client, "/m4/redir-loop", 5.0, 5.0);
+        CHECK(outcome.completed);
+        CHECK(outcome.result == ReqResult::NetworkFailure);
+        CHECK(outcome.calls == 1);
+
+        outcome = doGet(client, "/m4/redir-ssrf", 10.0, 15.0);
+        CHECK(outcome.completed);
+        CHECK(outcome.result == ReqResult::BadServerAddress);
+        CHECK(outcome.calls == 1);
+
+        sleepMs(200);
+        CHECK(client->outstandingRequests() == 0);
+    }
+
+    {
+        auto client = HttpClient::newHttpClient(
+            "http://127.0.0.1:" + std::to_string(kPort), app().getLoop());
+        client->setFollowRedirects(true, 1);
+        CHECK(client->followRedirectMaxHops() == 1);
+        const auto outcome = doGet(client, "/m4/redir-step1", 5.0, 5.0);
+        CHECK(outcome.completed);
+        CHECK(outcome.result == ReqResult::NetworkFailure);
+        CHECK(outcome.calls == 1);
+    }
+
+    {
+        auto client = HttpClient::newHttpClient(
+            "http://127.0.0.1:" + std::to_string(kPort), app().getLoop());
+        client->setFollowRedirects(true, 5);
+        client->enableCookies(true);
+        client->addCookie("sess", "abc");
+        auto req = makeRequest(Get, "/m4/redir-cross", "");
+        req->addHeader("authorization", "Bearer secret");
+        const auto outcome = doSend(client, req, 10.0, 15.0);
+        CHECK(outcome.completed);
+        CHECK(outcome.result == ReqResult::Ok);
+        CHECK(outcome.body.find("auth=;") != std::string::npos);
+        CHECK(outcome.body.find("sess=") == std::string::npos);
+        sleepMs(200);
+        CHECK(client->outstandingRequests() == 0);
+    }
+
+    {
+        auto client = HttpClient::newHttpClient(
+            "http://127.0.0.1:" + std::to_string(kPort), app().getLoop());
+        client->setFollowRedirects(true, 5);
+        client->setStreamCallback(
+            [](const char *, size_t) {});
+        const auto outcome = doGet(client, "/m4/redir301-post", 5.0, 5.0);
+        CHECK(outcome.completed);
+        CHECK(outcome.result == ReqResult::Ok);
+        CHECK(outcome.status == 301);
+    }
+
+    {
+        auto client = HttpClient::newHttpClient(
+            "https://127.0.0.1:" + std::to_string(kPort), app().getLoop());
+        const auto first = doGet(client, "/m4/hello", 5.0, 10.0);
+        CHECK(first.completed);
+        CHECK(first.calls == 1);
+        const auto second = doGet(client, "/m4/hello", 5.0, 10.0);
+        CHECK(second.completed);
+        CHECK(second.calls == 1);
+        CHECK(second.result == first.result);
+        client->setCertPath("", "");
+        client->addSSLConfigs(
+            {{"MinProtocolVersion", "TLSv1.2"}});
+        const auto third = doGet(client, "/m4/hello", 5.0, 10.0);
+        CHECK(third.completed);
+        CHECK(third.calls == 1);
+        CHECK(third.result == first.result);
+        sleepMs(200);
+        CHECK(client->outstandingRequests() == 0);
+    }
+
+#ifdef USE_HTTP3
+    {
+        auto client = HttpClient::newHttpClient(
+            "https://127.0.0.1:" + std::to_string(kPort), app().getLoop());
+        client->disableSsrfGuard();
+        client->setHttp3Enabled(true);
+        const auto first = doGet(client, "/m4/hello", 3.0, 12.0);
+        CHECK(first.completed);
+        CHECK(first.calls == 1);
+        const auto second = doGet(client, "/m4/hello", 3.0, 12.0);
+        CHECK(second.completed);
+        CHECK(second.calls == 1);
+        sleepMs(200);
+        CHECK(client->outstandingRequests() == 0);
+    }
+#endif
 
     releaseSlow();
     app().getLoop()->queueInLoop([]() { app().quit(); });

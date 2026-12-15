@@ -5,7 +5,10 @@ Every extension option defaults to `ON`: a default configure produces
 exactly the same targets and sources as before these options existed.
 Turning an option `OFF` removes that extension's sources from the
 `drogon` target (and skips installing its public headers); the rest of
-the library is unaffected.
+the library is unaffected. Two opt-in tool options default to `OFF`
+because they add targets rather than remove them:
+`DROGON_BUILD_FUZZ` (libFuzzer drivers) and `DROGON_BUILD_EXAMPLES`
+(example programs); see the sections below.
 
 ## Extension options
 
@@ -82,6 +85,16 @@ still run only on pushes whose head commit message starts with
 (`CMakeLists.txt` and `.github/workflows/drogon-web-ci.yml` both
 qualify).
 
+A second permanent job, `fuzz-smoke`, builds the libFuzzer drivers in
+`benchmarks/fuzz/` with Clang (`-DDROGON_BUILD_FUZZ=ON
+-DCMAKE_CXX_COMPILER=clang++`, plus `-DDROGON_SANITIZE_ASAN=ON`) and
+runs each driver against its seed corpus
+(`benchmarks/fuzz/corpus/{json,http}/`) for 30 seconds
+(`-max_total_time=30 -timeout=10`). On failure the seed corpus and any
+`crash-*` inputs are uploaded as the `fuzz-crashes` artifact. The
+drivers need libFuzzer, so with a non-Clang compiler the CMake targets
+are skipped with a STATUS message instead of failing configure.
+
 ## Testing additions (DX notes)
 
 - Per-agent B4-2 suites named `phase3_tests/phase_b42_m*_tests.cc` are
@@ -94,12 +107,19 @@ qualify).
   friendlier test-client facade would be a `lib/` change and is out of
   scope for this docs-only DX subset.
 - OpenAPI generation already ships as
-  `lib/inc/drogon/utils/OpenApiGenerator.h`. There is no `examples/`
-  tree in this repository yet; adding one needs its own CMake wiring
-  and a first green CI run, so it is flagged rather than landed here.
-  Design: `examples/` with one subdirectory per example, each an
-  executable linking `Drogon::Drogon`, registered via an option that
-  defaults ON per the B4-2 invariant but only adds targets when the
-  directory exists (same `EXISTS` pattern as `benchmarks/` and
-  `phase3_tests/`), plus a marker-gated or smoke CI step that builds
-  them.
+  `lib/inc/drogon/utils/OpenApiGenerator.h`; no dedicated OpenAPI
+  example exists yet (flagged, needs its own first build proof).
+- Examples now live in `examples/` (one subdirectory per example,
+  executable linking `Drogon::Drogon`), built only with
+  `-DDROGON_BUILD_EXAMPLES=ON` (default OFF, opt-in; same `EXISTS`
+  pattern as `benchmarks/` and `phase3_tests/`). First entry:
+  `examples/crud_smoke/` — JSON CRUD over an in-memory store; see
+  `examples/README.md` for the curl walkthrough. There is deliberately
+  no CI job for examples (documented cost choice).
+- Fuzz drivers live in `benchmarks/fuzz/` (`fuzz_json_parse` over the
+  public `JsonValue::tryParse`/`tryParseOnDemand` entries, and
+  `fuzz_http_request_parse` over the socket-free
+  `MultiPartParser::parse` entry; the wire-level `HttpRequestParser`
+  needs a live connection, see the driver comment). Build with
+  `-DDROGON_BUILD_FUZZ=ON` and a Clang compiler; the permanent
+  `fuzz-smoke` CI job above runs them.

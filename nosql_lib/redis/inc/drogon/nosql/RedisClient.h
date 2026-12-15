@@ -11,6 +11,7 @@
 #include <memory>
 #include <functional>
 #include <future>
+#include <vector>
 #ifdef __cpp_impl_coroutine
 #include <drogon/utils/coroutine.h>
 #endif
@@ -69,6 +70,39 @@ struct [[nodiscard]] RedisTransactionAwaiter
 #endif
 
 class RedisTransaction;
+
+// Escape an argv command into drogon's format mini-language with no varargs
+// (each '%' doubled, elements joined by single spaces). Used by the
+// sequential execCommandsBatch fallbacks. Limitation inherited from the
+// format language: elements containing spaces split into multiple command
+// arguments and elements containing NUL are truncated at the NUL; the
+// pipelined overrides in RedisClientImpl/RedisClientLockFree and
+// RedisTransactionImpl do not have these limitations.
+inline std::string formatRedisCommandLiteral(
+    const std::vector<std::string> &argv)
+{
+    std::string out;
+    for (size_t i = 0; i < argv.size(); ++i)
+    {
+        if (i > 0)
+        {
+            out.push_back(' ');
+        }
+        for (char c : argv[i])
+        {
+            if (c == '%')
+            {
+                out.append("%%");
+            }
+            else
+            {
+                out.push_back(c);
+            }
+        }
+    }
+    return out;
+}
+
 class DROGON_EXPORT RedisClient
 {
   public:
@@ -156,6 +190,56 @@ class DROGON_EXPORT RedisClient
             std::forward<Args>(args)...);
 
         return prom.get_future().get();
+    }
+    // Execute a batch of commands (argv per command, binary-safe).
+    // Semantics: commands run in submission order; resultCallback fires
+    // per index (in order) as each reply arrives; the first error
+    // (transport failure, Redis error reply, or cap rejection) fails that
+    // index via exceptionCallback and every later index with the same
+    // error without executing it, exactly as sequential
+    // execCommandAsync chaining would. An empty command list invokes no
+    // callbacks. RedisClientImpl/RedisClientLockFree pipeline the batch
+    // onto one connection when one is ready; the default implementation
+    // (custom subclasses, RedisTransaction fallback paths) chains
+    // execCommandAsync sequentially using formatRedisCommandLiteral(),
+    // inheriting its documented limitations.
+    virtual void execCommandsBatch(
+        const std::vector<std::vector<std::string>> &commands,
+        RedisBatchResultCallback &&resultCallback,
+        RedisBatchExceptionCallback &&exceptionCallback);
+    void execCommandsBatchWithDeadline(
+        Deadline deadline,
+        const std::vector<std::vector<std::string>> &commands,
+        RedisBatchResultCallback &&resultCallback,
+        RedisBatchExceptionCallback &&exceptionCallback)
+    {
+        if (drogon::internal::deadlineExpired(deadline))
+        {
+            if (exceptionCallback)
+            {
+                const RedisException timeout(
+                    RedisErrorCode::kTimeout,
+                    "Command deadline exceeded before dispatch");
+                for (size_t i = 0; i < commands.size(); ++i)
+                {
+                    exceptionCallback(i, timeout);
+                }
+            }
+            return;
+        }
+        drogon::internal::ScopedQueryDeadline guard(deadline);
+        execCommandsBatch(commands,
+                          std::move(resultCallback),
+                          std::move(exceptionCallback));
+    }
+    // Lower (never raise) the pending/queued/command-size caps below the
+    // library hard caps. A value of 0 selects the hard cap for that limit.
+    // The default implementation ignores the request; the built-in clients
+    // apply it to existing and future connections.
+    virtual void setPendingLimits(size_t maxPendingCommands,
+                                  size_t maxQueuedBytes,
+                                  size_t maxCommandBytes)
+    {
     }
     virtual std::shared_ptr<RedisSubscriber> newSubscriber() noexcept = 0;
     virtual std::shared_ptr<RedisTransaction> newTransaction() noexcept(

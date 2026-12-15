@@ -16,11 +16,21 @@
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <set>
 #include <utility>
 #include <vector>
 #include <chrono>
 #include <unordered_map>
+#include <unordered_set>
 #include "http2/Http2Client.h"
+#ifdef USE_HTTP3
+#if defined(__has_include)
+#if __has_include("http3/Http3Client.h")
+#define DROGON_HTTPCLIENTIMPL_HAVE_HTTP3 1
+#include "http3/Http3Client.h"
+#endif
+#endif
+#endif
 #include "impl_forwards.h"
 
 namespace drogon
@@ -143,6 +153,15 @@ class HttpClientImpl final : public HttpClient,
     void setDnsCacheTtl(std::chrono::seconds ttl) override;
     void setCircuitBreakerConfig(const CircuitBreakerConfig &config) override;
     void setStreamDeadlines(const StreamDeadlineConfig &config) override;
+    void setFollowRedirects(bool enabled, size_t maxHops) override;
+    bool followRedirectsEnabled() const override
+    {
+        return followRedirects_.load(std::memory_order_relaxed);
+    }
+    size_t followRedirectMaxHops() const override
+    {
+        return followRedirectMaxHops_.load(std::memory_order_relaxed);
+    }
 
     void setSockOptCallback(std::function<void(int)> cb) override;
 
@@ -218,6 +237,37 @@ class HttpClientImpl final : public HttpClient,
     {
         return proxy_ ? proxy_->address : serverAddr_;
     }
+    struct Connection;
+    enum class DeadlineKind
+    {
+        RequestTimeout,
+        StreamTotal,
+        StreamIdle
+    };
+    struct DeadlineEntry
+    {
+        std::chrono::steady_clock::time_point deadline{};
+        uint64_t sequence{0};
+        DeadlineKind kind{DeadlineKind::RequestTimeout};
+        std::weak_ptr<RequestCallbackParams> params;
+        std::weak_ptr<Connection> conn;
+        uint64_t generation{0};
+        uint64_t tag{0};
+        bool isHttp2{false};
+        int32_t http2StreamId{0};
+    };
+    struct DeadlineOrder
+    {
+        bool operator()(const DeadlineEntry &lhs,
+                        const DeadlineEntry &rhs) const
+        {
+            if (lhs.deadline != rhs.deadline)
+                return lhs.deadline < rhs.deadline;
+            return lhs.sequence < rhs.sequence;
+        }
+    };
+    using DeadlineSet = std::set<DeadlineEntry, DeadlineOrder>;
+    using DeadlineIterator = DeadlineSet::iterator;
     struct InflightRequest
     {
         HttpRequestPtr req;
@@ -228,12 +278,12 @@ class HttpClientImpl final : public HttpClient,
         bool sentOnReusedConnection{false};
         double timeout{0};
         std::shared_ptr<HttpClientImpl> clientRef;
-        trantor::TimerId streamTimerId{trantor::InvalidTimerId};
         uint64_t streamTimerGeneration{0};
-        trantor::TimerId streamIdleTimerId{trantor::InvalidTimerId};
         uint64_t streamIdleGeneration{0};
         uint64_t streamTag{0};
         bool streamTotalArmed{false};
+        std::optional<DeadlineIterator> streamTotalHeapIt;
+        std::optional<DeadlineIterator> streamIdleHeapIt;
     };
     struct Connection
     {
@@ -271,6 +321,10 @@ class HttpClientImpl final : public HttpClient,
     void sendRequestInLoop(const HttpRequestPtr &req,
                            HttpReqCallback &&callback,
                            double timeout = 0);
+    void sendRequestInLoopImpl(const HttpRequestPtr &req,
+                               HttpReqCallback &&callback,
+                               double timeout,
+                               bool redirectHop);
     bool installHttp2Session(const ConnectionPtr &conn,
                              const trantor::TcpConnectionPtr &connPtr);
     void teardownHttp2Connection(const ConnectionPtr &conn);
@@ -370,10 +424,50 @@ class HttpClientImpl final : public HttpClient,
                                bool isHttp2,
                                int32_t http2StreamId,
                                bool idlePhase);
-    void armRequestDeadlineTimer();
-    void drainRequestDeadlines();
+    void armDeadlineTimer();
+    void drainDeadlines();
     void fireRequestDeadline(
         const std::shared_ptr<RequestCallbackParams> &params);
+    std::string sslContextFingerprint() const;
+    trantor::SSLContextPtr cachedSslContextFor(
+        const trantor::TLSPolicyPtr &policy);
+    struct RedirectState
+    {
+        HttpRequestPtr originalReq;
+        HttpRequestPtr currentReq;
+        HttpReqCallback userCallback;
+        double timeout{0};
+        size_t maxHops{5};
+        size_t hopsUsed{0};
+        std::string currentUrl;
+        std::unordered_set<std::string> visited;
+        std::shared_ptr<HttpClientImpl> hopClient;
+        std::shared_ptr<HttpClientImpl> originClient;
+        bool finished{false};
+    };
+    bool redirectFollowable(const HttpRequestPtr &req) const;
+    std::string initialRedirectUrl(const HttpRequestPtr &req) const;
+    HttpReqCallback makeRedirectHopCallback(
+        const std::shared_ptr<RedirectState> &state);
+    void handleRedirectCompletion(const std::shared_ptr<RedirectState> &state,
+                                  ReqResult result,
+                                  const HttpResponsePtr &resp);
+    HttpRequestPtr buildRedirectRequest(const HttpRequestPtr &currentReq,
+                                        HttpMethod newMethod,
+                                        bool preserveBody,
+                                        bool crossOrigin,
+                                        const std::string &path,
+                                        const std::string &query,
+                                        bool hasQuery);
+    void copySettingsToRedirectClient(HttpClientImpl &other,
+                                      bool stripSensitiveHeaders) const;
+#ifdef DROGON_HTTPCLIENTIMPL_HAVE_HTTP3
+    std::string http3CacheKey(const std::string &host, uint16_t port) const;
+    std::shared_ptr<http3::Http3Client> http3ClientFor(const std::string &host,
+                                                       uint16_t port);
+    void eraseHttp3Client(const std::string &key,
+                          const http3::Http3Client *client);
+#endif
     void storeCookie(Cookie &&cookie);
     void pruneExpiredCookies();
     void completeHttp3Attempt(const HttpRequestPtr &req,
@@ -457,30 +551,19 @@ class HttpClientImpl final : public HttpClient,
     std::shared_ptr<HappyEyeballsRace> happyEyeballsRace_;
     uint64_t happyEyeballsGenerationCounter_{0};
     uint64_t streamSequence_{0};
-    struct DeadlineEntry
-    {
-        std::chrono::steady_clock::time_point deadline{};
-        uint64_t sequence{0};
-        std::weak_ptr<RequestCallbackParams> params;
-    };
-    struct DeadlineEntryLater
-    {
-        bool operator()(const DeadlineEntry &lhs,
-                        const DeadlineEntry &rhs) const
-        {
-            if (lhs.deadline != rhs.deadline)
-                return lhs.deadline > rhs.deadline;
-            return lhs.sequence > rhs.sequence;
-        }
-    };
-    std::priority_queue<DeadlineEntry,
-                        std::vector<DeadlineEntry>,
-                        DeadlineEntryLater>
-        requestDeadlines_;
+    DeadlineSet deadlines_;
     trantor::TimerId requestDeadlineTimerId_{trantor::InvalidTimerId};
     std::chrono::steady_clock::time_point requestDeadlineTimerAt_{};
     bool requestDeadlineTimerArmed_{false};
     uint64_t requestDeadlineSequence_{0};
+    trantor::SSLContextPtr cachedSslContext_;
+    std::string cachedSslFingerprint_;
+    std::atomic<bool> followRedirects_{false};
+    std::atomic<size_t> followRedirectMaxHops_{5};
+#ifdef DROGON_HTTPCLIENTIMPL_HAVE_HTTP3
+    std::unordered_map<std::string, std::weak_ptr<http3::Http3Client>>
+        http3ClientCache_;
+#endif
     size_t validCookiesBytes_{0};
     bool cookieOversizeWarned_{false};
 };

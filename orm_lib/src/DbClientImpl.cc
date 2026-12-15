@@ -367,6 +367,7 @@ void DbClientImpl::newTransactionAsyncImpl(
 {
     DbConnectionPtr conn;
     bool unavailable = false;
+    bool queueFull = false;
     {
         std::lock_guard<std::mutex> lock(connectionsMutex_);
         if (failedSqliteConnections_ == numberOfConnections_)
@@ -378,6 +379,10 @@ void DbClientImpl::newTransactionAsyncImpl(
             conn = readyConnections_.back();
             readyConnections_.pop_back();
             busyConnections_.push_back(conn);
+        }
+        else if (transCallbacks_.size() >= kMaxQueuedTransactions)
+        {
+            queueFull = true;
         }
         else
         {
@@ -427,7 +432,7 @@ void DbClientImpl::newTransactionAsyncImpl(
             transCallbacks_.push_back({callbackPtr, transType});
         }
     }
-    if (unavailable)
+    if (unavailable || queueFull)
     {
         callback(nullptr);
         return;

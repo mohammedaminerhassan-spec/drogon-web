@@ -12,6 +12,40 @@ Conventions: paths are repo-relative. Line numbers were read at tip
 `a0360cd` plus the B4-2 working tree; symbols are the stable anchor if
 lines drift.
 
+## 0. Status at B4-3
+
+Landed in the main framework (each in its owning domain, not by this
+document):
+
+- Bounded MPMC queue (section 1): landed in trantor
+  (`trantor/trantor/utils/LockFreeQueue.h`, B4-2 M1) with a ticket
+  spill path; `EventLoop` gained a fairness budget in the same batch.
+- Bounded executor with surfaced overload (section 2, main side):
+  landed for the NoSQL HTTP clients as
+  `nosql_lib/BoundedExecutor.h` (`trySubmit` returns `false` on
+  full/stopped; callers surface an overload error, never a silent
+  drop). The matching HTTP-handler executor with a real 503 response
+  in `lib/src/HttpServer.cc` is **still pending** (M3 domain,
+  checkpointed backlog).
+- Header arena views + lazy materialization (M3, B4-2) landed in the
+  main request path; this was a main-side design, not a DrogonX port.
+- Affinity-by-index (section 3, first gap): already present before
+  B4-2 in `trantor/trantor/utils/ThreadAffinity.h` and
+  `EventLoopThreadPool::start()`; B4-2 M1 kept it. It remains plain
+  index order — **NUMA-aware CPU ordering and `mbind` memory binding
+  are still experimental-only** (`numa_topology.hpp`,
+  `http1_server_group.hpp`) with no main-framework equivalent.
+- On the DrogonX side, the bounded-pool 503 rejection already existed
+  in `experimental/drogonx/include/drogonx/http/http1_server.hpp`
+  (`reject_overloaded`, pool-full at the `async_pool_->submit` site);
+  B4-3 M10 added the `Retry-After: 1` header to that response and
+  extended `test_http_server_async_overload` in
+  `experimental/drogonx/tests/runtime_tests.cpp` to assert the header
+  and the `overload_responses` stats counter. Verification of DrogonX
+  code runs in the separate `drogonx-runtime` workflow on `main`
+  (dispatch from `codex` alone returns 404, as before).
+- Fuzz smoke (section 5): implemented in B4-3, see below.
+
 ## 1. Bounded MPMC queue
 
 DrogonX design:
@@ -155,37 +189,46 @@ policy, radix router and WebSocket code stay reference-only in
 for each, and replacing them is a different decision from porting the
 runtime primitives above.
 
-## 5. Fuzz smoke design (flagged, not implemented)
+## 5. Fuzz smoke (implemented in B4-3)
 
-The main library has no fuzz harness today; only
-`experimental/drogonx/fuzz/` exists, following the libFuzzer pattern in
+Before B4-3 the main library had no fuzz harness; only
+`experimental/drogonx/fuzz/` existed, following the libFuzzer pattern in
 `experimental/drogonx/fuzz/http_request_fuzz.cpp`
 (`LLVMFuzzerTestOneInput`, input-size cap, postcondition trap) built by
-`experimental/drogonx/CMakeLists.txt:126-133` with
+`experimental/drogonx/CMakeLists.txt` `DROGONX_BUILD_FUZZERS` block with
 `-fsanitize=fuzzer,address,undefined`. Those targets are exercised by
-the separate DrogonX workflow, not by `drogon-web-ci.yml`.
+the separate DrogonX workflow, not by `drogon-web-ci.yml`; the
+main-library drivers below follow the same pattern.
 
-Exact design for a main-library fuzz smoke job, when its owner picks it
-up (unproven by construction until first CI run, hence not added in
-B4-2):
+As implemented in B4-3 (deviations from the original sketch noted):
 
-- New isolated harness under `benchmarks/` (builds only with
-  `-DDROGON_BUILD_BENCHMARKS=ON`), one `LLVMFuzzerTestOneInput` per
-  surface, mirroring the DrogonX shape: HTTP request parser input,
-  HTTP response parser input, chunked-body decoder input. Each caps
-  input size at 64 KiB and checks consumed-bytes postconditions like
-  `http_request_fuzz.cpp`.
-- Compile flags copied from `experimental/drogonx/CMakeLists.txt:129-133`
-  (`-fsanitize=fuzzer,address,undefined`), gated by a new
-  `DROGON_BUILD_FUZZ_SMOKE` option defaulting ON only in the sense of
-  the B4-2 option invariant; if libFuzzer is unavailable the targets
-  must skip with a STATUS message, never fail configure.
-- CI job shape mirrors the permanent `sanitizer-tests` job in
-  `.github/workflows/drogon-web-ci.yml` (same dependency list), then
-  runs each harness with a short `-max_total_time=60` budget and a seed
-  corpus directory checked into `benchmarks/fuzz-corpus/`. A failure
-  uploads the crashing input as an artifact.
-- Blocker today: the harness sources do not exist and this batch is
-  no-local-build, so any job added now would be unproven. The
-  sanitizer job that did land (ASan/UBSan build + full `ctest`) covers
-  the proven subset until the harness exists.
+- Isolated harness under `benchmarks/fuzz/`, gated by the new
+  `DROGON_BUILD_FUZZ` option (default OFF, opt-in tool target like
+  `DROGON_BUILD_EXAMPLES`), **not** by `DROGON_BUILD_BENCHMARKS`: the
+  top-level `CMakeLists.txt` adds `benchmarks/fuzz` whenever the option
+  is ON, independent of `drogon_bench`.
+- Two drivers, one `LLVMFuzzerTestOneInput` each, inputs capped at
+  64 KiB: `fuzz_json_parse` feeds the public entries
+  `JsonValue::tryParse` and `JsonValue::tryParseOnDemand` (plus a
+  writer round-trip postcondition); `fuzz_http_request_parse` feeds
+  the socket-free `MultiPartParser::parse` entry. The wire-level
+  `HttpRequestParser` is deliberately not driven: its constructor
+  dereferences the connection (`lib/src/HttpRequestParser.cc:330`),
+  so there is no in-process socket-free entry; the driver comment
+  records this.
+- Compile/link flags copied from
+  `experimental/drogonx/CMakeLists.txt` `DROGONX_BUILD_FUZZERS` block
+  (`-fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer`,
+  `-Wall -Wextra -Wpedantic`); with a non-Clang compiler the targets
+  skip with a STATUS message instead of failing configure.
+- Permanent `fuzz-smoke` CI job in
+  `.github/workflows/drogon-web-ci.yml` (not marker-gated): Clang +
+  `-DDROGON_BUILD_FUZZ=ON -DDROGON_SANITIZE_ASAN=ON`, builds only the
+  two fuzz targets, runs each against its seed corpus
+  (`benchmarks/fuzz/corpus/{json,http}/`, valid + edge seeds, CRLF in
+  the HTTP seeds) with `-max_total_time=30 -timeout=10`, and uploads
+  corpus + `crash-*` inputs as `fuzz-crashes` on failure.
+- First CI run is still the proof: this batch is no-local-build, so
+  the job is green-by-construction only in shape (sibling-job command
+  style); a harness bug would surface as a red first run with the
+  crashing input in the artifact.

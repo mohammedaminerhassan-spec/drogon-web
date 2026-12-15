@@ -45,9 +45,12 @@ EventLoopThreadPool::EventLoopThreadPool(size_t threadNum,
                                          const std::string &name)
     : loopIndex_(0)
 {
+    loopThreadVector_.reserve(threadNum);
+    loopsCache_.reserve(threadNum);
     for (size_t i = 0; i < threadNum; ++i)
     {
         loopThreadVector_.emplace_back(std::make_shared<EventLoopThread>(name));
+        loopsCache_.push_back(loopThreadVector_.back()->getLoop());
     }
 }
 void EventLoopThreadPool::start()
@@ -73,19 +76,17 @@ void EventLoopThreadPool::wait()
 }
 EventLoop *EventLoopThreadPool::getNextLoop()
 {
-    if (loopThreadVector_.size() > 0)
+    if (!loopsCache_.empty())
     {
         size_t index = loopIndex_.fetch_add(1, std::memory_order_relaxed);
-        EventLoop *loop =
-            loopThreadVector_[index % loopThreadVector_.size()]->getLoop();
-        return loop;
+        return loopsCache_[index % loopsCache_.size()];
     }
     return nullptr;
 }
 EventLoop *EventLoopThreadPool::getLoop(size_t id)
 {
-    if (id < loopThreadVector_.size())
-        return loopThreadVector_[id]->getLoop();
+    if (id < loopsCache_.size())
+        return loopsCache_[id];
     return nullptr;
 }
 void EventLoopThreadPool::setCpuAffinity(bool enable)
@@ -120,10 +121,5 @@ void EventLoopThreadPool::setCpuAffinityMask(std::vector<int> cpus)
 
 std::vector<EventLoop *> EventLoopThreadPool::getLoops() const
 {
-    std::vector<EventLoop *> ret;
-    for (auto &loopThread : loopThreadVector_)
-    {
-        ret.push_back(loopThread->getLoop());
-    }
-    return ret;
+    return loopsCache_;
 }

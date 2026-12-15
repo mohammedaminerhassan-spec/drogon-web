@@ -1,13 +1,18 @@
 #include <drogon/config.h>
 #include <drogon/orm/DbClient.h>
+#include <drogon/orm/DbConfig.h>
 #include <drogon/orm/Exception.h>
+#include <drogon/orm/CoroMapper.h>
+#include <drogon/orm/Mapper.h>
 #include <drogon/orm/Migrations.h>
+#include "../lib/src/DbClientManager.h"
 
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -43,6 +48,7 @@ class FakeClient : public DbClient
         type_ = ClientType::PostgreSQL;
     }
     std::vector<std::string> capturedTexts;
+    std::vector<const char *> capturedPtrs;
     int calls{0};
 
     std::shared_ptr<Transaction> newTransaction(
@@ -85,6 +91,7 @@ class FakeClient : public DbClient
         ++calls;
         for (size_t i = 0; i < paraNum && i < parameters.size(); ++i)
         {
+            capturedPtrs.push_back(parameters[i]);
             if (parameters[i] && i < length.size() && length[i] > 0)
             {
                 capturedTexts.emplace_back(parameters[i],
@@ -116,6 +123,47 @@ void binderFloatTests()
         CHECK(std::strtof(fake.capturedTexts[1].c_str(), nullptr) == 0.1f);
         CHECK(std::strtod(fake.capturedTexts[2].c_str(), nullptr) == 0.1);
     }
+}
+
+void binderArenaTests()
+{
+    FakeClient fake;
+    {
+        auto binder = fake << std::string("SELECT ?");
+        binder << std::string("first-param");
+        binder << std::string(100000, 'x');
+        for (int i = 0; i < 200; ++i)
+        {
+            binder << (std::string("p") + std::to_string(i));
+        }
+        binder.exec();
+    }
+    CHECK(fake.calls == 1);
+    CHECK(fake.capturedTexts.size() == 202);
+    CHECK(fake.capturedPtrs.size() == 202);
+    if (fake.capturedTexts.size() == 202)
+    {
+        // The first arena allocation must stay valid and unchanged after
+        // later allocations forced chunk growth (100000-byte param).
+        CHECK(fake.capturedTexts[0] == "first-param");
+        CHECK(fake.capturedTexts[1] == std::string(100000, 'x'));
+        CHECK(fake.capturedTexts[2] == "p0");
+        CHECK(fake.capturedTexts[201] == "p199");
+        CHECK(fake.capturedPtrs[0] != fake.capturedPtrs[1]);
+        CHECK(fake.capturedPtrs[0] != nullptr);
+    }
+}
+
+void dbConfigTests()
+{
+    PostgresConfig pg{};
+    CHECK(pg.maxQueuedBytes == 128 * 1024 * 1024);
+    MysqlConfig my{};
+    CHECK(my.maxQueuedBytes == 128 * 1024 * 1024);
+    Sqlite3Config lite{};
+    CHECK(lite.maxQueuedBytes == 128 * 1024 * 1024);
+    lite.maxQueuedBytes = 0;
+    CHECK(lite.maxQueuedBytes == 0);
 }
 
 Deadline expiredDeadline()
@@ -279,6 +327,180 @@ void deadlineTests()
                            Deadline::after(std::chrono::seconds{5})));
     CHECK(runner.appliedVersions().empty());
 }
+
+void fieldParseTests()
+{
+    auto client = DbClient::newSqlite3Client(":memory:", 1);
+    const auto partial = client->execSqlSync("SELECT '12abc' AS v");
+    CHECK(partial[0]["v"].as<int>() == 12);
+    CHECK(partial[0]["v"].as<long long>() == 12);
+    CHECK(partial[0]["v"].as<short>() == 12);
+    CHECK(partial[0]["v"].as<double>() == 12.0);
+
+    const auto spaced = client->execSqlSync("SELECT ' 42 ' AS v");
+    CHECK(spaced[0]["v"].as<int>() == 42);
+
+    const auto plus = client->execSqlSync("SELECT '+7' AS v");
+    CHECK(plus[0]["v"].as<int>() == 7);
+
+    const auto frac = client->execSqlSync("SELECT '1.5x' AS v");
+    CHECK(frac[0]["v"].as<float>() == 1.5f);
+    CHECK(frac[0]["v"].as<double>() == 1.5);
+
+    bool outOfRange = false;
+    try
+    {
+        const auto big = client->execSqlSync("SELECT '9999999999' AS v");
+        (void)big[0]["v"].as<int>();
+    }
+    catch (const std::out_of_range &)
+    {
+        outOfRange = true;
+    }
+    CHECK(outOfRange);
+
+    const auto bigClamp = client->execSqlSync("SELECT '9999999999' AS v");
+    CHECK(bigClamp[0]["v"].as<short>() ==
+          (std::numeric_limits<short>::max)());
+
+    const auto huge = client->execSqlSync("SELECT '9999999999999999999' AS v");
+    CHECK(huge[0]["v"].as<long long>() ==
+          (std::numeric_limits<long long>::max)());
+
+    bool invalidArg = false;
+    try
+    {
+        const auto empty = client->execSqlSync("SELECT '' AS v");
+        (void)empty[0]["v"].as<int>();
+    }
+    catch (const std::invalid_argument &)
+    {
+        invalidArg = true;
+    }
+    CHECK(invalidArg);
+}
+
+struct M7TestModel
+{
+    using PrimaryKeyType = int;
+    inline static const std::string primaryKeyName{"id"};
+    inline static const std::string tableName{"tm3"};
+    int id{0};
+    std::string name;
+    explicit M7TestModel(const Row &row)
+        : id(row["id"].as<int>()), name(row["name"].as<std::string>())
+    {
+    }
+    static std::string sqlForFindingByPrimaryKey()
+    {
+        return "select * from tm3 where id = ?";
+    }
+    static std::string sqlForDeletingByPrimaryKey()
+    {
+        return "delete from tm3 where id = ?";
+    }
+    int getPrimaryKey() const
+    {
+        return id;
+    }
+};
+
+void mapperDeadlineTests()
+{
+    auto client = DbClient::newSqlite3Client(":memory:", 1);
+    client->execSqlSync("CREATE TABLE tm3(id INTEGER PRIMARY KEY, name TEXT)");
+    client->execSqlSync("INSERT INTO tm3(id, name) VALUES(1, 'one')");
+
+    Mapper<M7TestModel> mapper(client);
+    const auto rows =
+        mapper.findAll(Deadline::after(std::chrono::seconds{5}));
+    CHECK(rows.size() == 1);
+    if (rows.size() == 1)
+    {
+        CHECK(rows[0].id == 1);
+        CHECK(rows[0].name == "one");
+    }
+    bool threwTimeout = false;
+    try
+    {
+        (void)mapper.findAll(expiredDeadline());
+    }
+    catch (const TimeoutError &)
+    {
+        threwTimeout = true;
+    }
+    CHECK(threwTimeout);
+
+#ifdef __cpp_impl_coroutine
+    CoroMapper<M7TestModel> coro(client);
+    auto a1 = coro.findByPrimaryKey(1, Deadline::after(std::chrono::seconds{5}));
+    auto a2 = coro.findAll(Deadline::after(std::chrono::seconds{5}));
+    auto a3 = coro.count(Criteria(), Deadline::after(std::chrono::seconds{5}));
+    auto a4 = coro.deleteByPrimaryKey(1,
+                                      Deadline::after(std::chrono::seconds{5}));
+    auto a5 = coro.findBy(Criteria(), Deadline::after(std::chrono::seconds{5}));
+    (void)a1;
+    (void)a2;
+    (void)a3;
+    (void)a4;
+    (void)a5;
+#endif
+}
+
+void transQueueBoundTests()
+{
+    auto client = DbClient::newSqlite3Client(":memory:", 1);
+    auto held = client->newTransaction();
+    struct TransState
+    {
+        std::atomic<int> nulls{0};
+        std::atomic<int> total{0};
+    };
+    auto state = std::make_shared<TransState>();
+    for (int i = 0; i < 10001; ++i)
+    {
+        client->newTransactionAsync(
+            [state](const std::shared_ptr<Transaction> &trans) {
+                state->total.fetch_add(1);
+                if (!trans)
+                {
+                    state->nulls.fetch_add(1);
+                }
+            });
+    }
+    // The 10001st waiter is rejected synchronously with nullptr; the
+    // first 10000 are still queued behind the held transaction.
+    CHECK(state->nulls.load() == 1);
+    CHECK(state->total.load() == 1);
+    held->rollback();
+    held.reset();
+    // Drain: queued waiters fire (and discard) their transactions.
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds{30};
+    while (state->total.load() < 10001 &&
+           std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    CHECK(state->total.load() == 10001);
+    CHECK(state->nulls.load() == 1);
+}
+
+void managerConfigTests()
+{
+    Sqlite3Config cfg{};
+    cfg.connectionNumber = 1;
+    cfg.filename = ":memory:";
+    cfg.name = "m7db";
+    cfg.timeout = -1;
+    cfg.maxQueuedBytes = 1024;
+    DbClientManager manager;
+    manager.addDbClient(cfg);
+    manager.createDbClients({});
+    auto client = manager.getDbClient("m7db");
+    CHECK(client != nullptr);
+    CHECK(client->maxQueuedBytes() == 1024);
+}
 #endif
 
 }  // namespace
@@ -288,10 +510,16 @@ int main()
     try
     {
         binderFloatTests();
+        binderArenaTests();
+        dbConfigTests();
 #if USE_SQLITE3
         byteBudgetTests();
         transactionByteBudgetTests();
         deadlineTests();
+        fieldParseTests();
+        mapperDeadlineTests();
+        transQueueBoundTests();
+        managerConfigTests();
 #endif
     }
     catch (const std::exception &err)

@@ -47,6 +47,8 @@ void NormalResolver::resolve(const std::string &hostname,
             }
         }
     }
+    if (cachedAddresses && cachedAddresses->empty())
+        cachedAddresses.reset();
     if (cachedAddresses)
     {
         callback(*cachedAddresses);
@@ -71,6 +73,8 @@ void NormalResolver::resolve(const std::string &hostname,
                 }
             }
         }
+        if (cachedAddresses && cachedAddresses->empty())
+            cachedAddresses.reset();
         if (cachedAddresses)
         {
             callback(*cachedAddresses);
@@ -111,11 +115,14 @@ void NormalResolver::resolve(const std::string &hostname,
         }
         freeaddrinfo(res);
         callback(*addresses);
+        if (!addresses->empty())
         {
             std::lock_guard<std::mutex> guard(thisPtr->globalMutex());
-            auto &addrItem = thisPtr->globalCache()[hostname];
-            addrItem.first = std::move(addresses);
-            addrItem.second = trantor::Date::date();
+            insertCacheEntry(thisPtr->globalCache(),
+                             hostname,
+                             addresses,
+                             trantor::Date::date(),
+                             thisPtr->timeout_);
         }
         return;
     });

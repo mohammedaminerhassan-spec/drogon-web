@@ -84,6 +84,12 @@ class Http2AsyncStream final : public trantor::AsyncStream
         return true;
     }
 
+    std::size_t pendingBytes() const override
+    {
+        std::lock_guard<std::mutex> lock(holder_->asyncMutex);
+        return holder_->asyncPending.size() - holder_->asyncOffset;
+    }
+
     void close() override
     {
         {
@@ -1468,7 +1474,22 @@ int http2OnHeader(nghttp2_session *session,
             else
             {
                 state->authoritySeen = true;
-                req->addHeader(std::string("host"), std::string(valueSv));
+                // Ingest through the arena-backed view path like
+                // every other header on this stream, instead of the
+                // materializing overload (which forced the whole
+                // header map into existence on the first field).
+                // Duplicate or invalid host values return false and
+                // are rejected with 400, matching the HTTP/1 view
+                // path duplicate-host rule.
+                auto &line = state->headerScratch;
+                line.clear();
+                line.reserve(6 + valueSv.size());
+                line.append("host: ");
+                line.append(valueSv.data(), valueSv.size());
+                if (!req->addHeader(std::string_view(line)))
+                {
+                    impl->setStreamError(state, k400BadRequest);
+                }
             }
         }
         else if (nameSv == ":scheme")

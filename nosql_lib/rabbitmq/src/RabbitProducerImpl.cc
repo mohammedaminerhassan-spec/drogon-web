@@ -121,6 +121,10 @@ void RabbitProducerImpl::close()
         }
         ioThread_.join();
     }
+    {
+        std::lock_guard<std::mutex> lock(adminMutex_);
+        adminConn_.reset();
+    }
 }
 
 void RabbitProducerImpl::publish(const std::string &exchange,
@@ -161,7 +165,15 @@ void RabbitProducerImpl::publish(const std::string &exchange,
     std::optional<RabbitException> syncError;
     {
         std::lock_guard<std::mutex> lock(queueMutex_);
-        if (closeRequested_)
+        if (dead_.load(std::memory_order_relaxed))
+        {
+            syncError = RabbitException(
+                RabbitErrorCode::kConnection,
+                "rabbitmq producer connection is dead; create a new "
+                "RabbitProducer",
+                true);
+        }
+        else if (closeRequested_)
         {
             syncError = RabbitException(RabbitErrorCode::kInternalError,
                                         "rabbitmq producer is closed");
@@ -174,12 +186,23 @@ void RabbitProducerImpl::publish(const std::string &exchange,
                 RabbitErrorCode::kQueueFull,
                 "rabbitmq producer maxInFlight reached", true);
         }
+        else if (config_.maxQueuedBytes > 0 &&
+                 queuedBytes_.load(std::memory_order_relaxed) +
+                         static_cast<int64_t>(job->body.size()) >
+                     static_cast<int64_t>(config_.maxQueuedBytes))
+        {
+            syncError = RabbitException(
+                RabbitErrorCode::kQueueFull,
+                "rabbitmq producer maxQueuedBytes reached", true);
+        }
         else
         {
             // While reconnecting the job simply waits in the queue (still
             // bounded by maxInFlight) and is written after the connection
             // is re-established.
             inFlight_.fetch_add(1, std::memory_order_relaxed);
+            queuedBytes_.fetch_add(static_cast<int64_t>(job->body.size()),
+                                   std::memory_order_relaxed);
             jobQueue_.push_back(job);
         }
     }
@@ -659,6 +682,8 @@ void RabbitProducerImpl::completeWithResult(const PublishJobPtr &job,
                                             bool confirmed)
 {
     inFlight_.fetch_sub(1, std::memory_order_relaxed);
+    queuedBytes_.fetch_sub(static_cast<int64_t>(job->body.size()),
+                           std::memory_order_relaxed);
     if (!job->resultCallback)
     {
         return;
@@ -690,6 +715,8 @@ void RabbitProducerImpl::completeWithError(const PublishJobPtr &job,
                                            const RabbitException &error)
 {
     inFlight_.fetch_sub(1, std::memory_order_relaxed);
+    queuedBytes_.fetch_sub(static_cast<int64_t>(job->body.size()),
+                           std::memory_order_relaxed);
     if (job->exceptionCallback)
     {
         try
@@ -721,6 +748,15 @@ constexpr int64_t kReconnectMaxBackoffMs = 30000;
 
 void RabbitProducerImpl::markConnectionLost()
 {
+    if (!config_.autoReconnect)
+    {
+        // Terminal mode: mirror the pre-reconnect behavior. The IO thread
+        // exits on the current tick's alive==false return; publish()
+        // rejects via dead_ from now on.
+        dead_.store(true, std::memory_order_relaxed);
+        queueCv_.notify_all();
+        return;
+    }
     // IO thread only. Written-but-unconfirmed jobs have already been failed
     // by the caller (failAllPending); never-written queued jobs are kept
     // for after reconnect. The dead connection state is destroyed here so
@@ -834,6 +870,18 @@ bool RabbitProducerImpl::reconnectTick()
         (std::min)(reconnectBackoffMs_ * 2, kReconnectMaxBackoffMs);
     return true;
 }
+rabbit_internal::RabbitConnection &
+RabbitProducerImpl::acquireAdminConnection()
+{
+    if (!adminConn_)
+    {
+        RabbitConnection conn = openConnection(config_.connection);
+        openChannel(conn.get(), kPublishChannel);
+        adminConn_ = std::move(conn);
+    }
+    return adminConn_;
+}
+
 RabbitQueueDeclareResponse RabbitProducerImpl::declareQueueOnAdminConnection(
     const std::string &name,
     bool durable,
@@ -846,25 +894,32 @@ RabbitQueueDeclareResponse RabbitProducerImpl::declareQueueOnAdminConnection(
         throw RabbitException(RabbitErrorCode::kInvalidArgument,
                               "rabbitmq queue name must be non-empty");
     }
-    RabbitConnection conn = openConnection(config_.connection);
-    openChannel(conn.get(), kPublishChannel);
-    std::vector<amqp_table_entry_t> argEntries;
-    amqp_table_t args = buildTable(arguments, argEntries);
-    amqp_queue_declare_ok_t *ok = amqp_queue_declare(
-        conn.get(), kPublishChannel, bytesFromView(name),
-        0, durable ? 1 : 0, exclusive ? 1 : 0,
-        autoDelete ? 1 : 0, args);
-    if (!ok)
+    std::lock_guard<std::mutex> lock(adminMutex_);
+    try
     {
-        throw makeRabbitExceptionFromReply(amqp_get_rpc_reply(conn.get()),
-                                           "amqp_queue_declare");
+        RabbitConnection &conn = acquireAdminConnection();
+        std::vector<amqp_table_entry_t> argEntries;
+        amqp_table_t args = buildTable(arguments, argEntries);
+        amqp_queue_declare_ok_t *ok = amqp_queue_declare(
+            conn.get(), kPublishChannel, bytesFromView(name),
+            0, durable ? 1 : 0, exclusive ? 1 : 0,
+            autoDelete ? 1 : 0, args);
+        if (!ok)
+        {
+            throw makeRabbitExceptionFromReply(amqp_get_rpc_reply(conn.get()),
+                                               "amqp_queue_declare");
+        }
+        RabbitQueueDeclareResponse result;
+        result.name = bytesToString(ok->queue);
+        result.messageCount = ok->message_count;
+        result.consumerCount = ok->consumer_count;
+        return result;
     }
-    RabbitQueueDeclareResponse result;
-    result.name = bytesToString(ok->queue);
-    result.messageCount = ok->message_count;
-    result.consumerCount = ok->consumer_count;
-    closeChannelAndConnection(conn.get(), kPublishChannel);
-    return result;
+    catch (...)
+    {
+        adminConn_.reset();
+        throw;
+    }
 }
 
 void RabbitProducerImpl::declareExchangeOnAdminConnection(
@@ -887,15 +942,22 @@ void RabbitProducerImpl::declareExchangeOnAdminConnection(
             "headers|x-consistent-hash|x-message-deduplication, got: " +
                 type);
     }
-    RabbitConnection conn = openConnection(config_.connection);
-    openChannel(conn.get(), kPublishChannel);
-    checkOkResult(
-        amqp_exchange_declare(conn.get(), kPublishChannel,
-                              bytesFromView(name), bytesFromView(type),
-                              0, durable ? 1 : 0, autoDelete ? 1 : 0,
-                              internal ? 1 : 0, emptyTable()),
-        conn.get(), "amqp_exchange_declare");
-    closeChannelAndConnection(conn.get(), kPublishChannel);
+    std::lock_guard<std::mutex> lock(adminMutex_);
+    try
+    {
+        RabbitConnection &conn = acquireAdminConnection();
+        checkOkResult(
+            amqp_exchange_declare(conn.get(), kPublishChannel,
+                                  bytesFromView(name), bytesFromView(type),
+                                  0, durable ? 1 : 0, autoDelete ? 1 : 0,
+                                  internal ? 1 : 0, emptyTable()),
+            conn.get(), "amqp_exchange_declare");
+    }
+    catch (...)
+    {
+        adminConn_.reset();
+        throw;
+    }
 }
 
 void RabbitProducerImpl::bindQueueOnAdminConnection(
@@ -909,14 +971,21 @@ void RabbitProducerImpl::bindQueueOnAdminConnection(
             RabbitErrorCode::kInvalidArgument,
             "rabbitmq bindQueue requires non-empty queue and exchange");
     }
-    RabbitConnection conn = openConnection(config_.connection);
-    openChannel(conn.get(), kPublishChannel);
-    checkOkResult(amqp_queue_bind(conn.get(), kPublishChannel,
-                                  bytesFromView(queue),
-                                  bytesFromView(exchange),
-                                  bytesFromView(routingKey), emptyTable()),
-                  conn.get(), "amqp_queue_bind");
-    closeChannelAndConnection(conn.get(), kPublishChannel);
+    std::lock_guard<std::mutex> lock(adminMutex_);
+    try
+    {
+        RabbitConnection &conn = acquireAdminConnection();
+        checkOkResult(amqp_queue_bind(conn.get(), kPublishChannel,
+                                      bytesFromView(queue),
+                                      bytesFromView(exchange),
+                                      bytesFromView(routingKey), emptyTable()),
+                      conn.get(), "amqp_queue_bind");
+    }
+    catch (...)
+    {
+        adminConn_.reset();
+        throw;
+    }
 }
 
 RabbitQueueDeclareResponse RabbitProducerImpl::declareQueue(

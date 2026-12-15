@@ -22,15 +22,37 @@ struct SamlSignatureContext
     std::string digestMethod;
     std::string signatureMethod;
     std::string signatureValueBase64;
+    // Populated additively when present in the signature structure:
+    // the raw SignedInfo element XML, its canonicalization method
+    // URI, and the reference DigestValue with whitespace removed.
+    // Empty when the corresponding element is absent. Legacy
+    // callbacks may ignore these fields.
+    std::string signedInfoXml;
+    std::string canonicalizationMethod;
+    std::string digestValueBase64;
 };
 // The verifier callback receives the raw document and assertion XML,
 // the reference URI, the transform URIs, and the digest and signature
-// method URIs. Implementing it requires XML canonicalization together
-// with digest and signature verification against a trusted IdP key.
-// This library does not provide that step, and assertion consumption
-// fails closed when no verifier is configured.
+// method URIs. Assertion consumption fails closed when a signature
+// is required and no verifier is configured.
 using SamlSignatureVerifier =
     std::function<bool(const SamlSignatureContext &)>;
+
+// Builds a verifier that performs inclusive canonical XML (without
+// comments) plus the enveloped-signature transform itself, recomputes
+// the reference digest, and verifies the signature against the pinned
+// IdP public key (PEM SubjectPublicKeyInfo). RSA keys below 2048 bits
+// are rejected, and ECDSA keys must pair with the digest named by the
+// signature method (P-256 with SHA-256, P-384 with SHA-384, P-521 with
+// SHA-512). Exclusive canonicalization, with-comments variants, XPath
+// and XSLT transforms, and any other transform fail closed. Supported
+// canonicalization subset, relative to the internal XML tree model:
+// element-only or text-only content per element; mixed content with
+// text interleaved between child elements is not reproduced in
+// document order and therefore fails digest comparison. Returns
+// nullopt when the pinned key cannot be parsed.
+DROGON_EXPORT std::optional<SamlSignatureVerifier>
+makePinnedSamlSignatureVerifier(std::string_view pinnedPublicKeyPem);
 
 struct SamlExpected
 {

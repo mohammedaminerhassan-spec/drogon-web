@@ -26,6 +26,12 @@ struct RabbitProducerConfig
     // without bound; publish() fails fast with kQueueFull at the limit.
     // Set to 0 to explicitly opt out (unbounded queueing).
     size_t maxInFlight{1000};
+    // Queued body-bytes bound on top of maxInFlight; 0 = count bound only.
+    size_t maxQueuedBytes{0};
+    // Reconnect with bounded backoff after connection loss (default).
+    // false restores the pre-reconnect terminal behavior: the first
+    // connection failure kills the producer permanently.
+    bool autoReconnect{true};
     int confirmTimeoutMs{0};
     int shutdownConfirmWaitMs{5000};
     int ioPollTimeoutMs{10};

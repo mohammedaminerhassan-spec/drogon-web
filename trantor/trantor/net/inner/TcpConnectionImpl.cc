@@ -479,17 +479,40 @@ void TcpConnectionImpl::writeCallback()
                             break;
                         if (uringSendInFlight(candidate.get()))
                             break;
-                        const char *data = nullptr;
-                        size_t len = 0;
-                        candidate->getData(data, len);
-                        if (len == 0)
+                        // One iovec per slab slice, bounded by the
+                        // 32-iovec cap. A node holding a
+                        // zerocopy-eligible slice stops the gather
+                        // here and is sent via sendNodeInLoop()
+                        // below, exactly as a large single-span
+                        // node did before multi-slice support.
+                        auto slices = candidate->getSlices();
+                        if (slices.empty())
                             break;
-                        if (zeroCopyEnabled_ && !zeroCopyFailed_ &&
-                            len >= kZeroCopyMinBytes)
-                            break;
-                        iovs[iovcnt].iov_base = const_cast<char *>(data);
-                        iovs[iovcnt].iov_len = len;
-                        ++iovcnt;
+                        if (zeroCopyEnabled_ && !zeroCopyFailed_)
+                        {
+                            bool hasLargeSlice = false;
+                            for (const auto &slice : slices)
+                            {
+                                if (slice.size >= kZeroCopyMinBytes)
+                                {
+                                    hasLargeSlice = true;
+                                    break;
+                                }
+                            }
+                            if (hasLargeSlice)
+                                break;
+                        }
+                        for (const auto &slice : slices)
+                        {
+                            if (iovcnt >= 32)
+                                break;
+                            if (slice.data == nullptr || slice.size == 0)
+                                continue;
+                            iovs[iovcnt].iov_base =
+                                const_cast<void *>(slice.data);
+                            iovs[iovcnt].iov_len = slice.size;
+                            ++iovcnt;
+                        }
                     }
                     if (iovcnt >= 2)
                     {
@@ -508,9 +531,14 @@ void TcpConnectionImpl::writeCallback()
                             {
                                 BufferNodePtr frontNode =
                                     writeBufferList_.front();
-                                const char *data = nullptr;
-                                size_t len = 0;
-                                frontNode->getData(data, len);
+                                // Total across all of the node
+                                // slices covers the same accounting
+                                // the single-span length did.
+                                const size_t len =
+                                    frontNode->remainingBytes() > 0
+                                        ? static_cast<size_t>(
+                                              frontNode->remainingBytes())
+                                        : 0;
                                 if (remainingWrite >= len)
                                 {
                                     remainingWrite -= len;
@@ -1167,24 +1195,36 @@ void TcpConnectionImpl::sendvInLoop(const IoSlice *slices, std::size_t count)
 
 void TcpConnectionImpl::sendv(std::vector<IoSlice> &&slices)
 {
+    sendv(slices.data(), slices.size());
+}
+
+void TcpConnectionImpl::sendv(const IoSlice *slices, std::size_t count)
+{
+    if (slices == nullptr || count == 0)
+        return;
     if (loop_->isInLoopThread())
     {
-        sendvInLoop(slices.data(), slices.size());
+        // Consumed synchronously by sendvInLoop: the slices are
+        // written out or copied into send nodes before returning.
+        sendvInLoop(slices, count);
         return;
     }
+    // Off the loop thread the slices are not valid after this call
+    // returns, so copy their contents once here and send the copy.
     std::string owned;
     std::size_t total = 0;
-    for (const auto &slice : slices)
+    for (std::size_t i = 0; i < count; ++i)
     {
-        if (slice.data != nullptr)
-            total += slice.size;
+        if (slices[i].data != nullptr)
+            total += slices[i].size;
     }
     owned.reserve(total);
-    for (const auto &slice : slices)
+    for (std::size_t i = 0; i < count; ++i)
     {
-        if (slice.data == nullptr || slice.size == 0)
+        if (slices[i].data == nullptr || slices[i].size == 0)
             continue;
-        owned.append(static_cast<const char *>(slice.data), slice.size);
+        owned.append(static_cast<const char *>(slices[i].data),
+                     slices[i].size);
     }
     loop_->queueInLoop([thisPtr = shared_from_this(),
                         owned = std::move(owned)]() mutable {
@@ -1367,34 +1407,19 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr)
         const auto sendCount = static_cast<size_t>(
             toSend < kMaxSendBytes ? toSend : kMaxSendBytes);
         // Pass the file offset explicitly instead of relying on the
-        // implicit file position. The offset variable is seeded from
-        // the current position (set at node creation and advanced by
-        // the read() and TLS file paths sharing this fd) and the
-        // kernel advances it by the bytes actually sent.
-        const off_t currentPos = ::lseek(nodePtr->getFd(), 0, SEEK_CUR);
+        // implicit file position. The file node caches the offset
+        // of the next byte to send and advances it in retrieve()
+        // below, so partial-send retries continue exactly where
+        // the previous chunk stopped.
+        const long long nodeOffset = nodePtr->currentOffset();
         ssize_t bytesSent;
-        if (currentPos != static_cast<off_t>(-1))
+        if (nodeOffset >= 0)
         {
-            loff_t explicitOffset = static_cast<loff_t>(currentPos);
+            loff_t explicitOffset = static_cast<loff_t>(nodeOffset);
             bytesSent = sendfile(socketPtr_->fd(),
                                  nodePtr->getFd(),
                                  &explicitOffset,
                                  sendCount);
-            if (bytesSent > 0)
-            {
-                // An explicit-offset sendfile does not move the file
-                // position. Move it to the kernel-advanced offset so
-                // a partial-send retry, and the read()/TLS paths
-                // sharing this fd, observe exactly the position the
-                // implicit-offset form maintained.
-                if (::lseek(nodePtr->getFd(),
-                            static_cast<off_t>(explicitOffset),
-                            SEEK_SET) == static_cast<off_t>(-1))
-                {
-                    LOG_ERROR << "sendfile offset sync failed: "
-                              << std::strerror(errno);
-                }
-            }
         }
         else
         {
@@ -1421,8 +1446,6 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr)
     }
 #endif
     LOG_TRACE << "send node in loop";
-    const char *data;
-    size_t len;
     ssize_t hasSent = 0;
     while ((nodePtr->remainingBytes() > 0))
     {
@@ -1432,8 +1455,15 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr)
                 ioChannelPtr_->enableWriting();
             break;
         }
-        nodePtr->getData(data, len);
-        if (len == 0)
+        // Multi-slice consumption: memory nodes expose one slice
+        // per slab; every other node type exposes its single
+        // getData() span through the default getSlices(), so stream,
+        // async and file (read path) behavior is unchanged. TLS
+        // providers consume per slice through writeInLoop(), whose
+        // partial-consumption return retrieve() below already
+        // handles, so no TLS API change is needed.
+        auto slices = nodePtr->getSlices();
+        if (slices.empty())
         {
             if (nodePtr->isPending())
             {
@@ -1457,81 +1487,111 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr)
             nodePtr->done();
             break;
         }
-        ssize_t nWritten;
-        bool sentViaZeroCopy = false;
-        if (uringSendInFlight(nodePtr.get()))
+        bool stopAfterSlices = false;
+        for (const auto &slice : slices)
         {
-            // An io_uring send for this node is still outstanding and
-            // the kernel may still be reading its buffer. Neither
-            // resubmit the same buffer nor fall back to a synchronous
-            // send of it here; the completion callback re-enters
-            // writeCallback() once the CQE arrives.
-            if (!ioChannelPtr_->isWriting())
-                ioChannelPtr_->enableWriting();
-            break;
-        }
-        if (!tlsProviderPtr_ && len >= kZeroCopyMinBytes &&
-            isMemBufferNode(nodePtr) && !uringSendFailed_)
-        {
-            if (!uringSendChecked_)
+            const char *data = static_cast<const char *>(slice.data);
+            const size_t len = slice.size;
+            if (data == nullptr || len == 0)
+                continue;
+            ssize_t nWritten;
+            bool sentViaZeroCopy = false;
+            if (uringSendInFlight(nodePtr.get()))
             {
-                uringSendChecked_ = true;
-                uringSendEnabled_ = ioUringSendRequestedByEnvironment();
+                // An io_uring send for this node is still
+                // outstanding and the kernel may still be reading
+                // its buffer. Neither resubmit the same buffer nor
+                // fall back to a synchronous send of it here; the
+                // completion callback re-enters writeCallback()
+                // once the CQE arrives.
+                if (!ioChannelPtr_->isWriting())
+                    ioChannelPtr_->enableWriting();
+                stopAfterSlices = true;
+                break;
             }
-            auto *poller = loop_->poller();
-            const bool useZc = poller != nullptr &&
-                               poller->supportsIoUringSendZc();
-            const bool canUring = uringSendEnabled_ && poller != nullptr &&
-                                  (useZc || poller->supportsIoUringSend());
-            if (canUring)
+            if (!tlsProviderPtr_ && len >= kZeroCopyMinBytes &&
+                isMemBufferNode(nodePtr) && !uringSendFailed_)
             {
-                auto nodeCopy = nodePtr;
-                std::weak_ptr<TcpConnectionImpl> weakSelf = shared_from_this();
-                const bool submitted = poller->prepareIoUringSend(
-                    socketPtr_->fd(),
-                    data,
-                    len,
-                    useZc,
-                    [weakSelf, nodeCopy](std::int64_t res) {
-                        auto self = weakSelf.lock();
-                        if (self)
-                            self->onUringSendComplete(nodeCopy, res);
-                    });
-                if (submitted)
+                if (!uringSendChecked_)
                 {
-                    uringSendPending_.push_back(
-                        UringSendPending{nodePtr, len});
-                    if (!ioChannelPtr_->isWriting())
-                        ioChannelPtr_->enableWriting();
-                    break;
+                    uringSendChecked_ = true;
+                    uringSendEnabled_ = ioUringSendRequestedByEnvironment();
+                }
+                auto *poller = loop_->poller();
+                const bool useZc = poller != nullptr &&
+                                   poller->supportsIoUringSendZc();
+                const bool canUring =
+                    uringSendEnabled_ && poller != nullptr &&
+                    (useZc || poller->supportsIoUringSend());
+                if (canUring)
+                {
+                    auto nodeCopy = nodePtr;
+                    std::weak_ptr<TcpConnectionImpl> weakSelf =
+                        shared_from_this();
+                    const auto submitResult = poller->prepareIoUringSend(
+                        socketPtr_->fd(),
+                        data,
+                        len,
+                        useZc,
+                        [weakSelf, nodeCopy](std::int64_t res) {
+                            auto self = weakSelf.lock();
+                            if (self)
+                                self->onUringSendComplete(nodeCopy, res);
+                        });
+                    if (submitResult == Poller::IoUringSendStatus::kSubmitted)
+                    {
+                        uringSendPending_.push_back(
+                            UringSendPending{nodePtr, len});
+                        if (!ioChannelPtr_->isWriting())
+                            ioChannelPtr_->enableWriting();
+                        stopAfterSlices = true;
+                        break;
+                    }
+                    if (submitResult ==
+                        Poller::IoUringSendStatus::kDuplicatePending)
+                    {
+                        // The poller already owns this exact buffer
+                        // for an outstanding SQE; wait for its
+                        // completion instead of sending a copy
+                        // synchronously.
+                        if (!ioChannelPtr_->isWriting())
+                            ioChannelPtr_->enableWriting();
+                        stopAfterSlices = true;
+                        break;
+                    }
+                    // kUnsupported / kInvalidArgument / kUnavailable:
+                    // nothing was submitted, fall through to the
+                    // synchronous paths below.
                 }
             }
-        }
-        // At most one MSG_ZEROCOPY send per connection may be
-        // outstanding: while zcPending_ is non-empty the previous
-        // completion ERR has not been drained yet, so further chunks
-        // and nodes take the plain send path below instead of
-        // queueing more zerocopy sends behind it.
-        if (zeroCopyEnabled_ && !zeroCopyFailed_ && !tlsProviderPtr_ &&
-            zcPending_.empty() && len >= kZeroCopyMinBytes &&
-            !nodePtr->isStream() && !nodePtr->isAsync())
-        {
-            nWritten = sendZeroCopyInLoop(data, len);
-            if (nWritten >= 0)
+            // At most one MSG_ZEROCOPY send per connection may be
+            // outstanding: while zcPending_ is non-empty the previous
+            // completion ERR has not been drained yet, so further
+            // chunks and nodes take the plain send path below
+            // instead of queueing more zerocopy sends behind it.
+            if (zeroCopyEnabled_ && !zeroCopyFailed_ && !tlsProviderPtr_ &&
+                zcPending_.empty() && len >= kZeroCopyMinBytes &&
+                !nodePtr->isStream() && !nodePtr->isAsync())
             {
-                sentViaZeroCopy = nWritten > 0;
+                nWritten = sendZeroCopyInLoop(data, len);
+                if (nWritten >= 0)
+                {
+                    sentViaZeroCopy = nWritten > 0;
+                }
+                else if (nWritten == -2)
+                {
+                    nWritten = writeInLoop(data, len);
+                }
             }
-            else if (nWritten == -2)
+            else
             {
                 nWritten = writeInLoop(data, len);
             }
-        }
-        else
-        {
-            nWritten = writeInLoop(data, len);
-        }
-        if (nWritten >= 0)
-        {
+            if (nWritten < 0)
+            {
+                LOG_TRACE << "error(" << errno << ") on send Node in loop";
+                return -1;
+            }
             if (sentViaZeroCopy)
             {
                 zcPending_.push_back(ZeroCopyPending{
@@ -1540,20 +1600,20 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr)
                 ensureZeroCopyTimer();
             }
             hasSent += nWritten;
-            nodePtr->retrieve(nWritten);
-            if (static_cast<std::size_t>(nWritten) < len)
+            nodePtr->retrieve(static_cast<size_t>(nWritten));
+            if (static_cast<size_t>(nWritten) < len)
             {
                 if (sentViaZeroCopy && !ioChannelPtr_->isWriting())
                     ioChannelPtr_->enableWriting();
+                stopAfterSlices = true;
                 break;
             }
-            continue;
         }
-        else
-        {
-            LOG_TRACE << "error(" << errno << ") on send Node in loop";
-            return -1;
-        }
+        if (stopAfterSlices)
+            break;
+        // Slices fully consumed: loop again. Memory nodes now
+        // report no remaining bytes and exit; stream/file nodes
+        // refill through getSlices() on the next turn.
     }
     return hasSent;
 }
@@ -1844,15 +1904,29 @@ void TcpConnectionImpl::startEncryption(
     bool isServer,
     std::function<void(const TcpConnectionPtr &)> upgradeCallback)
 {
+    startEncryption(std::move(policy),
+                    isServer,
+                    nullptr,
+                    std::move(upgradeCallback));
+}
+
+void TcpConnectionImpl::startEncryption(
+    TLSPolicyPtr policy,
+    bool isServer,
+    SSLContextPtr context,
+    std::function<void(const TcpConnectionPtr &)> upgradeCallback)
+{
     if (!loop_->isInLoopThread())
     {
         loop_->queueInLoop(
             [thisPtr = shared_from_this(),
              policy = std::move(policy),
              isServer,
+             context = std::move(context),
              upgradeCallback = std::move(upgradeCallback)]() mutable {
                 thisPtr->startEncryption(std::move(policy),
                                          isServer,
+                                         std::move(context),
                                          std::move(upgradeCallback));
             });
         return;
@@ -1865,6 +1939,7 @@ void TcpConnectionImpl::startEncryption(
     }
 
     pendingTlsPolicy_ = std::move(policy);
+    pendingTlsContext_ = std::move(context);
     pendingTlsIsServer_ = isServer;
     pendingUpgradeCallback_ = std::move(upgradeCallback);
     encryptionPending_ = true;
@@ -1882,12 +1957,18 @@ void TcpConnectionImpl::startPendingEncryption()
 
     disarmMultishotRecv();
     auto policy = std::move(pendingTlsPolicy_);
+    auto suppliedContext = std::move(pendingTlsContext_);
     auto upgradeCallback = std::move(pendingUpgradeCallback_);
     const bool isServer = pendingTlsIsServer_;
     encryptionPending_ = false;
     tlsHandshakePending_ = true;
 
-    auto sslContextPtr = newSSLContext(*policy, isServer);
+    // A caller-supplied context (SPEC-B) is used as-is; providers
+    // dereference it unconditionally. Without one, create a new
+    // context from the policy exactly as before.
+    auto sslContextPtr = suppliedContext
+                             ? std::move(suppliedContext)
+                             : newSSLContext(*policy, isServer);
     tlsProviderPtr_ =
         newTLSProvider(this, std::move(policy), std::move(sslContextPtr));
     tlsProviderPtr_->setWriteCallback(onSslWrite);
@@ -1987,14 +2068,20 @@ void TcpConnectionImpl::onSslCloseAlert(TcpConnection *self)
 class AsyncStreamImpl : public AsyncStream
 {
   public:
-    explicit AsyncStreamImpl(std::function<bool(const char *, size_t)> callback)
-        : callback_(std::move(callback))
+    AsyncStreamImpl(std::function<bool(const char *, size_t)> callback,
+                    std::function<std::size_t()> pendingCallback)
+        : callback_(std::move(callback)),
+          pendingCallback_(std::move(pendingCallback))
     {
     }
     AsyncStreamImpl() = delete;
     bool send(const char *data, size_t len) override
     {
         return callback_(data, len);
+    }
+    std::size_t pendingBytes() const override
+    {
+        return pendingCallback_ ? pendingCallback_() : 0;
     }
     void close() override
     {
@@ -2009,11 +2096,18 @@ class AsyncStreamImpl : public AsyncStream
 
   private:
     std::function<bool(const char *, size_t)> callback_;
+    std::function<std::size_t()> pendingCallback_;
 };
 AsyncStreamPtr TcpConnectionImpl::sendAsyncStream(bool disableKickoff)
 {
     auto asyncStreamNode = BufferNode::newAsyncStreamBufferNode();
     std::weak_ptr<TcpConnectionImpl> weakPtr = shared_from_this();
+    std::weak_ptr<TcpConnectionImpl> pendingWeakPtr = weakPtr;
+    auto pendingCallback =
+        [pendingWeakPtr]() -> std::size_t {
+        auto self = pendingWeakPtr.lock();
+        return self ? self->sendPendingBytes() : 0;
+    };
     auto asyncStream = std::make_unique<AsyncStreamImpl>(
         [asyncStreamNode, weakPtr = std::move(weakPtr)](const char *data,
                                                         size_t len) -> bool {
@@ -2055,7 +2149,8 @@ AsyncStreamPtr TcpConnectionImpl::sendAsyncStream(bool disableKickoff)
                 }
             }
             return true;
-        });
+        },
+        std::move(pendingCallback));
     if (loop_->isInLoopThread())
     {
         if (disableKickoff)

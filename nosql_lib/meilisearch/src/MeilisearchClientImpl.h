@@ -3,6 +3,7 @@
 #include <drogon/HttpClient.h>
 #include <drogon/nosql/MeilisearchClient.h>
 #include <trantor/utils/NonCopyable.h>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
@@ -75,6 +76,7 @@ class MeilisearchClientImpl final
     std::string baseUrl_;
     MeilisearchOptions options_;
     HttpClientPtr httpClient_;
+    std::atomic<size_t> inFlightOps_{0};
 };
 }
 }

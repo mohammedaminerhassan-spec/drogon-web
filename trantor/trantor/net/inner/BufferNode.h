@@ -5,9 +5,11 @@
 #include <trantor/utils/MsgBuffer.h>
 #include <trantor/utils/NonCopyable.h>
 #include <trantor/utils/Logger.h>
+#include <trantor/net/TcpConnection.h>
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace trantor
 {
@@ -27,6 +29,27 @@ class BufferNode : public NonCopyable
         return false;
     }
     virtual void getData(const char *&data, size_t &len) = 0;
+    // Multi-slice view of the currently buffered data, in order.
+    // The default implementation exposes the single getData() span;
+    // slab-backed memory nodes override it to expose one slice per
+    // slab without copying. The returned pointers stay valid until
+    // the next retrieve()/append() on this node.
+    virtual std::vector<IoSlice> getSlices()
+    {
+        const char *data = nullptr;
+        size_t len = 0;
+        getData(data, len);
+        std::vector<IoSlice> slices;
+        if (data != nullptr && len > 0)
+            slices.push_back(IoSlice{data, len});
+        return slices;
+    }
+    // Offset of the next byte to be sent, for file nodes. Other
+    // node types return -1.
+    virtual long long currentOffset() const
+    {
+        return -1;
+    }
     virtual void append(const char *, size_t)
     {
         LOG_FATAL << "Not a memory buffer node";
@@ -60,7 +83,7 @@ class BufferNode : public NonCopyable
     {
         isDone_ = true;
     }
-    void prepareForReuse()
+    virtual void prepareForReuse()
     {
         isDone_ = false;
     }

@@ -35,6 +35,13 @@ class RedisClientImpl final
                           RedisExceptionCallback &&exceptionCallback,
                           std::string command,
                           ...) noexcept override;
+    void execCommandsBatch(
+        const std::vector<std::vector<std::string>> &commands,
+        RedisBatchResultCallback &&resultCallback,
+        RedisBatchExceptionCallback &&exceptionCallback) override;
+    void setPendingLimits(size_t maxPendingCommands,
+                          size_t maxQueuedBytes,
+                          size_t maxCommandBytes) override;
     ~RedisClientImpl() override;
     std::shared_ptr<RedisSubscriber> newSubscriber() noexcept override;
 
@@ -108,6 +115,10 @@ class RedisClientImpl final
     };
     std::list<BufferedTask> tasks_;
     size_t bufferedBytes_{0};
+    std::atomic<size_t> limitPending_{RedisConnection::kMaxPendingCommands};
+    std::atomic<size_t> limitBufferedBytes_{RedisConnection::kMaxBufferedBytes};
+    std::atomic<size_t> limitCommandBytes_{
+        RedisConnection::kMaxFormattedCommandBytes};
 
     RedisConnectionPtr newConnection(trantor::EventLoop *loop);
     RedisConnectionPtr newSubscribeConnection(

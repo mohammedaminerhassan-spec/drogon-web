@@ -2,6 +2,7 @@
 
 #include "SimdJsonBridge.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -13,6 +14,8 @@ namespace drogon
 {
 namespace
 {
+
+std::atomic<std::size_t> g_defaultMaxRetainedBytes{8 * 1024 * 1024};
 
 [[noreturn]] void throwTypeError(const char *fn, const char *expected)
 {
@@ -339,17 +342,22 @@ const JsonValue &JsonValue::nullSingleton()
     return instance;
 }
 
+void setDefaultJsonMaxRetainedBytes(std::size_t bytes)
+{
+    g_defaultMaxRetainedBytes.store(bytes, std::memory_order_relaxed);
+}
+
+std::size_t defaultJsonMaxRetainedBytes() noexcept
+{
+    return g_defaultMaxRetainedBytes.load(std::memory_order_relaxed);
+}
+
 bool JsonValue::tryParse(std::string_view utf8Json,
                          JsonValue &out,
                          std::string *errorOut,
                          const JsonValueParseOptions &options)
 {
-    drogon::detail::SimdJsonParseOptions bridgeOptions;
-    bridgeOptions.maxDepth = options.maxDepth;
-    bridgeOptions.maxElements = options.maxElements;
-    bridgeOptions.maxBytes = options.maxBytes;
-    bridgeOptions.bigintAsDouble = options.bigintAsDouble;
-    bridgeOptions.maxRetainedBytes = options.maxRetainedBytes;
+    const auto bridgeOptions = drogon::detail::toBridgeParseOptions(options);
     return drogon::detail::tryParseJsonFastToOwn(utf8Json,
                                                  out,
                                                  errorOut,
@@ -361,12 +369,7 @@ bool JsonValue::tryParseOnDemand(std::string_view utf8Json,
                                  std::string *errorOut,
                                  const JsonValueParseOptions &options)
 {
-    drogon::detail::SimdJsonParseOptions bridgeOptions;
-    bridgeOptions.maxDepth = options.maxDepth;
-    bridgeOptions.maxElements = options.maxElements;
-    bridgeOptions.maxBytes = options.maxBytes;
-    bridgeOptions.bigintAsDouble = options.bigintAsDouble;
-    bridgeOptions.maxRetainedBytes = options.maxRetainedBytes;
+    const auto bridgeOptions = drogon::detail::toBridgeParseOptions(options);
     return drogon::detail::tryParseJsonFastOnDemand(utf8Json,
                                                     out,
                                                     errorOut,

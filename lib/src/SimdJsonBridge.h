@@ -15,8 +15,10 @@ struct SimdJsonParseOptions
     size_t maxElements = 1000000;
     size_t maxBytes = 64 * 1024 * 1024;
     bool bigintAsDouble = true;
-    size_t maxRetainedBytes = 8 * 1024 * 1024;
+    size_t maxRetainedBytes = kJsonDefaultMaxRetainedBytes;
 };
+SimdJsonParseOptions toBridgeParseOptions(
+    const JsonValueParseOptions &options);
 JsonValue parseJsonFast(std::string_view utf8Json,
                         std::string *errorOut = nullptr,
                         const SimdJsonParseOptions &options = {});

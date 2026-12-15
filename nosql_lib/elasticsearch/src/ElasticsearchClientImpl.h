@@ -3,6 +3,7 @@
 #include <drogon/HttpClient.h>
 #include <drogon/nosql/ElasticsearchClient.h>
 #include <trantor/utils/NonCopyable.h>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
@@ -114,6 +115,7 @@ class ElasticsearchClientImpl final
     std::string authHeaderName_;
     std::string authHeaderValue_;
     HttpClientPtr httpClient_;
+    std::atomic<size_t> inFlightOps_{0};
 };
 }
 }

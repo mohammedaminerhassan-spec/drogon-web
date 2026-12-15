@@ -3,6 +3,7 @@
 #include <drogon/HttpClient.h>
 #include <drogon/nosql/ClickHouseClient.h>
 #include <trantor/utils/NonCopyable.h>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
@@ -66,6 +67,7 @@ class ClickHouseClientImpl final
     ClickHouseOptions options_;
     std::string authHeader_;
     HttpClientPtr httpClient_;
+    std::atomic<size_t> inFlightOps_{0};
 };
 }
 }

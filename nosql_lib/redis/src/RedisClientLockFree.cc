@@ -6,6 +6,22 @@
 #include <optional>
 using namespace drogon::nosql;
 
+void RedisClientLockFree::setPendingLimits(size_t maxPendingCommands,
+                                           size_t maxQueuedBytes,
+                                           size_t maxCommandBytes)
+{
+    limitPending_ = RedisConnection::clampLimit(
+        maxPendingCommands, RedisConnection::kMaxPendingCommands);
+    limitBufferedBytes_ = RedisConnection::clampLimit(
+        maxQueuedBytes, RedisConnection::kMaxBufferedBytes);
+    limitCommandBytes_ = RedisConnection::clampLimit(
+        maxCommandBytes, RedisConnection::kMaxFormattedCommandBytes);
+    for (auto &conn : connections_)
+    {
+        conn->setLimits(maxPendingCommands, maxQueuedBytes, maxCommandBytes);
+    }
+}
+
 RedisClientLockFree::RedisClientLockFree(
     const trantor::InetAddress &serverAddress,
     std::string hostname,
@@ -34,6 +50,9 @@ RedisConnectionPtr RedisClientLockFree::newConnection()
     loop_->assertInLoopThread();
     auto conn = std::make_shared<RedisConnection>(
         serverAddr_, hostname_, username_, password_, db_, loop_);
+    conn->setLimits(limitPending_.load(),
+                    limitBufferedBytes_.load(),
+                    limitCommandBytes_.load());
     std::weak_ptr<RedisClientLockFree> thisWeakPtr = shared_from_this();
     conn->setConnectCallback([thisWeakPtr](RedisConnectionPtr &&conn) {
         auto thisPtr = thisWeakPtr.lock();
@@ -80,6 +99,9 @@ RedisConnectionPtr RedisClientLockFree::newSubscribeConnection(
     loop_->assertInLoopThread();
     auto conn = std::make_shared<RedisConnection>(
         serverAddr_, hostname_, username_, password_, db_, loop_);
+    conn->setLimits(limitPending_.load(),
+                    limitBufferedBytes_.load(),
+                    limitCommandBytes_.load());
     std::weak_ptr<RedisClientLockFree> weakThis = shared_from_this();
     std::weak_ptr<RedisSubscriberImpl> weakSub(subscriber);
     conn->setConnectCallback([weakThis, weakSub](RedisConnectionPtr &&conn) {
@@ -216,9 +238,19 @@ void RedisClientLockFree::execCommandAsync(
         }
         va_end(args);
         const size_t cmdBytes = formattedCmd.size();
-        if (tasks_.size() >= RedisConnection::kMaxBufferedTasks ||
-            bufferedBytes_ > RedisConnection::kMaxBufferedBytes ||
-            cmdBytes > RedisConnection::kMaxBufferedBytes - bufferedBytes_)
+        if (cmdBytes > limitCommandBytes_.load())
+        {
+            if (exceptionCallback)
+            {
+                exceptionCallback(RedisException(
+                    RedisErrorCode::kTooLarge,
+                    "redis command exceeds maximum formatted size"));
+            }
+            return;
+        }
+        if (tasks_.size() >= limitPending_.load() ||
+            bufferedBytes_ > limitBufferedBytes_.load() ||
+            cmdBytes > limitBufferedBytes_.load() - bufferedBytes_)
         {
             if (exceptionCallback)
             {
@@ -306,7 +338,7 @@ void RedisClientLockFree::newTransactionAsync(
                 }
                 thisPtr->tasks_.push_front(BufferedTask{*selfTaskPtr, 0});
             };
-            if (tasks_.size() >= RedisConnection::kMaxBufferedTasks)
+            if (tasks_.size() >= limitPending_.load())
             {
                 callback(nullptr);
             }
@@ -379,7 +411,7 @@ void RedisClientLockFree::newTransactionAsync(
                 }
                 thisPtr->tasks_.push_front(BufferedTask{*selfTaskPtr, 0});
             };
-            if (tasks_.size() >= RedisConnection::kMaxBufferedTasks)
+            if (tasks_.size() >= limitPending_.load())
             {
                 (*callbackPtr)(nullptr);
                 return;
@@ -588,9 +620,19 @@ void RedisClientLockFree::execCommandAsyncWithTimeout(
                                                   std::move(exceptionCallback));
                 });
         (*bufferCbPtr) = bfCbPtr;
-        if (tasks_.size() >= RedisConnection::kMaxBufferedTasks ||
-            bufferedBytes_ > RedisConnection::kMaxBufferedBytes ||
-            cmdBytes > RedisConnection::kMaxBufferedBytes - bufferedBytes_)
+        if (cmdBytes > limitCommandBytes_.load())
+        {
+            if (*expCbPtr)
+            {
+                (*expCbPtr)(RedisException(
+                    RedisErrorCode::kTooLarge,
+                    "redis command exceeds maximum formatted size"));
+            }
+            return;
+        }
+        if (tasks_.size() >= limitPending_.load() ||
+            bufferedBytes_ > limitBufferedBytes_.load() ||
+            cmdBytes > limitBufferedBytes_.load() - bufferedBytes_)
         {
             if (*expCbPtr)
             {
@@ -615,4 +657,165 @@ std::shared_ptr<RedisSubscriber> RedisClientLockFree::newSubscriber() noexcept
     });
 
     return subscriber;
+}
+
+void RedisClientLockFree::execCommandsBatch(
+    const std::vector<std::vector<std::string>> &commands,
+    RedisBatchResultCallback &&resultCallback,
+    RedisBatchExceptionCallback &&exceptionCallback)
+{
+    loop_->assertInLoopThread();
+    if (commands.empty())
+    {
+        return;
+    }
+    auto failAll = [&exceptionCallback, &commands](
+                       const RedisException &error) {
+        if (exceptionCallback)
+        {
+            for (size_t i = 0; i < commands.size(); ++i)
+            {
+                exceptionCallback(i, error);
+            }
+        }
+    };
+    auto deadline = drogon::internal::currentQueryDeadline();
+    if (drogon::internal::deadlineExpired(deadline))
+    {
+        failAll(RedisException(RedisErrorCode::kTimeout,
+                               "Command deadline exceeded before dispatch"));
+        return;
+    }
+    auto state = std::make_shared<detail::RedisBatchState>();
+    state->total = commands.size();
+    state->resultCallback = std::move(resultCallback);
+    state->exceptionCallback = std::move(exceptionCallback);
+
+    std::vector<std::string> formatted;
+    formatted.reserve(commands.size());
+    const size_t commandLimit = limitCommandBytes_.load();
+    bool hasPreset = false;
+    size_t presetIndex = commands.size();
+    RedisException presetError(RedisErrorCode::kInternalError, "");
+    try
+    {
+        for (size_t i = 0; i < commands.size(); ++i)
+        {
+            if (commands[i].empty())
+            {
+                presetError = RedisException(
+                    RedisErrorCode::kInternalError,
+                    "empty redis batch command");
+                presetIndex = i;
+                hasPreset = true;
+                break;
+            }
+            std::string cmd = RedisConnection::formatArgvCommand(commands[i]);
+            if (cmd.size() > commandLimit)
+            {
+                presetError = RedisException(
+                    RedisErrorCode::kTooLarge,
+                    "redis command exceeds maximum formatted size");
+                presetIndex = i;
+                hasPreset = true;
+                break;
+            }
+            formatted.push_back(std::move(cmd));
+        }
+    }
+    catch (const RedisException &e)
+    {
+        presetError = e;
+        presetIndex = formatted.size();
+        hasPreset = true;
+    }
+    catch (...)
+    {
+        presetError = RedisException(RedisErrorCode::kInternalError,
+                                     "failed to format redis batch command");
+        presetIndex = formatted.size();
+        hasPreset = true;
+    }
+    if (hasPreset)
+    {
+        state->setPresetError(presetIndex, presetError);
+    }
+    const size_t sentCount = formatted.size();
+    size_t totalBytes = 0;
+    for (const auto &cmd : formatted)
+    {
+        totalBytes += cmd.size();
+    }
+
+    RedisConnectionPtr connPtr;
+    if (!readyConnections_.empty())
+    {
+        if (connectionPos_ >= readyConnections_.size())
+        {
+            connPtr = readyConnections_[0];
+            connectionPos_ = 1;
+        }
+        else
+        {
+            connPtr = readyConnections_[connectionPos_++];
+        }
+    }
+    if (connPtr)
+    {
+        detail::sendRedisBatchOnConnection(connPtr,
+                                           std::move(formatted),
+                                           state);
+        if (sentCount == 0 && hasPreset)
+        {
+            state->deliverPreset();
+        }
+        return;
+    }
+
+    if (tasks_.size() >= limitPending_.load() ||
+        bufferedBytes_ > limitBufferedBytes_.load() ||
+        totalBytes > limitBufferedBytes_.load() - bufferedBytes_)
+    {
+        if (state->exceptionCallback)
+        {
+            const RedisException full(
+                RedisErrorCode::kQueueFull,
+                "redis command buffer is full (no connection available)");
+            for (size_t i = 0; i < state->total; ++i)
+            {
+                state->exceptionCallback(i, full);
+            }
+        }
+        return;
+    }
+    BufferedTask task;
+    task.fn = std::make_shared<std::function<void(const RedisConnectionPtr &)>>(
+        [state,
+         formatted = std::move(formatted),
+         sentCount,
+         hasPreset,
+         deadline](const RedisConnectionPtr &connPtr) mutable {
+            if (drogon::internal::deadlineExpired(deadline))
+            {
+                const RedisException timeout(
+                    RedisErrorCode::kTimeout,
+                    "Command deadline exceeded while waiting for a "
+                    "connection");
+                for (size_t i = 0; i < state->total; ++i)
+                {
+                    state->onError(i, timeout);
+                }
+                return;
+            }
+            detail::sendRedisBatchOnConnection(connPtr,
+                                               std::move(formatted),
+                                               state);
+            if (sentCount == 0 && hasPreset)
+            {
+                state->deliverPreset();
+            }
+        });
+    task.bytes = totalBytes;
+    tasks_.push_back(std::move(task));
+    bufferedBytes_ += totalBytes;
 }

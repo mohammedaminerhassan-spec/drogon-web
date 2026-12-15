@@ -16,15 +16,34 @@
 namespace drogon
 {
 
+// Sentinel for JsonValueParseOptions::maxRetainedBytes: resolve to the
+// process-wide default (see below) at parse time instead of the value
+// frozen when the options object was constructed.
+inline constexpr std::size_t kJsonDefaultMaxRetainedBytes =
+    (std::numeric_limits<std::size_t>::max)();
+// Process-wide retained-parser ceiling used when options carry the
+// sentinel above. Initially 8 MiB. An explicit per-options value
+// (including zero) always wins over this default.
+DROGON_EXPORT void setDefaultJsonMaxRetainedBytes(std::size_t bytes);
+DROGON_EXPORT std::size_t defaultJsonMaxRetainedBytes() noexcept;
+
 struct JsonValueParseOptions
 {
+    // simdjson allocates depth-proportional stack buffers from this
+    // value, capped at 1024 inside the bridge. Raising that cap would
+    // let a caller force large allocations through options alone, so
+    // it is a deliberate denial-of-service decision, not a constant to
+    // tune casually. Documents nested deeper than the cap fail inside
+    // simdjson even when maxDepth allows more.
     std::size_t maxDepth = 512;
     std::size_t maxElements = 1000000;
     std::size_t maxBytes = 64 * 1024 * 1024;
     bool bigintAsDouble = true;
-    // Retained thread-local parser buffers are trimmed back to this bound
-    // after each parse. Zero disables trimming (grow-only retention).
-    std::size_t maxRetainedBytes = 8 * 1024 * 1024;
+    // Retained thread-local parser buffers are trimmed back to this
+    // bound after each parse. Zero disables trimming (grow-only
+    // retention). The default sentinel resolves to
+    // defaultJsonMaxRetainedBytes() at parse time.
+    std::size_t maxRetainedBytes = kJsonDefaultMaxRetainedBytes;
 };
 
 struct JsonValueWriteOptions

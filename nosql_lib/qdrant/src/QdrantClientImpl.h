@@ -3,6 +3,7 @@
 #include <drogon/HttpClient.h>
 #include <drogon/nosql/QdrantClient.h>
 #include <trantor/utils/NonCopyable.h>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
@@ -68,6 +69,7 @@ class QdrantClientImpl final
     std::string baseUrl_;
     QdrantOptions options_;
     HttpClientPtr httpClient_;
+    std::atomic<size_t> inFlightOps_{0};
 };
 }
 }

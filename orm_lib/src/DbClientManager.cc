@@ -36,7 +36,8 @@ static void initFastDbClients(IOThreadStorage<orm::DbClientPtr> &storage,
                               size_t connNum,
                               bool autoBatch,
                               double timeout,
-                              double reconnectInterval)
+                              double reconnectInterval,
+                              size_t maxQueuedBytes)
 {
     storage.init([&](orm::DbClientPtr &c, size_t idx) {
         assert(idx == ioLoops[idx]->index());
@@ -56,6 +57,7 @@ static void initFastDbClients(IOThreadStorage<orm::DbClientPtr> &storage,
             c->setTimeout(timeout);
         }
         c->setReconnectInterval(reconnectInterval);
+        c->setMaxQueuedBytes(maxQueuedBytes);
     });
 }
 
@@ -80,7 +82,8 @@ void DbClientManager::createDbClients(
                                   cfg.connectionNumber,
                                   cfg.autoBatch,
                                   cfg.timeout,
-                                  cfg.reconnectInterval);
+                                  cfg.reconnectInterval,
+                                  cfg.maxQueuedBytes);
             }
             else
             {
@@ -94,6 +97,8 @@ void DbClientManager::createDbClients(
                 }
                 dbClientsMap_[cfg.name]->setReconnectInterval(
                     cfg.reconnectInterval);
+                dbClientsMap_[cfg.name]->setMaxQueuedBytes(
+                    cfg.maxQueuedBytes);
                 DbRouting::instance().registerPrimary(cfg.name,
                                                       dbClientsMap_[cfg.name]);
             }
@@ -113,7 +118,8 @@ void DbClientManager::createDbClients(
                                   cfg.connectionNumber,
                                   false,
                                   cfg.timeout,
-                                  cfg.reconnectInterval);
+                                  cfg.reconnectInterval,
+                                  cfg.maxQueuedBytes);
             }
             else
             {
@@ -125,6 +131,8 @@ void DbClientManager::createDbClients(
                 }
                 dbClientsMap_[cfg.name]->setReconnectInterval(
                     cfg.reconnectInterval);
+                dbClientsMap_[cfg.name]->setMaxQueuedBytes(
+                    cfg.maxQueuedBytes);
                 DbRouting::instance().registerPrimary(cfg.name,
                                                       dbClientsMap_[cfg.name]);
             }
@@ -140,6 +148,7 @@ void DbClientManager::createDbClients(
             {
                 dbClientsMap_[cfg.name]->setTimeout(cfg.timeout);
             }
+            dbClientsMap_[cfg.name]->setMaxQueuedBytes(cfg.maxQueuedBytes);
             DbRouting::instance().registerPrimary(cfg.name,
                                                   dbClientsMap_[cfg.name]);
         }

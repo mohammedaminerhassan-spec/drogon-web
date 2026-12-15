@@ -51,6 +51,7 @@ void SqlBinder::exec()
         {
             std::shared_ptr<CallbackHolderBase> holder;
             std::vector<std::shared_ptr<void>> objs;
+            std::shared_ptr<ParamArena> arena;
             std::shared_ptr<std::string> sqlPtr;
             DrogonDbExceptionCallback exceptionCallback;
             ExceptPtrCallback exceptionPtrCallback;
@@ -59,6 +60,7 @@ void SqlBinder::exec()
         auto ctx = std::make_shared<ExecContext>();
         ctx->holder = std::move(callbackHolder_);
         ctx->objs = std::move(objs_);
+        ctx->arena = std::move(arena_);
         ctx->sqlPtr = std::move(sqlPtr_);
         ctx->exceptionCallback = std::move(exceptionCallback_);
         ctx->exceptionPtrCallback = std::move(exceptionPtrCallback_);
@@ -180,10 +182,8 @@ SqlBinder &SqlBinder::operator<<(RawParameter &&param)
 
 SqlBinder &SqlBinder::operator<<(const std::string_view &str)
 {
-    auto obj = std::make_shared<std::string>(str.data(), str.length());
-    parameters_.push_back(obj->data());
-    lengths_.push_back(static_cast<int>(obj->length()));
-    objs_.push_back(obj);
+    parameters_.push_back(arenaCopy(str.data(), str.length()));
+    lengths_.push_back(static_cast<int>(str.length()));
     ++parametersNumber_;
     if (type_ == ClientType::PostgreSQL)
     {
@@ -206,11 +206,9 @@ SqlBinder &SqlBinder::operator<<(const std::string_view &str)
 
 SqlBinder &SqlBinder::operator<<(const std::string &str)
 {
-    auto obj = std::make_shared<std::string>(str);
-    objs_.push_back(obj);
     ++parametersNumber_;
-    parameters_.push_back(obj->data());
-    lengths_.push_back(static_cast<int>(obj->length()));
+    parameters_.push_back(arenaCopy(str.data(), str.size()));
+    lengths_.push_back(static_cast<int>(str.size()));
     if (type_ == ClientType::PostgreSQL)
     {
         formats_.push_back(0);
@@ -232,12 +230,9 @@ SqlBinder &SqlBinder::operator<<(const std::string &str)
 
 SqlBinder &SqlBinder::operator<<(std::string &&str)
 {
-    std::shared_ptr<std::string> obj =
-        std::make_shared<std::string>(std::move(str));
-    objs_.push_back(obj);
     ++parametersNumber_;
-    parameters_.push_back((char *)obj->c_str());
-    lengths_.push_back(static_cast<int>(obj->length()));
+    parameters_.push_back(arenaCopy(str.data(), str.size()));
+    lengths_.push_back(static_cast<int>(str.size()));
     if (type_ == ClientType::PostgreSQL)
     {
         formats_.push_back(0);
@@ -259,12 +254,9 @@ SqlBinder &SqlBinder::operator<<(std::string &&str)
 
 SqlBinder &SqlBinder::operator<<(const std::vector<char> &v)
 {
-    std::shared_ptr<std::vector<char>> obj =
-        std::make_shared<std::vector<char>>(v);
-    objs_.push_back(obj);
     ++parametersNumber_;
-    parameters_.push_back((char *)obj->data());
-    lengths_.push_back(static_cast<int>(obj->size()));
+    parameters_.push_back(arenaCopy(v.data(), v.size()));
+    lengths_.push_back(static_cast<int>(v.size()));
     if (type_ == ClientType::PostgreSQL)
     {
         formats_.push_back(1);
@@ -286,12 +278,9 @@ SqlBinder &SqlBinder::operator<<(const std::vector<char> &v)
 
 SqlBinder &SqlBinder::operator<<(std::vector<char> &&v)
 {
-    std::shared_ptr<std::vector<char>> obj =
-        std::make_shared<std::vector<char>>(std::move(v));
-    objs_.push_back(obj);
     ++parametersNumber_;
-    parameters_.push_back((char *)obj->data());
-    lengths_.push_back(static_cast<int>(obj->size()));
+    parameters_.push_back(arenaCopy(v.data(), v.size()));
+    lengths_.push_back(static_cast<int>(v.size()));
     if (type_ == ClientType::PostgreSQL)
     {
         formats_.push_back(1);

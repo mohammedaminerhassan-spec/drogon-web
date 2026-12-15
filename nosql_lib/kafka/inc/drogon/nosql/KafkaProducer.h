@@ -26,10 +26,17 @@ struct KafkaProducerConfig
     int lingerMs{0};
     int flushTimeoutMs{5000};
     int statisticsIntervalMs{0};
+    // Per-producer in-flight (produced-but-undelivered) bound; 0 means only
+    // librdkafka's own queue limits apply (tune via extra
+    // "queue.buffering.max.messages").
+    size_t maxInFlight{0};
     std::map<std::string, std::string> extra;
 };
 
 using KafkaStatsCallback = std::function<void(const std::string &json)>;
+// Invoked once with the number of messages still unflushed when the flush
+// finished (0 = fully flushed), or -1 when the flush could not be queued.
+using KafkaFlushCallback = std::function<void(int remaining)>;
 class DROGON_EXPORT KafkaProducer
 {
   public:
@@ -103,6 +110,12 @@ class DROGON_EXPORT KafkaProducer
         return flush(static_cast<int>(remainingMs.count()));
     }
     virtual void setStatsCallback(KafkaStatsCallback callback) = 0;
+    // Asynchronous flush: the callback fires (on a worker thread) with the
+    // remaining unflushed message count, or -1 if the flush could not be
+    // queued. The default implementation wraps the blocking flush() on the
+    // shared bounded executor; KafkaProducerImpl overrides it with a
+    // non-blocking rd_kafka_flush(0) poll loop.
+    virtual void flushAsync(KafkaFlushCallback callback);
 
     virtual ~KafkaProducer() = default;
 };

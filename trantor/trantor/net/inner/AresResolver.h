@@ -4,6 +4,8 @@
 #include <trantor/net/EventLoopThread.h>
 #include <map>
 #include <memory>
+#include <unordered_map>
+#include <utility>
 #include <string.h>
 
 extern "C"
@@ -34,8 +36,10 @@ class AresResolver : public Resolver,
             if (iter != globalCache().end())
             {
                 auto& cachedAddr = iter->second;
-                if (timeout_ == 0 ||
-                    cachedAddr.second.after(timeout_) > trantor::Date::date())
+                if (cachedAddr.first && !cachedAddr.first->empty() &&
+                    (timeout_ == 0 ||
+                     cachedAddr.second.after(timeout_) >
+                         trantor::Date::date()))
                 {
                     inet = (*cachedAddr.first)[0];
                     cached = true;
@@ -51,7 +55,7 @@ class AresResolver : public Resolver,
         {
             resolveInLoop(hostname,
                           [cb](const std::vector<trantor::InetAddress>& inets) {
-                              cb(inets[0]);
+                              cb(inets.empty() ? InetAddress{} : inets[0]);
                           });
         }
         else
@@ -60,7 +64,7 @@ class AresResolver : public Resolver,
                 thisPtr->resolveInLoop(
                     hostname,
                     [cb](const std::vector<trantor::InetAddress>& inets) {
-                        cb(inets[0]);
+                        cb(inets.empty() ? InetAddress{} : inets[0]);
                     });
             });
         }
@@ -76,8 +80,10 @@ class AresResolver : public Resolver,
             if (iter != globalCache().end())
             {
                 auto& cachedAddr = iter->second;
-                if (timeout_ == 0 ||
-                    cachedAddr.second.after(timeout_) > trantor::Date::date())
+                if (cachedAddr.first && !cachedAddr.first->empty() &&
+                    (timeout_ == 0 ||
+                     cachedAddr.second.after(timeout_) >
+                         trantor::Date::date()))
                 {
                     inets_ptr = cachedAddr.first;
                 }
@@ -122,6 +128,44 @@ class AresResolver : public Resolver,
     bool timerActive_{false};
     using ChannelList = std::map<int, std::unique_ptr<trantor::Channel>>;
     ChannelList channels_;
+    using CacheMap = std::unordered_map<
+        std::string,
+        std::pair<std::shared_ptr<std::vector<trantor::InetAddress>>,
+                  trantor::Date>>;
+    // Caller must hold globalMutex(). Hard bound mirroring
+    // HttpClient's dnsCacheInsert: on a new-host insert into a full
+    // cache, purge expired entries first, then evict an arbitrary
+    // one. timeoutSeconds==0 keeps the historical never-expire
+    // semantics (nothing counts as expired, so eviction falls back
+    // to begin()).
+    static void insertCacheEntry(CacheMap& cache,
+                                 const std::string& hostname,
+                                 const std::shared_ptr<
+                                     std::vector<trantor::InetAddress>>& addrs,
+                                 const trantor::Date& now,
+                                 size_t timeoutSeconds)
+    {
+        const size_t kMaxEntries = 1024;
+        if (cache.size() >= kMaxEntries && cache.count(hostname) == 0)
+        {
+            for (auto it = cache.begin();
+                 it != cache.end() && cache.size() >= kMaxEntries;)
+            {
+                const bool expired =
+                    timeoutSeconds != 0 &&
+                    !(it->second.second.after(
+                          static_cast<double>(timeoutSeconds)) >
+                      now);
+                if (expired)
+                    it = cache.erase(it);
+                else
+                    ++it;
+            }
+            if (cache.size() >= kMaxEntries)
+                cache.erase(cache.begin());
+        }
+        cache[hostname] = std::make_pair(addrs, now);
+    }
     static std::unordered_map<
         std::string,
         std::pair<std::shared_ptr<std::vector<trantor::InetAddress>>,

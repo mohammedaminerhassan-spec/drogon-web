@@ -50,6 +50,8 @@ struct [[nodiscard]] MongoAwaiter : public CallbackAwaiter<MongoResult>
 };
 }
 #endif
+using MongoRowCallback = std::function<void(const JsonValue &row)>;
+
 class DROGON_EXPORT MongoClient
 {
   public:
@@ -121,6 +123,54 @@ class DROGON_EXPORT MongoClient
                             const JsonValue &filter,
                             MongoResultCallback &&resultCallback,
                             MongoExceptionCallback &&exceptionCallback) = 0;
+
+    // Stream find results without materializing the whole result set:
+    // rowCallback fires per document (on a worker thread) as the cursor
+    // advances, then resultCallback fires once with an ok MongoResult
+    // whose matchedCount is the number of rows delivered. maxDocs/skip/
+    // sort follow find() semantics (0 maxDocs = no client cap). A throwing
+    // rowCallback aborts the stream with kInternalError. The default
+    // implementation materializes via find() and replays the rows;
+    // MongoClientImpl overrides it with a true cursor stream.
+    virtual void findStream(const std::string &db,
+                            const std::string &collection,
+                            const JsonValue &filter,
+                            size_t maxDocs,
+                            size_t skip,
+                            const JsonValue &sort,
+                            MongoRowCallback &&rowCallback,
+                            MongoResultCallback &&resultCallback,
+                            MongoExceptionCallback &&exceptionCallback)
+    {
+        find(db,
+             collection,
+             filter,
+             [rowCallback = std::move(rowCallback),
+              resultCallback = std::move(resultCallback)](
+                 const MongoResult &result) mutable {
+                 if (rowCallback)
+                 {
+                     for (const auto &doc : result.documents())
+                     {
+                         rowCallback(doc);
+                     }
+                 }
+                 if (resultCallback)
+                 {
+                     resultCallback(result);
+                 }
+             },
+             std::move(exceptionCallback),
+             maxDocs,
+             skip,
+             sort);
+    }
+
+    // Per-client in-flight bound on top of the shared executor queue;
+    // 0 (default) means only the shared queue bounds this client.
+    virtual void setMaxInFlight(size_t maxInFlight)
+    {
+    }
 
     virtual ~MongoClient() = default;
     MongoResult pingSync()

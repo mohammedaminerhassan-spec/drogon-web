@@ -60,6 +60,13 @@ constexpr std::size_t kMaxPendingBytesPerConn = 1u << 20;
 constexpr int kMaxPacketsPerPump = 256;
 constexpr std::size_t kIoChunkSize = 64 * 1024;
 constexpr double kDefaultTimeoutSec = 10.0;
+// Concurrent client streams per connection. Matches the transport
+// parameter and nghttp3 limits set at connection creation below.
+constexpr std::size_t kMaxClientStreams = 16;
+// Idle pooled connections kept per Http3Client::Impl and how long an
+// idle connection survives before it is torn down.
+constexpr std::size_t kMaxIdleConns = 16;
+constexpr double kIdleTimeoutSec = 30.0;
 
 uint64_t nowNs()
 {
@@ -191,7 +198,15 @@ struct Http3ClientConn : public std::enable_shared_from_this<Http3ClientConn>
     unsigned int localRawLen{0};
     trantor::InetAddress peerAddr;
 
-    std::shared_ptr<Http3RequestState> request;
+    // Requests accepted by this connection but not yet submitted on
+    // a stream (still handshaking, or waiting for a free stream
+    // slot). One bidi stream is opened per submitted request.
+    std::deque<std::shared_ptr<Http3RequestState>> pendingRequests;
+    std::string poolKey;
+    bool drainDeferred{false};
+    trantor::TimerId idleTimerId{trantor::InvalidTimerId};
+    bool idleArmed{false};
+    uint64_t idleGeneration{0};
     std::array<unsigned char, kPacketBufSize> packetBuf{};
     std::array<unsigned char, kRecvBufSize> recvBuf{};
     std::deque<PendingDatagram> pendingOut;
@@ -207,6 +222,7 @@ struct Http3ClientConn : public std::enable_shared_from_this<Http3ClientConn>
     bool fatalPending{false};
     bool wantPumpOnDrain{false};
     bool peerGoaway{false};
+    int64_t peerGoawayId{0};
 
     uint64_t expiryGeneration{0};
     uint64_t scheduledExpiryNs{0};
@@ -222,6 +238,13 @@ struct Http3Client::Impl
     trantor::TLSPolicyPtr tlsPolicy;
     std::shared_ptr<trantor::Resolver> resolver;
     std::unordered_map<uint64_t, std::shared_ptr<Http3ClientConn>> conns;
+    // Reusable connections by origin key (host-for-verify, port and
+    // TLS policy fingerprint; see poolKeyFor). Holds connecting and
+    // idle connections; multiplexed busy connections stay registered
+    // here too and accept further streams until GOAWAY or teardown.
+    // A key is never reused across a different TLS policy or SNI.
+    std::unordered_map<std::string, std::shared_ptr<Http3ClientConn>>
+        reusableConns;
     uint64_t nextConnId{1};
     bool destroyed{false};
     std::size_t maxResponseBodySize{0};
@@ -248,6 +271,15 @@ void failRequest(const std::shared_ptr<Http3RequestState> &state,
 void destroyClientConnection(const std::shared_ptr<Http3ClientConn> &conn);
 void requestClientFlush(Http3ClientConn &conn);
 void scheduleClientExpiry(Http3ClientConn &conn);
+void failPendingRequests(Http3ClientConn &conn, const char *reason);
+void failAllRequests(Http3ClientConn &conn, const char *reason);
+void disarmIdleTimer(Http3ClientConn &conn);
+void drainPendingRequests(Http3ClientConn &conn, bool force);
+void maybeReturnToIdle(const std::shared_ptr<Http3ClientConn> &conn);
+void onRequestFinished(const std::shared_ptr<Http3ClientConn> &conn);
+bool submitRequestOnConn(Http3ClientConn &conn,
+                         const std::shared_ptr<Http3RequestState> &state);
+void armRequestTimeout(const std::shared_ptr<Http3RequestState> &state);
 
 void disarmRequestTimeout(Http3RequestState &state)
 {
@@ -277,7 +309,7 @@ void completeRequest(const std::shared_ptr<Http3RequestState> &state,
             handle.resume();
         }
         if (conn)
-            destroyClientConnection(conn);
+            onRequestFinished(conn);
     };
     if (loop)
     {
@@ -305,6 +337,7 @@ void destroyClientConnection(const std::shared_ptr<Http3ClientConn> &conn)
         return;
     conn->destroyed = true;
     conn->finished = true;
+    disarmIdleTimer(*conn);
     if (conn->core && conn->loop && conn->expiryArmed)
     {
         conn->loop->invalidateTimer(conn->expiryTimer);
@@ -317,7 +350,18 @@ void destroyClientConnection(const std::shared_ptr<Http3ClientConn> &conn)
         auto it = conn->core->conns.find(conn->connId);
         if (it != conn->core->conns.end() && it->second == conn)
             conn->core->conns.erase(it);
+        if (!conn->poolKey.empty())
+        {
+            auto rit = conn->core->reusableConns.find(conn->poolKey);
+            if (rit != conn->core->reusableConns.end() &&
+                rit->second == conn)
+                conn->core->reusableConns.erase(rit);
+        }
     }
+    // Safety net: anything still queued or in flight on this
+    // connection fails here. Completions are deferred by
+    // failRequest, so this cannot reenter teardown.
+    failAllRequests(*conn, "connection destroyed");
     if (conn->channel)
     {
         conn->channel->disableAll();
@@ -338,10 +382,6 @@ void destroyClientConnection(const std::shared_ptr<Http3ClientConn> &conn)
     if (h3 != nullptr)
         nghttp3_conn_del(h3);
     conn->streams.clear();
-    auto requestState = conn->request;
-    conn->request.reset();
-    if (requestState)
-        requestState->conn.reset();
     ngtcp2_conn *quic = conn->quicConn;
     conn->quicConn = nullptr;
     if (quic != nullptr)
@@ -356,6 +396,144 @@ void destroyClientConnection(const std::shared_ptr<Http3ClientConn> &conn)
         gnutls_certificate_free_credentials(conn->tlsCred);
         conn->tlsCred = nullptr;
     }
+}
+
+void disarmIdleTimer(Http3ClientConn &conn)
+{
+    ++conn.idleGeneration;
+    if (conn.idleArmed)
+    {
+        if (conn.loop)
+            conn.loop->invalidateTimer(conn.idleTimerId);
+        conn.idleArmed = false;
+        conn.idleTimerId = trantor::InvalidTimerId;
+    }
+}
+
+void armIdleTimer(const std::shared_ptr<Http3ClientConn> &conn)
+{
+    if (!conn || !conn->loop || conn->destroyed || conn->finished)
+        return;
+    disarmIdleTimer(*conn);
+    const uint64_t generation = ++conn->idleGeneration;
+    conn->idleTimerId = conn->loop->runAfter(
+        kIdleTimeoutSec,
+        [weakSelf = conn->weak_from_this(), generation]() {
+            auto locked = weakSelf.lock();
+            if (!locked || locked->destroyed || locked->finished ||
+                locked->idleGeneration != generation)
+                return;
+            locked->idleArmed = false;
+            locked->idleTimerId = trantor::InvalidTimerId;
+            if (locked->streams.empty() && locked->pendingRequests.empty())
+                destroyClientConnection(locked);
+        });
+    conn->idleArmed = true;
+}
+
+void failPendingRequests(Http3ClientConn &conn, const char *reason)
+{
+    auto pending = conn.pendingRequests;
+    conn.pendingRequests.clear();
+    for (auto &state : pending)
+    {
+        state->conn.reset();
+        failRequest(state, reason);
+    }
+}
+
+void failAllRequests(Http3ClientConn &conn, const char *reason)
+{
+    failPendingRequests(conn, reason);
+    std::vector<std::shared_ptr<Http3RequestState>> states;
+    states.reserve(conn.streams.size());
+    for (auto &kv : conn.streams)
+    {
+        if (kv.second && kv.second->requestState)
+            states.push_back(kv.second->requestState);
+    }
+    for (auto &state : states)
+    {
+        state->conn.reset();
+        failRequest(state, reason);
+    }
+}
+
+void maybeReturnToIdle(const std::shared_ptr<Http3ClientConn> &conn)
+{
+    if (!conn || conn->destroyed || conn->finished)
+        return;
+    if (!conn->pendingRequests.empty() || !conn->streams.empty())
+        return;
+    if (conn->peerGoaway)
+    {
+        destroyClientConnection(conn);
+        return;
+    }
+    std::size_t idleCount = 0;
+    if (conn->core)
+    {
+        for (auto &kv : conn->core->reusableConns)
+        {
+            const auto &other = kv.second;
+            if (other && !other->destroyed && !other->finished &&
+                other->streams.empty() && other->pendingRequests.empty())
+                ++idleCount;
+        }
+    }
+    if (idleCount >= kMaxIdleConns)
+    {
+        destroyClientConnection(conn);
+        return;
+    }
+    armIdleTimer(conn);
+}
+
+void drainPendingRequests(Http3ClientConn &conn, bool force)
+{
+    if (conn.destroyed || conn.finished || !conn.http3Bound)
+        return;
+    if (conn.pendingRequests.empty())
+    {
+        conn.drainDeferred = false;
+        return;
+    }
+    if (!force && (conn.pumping || conn.inRead))
+    {
+        // Submitting from inside the pump/read machinery could
+        // disturb the in-flight writev/read iteration. Retry at the
+        // next safe point (flush tail or request completion).
+        conn.drainDeferred = true;
+        return;
+    }
+    conn.drainDeferred = false;
+    disarmIdleTimer(conn);
+    bool submittedAny = false;
+    while (!conn.pendingRequests.empty() &&
+           conn.streams.size() < kMaxClientStreams)
+    {
+        auto state = conn.pendingRequests.front();
+        conn.pendingRequests.pop_front();
+        if (state->done)
+            continue;
+        if (submitRequestOnConn(conn, state))
+            submittedAny = true;
+    }
+    if (!conn.pendingRequests.empty())
+        conn.drainDeferred = true;
+    // Pump what was just submitted. Skipped when nothing was
+    // submitted (e.g. still at the stream cap), which also keeps
+    // the flush-tail drain from recursing.
+    if (submittedAny)
+        requestClientFlush(conn);
+}
+
+void onRequestFinished(const std::shared_ptr<Http3ClientConn> &conn)
+{
+    if (!conn || conn->destroyed || conn->finished)
+        return;
+    drainPendingRequests(*conn, false);
+    maybeReturnToIdle(conn);
 }
 
 std::size_t responseBodyCap(const Http3Client::Impl *core)
@@ -695,10 +873,19 @@ void requestClientFlush(Http3ClientConn &conn)
         conn.writePending = false;
         (void)pumpClientConnection(conn);
     }
-    if (conn.fatalPending && conn.request)
+    if (conn.fatalPending)
     {
         conn.fatalPending = false;
-        failRequest(conn.request, "QUIC pump failure");
+        failAllRequests(conn, "QUIC pump failure");
+        if (auto self = conn.weak_from_this().lock())
+            destroyClientConnection(self);
+        return;
+    }
+    if (!conn.destroyed && !conn.finished && conn.drainDeferred &&
+        !conn.pumping && !conn.inRead)
+    {
+        conn.drainDeferred = false;
+        drainPendingRequests(conn, false);
     }
 }
 
@@ -750,8 +937,8 @@ void scheduleClientExpiry(Http3ClientConn &conn)
                     (rc < 0 && ngtcp2_err_is_fatal(rc) != 0))
                 {
                     LOG_TRACE << "Http3Client expiry teardown: " << rc;
-                    if (locked->request)
-                        failRequest(locked->request, "connection expiry");
+                    failAllRequests(*locked, "connection expiry");
+                    destroyClientConnection(locked);
                     return;
                 }
                 if (rc < 0)
@@ -843,65 +1030,31 @@ nghttp3_ssize clientReadRequestData(nghttp3_conn *conn,
     return 1;
 }
 
-int clientHandshakeCompleted(ngtcp2_conn *conn, void *userData)
+// Builds the header block for one request and submits it on a new
+// bidi stream of an already-bound connection. The request timeout
+// is armed here, at submit time, never at connect time. Returns
+// false when this request failed (already reported via failRequest);
+// per-request failures do not poison the pooled connection.
+bool submitRequestOnConn(Http3ClientConn &conn,
+                         const std::shared_ptr<Http3RequestState> &requestState)
 {
-    auto *qc = static_cast<Http3ClientConn *>(userData);
-    if (!qc || qc->destroyed || qc->finished || !qc->quicConn ||
-        !qc->http3Conn || qc->http3Bound)
-    {
-        return 0;
-    }
-    qc->handshakeDone = true;
-    int64_t controlId = 0;
-    int64_t qencId = 0;
-    int64_t qdecId = 0;
-    int rc = ngtcp2_conn_open_uni_stream(qc->quicConn, &controlId, nullptr);
-    if (rc != 0)
-    {
-        LOG_ERROR << "Http3Client open control stream failed: " << rc;
-        return NGTCP2_ERR_CALLBACK_FAILURE;
-    }
-    rc = nghttp3_conn_bind_control_stream(qc->http3Conn, controlId);
-    if (rc != 0)
-    {
-        LOG_ERROR << "Http3Client bind control stream failed: " << rc;
-        return NGTCP2_ERR_CALLBACK_FAILURE;
-    }
-    rc = ngtcp2_conn_open_uni_stream(qc->quicConn, &qencId, nullptr);
-    if (rc != 0)
-    {
-        LOG_ERROR << "Http3Client open QPACK encoder stream failed: " << rc;
-        return NGTCP2_ERR_CALLBACK_FAILURE;
-    }
-    rc = ngtcp2_conn_open_uni_stream(qc->quicConn, &qdecId, nullptr);
-    if (rc != 0)
-    {
-        LOG_ERROR << "Http3Client open QPACK decoder stream failed: " << rc;
-        return NGTCP2_ERR_CALLBACK_FAILURE;
-    }
-    rc = nghttp3_conn_bind_qpack_streams(qc->http3Conn, qencId, qdecId);
-    if (rc != 0)
-    {
-        LOG_ERROR << "Http3Client bind QPACK streams failed: " << rc;
-        return NGTCP2_ERR_CALLBACK_FAILURE;
-    }
-    qc->http3Bound = true;
-
-    auto requestState = qc->request;
-    if (!requestState || !requestState->req)
-    {
-        failRequest(requestState, "missing request at handshake");
-        return 0;
-    }
+    if (!requestState || requestState->done)
+        return false;
+    disarmIdleTimer(conn);
     const HttpRequestPtr &req = requestState->req;
+    if (!req)
+    {
+        failRequest(requestState, "missing request at submit");
+        return false;
+    }
     const char *methodToken = req->methodString();
     if (std::string_view(methodToken) == "UNKNOWN")
     {
         failRequest(requestState, "unknown request method");
-        return 0;
+        return false;
     }
     auto stream = std::make_shared<Http3StreamState>();
-    stream->conn = qc;
+    stream->conn = &conn;
     stream->requestState = requestState;
     stream->resp = std::make_shared<HttpResponseImpl>();
     const char *bodyData = req->bodyData();
@@ -1000,15 +1153,15 @@ int clientHandshakeCompleted(ngtcp2_conn *conn, void *userData)
     }
 
     int64_t streamId = -1;
-    rc = ngtcp2_conn_open_bidi_stream(qc->quicConn, &streamId, nullptr);
+    int rc = ngtcp2_conn_open_bidi_stream(conn.quicConn, &streamId, nullptr);
     if (rc != 0)
     {
         LOG_ERROR << "Http3Client open bidi stream failed: " << rc;
         failRequest(requestState, "open bidi stream failed");
-        return 0;
+        return false;
     }
     stream->streamId = streamId;
-    qc->streams.emplace(streamId, stream);
+    conn.streams.emplace(streamId, stream);
     nghttp3_data_reader dr{};
     const nghttp3_data_reader *drPtr = nullptr;
     if (!stream->reqBody.empty())
@@ -1016,17 +1169,70 @@ int clientHandshakeCompleted(ngtcp2_conn *conn, void *userData)
         dr.read_data = &clientReadRequestData;
         drPtr = &dr;
     }
-    rc = nghttp3_conn_submit_request(qc->http3Conn, streamId,
+    rc = nghttp3_conn_submit_request(conn.http3Conn, streamId,
                                      stream->nvs.data(), stream->nvs.size(),
                                      drPtr, stream.get());
     if (rc != 0)
     {
         LOG_ERROR << "Http3Client nghttp3_conn_submit_request failed: "
                   << rc;
-        qc->streams.erase(streamId);
+        conn.streams.erase(streamId);
         failRequest(requestState, "submit request failed");
+        return false;
+    }
+    armRequestTimeout(requestState);
+    return true;
+}
+
+int clientHandshakeCompleted(ngtcp2_conn *conn, void *userData)
+{
+    auto *qc = static_cast<Http3ClientConn *>(userData);
+    if (!qc || qc->destroyed || qc->finished || !qc->quicConn ||
+        !qc->http3Conn || qc->http3Bound)
+    {
         return 0;
     }
+    qc->handshakeDone = true;
+    int64_t controlId = 0;
+    int64_t qencId = 0;
+    int64_t qdecId = 0;
+    int rc = ngtcp2_conn_open_uni_stream(qc->quicConn, &controlId, nullptr);
+    if (rc != 0)
+    {
+        LOG_ERROR << "Http3Client open control stream failed: " << rc;
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+    rc = nghttp3_conn_bind_control_stream(qc->http3Conn, controlId);
+    if (rc != 0)
+    {
+        LOG_ERROR << "Http3Client bind control stream failed: " << rc;
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+    rc = ngtcp2_conn_open_uni_stream(qc->quicConn, &qencId, nullptr);
+    if (rc != 0)
+    {
+        LOG_ERROR << "Http3Client open QPACK encoder stream failed: " << rc;
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+    rc = ngtcp2_conn_open_uni_stream(qc->quicConn, &qdecId, nullptr);
+    if (rc != 0)
+    {
+        LOG_ERROR << "Http3Client open QPACK decoder stream failed: " << rc;
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+    rc = nghttp3_conn_bind_qpack_streams(qc->http3Conn, qencId, qdecId);
+    if (rc != 0)
+    {
+        LOG_ERROR << "Http3Client bind QPACK streams failed: " << rc;
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+    qc->http3Bound = true;
+
+    // Submit every queued request now that the connection is bound.
+    // Forced: this runs inside the handshake callback, the same
+    // context the previous single-request submission ran in.
+    drainPendingRequests(*qc, true);
+    requestClientFlush(*qc);
     return 0;
 }
 
@@ -1326,6 +1532,15 @@ int clientStreamClose(nghttp3_conn *conn,
     {
         failRequest(state->requestState,
                     "stream closed before response completed");
+    }
+    if (!qc->destroyed && !qc->finished)
+    {
+        // A stream slot freed up. Defer the actual submit to the
+        // flush tail / completion path instead of submitting from
+        // inside nghttp3 stream processing.
+        qc->drainDeferred = true;
+        if (auto self = qc->weak_from_this().lock())
+            maybeReturnToIdle(self);
     }
     return 0;
 }
@@ -1685,7 +1900,38 @@ int clientShutdown(nghttp3_conn *conn, int64_t id, void *connUserData)
     if (!qc)
         return 0;
     qc->peerGoaway = true;
+    qc->peerGoawayId = id;
     LOG_TRACE << "Http3Client peer GOAWAY id=" << id;
+    if (qc->destroyed || qc->finished)
+        return 0;
+    auto self = qc->weak_from_this().lock();
+    if (self && self->core && !self->poolKey.empty())
+    {
+        auto it = self->core->reusableConns.find(self->poolKey);
+        if (it != self->core->reusableConns.end() && it->second == self)
+            self->core->reusableConns.erase(it);
+    }
+    // Queued (never submitted) requests can never be served now.
+    failPendingRequests(*qc, "peer GOAWAY");
+    if (id != NGHTTP3_SHUTDOWN_NOTICE_PUSH_ID)
+    {
+        // Streams above the last processed id are refused by the
+        // peer; streams at or below it may still complete.
+        std::vector<std::shared_ptr<Http3RequestState>> refused;
+        for (auto &kv : qc->streams)
+        {
+            if (kv.first > id && kv.second && kv.second->requestState &&
+                !kv.second->requestState->done)
+                refused.push_back(kv.second->requestState);
+        }
+        for (auto &state : refused)
+        {
+            state->conn.reset();
+            failRequest(state, "peer GOAWAY");
+        }
+    }
+    if (self && qc->streams.empty() && qc->pendingRequests.empty())
+        destroyClientConnection(self);
     return 0;
 }
 
@@ -1730,14 +1976,14 @@ void handleClientDatagram(const std::shared_ptr<Http3ClientConn> &conn,
     }
     if (readRc == NGTCP2_ERR_DROP_CONN || readRc == NGTCP2_ERR_RETRY)
     {
-        if (conn->request)
-            failRequest(conn->request, "connection dropped");
+        failAllRequests(*conn, "connection dropped");
+        destroyClientConnection(conn);
         return;
     }
     LOG_TRACE << "Http3Client ngtcp2_conn_read_pkt failed: " << readRc;
     (void)writeClientConnectionClose(*conn, readRc);
-    if (conn->request)
-        failRequest(conn->request, "packet processing failed");
+    failAllRequests(*conn, "packet processing failed");
+    destroyClientConnection(conn);
 }
 
 void onClientUdpReadable(const std::weak_ptr<Http3ClientConn> &weakConn)
@@ -1796,8 +2042,7 @@ void onClientUdpReadable(const std::weak_ptr<Http3ClientConn> &weakConn)
         }
         handleClientDatagram(conn, conn->recvBuf.data(),
                              static_cast<std::size_t>(n), ecn);
-        if (conn->destroyed || conn->finished ||
-            (conn->request && conn->request->done))
+        if (conn->destroyed || conn->finished)
         {
             break;
         }
@@ -1826,7 +2071,8 @@ void armRequestTimeout(const std::shared_ptr<Http3RequestState> &state)
 }
 
 void startClientConnection(const std::shared_ptr<Http3RequestState> &state,
-                           const trantor::InetAddress &addr)
+                           const trantor::InetAddress &addr,
+                           const std::string &poolKey)
 {
 #if !defined(__linux__)
     (void)state;
@@ -1871,9 +2117,11 @@ void startClientConnection(const std::shared_ptr<Http3RequestState> &state,
     conn->fd = fd;
     conn->connId = core->nextConnId++;
     conn->peerAddr = addr;
-    conn->request = state;
+    conn->poolKey = poolKey;
+    conn->pendingRequests.push_back(state);
     state->conn = conn;
     core->conns.emplace(conn->connId, conn);
+    core->reusableConns[poolKey] = conn;
     {
         sockaddr_storage local{};
         socklen_t localLen = sizeof(local);
@@ -1881,7 +2129,7 @@ void startClientConnection(const std::shared_ptr<Http3RequestState> &state,
                           &localLen) < 0 ||
             localLen == 0 || localLen > sizeof(conn->localRaw))
         {
-            failRequest(state, "UDP local address lookup failed");
+            failPendingRequests(*conn, "UDP local address lookup failed");
             return;
         }
         std::memcpy(conn->localRaw, &local, localLen);
@@ -1953,7 +2201,7 @@ void startClientConnection(const std::shared_ptr<Http3RequestState> &state,
         LOG_ERROR << "Http3Client TLS credentials setup failed: " << rc;
         if (cred != nullptr)
             gnutls_certificate_free_credentials(cred);
-        failRequest(state, "TLS credentials setup failed");
+        failPendingRequests(*conn, "TLS credentials setup failed");
         return;
     }
 
@@ -1962,7 +2210,7 @@ void startClientConnection(const std::shared_ptr<Http3RequestState> &state,
     if (rc < 0 || tls == nullptr)
     {
         LOG_ERROR << "Http3Client gnutls_init failed: " << rc;
-        failRequest(state, "TLS session init failed");
+        failPendingRequests(*conn, "TLS session init failed");
         return;
     }
     conn->tlsSession = tls;
@@ -1981,7 +2229,7 @@ void startClientConnection(const std::shared_ptr<Http3RequestState> &state,
     if (rc < 0)
     {
         LOG_ERROR << "Http3Client setting TLS priority failed: " << rc;
-        failRequest(state, "TLS priority setup failed");
+        failPendingRequests(*conn, "TLS priority setup failed");
         return;
     }
     {
@@ -1993,7 +2241,7 @@ void startClientConnection(const std::shared_ptr<Http3RequestState> &state,
         if (rc < 0)
         {
             LOG_ERROR << "Http3Client setting ALPN failed: " << rc;
-            failRequest(state, "TLS ALPN setup failed");
+            failPendingRequests(*conn, "TLS ALPN setup failed");
             return;
         }
     }
@@ -2003,14 +2251,14 @@ void startClientConnection(const std::shared_ptr<Http3RequestState> &state,
     if (rc < 0)
     {
         LOG_ERROR << "Http3Client setting SNI failed: " << rc;
-        failRequest(state, "TLS SNI setup failed");
+        failPendingRequests(*conn, "TLS SNI setup failed");
         return;
     }
     rc = gnutls_credentials_set(tls, GNUTLS_CRD_CERTIFICATE, cred);
     if (rc < 0)
     {
         LOG_ERROR << "Http3Client setting credentials failed: " << rc;
-        failRequest(state, "TLS credentials attach failed");
+        failPendingRequests(*conn, "TLS credentials attach failed");
         return;
     }
     rc = ngtcp2_crypto_gnutls_configure_client_session(tls);
@@ -2018,7 +2266,7 @@ void startClientConnection(const std::shared_ptr<Http3RequestState> &state,
     {
         LOG_ERROR << "Http3Client configuring GnuTLS QUIC session failed: "
                   << rc;
-        failRequest(state, "TLS QUIC session setup failed");
+        failPendingRequests(*conn, "TLS QUIC session setup failed");
         return;
     }
 
@@ -2105,7 +2353,8 @@ void startClientConnection(const std::shared_ptr<Http3RequestState> &state,
     ngtcp2_cid scid{};
     if (!fillRandom(dcid.data, kDcidLen) || !fillRandom(scid.data, kScidLen))
     {
-        failRequest(state, "entropy failure generating connection ids");
+        failPendingRequests(*conn,
+                            "entropy failure generating connection ids");
         return;
     }
     dcid.datalen = kDcidLen;
@@ -2118,7 +2367,7 @@ void startClientConnection(const std::shared_ptr<Http3RequestState> &state,
     {
         LOG_ERROR << "Http3Client ngtcp2_conn_client_new failed: " << rc;
         conn->quicConn = nullptr;
-        failRequest(state, "QUIC connection creation failed");
+        failPendingRequests(*conn, "QUIC connection creation failed");
         return;
     }
     ngtcp2_conn_set_tls_native_handle(conn->quicConn, tls);
@@ -2159,15 +2408,96 @@ void startClientConnection(const std::shared_ptr<Http3RequestState> &state,
     {
         LOG_ERROR << "Http3Client nghttp3_conn_client_new failed: " << rc;
         conn->http3Conn = nullptr;
-        failRequest(state, "HTTP/3 connection creation failed");
+        failPendingRequests(*conn, "HTTP/3 connection creation failed");
         return;
     }
     nghttp3_conn_set_max_client_streams_bidi(conn->http3Conn, 16);
     nghttp3_conn_set_max_concurrent_streams(conn->http3Conn, 16);
 
-    armRequestTimeout(state);
+    // No request timeout here: timeouts arm at submit time in
+    // submitRequestOnConn. requestClientFlush kicks the handshake.
     requestClientFlush(*conn);
 #endif
+}
+
+// Origin key for the reusable-connection map: host-for-verify
+// (the SNI identity the certificate was verified against), port,
+// and the full TLS policy fingerprint. Connections are never
+// reused across a different key, hence never across SNI or policy
+// changes. The peer IP is deliberately not part of the key: a
+// pooled connection stays pinned to the address it connected to,
+// matching standard connection-pool semantics.
+std::string poolKeyFor(const trantor::TLSPolicyPtr &policy,
+                       const Http3RequestState &state)
+{
+    std::string key = policy->getHostname().empty() ? state.host
+                                                     : policy->getHostname();
+    key.push_back('\x1f');
+    key += std::to_string(state.port);
+    key.push_back('\x1f');
+    key.push_back(policy->getValidate() ? 'v' : 'n');
+    key.push_back('\x1f');
+    key += policy->getCaPath();
+    key.push_back('\x1f');
+    key += policy->getCertPath();
+    key.push_back('\x1f');
+    key += policy->getKeyPath();
+    key.push_back('\x1f');
+    key.push_back(policy->getUseSystemCertStore() ? 's' : 'n');
+    for (const auto &cmd : policy->getConfCmds())
+    {
+        key.push_back('\x1f');
+        key += cmd.first;
+        key.push_back('=');
+        key += cmd.second;
+    }
+    return key;
+}
+
+// Loop-thread entry point after DNS resolution: reuse a pooled
+// connection for the origin when one is usable, otherwise create
+// a new one. Requests landing on a connecting or stream-saturated
+// connection queue in pendingRequests and are submitted by
+// drainPendingRequests at handshake completion / stream close.
+void dispatchRequestOnLoop(const std::shared_ptr<Http3RequestState> &state,
+                           const trantor::InetAddress &addr)
+{
+    auto core = state->core;
+    if (!core || core->destroyed || !core->loop)
+    {
+        failRequest(state, "client is shutting down");
+        return;
+    }
+    trantor::TLSPolicyPtr policy = core->tlsPolicy;
+    if (!policy)
+        policy = trantor::TLSPolicy::defaultClientPolicy(state->host);
+    const std::string key = poolKeyFor(policy, *state);
+    auto it = core->reusableConns.find(key);
+    if (it != core->reusableConns.end())
+    {
+        auto conn = it->second;
+        if (conn && !conn->destroyed && !conn->finished &&
+            !conn->peerGoaway && conn->quicConn)
+        {
+            disarmIdleTimer(*conn);
+            state->conn = conn;
+            if (conn->http3Bound &&
+                conn->streams.size() < kMaxClientStreams)
+            {
+                submitRequestOnConn(*conn, state);
+                requestClientFlush(*conn);
+            }
+            else
+            {
+                conn->pendingRequests.push_back(state);
+                if (conn->http3Bound)
+                    conn->drainDeferred = true;
+            }
+            return;
+        }
+        core->reusableConns.erase(it);
+    }
+    startClientConnection(state, addr, key);
 }
 
 void startScheduledRequest(const std::shared_ptr<Http3RequestState> &state)
@@ -2211,10 +2541,12 @@ void startScheduledRequest(const std::shared_ptr<Http3RequestState> &state)
             if (lockedCore->loop && !lockedCore->loop->isInLoopThread())
             {
                 lockedCore->loop->runInLoop(
-                    [state, resolved]() { startClientConnection(state, resolved); });
+                    [state, resolved]() {
+                        dispatchRequestOnLoop(state, resolved);
+                    });
                 return;
             }
-            startClientConnection(state, resolved);
+            dispatchRequestOnLoop(state, resolved);
         });
 }
 
@@ -2256,12 +2588,13 @@ Http3Client::~Http3Client()
         conns.push_back(kv.second);
     for (auto &conn : conns)
     {
-        if (conn && conn->request)
-            failRequest(conn->request, "Http3Client destroyed");
+        if (conn)
+            failAllRequests(*conn, "Http3Client destroyed");
     }
     for (auto &conn : conns)
         destroyClientConnection(conn);
     core->conns.clear();
+    core->reusableConns.clear();
     impl_.reset();
 }
 

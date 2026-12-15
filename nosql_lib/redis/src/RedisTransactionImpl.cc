@@ -214,6 +214,122 @@ void RedisTransactionImpl::execCommandAsync(
     }
 }
 
+void RedisTransactionImpl::execCommandsBatch(
+    const std::vector<std::vector<std::string>> &commands,
+    RedisBatchResultCallback &&resultCallback,
+    RedisBatchExceptionCallback &&exceptionCallback)
+{
+    if (commands.empty())
+    {
+        return;
+    }
+    auto failAll = [&exceptionCallback, &commands](
+                       const RedisException &error) {
+        if (exceptionCallback)
+        {
+            for (size_t i = 0; i < commands.size(); ++i)
+            {
+                exceptionCallback(i, error);
+            }
+        }
+    };
+    if (isExecutedOrCancelled_.load())
+    {
+        failAll(RedisException(RedisErrorCode::kTransactionCancelled,
+                               "Transaction was cancelled"));
+        return;
+    }
+    if (drogon::internal::deadlineExpired(
+            drogon::internal::currentQueryDeadline()))
+    {
+        failAll(RedisException(
+            RedisErrorCode::kTimeout,
+            "Command deadline exceeded before dispatch"));
+        return;
+    }
+    struct SeqState
+    {
+        std::vector<std::vector<std::string>> commands;
+        RedisBatchResultCallback resultCallback;
+        RedisBatchExceptionCallback exceptionCallback;
+        std::function<void(size_t)> step;
+    };
+    auto state = std::make_shared<SeqState>();
+    state->commands = commands;
+    state->resultCallback = std::move(resultCallback);
+    state->exceptionCallback = std::move(exceptionCallback);
+    auto selfPtr = shared_from_this();
+    auto failFrom = [state](size_t index, const RedisException &error) {
+        state->step = nullptr;
+        if (state->exceptionCallback)
+        {
+            for (size_t j = index; j < state->commands.size(); ++j)
+            {
+                state->exceptionCallback(j, error);
+            }
+        }
+    };
+    state->step = [this, selfPtr, state, failFrom](size_t index) mutable {
+        if (index >= state->commands.size())
+        {
+            state->step = nullptr;
+            return;
+        }
+        if (drogon::internal::deadlineExpired(
+                drogon::internal::currentQueryDeadline()))
+        {
+            failFrom(index,
+                     RedisException(
+                         RedisErrorCode::kTimeout,
+                         "Command deadline exceeded before dispatch"));
+            return;
+        }
+        std::string formatted;
+        try
+        {
+            if (state->commands[index].empty())
+            {
+                throw RedisException(RedisErrorCode::kInternalError,
+                                     "empty redis batch command");
+            }
+            formatted =
+                RedisConnection::formatArgvCommand(state->commands[index]);
+        }
+        catch (const RedisException &e)
+        {
+            failFrom(index, e);
+            return;
+        }
+        catch (...)
+        {
+            failFrom(index,
+                     RedisException(RedisErrorCode::kInternalError,
+                                    "failed to format redis batch command"));
+            return;
+        }
+        const bool isEndCommand = isTransactionEndCommand(
+            state->commands[index].front());
+        connPtr_->sendFormattedCommand(
+            std::move(formatted),
+            [state, index](const RedisResult &result) {
+                if (state->resultCallback)
+                {
+                    state->resultCallback(index, result);
+                }
+                if (state->step)
+                {
+                    state->step(index + 1);
+                }
+            },
+            [selfPtr, isEndCommand, state, index, failFrom](
+                const RedisException &error) {
+                selfPtr->handleCommandError(isEndCommand, error);
+                failFrom(index, error);
+            });
+    };
+    state->step(0);
+}
+
 void RedisTransactionImpl::doBegin()
 {
     assert(!isExecutedOrCancelled_.load());

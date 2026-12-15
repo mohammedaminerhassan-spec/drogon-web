@@ -121,6 +121,16 @@ class DROGON_EXPORT SseEmitter
         // The probe runs under the emitter lock: it must be cheap and
         // must not call back into this emitter. Exceptions thrown by
         // the probe are treated as zero pending bytes.
+        //
+        // When no probe is set, bindStream() auto-installs one from
+        // the bound ResponseStream (SPEC-D). Capability rule: a
+        // stream proves it can report its queue only by reporting a
+        // non-zero count; until then the auto-probe contributes 0,
+        // which is exactly the legacy no-probe behavior and never
+        // claims the underlying queue is empty. Once proven, 0 is a
+        // trusted empty report. An explicitly set probe (here or via
+        // setPendingBytesProbe) always takes precedence and disables
+        // auto-installation for that bind.
         std::function<std::size_t()> pendingBytesProbe;
         Options(std::size_t highWaterMarkBytesValue = 64 * 1024)
             : highWaterMarkBytes(highWaterMarkBytesValue)
@@ -163,6 +173,14 @@ class DROGON_EXPORT SseEmitter
     bool writeFrame(std::string frame);
     bool flushLocked();
     std::size_t underlyingPendingBytesLocked() const;
+
+    struct StreamProbeState
+    {
+        ResponseStream *stream{nullptr};
+        bool proven{false};
+    };
+    std::shared_ptr<StreamProbeState> autoProbeState_;
+    bool autoProbeInstalled_{false};
 
     Sink sink_;
     ResponseStreamPtr stream_;

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <functional>
+#include <memory>
+#include <optional>
 #include <tuple>
 
 #ifdef __cpp_impl_coroutine
@@ -68,10 +70,29 @@ class CoroMapper : public Mapper<T>
 
     inline internal::MapperAwaiter<T> findByPrimaryKey(const TraitsPKType &key)
     {
+        return findByPrimaryKeyImpl(key, std::nullopt);
+    }
+    inline internal::MapperAwaiter<T> findByPrimaryKey(const TraitsPKType &key,
+                                                       Deadline deadline)
+    {
+        return findByPrimaryKeyImpl(key, deadline);
+    }
+
+  private:
+    inline internal::MapperAwaiter<T> findByPrimaryKeyImpl(
+        const TraitsPKType &key,
+        std::optional<Deadline> deadline)
+    {
         if constexpr (!std::is_same_v<typename T::PrimaryKeyType, void>)
         {
-            auto lb = [this, key](SingleRowCallback &&callback,
-                                  ExceptPtrCallback &&errCallback) mutable {
+            auto lb = [this, key, deadline](SingleRowCallback &&callback,
+                                            ExceptPtrCallback &&errCallback) mutable {
+                auto deadlineGuard =
+                    deadline ? std::make_unique<
+                                   drogon::internal::ScopedQueryDeadline>(
+                                   *deadline)
+                             : nullptr;
+                (void)deadlineGuard;
                 static_assert(!std::is_same_v<typename T::PrimaryKeyType, void>,
                               "No primary key in the table!");
                 static_assert(
@@ -118,6 +139,8 @@ class CoroMapper : public Mapper<T>
             abort();
         }
     }
+
+  public:
     CoroMapper<T> &limit(size_t limit)
     {
         Mapper<T>::limit(limit);
@@ -175,12 +198,34 @@ class CoroMapper : public Mapper<T>
     {
         return findBy(Criteria());
     }
+    inline internal::MapperAwaiter<std::vector<T>> findAll(Deadline deadline)
+    {
+        return findBy(Criteria(), deadline);
+    }
 
     inline internal::MapperAwaiter<size_t> count(
         const Criteria &criteria = Criteria())
     {
-        auto lb = [this, criteria](CountCallback &&callback,
-                                   ExceptPtrCallback &&errCallback) {
+        return countImpl(criteria, std::nullopt);
+    }
+    inline internal::MapperAwaiter<size_t> count(const Criteria &criteria,
+                                                 Deadline deadline)
+    {
+        return countImpl(criteria, deadline);
+    }
+
+  private:
+    inline internal::MapperAwaiter<size_t> countImpl(
+        const Criteria &criteria,
+        std::optional<Deadline> deadline)
+    {
+        auto lb = [this, criteria, deadline](CountCallback &&callback,
+                                             ExceptPtrCallback &&errCallback) {
+            auto deadlineGuard =
+                deadline ? std::make_unique<
+                               drogon::internal::ScopedQueryDeadline>(*deadline)
+                         : nullptr;
+            (void)deadlineGuard;
             std::string sql = "select count(*) from ";
             sql += T::tableName;
             sql += this->joinString_;
@@ -204,10 +249,29 @@ class CoroMapper : public Mapper<T>
         return internal::MapperAwaiter<size_t>(std::move(lb));
     }
 
+  public:
     inline internal::MapperAwaiter<T> findOne(const Criteria &criteria)
     {
-        auto lb = [this, criteria](SingleRowCallback &&callback,
-                                   ExceptPtrCallback &&errCallback) {
+        return findOneImpl(criteria, std::nullopt);
+    }
+    inline internal::MapperAwaiter<T> findOne(const Criteria &criteria,
+                                              Deadline deadline)
+    {
+        return findOneImpl(criteria, deadline);
+    }
+
+  private:
+    inline internal::MapperAwaiter<T> findOneImpl(
+        const Criteria &criteria,
+        std::optional<Deadline> deadline)
+    {
+        auto lb = [this, criteria, deadline](SingleRowCallback &&callback,
+                                             ExceptPtrCallback &&errCallback) {
+            auto deadlineGuard =
+                deadline ? std::make_unique<
+                               drogon::internal::ScopedQueryDeadline>(*deadline)
+                         : nullptr;
+            (void)deadlineGuard;
             std::string sql = "select * from ";
             sql += T::tableName;
             sql += this->joinString_;
@@ -265,11 +329,31 @@ class CoroMapper : public Mapper<T>
         return internal::MapperAwaiter<T>(std::move(lb));
     }
 
+  public:
     inline internal::MapperAwaiter<std::vector<T>> findBy(
         const Criteria &criteria)
     {
-        auto lb = [this, criteria](MultipleRowsCallback &&callback,
-                                   ExceptPtrCallback &&errCallback) {
+        return findByImpl(criteria, std::nullopt);
+    }
+    inline internal::MapperAwaiter<std::vector<T>> findBy(
+        const Criteria &criteria,
+        Deadline deadline)
+    {
+        return findByImpl(criteria, deadline);
+    }
+
+  private:
+    inline internal::MapperAwaiter<std::vector<T>> findByImpl(
+        const Criteria &criteria,
+        std::optional<Deadline> deadline)
+    {
+        auto lb = [this, criteria, deadline](MultipleRowsCallback &&callback,
+                                             ExceptPtrCallback &&errCallback) {
+            auto deadlineGuard =
+                deadline ? std::make_unique<
+                               drogon::internal::ScopedQueryDeadline>(*deadline)
+                         : nullptr;
+            (void)deadlineGuard;
             std::string sql = "select * from ";
             sql += T::tableName;
             sql += this->joinString_;
@@ -319,10 +403,28 @@ class CoroMapper : public Mapper<T>
         return internal::MapperAwaiter<std::vector<T>>(std::move(lb));
     }
 
+  public:
     inline internal::MapperAwaiter<T> insert(const T &obj)
     {
-        auto lb = [this, obj](SingleRowCallback &&callback,
-                              ExceptPtrCallback &&errCallback) {
+        return insertImpl(obj, std::nullopt);
+    }
+    inline internal::MapperAwaiter<T> insert(const T &obj, Deadline deadline)
+    {
+        return insertImpl(obj, deadline);
+    }
+
+  private:
+    inline internal::MapperAwaiter<T> insertImpl(
+        const T &obj,
+        std::optional<Deadline> deadline)
+    {
+        auto lb = [this, obj, deadline](SingleRowCallback &&callback,
+                                        ExceptPtrCallback &&errCallback) {
+            auto deadlineGuard =
+                deadline ? std::make_unique<
+                               drogon::internal::ScopedQueryDeadline>(*deadline)
+                         : nullptr;
+            (void)deadlineGuard;
             this->clear();
             bool needSelection = false;
             auto binder = *(this->client_)
@@ -333,6 +435,7 @@ class CoroMapper : public Mapper<T>
                        callback = std::move(callback),
                        obj,
                        needSelection,
+                       deadline,
                        errCallback](const Result &r) {
                 assert(r.affectedRows() == 1);
                 if (client->type() == ClientType::PostgreSQL)
@@ -354,6 +457,12 @@ class CoroMapper : public Mapper<T>
                     newObj.updateId(id);
                     if (needSelection)
                     {
+                        auto innerDeadlineGuard =
+                            deadline ? std::make_unique<
+                                           drogon::internal::ScopedQueryDeadline>(
+                                           *deadline)
+                                     : nullptr;
+                        (void)innerDeadlineGuard;
                         auto tmp = Mapper<T>(client);
                         tmp.findByPrimaryKey(
                             newObj.getPrimaryKey(),
@@ -374,10 +483,29 @@ class CoroMapper : public Mapper<T>
         return internal::MapperAwaiter<T>(std::move(lb));
     }
 
+  public:
     inline internal::MapperAwaiter<size_t> update(const T &obj)
     {
-        auto lb = [this, obj](CountCallback &&callback,
-                              ExceptPtrCallback &&errCallback) {
+        return updateImpl(obj, std::nullopt);
+    }
+    inline internal::MapperAwaiter<size_t> update(const T &obj,
+                                                  Deadline deadline)
+    {
+        return updateImpl(obj, deadline);
+    }
+
+  private:
+    inline internal::MapperAwaiter<size_t> updateImpl(
+        const T &obj,
+        std::optional<Deadline> deadline)
+    {
+        auto lb = [this, obj, deadline](CountCallback &&callback,
+                                        ExceptPtrCallback &&errCallback) {
+            auto deadlineGuard =
+                deadline ? std::make_unique<
+                               drogon::internal::ScopedQueryDeadline>(*deadline)
+                         : nullptr;
+            (void)deadlineGuard;
             this->clear();
             static_assert(!std::is_same_v<typename T::PrimaryKeyType, void>,
                           "No primary key in the table!");
@@ -411,10 +539,83 @@ class CoroMapper : public Mapper<T>
         return internal::MapperAwaiter<size_t>(std::move(lb));
     }
 
+  public:
     template <typename... TupleArgs, typename... Arguments>
     inline internal::MapperAwaiter<size_t> updateBy(
         const std::tuple<TupleArgs...> &colNames,
         const Criteria &criteria,
+        Arguments &&...args)
+    {
+        return updateByTupleImpl(colNames,
+                                 criteria,
+                                 std::nullopt,
+                                 std::forward<Arguments>(args)...);
+    }
+    template <typename... TupleArgs, typename... Arguments>
+    inline internal::MapperAwaiter<size_t> updateBy(
+        const std::tuple<TupleArgs...> &colNames,
+        const Criteria &criteria,
+        Deadline deadline,
+        Arguments &&...args)
+    {
+        return updateByTupleImpl(colNames,
+                                 criteria,
+                                 deadline,
+                                 std::forward<Arguments>(args)...);
+    }
+    template <typename... Arguments>
+    inline internal::MapperAwaiter<size_t> updateBy(
+        const std::vector<std::string> &colNames,
+        const Criteria &criteria,
+        Arguments &&...args)
+    {
+        return updateByImpl(colNames,
+                            criteria,
+                            std::nullopt,
+                            std::forward<Arguments>(args)...);
+    }
+    template <typename... Arguments>
+    inline internal::MapperAwaiter<size_t> updateBy(
+        const std::vector<std::string> &colNames,
+        const Criteria &criteria,
+        Deadline deadline,
+        Arguments &&...args)
+    {
+        return updateByImpl(colNames,
+                            criteria,
+                            deadline,
+                            std::forward<Arguments>(args)...);
+    }
+    template <typename... Arguments>
+    inline internal::MapperAwaiter<size_t> increment(
+        const std::vector<std::string> &colNames,
+        const Criteria &criteria,
+        Arguments... args)
+    {
+        return incrementImpl(colNames,
+                             criteria,
+                             std::nullopt,
+                             std::forward<Arguments>(args)...);
+    }
+    template <typename... Arguments>
+    inline internal::MapperAwaiter<size_t> increment(
+        const std::vector<std::string> &colNames,
+        const Criteria &criteria,
+        Deadline deadline,
+        Arguments... args)
+    {
+        return incrementImpl(colNames,
+                             criteria,
+                             deadline,
+                             std::forward<Arguments>(args)...);
+    }
+
+  private:
+    template <typename... TupleArgs, typename... Arguments>
+    inline internal::MapperAwaiter<size_t> updateByTupleImpl(
+        const std::tuple<TupleArgs...> &colNames,
+        const Criteria &criteria,
+        std::optional<Deadline> deadline,
         Arguments &&...args)
     {
         static_assert(sizeof...(args) > 0);
@@ -433,13 +634,15 @@ class CoroMapper : public Mapper<T>
 
         return updateByHelper(std::move(sql),
                               criteria,
+                              deadline,
                               std::forward<Arguments>(args)...);
     }
 
     template <typename... Arguments>
-    internal::MapperAwaiter<size_t> updateBy(
+    internal::MapperAwaiter<size_t> updateByImpl(
         const std::vector<std::string> &colNames,
         const Criteria &criteria,
+        std::optional<Deadline> deadline,
         Arguments &&...args)
     {
         static_assert(sizeof...(args) > 0);
@@ -457,13 +660,15 @@ class CoroMapper : public Mapper<T>
 
         return updateByHelper(std::move(sql),
                               criteria,
+                              deadline,
                               std::forward<Arguments>(args)...);
     }
 
     template <typename... Arguments>
-    inline internal::MapperAwaiter<size_t> increment(
+    inline internal::MapperAwaiter<size_t> incrementImpl(
         const std::vector<std::string> &colNames,
         const Criteria &criteria,
+        std::optional<Deadline> deadline,
         Arguments... args)
     {
         static_assert(sizeof...(args) > 0);
@@ -494,21 +699,30 @@ class CoroMapper : public Mapper<T>
 
         return updateByHelper(std::move(sql),
                               criteria,
+                              deadline,
                               std::forward<Arguments>(args)...);
     }
 
   private:
     template <typename... Arguments>
-    internal::MapperAwaiter<size_t> updateByHelper(std::string &&sql,
-                                                   const Criteria &criteria,
-                                                   Arguments &&...args)
+    internal::MapperAwaiter<size_t> updateByHelper(
+        std::string &&sql,
+        const Criteria &criteria,
+        std::optional<Deadline> deadline,
+        Arguments &&...args)
     {
         auto lb = [this,
                    sql = std::move(sql),
                    criteria,
+                   deadline,
                    ... args = std::forward<Arguments>(
                        args)](CountCallback &&callback,
                               ExceptPtrCallback &&errCallback) mutable {
+            auto deadlineGuard =
+                deadline ? std::make_unique<
+                               drogon::internal::ScopedQueryDeadline>(*deadline)
+                         : nullptr;
+            (void)deadlineGuard;
             this->clear();
 
             if (criteria)
@@ -533,8 +747,26 @@ class CoroMapper : public Mapper<T>
   public:
     inline internal::MapperAwaiter<size_t> deleteOne(const T &obj)
     {
-        auto lb = [this, obj](CountCallback &&callback,
-                              ExceptPtrCallback &&errCallback) {
+        return deleteOneImpl(obj, std::nullopt);
+    }
+    inline internal::MapperAwaiter<size_t> deleteOne(const T &obj,
+                                                     Deadline deadline)
+    {
+        return deleteOneImpl(obj, deadline);
+    }
+
+  private:
+    inline internal::MapperAwaiter<size_t> deleteOneImpl(
+        const T &obj,
+        std::optional<Deadline> deadline)
+    {
+        auto lb = [this, obj, deadline](CountCallback &&callback,
+                                        ExceptPtrCallback &&errCallback) {
+            auto deadlineGuard =
+                deadline ? std::make_unique<
+                               drogon::internal::ScopedQueryDeadline>(*deadline)
+                         : nullptr;
+            (void)deadlineGuard;
             this->clear();
             static_assert(!std::is_same_v<typename T::PrimaryKeyType, void>,
                           "No primary key in the table!");
@@ -555,10 +787,29 @@ class CoroMapper : public Mapper<T>
         return internal::MapperAwaiter<size_t>(std::move(lb));
     }
 
+  public:
     inline internal::MapperAwaiter<size_t> deleteBy(const Criteria &criteria)
     {
-        auto lb = [this, criteria](CountCallback &&callback,
-                                   ExceptPtrCallback &&errCallback) {
+        return deleteByImpl(criteria, std::nullopt);
+    }
+    inline internal::MapperAwaiter<size_t> deleteBy(const Criteria &criteria,
+                                                    Deadline deadline)
+    {
+        return deleteByImpl(criteria, deadline);
+    }
+
+  private:
+    inline internal::MapperAwaiter<size_t> deleteByImpl(
+        const Criteria &criteria,
+        std::optional<Deadline> deadline)
+    {
+        auto lb = [this, criteria, deadline](CountCallback &&callback,
+                                             ExceptPtrCallback &&errCallback) {
+            auto deadlineGuard =
+                deadline ? std::make_unique<
+                               drogon::internal::ScopedQueryDeadline>(*deadline)
+                         : nullptr;
+            (void)deadlineGuard;
             this->clear();
             static_assert(!std::is_same_v<typename T::PrimaryKeyType, void>,
                           "No primary key in the table!");
@@ -585,8 +836,23 @@ class CoroMapper : public Mapper<T>
         return internal::MapperAwaiter<size_t>(std::move(lb));
     }
 
+  public:
     inline internal::MapperAwaiter<size_t> deleteByPrimaryKey(
         const TraitsPKType &key)
+    {
+        return deleteByPrimaryKeyImpl(key, std::nullopt);
+    }
+    inline internal::MapperAwaiter<size_t> deleteByPrimaryKey(
+        const TraitsPKType &key,
+        Deadline deadline)
+    {
+        return deleteByPrimaryKeyImpl(key, deadline);
+    }
+
+  private:
+    inline internal::MapperAwaiter<size_t> deleteByPrimaryKeyImpl(
+        const TraitsPKType &key,
+        std::optional<Deadline> deadline)
     {
         static_assert(!std::is_same_v<typename T::PrimaryKeyType, void>,
                       "No primary key in the table!");
@@ -595,8 +861,13 @@ class CoroMapper : public Mapper<T>
             "No function member named sqlForDeletingByPrimaryKey, please "
             "make sure that the model class is generated by the latest "
             "version of drogon_ctl");
-        auto lb = [this, key](CountCallback &&callback,
-                              ExceptPtrCallback &&errCallback) {
+        auto lb = [this, key, deadline](CountCallback &&callback,
+                                        ExceptPtrCallback &&errCallback) {
+            auto deadlineGuard =
+                deadline ? std::make_unique<
+                               drogon::internal::ScopedQueryDeadline>(*deadline)
+                         : nullptr;
+            (void)deadlineGuard;
             this->clear();
             auto binder = *(this->client_) << T::sqlForDeletingByPrimaryKey();
             this->outputPrimaryKeyToBinder(key, binder);

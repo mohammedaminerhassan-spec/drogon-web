@@ -445,6 +445,40 @@ void WebSocketConnectionImpl::sendWsData(const char *msg,
         tcpConnectionPtr_->sendv(std::move(slices));
         return;
     }
+    if (!tcpConnectionPtr_->isSSLConnection())
+    {
+        // Masked gather: header slice plus the masked payload in the
+        // reused scratch. Lifetime proof against
+        // TcpConnectionImpl::sendv consumption: on the loop thread
+        // each slice is written out or copied into send nodes before
+        // sendv returns, and off the loop thread the slices are
+        // copied into one owned buffer before returning, so the
+        // scratch only needs to stay valid for this call. The mutex
+        // is held across masking and sendv so no other thread can
+        // resize the scratch in between; it is recursive because
+        // the transport high-water callback runs inline during send
+        // (after the slices are copied) and may reenter send().
+        // TLS connections deliberately keep the contiguous frame
+        // below: the TLS branch of sendvInLoop consumes slices one
+        // at a time with that inline callback between them, where a
+        // reentrant send could resize the scratch under the pending
+        // slice. Wire bytes are identical on both paths.
+        std::lock_guard<std::recursive_mutex> lock(maskedScratchMutex_);
+        maskedScratch_.resize(static_cast<size_t>(payloadLen));
+        applyWebSocketMask(maskedScratch_.data(),
+                           payload,
+                           static_cast<size_t>(payloadLen),
+                           maskWord,
+                           reinterpret_cast<const unsigned char *>(
+                               prefix + prefixLen - 4));
+        std::vector<trantor::IoSlice> slices;
+        slices.reserve(2);
+        slices.push_back(trantor::IoSlice{prefix, prefixLen});
+        slices.push_back(
+            trantor::IoSlice{maskedScratch_.data(), maskedScratch_.size()});
+        tcpConnectionPtr_->sendv(std::move(slices));
+        return;
+    }
     std::string frame;
     frame.resize(total);
     std::memcpy(frame.data(), prefix, prefixLen);

@@ -866,6 +866,13 @@ bool HttpRequestImpl::addHeaderViewLine(std::string_view line)
         if (duplicate)
             return !rejectDuplicate;
     }
+    storeHeaderView(fieldView, valueView);
+    return true;
+}
+
+void HttpRequestImpl::storeHeaderView(std::string_view fieldView,
+                                      std::string_view valueView)
+{
     char *nameCopy = static_cast<char *>(
         arena_.allocate(fieldView.size() + 1, alignof(char)));
     uint32_t hash = 2166136261u;
@@ -882,7 +889,29 @@ bool HttpRequestImpl::addHeaderViewLine(std::string_view line)
         std::string_view(nameCopy, fieldView.size()),
         arena_.copyString(valueView),
         hash});
-    return true;
+}
+
+void HttpRequestImpl::addHeaderView(std::string_view field,
+                                    std::string_view value)
+{
+    if (!isValidHeader(field, value))
+        return;
+    if (headersMaterialized_)
+    {
+        std::string lowered(field);
+        internal::lowercaseAsciiInPlace(lowered);
+        headers_[std::move(lowered)] = std::string(value);
+        return;
+    }
+    for (auto &view : headerViews_)
+    {
+        if (headerNameEqualsLowered(view.name, field))
+        {
+            view.value = arena_.copyString(value);
+            return;
+        }
+    }
+    storeHeaderView(field, value);
 }
 
 bool HttpRequestImpl::addHeader(std::string_view line)

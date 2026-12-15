@@ -200,6 +200,30 @@ class Mapper
         }
     }
     template <typename U = T>
+    inline T findByPrimaryKey(const TraitsPKType &key,
+                              Deadline deadline) noexcept(false)
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        return findByPrimaryKey(key);
+    }
+    template <typename U = T>
+    inline void findByPrimaryKey(const TraitsPKType &key,
+                                 Deadline deadline,
+                                 const SingleRowCallback &rcb,
+                                 const ExceptionCallback &ecb) noexcept
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        findByPrimaryKey(key, rcb, ecb);
+    }
+    template <typename U = T>
+    inline std::future<T> findFutureByPrimaryKey(
+        const TraitsPKType &key,
+        Deadline deadline) noexcept
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        return findFutureByPrimaryKey(key);
+    }
+    template <typename U = T>
     inline void findByPrimaryKey(const TraitsPKType &key,
                                  const SingleRowCallback &rcb,
                                  const ExceptionCallback &ecb) noexcept
@@ -300,32 +324,148 @@ class Mapper
     void findAll(const MultipleRowsCallback &rcb,
                  const ExceptionCallback &ecb) noexcept;
     std::future<std::vector<T>> findFutureAll() noexcept;
+    std::vector<T> findAll(Deadline deadline) noexcept(false)
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        return findAll();
+    }
+    void findAll(Deadline deadline,
+                 const MultipleRowsCallback &rcb,
+                 const ExceptionCallback &ecb) noexcept
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        findAll(rcb, ecb);
+    }
+    std::future<std::vector<T>> findFutureAll(Deadline deadline) noexcept
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        return findFutureAll();
+    }
     size_t count(const Criteria &criteria = Criteria()) noexcept(false);
     void count(const Criteria &criteria,
                const CountCallback &rcb,
                const ExceptionCallback &ecb) noexcept;
     std::future<size_t> countFuture(
         const Criteria &criteria = Criteria()) noexcept;
+    size_t count(Deadline deadline) noexcept(false)
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        return count();
+    }
+    size_t count(const Criteria &criteria, Deadline deadline) noexcept(false)
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        return count(criteria);
+    }
+    void count(const Criteria &criteria,
+               Deadline deadline,
+               const CountCallback &rcb,
+               const ExceptionCallback &ecb) noexcept
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        count(criteria, rcb, ecb);
+    }
+    std::future<size_t> countFuture(const Criteria &criteria,
+                                    Deadline deadline) noexcept
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        return countFuture(criteria);
+    }
     T findOne(const Criteria &criteria) noexcept(false);
     void findOne(const Criteria &criteria,
                  const SingleRowCallback &rcb,
                  const ExceptionCallback &ecb) noexcept;
     std::future<T> findFutureOne(const Criteria &criteria) noexcept;
+    T findOne(const Criteria &criteria, Deadline deadline) noexcept(false)
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        return findOne(criteria);
+    }
+    void findOne(const Criteria &criteria,
+                 Deadline deadline,
+                 const SingleRowCallback &rcb,
+                 const ExceptionCallback &ecb) noexcept
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        findOne(criteria, rcb, ecb);
+    }
+    std::future<T> findFutureOne(const Criteria &criteria,
+                                 Deadline deadline) noexcept
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        return findFutureOne(criteria);
+    }
     std::vector<T> findBy(const Criteria &criteria) noexcept(false);
     void findBy(const Criteria &criteria,
                 const MultipleRowsCallback &rcb,
                 const ExceptionCallback &ecb) noexcept;
     std::future<std::vector<T>> findFutureBy(const Criteria &criteria) noexcept;
+    std::vector<T> findBy(const Criteria &criteria,
+                          Deadline deadline) noexcept(false)
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        return findBy(criteria);
+    }
+    void findBy(const Criteria &criteria,
+                Deadline deadline,
+                const MultipleRowsCallback &rcb,
+                const ExceptionCallback &ecb) noexcept
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        findBy(criteria, rcb, ecb);
+    }
+    std::future<std::vector<T>> findFutureBy(const Criteria &criteria,
+                                             Deadline deadline) noexcept
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        return findFutureBy(criteria);
+    }
     void insert(T &obj) noexcept(false);
     void insert(const T &obj,
                 const SingleRowCallback &rcb,
                 const ExceptionCallback &ecb) noexcept;
     std::future<T> insertFuture(const T &) noexcept;
+    void insert(T &obj, Deadline deadline) noexcept(false)
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        insert(obj);
+    }
+    void insert(const T &obj,
+                Deadline deadline,
+                const SingleRowCallback &rcb,
+                const ExceptionCallback &ecb) noexcept
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        insert(obj, rcb, ecb);
+    }
+    std::future<T> insertFuture(const T &obj, Deadline deadline) noexcept
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        return insertFuture(obj);
+    }
     size_t update(const T &obj) noexcept(false);
     void update(const T &obj,
                 const CountCallback &rcb,
                 const ExceptionCallback &ecb) noexcept;
     std::future<size_t> updateFuture(const T &obj) noexcept;
+    size_t update(const T &obj, Deadline deadline) noexcept(false)
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        return update(obj);
+    }
+    void update(const T &obj,
+                Deadline deadline,
+                const CountCallback &rcb,
+                const ExceptionCallback &ecb) noexcept
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        update(obj, rcb, ecb);
+    }
+    std::future<size_t> updateFuture(const T &obj, Deadline deadline) noexcept
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        return updateFuture(obj);
+    }
     template <typename... Arguments>
     size_t updateBy(const std::vector<std::string> &colNames,
                     const Criteria &criteria,
@@ -341,6 +481,44 @@ class Mapper
                                        const Criteria &criteria,
                                        Arguments &&...args) noexcept;
     template <typename... Arguments>
+    size_t updateBy(const std::vector<std::string> &colNames,
+                    const Criteria &criteria,
+                    Deadline deadline,
+                    Arguments &&...args) noexcept(false)
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        return updateBy(colNames,
+                        criteria,
+                        std::forward<Arguments>(args)...);
+    }
+    template <typename... Arguments>
+    void updateBy(const std::vector<std::string> &colNames,
+                  Deadline deadline,
+                  const CountCallback &rcb,
+                  const ExceptionCallback &ecb,
+                  const Criteria &criteria,
+                  Arguments &&...args) noexcept
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        updateBy(colNames,
+                 rcb,
+                 ecb,
+                 criteria,
+                 std::forward<Arguments>(args)...);
+    }
+    template <typename... Arguments>
+    std::future<size_t> updateFutureBy(
+        const std::vector<std::string> &colNames,
+        const Criteria &criteria,
+        Deadline deadline,
+        Arguments &&...args) noexcept
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        return updateFutureBy(colNames,
+                              criteria,
+                              std::forward<Arguments>(args)...);
+    }
+    template <typename... Arguments>
     size_t increment(const std::vector<std::string> &colNames,
                      const Criteria &criteria,
                      Arguments... args) noexcept(false);
@@ -355,22 +533,119 @@ class Mapper
         const std::vector<std::string> &colNames,
         const Criteria &criteria,
         Arguments... args) noexcept;
+    template <typename... Arguments>
+    size_t increment(const std::vector<std::string> &colNames,
+                     const Criteria &criteria,
+                     Deadline deadline,
+                     Arguments... args) noexcept(false)
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        return increment(colNames,
+                         criteria,
+                         std::forward<Arguments>(args)...);
+    }
+    template <typename... Arguments>
+    void increment(const std::vector<std::string> &colNames,
+                   Deadline deadline,
+                   const CountCallback &rcb,
+                   const ExceptionCallback &ecb,
+                   const Criteria &criteria,
+                   Arguments... args) noexcept
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        increment(colNames,
+                  rcb,
+                  ecb,
+                  criteria,
+                  std::forward<Arguments>(args)...);
+    }
+    template <typename... Arguments>
+    std::future<size_t> incrementFuture(
+        const std::vector<std::string> &colNames,
+        const Criteria &criteria,
+        Deadline deadline,
+        Arguments... args) noexcept
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        return incrementFuture(colNames,
+                               criteria,
+                               std::forward<Arguments>(args)...);
+    }
     size_t deleteOne(const T &obj) noexcept(false);
     void deleteOne(const T &obj,
                    const CountCallback &rcb,
                    const ExceptionCallback &ecb) noexcept;
     std::future<size_t> deleteFutureOne(const T &obj) noexcept;
+    size_t deleteOne(const T &obj, Deadline deadline) noexcept(false)
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        return deleteOne(obj);
+    }
+    void deleteOne(const T &obj,
+                   Deadline deadline,
+                   const CountCallback &rcb,
+                   const ExceptionCallback &ecb) noexcept
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        deleteOne(obj, rcb, ecb);
+    }
+    std::future<size_t> deleteFutureOne(const T &obj,
+                                        Deadline deadline) noexcept
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        return deleteFutureOne(obj);
+    }
     size_t deleteBy(const Criteria &criteria) noexcept(false);
     void deleteBy(const Criteria &criteria,
                   const CountCallback &rcb,
                   const ExceptionCallback &ecb) noexcept;
     std::future<size_t> deleteFutureBy(const Criteria &criteria) noexcept;
+    size_t deleteBy(const Criteria &criteria, Deadline deadline) noexcept(false)
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        return deleteBy(criteria);
+    }
+    void deleteBy(const Criteria &criteria,
+                  Deadline deadline,
+                  const CountCallback &rcb,
+                  const ExceptionCallback &ecb) noexcept
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        deleteBy(criteria, rcb, ecb);
+    }
+    std::future<size_t> deleteFutureBy(const Criteria &criteria,
+                                       Deadline deadline) noexcept
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        return deleteFutureBy(criteria);
+    }
     size_t deleteByPrimaryKey(const TraitsPKType &key) noexcept(false);
     void deleteByPrimaryKey(const TraitsPKType &key,
                             const CountCallback &rcb,
                             const ExceptionCallback &ecb) noexcept;
     std::future<size_t> deleteFutureByPrimaryKey(
         const TraitsPKType &key) noexcept;
+    size_t deleteByPrimaryKey(const TraitsPKType &key,
+                              Deadline deadline) noexcept(false)
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        return deleteByPrimaryKey(key);
+    }
+    void deleteByPrimaryKey(const TraitsPKType &key,
+                            Deadline deadline,
+                            const CountCallback &rcb,
+                            const ExceptionCallback &ecb) noexcept
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        deleteByPrimaryKey(key, rcb, ecb);
+    }
+    std::future<size_t> deleteFutureByPrimaryKey(
+        const TraitsPKType &key,
+        Deadline deadline) noexcept
+    {
+        drogon::internal::ScopedQueryDeadline deadlineGuard(deadline);
+        return deleteFutureByPrimaryKey(key);
+    }
 
   protected:
     DbClientPtr client_;

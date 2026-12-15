@@ -26,6 +26,7 @@ using ssize_t = long long;
 #include <unistd.h>
 #endif
 #include <algorithm>
+#include <new>
 #include <signal.h>
 #include <fcntl.h>
 #include <exception>
@@ -103,6 +104,26 @@ void EventLoop::resetTimerQueue()
 void EventLoop::resetAfterFork()
 {
     poller_->resetAfterFork();
+    // The overflow mutex may have been held by a producer thread
+    // that does not exist in the child. try_lock never blocks: in
+    // the normal unlocked case the deque is cleared under the lock
+    // as usual. If it was locked by a vanished thread, the child is
+    // single-threaded at this point, so clearing without the lock
+    // and reconstructing the mutex is the standard fork reinit
+    // idiom and cannot deadlock the child's first spill.
+    if (overflowMutex_.try_lock())
+    {
+        overflowFuncs_.clear();
+        overflowPending_.store(false, std::memory_order_relaxed);
+        overflowMutex_.unlock();
+    }
+    else
+    {
+        overflowFuncs_.clear();
+        overflowPending_.store(false, std::memory_order_relaxed);
+        overflowMutex_.~mutex();
+        new (&overflowMutex_) std::mutex();
+    }
 }
 EventLoop::~EventLoop()
 {

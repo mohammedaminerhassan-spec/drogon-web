@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <string>
 #include <unordered_map>
 #include <variant>
@@ -22,6 +23,7 @@ struct PostgresConfig
     bool autoBatch;
     std::unordered_map<std::string, std::string> connectOptions;
     double reconnectInterval{1.0};
+    size_t maxQueuedBytes{128 * 1024 * 1024};
 };
 
 struct MysqlConfig
@@ -37,6 +39,7 @@ struct MysqlConfig
     std::string characterSet;
     double timeout;
     double reconnectInterval{1.0};
+    size_t maxQueuedBytes{128 * 1024 * 1024};
 };
 
 struct Sqlite3Config
@@ -46,6 +49,7 @@ struct Sqlite3Config
     std::string name;
     double timeout;
     std::vector<std::string> initializationQueries;
+    size_t maxQueuedBytes{128 * 1024 * 1024};
 };
 
 using DbConfig = std::variant<PostgresConfig, MysqlConfig, Sqlite3Config>;

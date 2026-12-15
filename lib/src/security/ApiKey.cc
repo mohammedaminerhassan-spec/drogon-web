@@ -80,11 +80,12 @@ splitApiKeyPresented(std::string_view presentedKey) noexcept
             if (!hexDigit)
                 return std::nullopt;
         }
-        const auto secret = base64UrlDecodeStrict(
-            presentedKey.substr(dot + 1));
+        auto secret = base64UrlDecodeStrict(presentedKey.substr(dot + 1));
         if (!secret || secret->size() != kSecretBytes)
             return std::nullopt;
-        return std::pair<std::string, std::string>{keyId, *secret};
+        std::pair<std::string, std::string> parts{keyId, *secret};
+        wipeStdString(*secret);
+        return parts;
     }
     catch (...)
     {

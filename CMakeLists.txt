@@ -31,6 +31,8 @@ CMAKE_DEPENDENT_OPTION(BUILD_MSSQL "Build with MSSQL support through ODBC" OFF "
 CMAKE_DEPENDENT_OPTION(BUILD_REDIS "Build with redis support" ON "BUILD_ORM" OFF)
 option(USE_SPDLOG "Allow using the spdlog logging library" OFF)
 option(DROGON_BUILD_BENCHMARKS "Build the drogon_bench benchmark tool" OFF)
+option(DROGON_BUILD_FUZZ "Build the libFuzzer smoke drivers in benchmarks/fuzz (requires Clang)" OFF)
+option(DROGON_BUILD_EXAMPLES "Build the example programs in examples/" OFF)
 option(DROGON_USE_IO_URING "Use the io_uring poller (Linux only, requires liburing)" OFF)
 option(DROGON_USE_HTTP3 "Build the HTTP/3 (QUIC) listener scaffold (Linux only, requires ngtcp2 and nghttp3)" OFF)
 option(DROGON_BUILD_MCP "Build the MCP client/server extension" ON)
@@ -1569,6 +1571,16 @@ if(DROGON_BUILD_BENCHMARKS AND
     add_subdirectory(benchmarks)
 endif()
 
+if(DROGON_BUILD_FUZZ AND
+   EXISTS ${PROJECT_SOURCE_DIR}/benchmarks/fuzz/CMakeLists.txt)
+    add_subdirectory(benchmarks/fuzz)
+endif()
+
+if(DROGON_BUILD_EXAMPLES AND
+   EXISTS ${PROJECT_SOURCE_DIR}/examples/CMakeLists.txt)
+    add_subdirectory(examples)
+endif()
+
 if (COZ_PROFILING)
     find_package(coz-profiler REQUIRED)
     target_compile_definitions(${PROJECT_NAME} PRIVATE -DCOZ_PROFILING=1)
@@ -1826,6 +1838,7 @@ set(DROGON_UTIL_HEADERS
     lib/inc/drogon/utils/BlockingDetector.h
     lib/inc/drogon/utils/Clock.h
     lib/inc/drogon/utils/JsonSerialize.h
+    lib/inc/drogon/utils/JsonBinding.h
     lib/inc/drogon/utils/SchemaValidator.h
     lib/inc/drogon/utils/AsyncFile.h
     lib/inc/drogon/utils/PeriodicTask.h

@@ -8,6 +8,13 @@
 #include "../nosql_lib/BoundedExecutor.h"
 #include <trantor/net/EventLoopThread.h>
 #include <drogon/nosql/ClickHouseClient.h>
+#include <drogon/nosql/ElasticsearchClient.h>
+#include <drogon/nosql/KafkaProducer.h>
+#include <drogon/nosql/MeilisearchClient.h>
+#include <drogon/nosql/MilvusClient.h>
+#include <drogon/nosql/QdrantClient.h>
+#include <drogon/nosql/MongoClient.h>
+#include <drogon/nosql/RabbitConsumer.h>
 #include <drogon/nosql/RabbitProducer.h>
 #include <drogon/nosql/RedisClusterClient.h>
 #include <drogon/nosql/RedisSentinelClient.h>
@@ -313,10 +320,336 @@ static void kafkaWatermarkTests()
 static void configDefaultTests()
 {
     CHECK(drogon::nosql::RabbitProducerConfig{}.maxInFlight == 1000);
+    CHECK(drogon::nosql::RabbitProducerConfig{}.maxQueuedBytes == 0);
+    CHECK(drogon::nosql::RabbitProducerConfig{}.autoReconnect);
+    CHECK(drogon::nosql::RabbitConsumerConfig{}.autoReconnect);
+    CHECK(drogon::nosql::KafkaProducerConfig{}.maxInFlight == 0);
     CHECK(drogon::nosql::RedisClusterClient::Options{}
                   .slotsRefreshPeriodSeconds == 30.0);
+    CHECK(drogon::nosql::RedisClusterClient::Options{}
+                  .maxPendingCommands == 0);
+    CHECK(drogon::nosql::RedisClusterClient::Options{}.maxQueuedBytes ==
+          0);
+    CHECK(drogon::nosql::RedisClusterClient::Options{}.maxCommandBytes ==
+          0);
     CHECK(drogon::nosql::RedisSentinelClient::Options{}
                   .rediscoveryPeriodSeconds == 30.0);
+    CHECK(drogon::nosql::RedisSentinelClient::Options{}.maxPendingCommands ==
+          0);
+    CHECK(drogon::nosql::RedisSentinelClient::Options{}
+              .enableSwitchMasterWatch);
+    CHECK(drogon::nosql::ClickHouseOptions{}.maxInFlight == 0);
+    CHECK(drogon::nosql::ElasticsearchOptions{}.maxInFlight == 0);
+    CHECK(drogon::nosql::MeilisearchOptions{}.maxInFlight == 0);
+    CHECK(drogon::nosql::MilvusOptions{}.maxInFlight == 0);
+    CHECK(drogon::nosql::QdrantOptions{}.maxInFlight == 0);
+}
+
+#if defined(USE_REDIS)
+#include <hiredis/hiredis.h>
+
+namespace
+{
+class FakeRedisClient : public drogon::nosql::RedisClient
+{
+  public:
+    std::vector<std::string> seen;
+    redisReply reply_{};
+
+    void execCommandAsync(
+        drogon::nosql::RedisResultCallback &&resultCallback,
+        drogon::nosql::RedisExceptionCallback &&exceptionCallback,
+        std::string command,
+        ...) noexcept override
+    {
+        seen.push_back(command);
+        if (command.find("FAILME") != std::string::npos)
+        {
+            if (exceptionCallback)
+            {
+                exceptionCallback(drogon::nosql::RedisException(
+                    drogon::nosql::RedisErrorCode::kRedisError, "boom"));
+            }
+            return;
+        }
+        reply_.type = REDIS_REPLY_STATUS;
+        reply_.str = const_cast<char *>("OK");
+        reply_.len = 2;
+        if (resultCallback)
+        {
+            resultCallback(drogon::nosql::RedisResult(&reply_));
+        }
+    }
+    std::shared_ptr<drogon::nosql::RedisSubscriber> newSubscriber()
+        noexcept override
+    {
+        return nullptr;
+    }
+    std::shared_ptr<drogon::nosql::RedisTransaction> newTransaction()
+        noexcept(false) override
+    {
+        return nullptr;
+    }
+    void newTransactionAsync(
+        const std::function<
+            void(const std::shared_ptr<drogon::nosql::RedisTransaction> &)>
+            &callback) override
+    {
+        callback(nullptr);
+    }
+    void setTimeout(double) override
+    {
+    }
+    void closeAll() override
+    {
+    }
+};
+} // namespace
+
+static void redisBatchArgvTests()
+{
+    using drogon::nosql::RedisConnection;
+    CHECK(RedisConnection::formatArgvCommand({}) == "*0\r\n");
+    CHECK(RedisConnection::formatArgvCommand({"PING"}) ==
+          "*1\r\n$4\r\nPING\r\n");
+    CHECK(RedisConnection::formatArgvCommand({"SET", "k", "a b"}) ==
+          "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$3\r\na b\r\n");
+    {
+        std::string expected = "*2\r\n$3\r\nSET\r\n$3\r\n";
+        expected.append(std::string("x\0y", 3));
+        expected.append("\r\n");
+        CHECK(RedisConnection::formatArgvCommand(
+                  {"SET", std::string("x\0y", 3)}) == expected);
+    }
+    CHECK(RedisConnection::clampLimit(0, 100) == 100);
+    CHECK(RedisConnection::clampLimit(50, 100) == 50);
+    CHECK(RedisConnection::clampLimit(200, 100) == 100);
+}
+
+static void redisBatchDefaultTests()
+{
+    using namespace drogon::nosql;
+    FakeRedisClient client;
+    std::vector<size_t> resultIdx;
+    std::vector<size_t> errorIdx;
+    std::vector<int> errorCodes;
+    client.execCommandsBatch(
+        {{"PING"}, {"FAILME"}, {"PING"}},
+        [&resultIdx](size_t index, const RedisResult &) {
+            resultIdx.push_back(index);
+        },
+        [&errorIdx, &errorCodes](size_t index, const RedisException &e) {
+            errorIdx.push_back(index);
+            errorCodes.push_back(static_cast<int>(e.code()));
+        });
+    CHECK(client.seen.size() == 2);
+    CHECK(resultIdx.size() == 1 && resultIdx[0] == 0);
+    CHECK(errorIdx.size() == 2 && errorIdx[0] == 1 && errorIdx[1] == 2);
+    CHECK(errorCodes.size() == 2 &&
+          errorCodes[0] == static_cast<int>(RedisErrorCode::kRedisError) &&
+          errorCodes[1] == static_cast<int>(RedisErrorCode::kRedisError));
+}
+
+static void redisBatchDeadlineAndTunablesTests()
+{
+    using namespace drogon::nosql;
+    auto client = RedisClient::newRedisClient(
+        trantor::InetAddress("127.0.0.1", 6399), 1);
+    {
+        std::vector<size_t> errorIdx;
+        client->execCommandsBatchWithDeadline(
+            drogon::Deadline::after(std::chrono::milliseconds(-1)),
+            {{"PING"}, {"PING"}, {"PING"}},
+            [](size_t, const RedisResult &) {},
+            [&errorIdx](size_t index, const RedisException &e) {
+                CHECK(e.code() == RedisErrorCode::kTimeout);
+                errorIdx.push_back(index);
+            });
+        CHECK(errorIdx.size() == 3 && errorIdx[0] == 0 && errorIdx[1] == 1 &&
+              errorIdx[2] == 2);
+    }
+    {
+        std::atomic<int> callbacks{0};
+        client->execCommandsBatch(
+            {},
+            [&callbacks](size_t, const RedisResult &) {
+                callbacks.fetch_add(1);
+            },
+            [&callbacks](size_t, const RedisException &) {
+                callbacks.fetch_add(1);
+            });
+        CHECK(callbacks.load() == 0);
+    }
+    client->setPendingLimits(5, 0, 0);
+    auto fullCount = std::make_shared<std::atomic<int>>(0);
+    size_t submitted = 0;
+    for (; submitted < 100; ++submitted)
+    {
+        client->execCommandAsync(
+            [](const RedisResult &) {},
+            [fullCount](const RedisException &e) {
+                if (e.code() == RedisErrorCode::kQueueFull)
+                {
+                    fullCount->fetch_add(1);
+                }
+            },
+            "PING");
+        if (fullCount->load() > 0)
+        {
+            break;
+        }
+    }
+    CHECK(fullCount->load() >= 1);
+    CHECK(submitted == 5);
+}
+#endif // USE_REDIS
+
+#if defined(USE_KAFKA)
+static void kafkaFlushAsyncTests()
+{
+    drogon::nosql::KafkaProducerConfig config;
+    config.brokers = "127.0.0.1:19092";
+    auto producer = drogon::nosql::KafkaProducer::newKafkaProducer(config);
+    std::promise<int> prom;
+    auto fut = prom.get_future();
+    producer->flushAsync(
+        [&prom](int remaining) { prom.set_value(remaining); });
+    CHECK(fut.wait_for(std::chrono::seconds(10)) ==
+          std::future_status::ready);
+    if (fut.wait_for(std::chrono::seconds(0)) ==
+        std::future_status::ready)
+    {
+        CHECK(fut.get() == 0);
+    }
+}
+#endif // USE_KAFKA
+
+namespace
+{
+class FakeMongoClient : public drogon::nosql::MongoClient
+{
+  public:
+    void ping(drogon::nosql::MongoResultCallback &&rcb,
+              drogon::nosql::MongoExceptionCallback &&) override
+    {
+        if (rcb)
+            rcb(drogon::nosql::MongoResult{});
+    }
+    void insertOne(const std::string &,
+                   const std::string &,
+                   const drogon::JsonValue &,
+                   drogon::nosql::MongoResultCallback &&rcb,
+                   drogon::nosql::MongoExceptionCallback &&) override
+    {
+        if (rcb)
+            rcb(drogon::nosql::MongoResult{});
+    }
+    void find(const std::string &,
+              const std::string &,
+              const drogon::JsonValue &,
+              drogon::nosql::MongoResultCallback &&,
+              drogon::nosql::MongoExceptionCallback &&,
+              size_t) override
+    {
+    }
+    void findOne(const std::string &,
+                 const std::string &,
+                 const drogon::JsonValue &,
+                 drogon::nosql::MongoResultCallback &&rcb,
+                 drogon::nosql::MongoExceptionCallback &&) override
+    {
+        if (rcb)
+            rcb(drogon::nosql::MongoResult{});
+    }
+    void find(const std::string &,
+              const std::string &,
+              const drogon::JsonValue &,
+              drogon::nosql::MongoResultCallback &&rcb,
+              drogon::nosql::MongoExceptionCallback &&,
+              size_t,
+              size_t,
+              const drogon::JsonValue &) override
+    {
+        if (rcb)
+        {
+            rcb(drogon::nosql::MongoResult(
+                std::vector<drogon::JsonValue>{drogon::JsonValue(11),
+                                               drogon::JsonValue(22)}));
+        }
+    }
+    void insertMany(const std::string &,
+                    const std::string &,
+                    const std::vector<drogon::JsonValue> &,
+                    drogon::nosql::MongoResultCallback &&rcb,
+                    drogon::nosql::MongoExceptionCallback &&) override
+    {
+        if (rcb)
+            rcb(drogon::nosql::MongoResult{});
+    }
+    void updateOne(const std::string &,
+                   const std::string &,
+                   const drogon::JsonValue &,
+                   const drogon::JsonValue &,
+                   drogon::nosql::MongoResultCallback &&rcb,
+                   drogon::nosql::MongoExceptionCallback &&,
+                   bool) override
+    {
+        if (rcb)
+            rcb(drogon::nosql::MongoResult{});
+    }
+    void updateMany(const std::string &,
+                    const std::string &,
+                    const drogon::JsonValue &,
+                    const drogon::JsonValue &,
+                    drogon::nosql::MongoResultCallback &&rcb,
+                    drogon::nosql::MongoExceptionCallback &&,
+                    bool) override
+    {
+        if (rcb)
+            rcb(drogon::nosql::MongoResult{});
+    }
+    void deleteOne(const std::string &,
+                   const std::string &,
+                   const drogon::JsonValue &,
+                   drogon::nosql::MongoResultCallback &&rcb,
+                   drogon::nosql::MongoExceptionCallback &&) override
+    {
+        if (rcb)
+            rcb(drogon::nosql::MongoResult{});
+    }
+    void deleteMany(const std::string &,
+                    const std::string &,
+                    const drogon::JsonValue &,
+                    drogon::nosql::MongoResultCallback &&rcb,
+                    drogon::nosql::MongoExceptionCallback &&) override
+    {
+        if (rcb)
+            rcb(drogon::nosql::MongoResult{});
+    }
+};
+} // namespace
+
+static void mongoFindStreamDefaultTests()
+{
+    FakeMongoClient client;
+    client.setMaxInFlight(4); // base no-op default must be harmless
+    std::vector<int64_t> rows;
+    bool gotResult = false;
+    client.findStream("db",
+                      "coll",
+                      drogon::JsonValue(drogon::JsonValue::Type::Object),
+                      1000,
+                      0,
+                      drogon::JsonValue(),
+                      [&rows](const drogon::JsonValue &row) {
+                          rows.push_back(row.asInt64());
+                      },
+                      [&gotResult](const drogon::nosql::MongoResult &r) {
+                          gotResult = r.documents().size() == 2;
+                      },
+                      [](const drogon::nosql::MongoException &) {});
+    CHECK(rows.size() == 2 && rows[0] == 11 && rows[1] == 22);
+    CHECK(gotResult);
 }
 
 #if defined(USE_REDIS)
@@ -345,6 +678,22 @@ static void clusterSentinelLifecycleTests()
             "mymaster",
             options);
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        CHECK(client != nullptr);
+        client.reset();
+    }
+    {
+        // Watcher-disabled variant: lifecycle (thread absent) must also
+        // construct and destruct cleanly against a closed sentinel port.
+        RedisSentinelClient::Options options;
+        options.discoveryTimeoutSeconds = 0.2;
+        options.rediscoveryPeriodSeconds = 0.05;
+        options.enableSwitchMasterWatch = false;
+        auto client = RedisSentinelClient::newSentinelClient(
+            std::vector<trantor::InetAddress>{
+                trantor::InetAddress("127.0.0.1", 26399)},
+            "mymaster",
+            options);
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
         CHECK(client != nullptr);
         client.reset();
     }
@@ -408,13 +757,18 @@ int main()
     {
         executorTests();
         configDefaultTests();
+        mongoFindStreamDefaultTests();
 #if defined(USE_REDIS)
         redisFormatterTests();
         redisBufferedCapTests();
+        redisBatchArgvTests();
+        redisBatchDefaultTests();
+        redisBatchDeadlineAndTunablesTests();
         clusterSentinelLifecycleTests();
 #endif
 #if defined(USE_KAFKA)
         kafkaWatermarkTests();
+        kafkaFlushAsyncTests();
 #endif
         httpClientOverloadTests();
     }

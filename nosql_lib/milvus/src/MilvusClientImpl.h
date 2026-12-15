@@ -3,6 +3,7 @@
 #include <drogon/HttpClient.h>
 #include <drogon/nosql/MilvusClient.h>
 #include <trantor/utils/NonCopyable.h>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
@@ -74,6 +75,7 @@ class MilvusClientImpl final
     std::string baseUrl_;
     MilvusOptions options_;
     HttpClientPtr httpClient_;
+    std::atomic<size_t> inFlightOps_{0};
 };
 }
 }

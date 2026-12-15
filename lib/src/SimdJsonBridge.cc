@@ -2,6 +2,7 @@
 
 #include <simdjson.h>
 
+#include <drogon/utils/JsonBinding.h>
 #include <drogon/utils/JsonSerialize.h>
 
 #include <cstdint>
@@ -244,6 +245,12 @@ std::size_t requiredParserDepth(const SimdJsonParseOptions &options)
     }
     return depth < 1024 ? depth : 1024;
 }
+std::size_t resolvedRetainedCeiling(const SimdJsonParseOptions &options)
+{
+    return options.maxRetainedBytes == kJsonDefaultMaxRetainedBytes
+               ? defaultJsonMaxRetainedBytes()
+               : options.maxRetainedBytes;
+}
 // Grow-only: capacity and allocated depth never shrink during reuse.
 // Shrinking allocated depth would make a later deeper parse fail inside
 // simdjson even when its options allow that depth.
@@ -275,7 +282,7 @@ bool ensureDomParserCapacity(size_t viewSize,
 void trimDomParser(const SimdJsonParseOptions &options)
 {
     auto &state = threadLocalDomParserState();
-    const std::size_t ceiling = options.maxRetainedBytes;
+    const std::size_t ceiling = resolvedRetainedCeiling(options);
     if (ceiling == 0 || state.parser.capacity() <= ceiling)
     {
         return;
@@ -352,6 +359,9 @@ ThreadLocalOnDemandParserState &threadLocalOnDemandParserState()
     thread_local ThreadLocalOnDemandParserState state;
     return state;
 }
+// One open JsonReader per thread: a nested open would rewind the
+// shared thread-local parser underneath the outer document.
+thread_local bool onDemandReaderActive{false};
 bool ensureOnDemandParserCapacity(size_t viewSize,
                                   const SimdJsonParseOptions &options,
                                   std::string *errorOut)
@@ -382,7 +392,7 @@ bool ensureOnDemandParserCapacity(size_t viewSize,
 void trimOnDemandParser(const SimdJsonParseOptions &options)
 {
     auto &state = threadLocalOnDemandParserState();
-    const std::size_t ceiling = options.maxRetainedBytes;
+    const std::size_t ceiling = resolvedRetainedCeiling(options);
     if (ceiling == 0 || state.parser.capacity() <= ceiling)
     {
         return;
@@ -400,9 +410,10 @@ bool convertValueToOwn(simdjson::ondemand::value &value,
                        size_t depth,
                        size_t &count,
                        const SimdJsonParseOptions &options,
-                       std::string *errorOut)
+                       std::string *errorOut,
+                       bool countCurrentNode = true)
 {
-    if (++count > options.maxElements)
+    if (countCurrentNode && ++count > options.maxElements)
     {
         return failWith(errorOut, "simdjson bridge: element count limit exceeded");
     }
@@ -763,6 +774,927 @@ bool parseOnDemandToOwn(simdjson::padded_string_view view,
 
 }
 
+struct JsonReader::Impl
+{
+    struct Frame
+    {
+        bool isArray{true};
+        bool fieldLookup{false};
+        simdjson::ondemand::value parent{};
+        JsonKind parentKind{JsonKind::Unknown};
+        std::size_t parentDepth{0};
+        bool hasChild{false};
+        simdjson::ondemand::array array{};
+        simdjson::ondemand::array_iterator iterator{};
+        simdjson::ondemand::array_iterator endIterator{};
+        simdjson::ondemand::object object{};
+        simdjson::ondemand::object_iterator objectIterator{};
+        simdjson::ondemand::object_iterator objectEndIterator{};
+    };
+    explicit Impl(simdjson::padded_string in,
+                  const SimdJsonParseOptions &opts)
+        : input(std::move(in)), options(opts)
+    {
+    }
+    simdjson::padded_string input;
+    simdjson::ondemand::document document{};
+    simdjson::ondemand::value current{};
+    bool scalarRoot{false};
+    JsonKind currentKind{JsonKind::Unknown};
+    std::size_t currentDepth{0};
+    std::size_t count{0};
+    SimdJsonParseOptions options;
+    std::vector<Frame> frames;
+    std::string_view currentFieldName{};
+    bool failed{false};
+    bool closed{false};
+    std::string error;
+    bool numberCached{false};
+    JsonNumberInfo numberCache{};
+    bool fail(std::string message)
+    {
+        if (error.empty())
+        {
+            error = std::move(message);
+        }
+        failed = true;
+        return false;
+    }
+    bool enterNode(std::size_t depth)
+    {
+        if (++count > options.maxElements)
+        {
+            return fail(
+                "simdjson bridge: element count limit exceeded");
+        }
+        if (depth > options.maxDepth)
+        {
+            return fail("simdjson bridge: depth limit exceeded");
+        }
+        return true;
+    }
+    void setCurrent(simdjson::ondemand::value value,
+                    JsonKind kind,
+                    std::size_t depth)
+    {
+        current = value;
+        currentKind = kind;
+        currentDepth = depth;
+        numberCached = false;
+        currentFieldName = {};
+    }
+    void closeAndTrim()
+    {
+        if (closed)
+        {
+            return;
+        }
+        closed = true;
+        frames.clear();
+        current = simdjson::ondemand::value{};
+        currentFieldName = {};
+        document = simdjson::ondemand::document{};
+        trimOnDemandParser(options);
+        onDemandReaderActive = false;
+    }
+};
+
+JsonKind jsonKindOf(simdjson::ondemand::json_type type) noexcept
+{
+    switch (type)
+    {
+        case simdjson::ondemand::json_type::null:
+            return JsonKind::Null;
+        case simdjson::ondemand::json_type::boolean:
+            return JsonKind::Bool;
+        case simdjson::ondemand::json_type::number:
+            return JsonKind::Number;
+        case simdjson::ondemand::json_type::string:
+            return JsonKind::String;
+        case simdjson::ondemand::json_type::array:
+            return JsonKind::Array;
+        case simdjson::ondemand::json_type::object:
+            return JsonKind::Object;
+        default:
+            return JsonKind::Unknown;
+    }
+}
+
+bool jsonValueKind(JsonReader::Impl &impl,
+                   simdjson::ondemand::value &value,
+                   JsonKind &out)
+{
+    simdjson::ondemand::json_type type{};
+    const auto error = value.type().get(type);
+    if (error)
+    {
+        return impl.fail(simdErrorString(error));
+    }
+    out = jsonKindOf(type);
+    return true;
+}
+
+bool fillBigIntNumber(JsonReader::Impl &impl,
+                      std::string_view token,
+                      bool haveToken,
+                      JsonNumberInfo &info)
+{
+    if (!impl.options.bigintAsDouble || !haveToken || token.empty())
+    {
+        return impl.fail("simdjson bridge: integer out of range");
+    }
+    const std::string tokenText(token);
+    char *end = nullptr;
+    const double parsed = std::strtod(tokenText.c_str(), &end);
+    if (end == tokenText.c_str())
+    {
+        return impl.fail("simdjson bridge: integer out of range");
+    }
+    info.kind = JsonNumberKind::BigInt;
+    info.doubleValue = parsed;
+    return true;
+}
+
+bool fillNumberCache(JsonReader::Impl &impl)
+{
+    if (impl.numberCached)
+    {
+        return true;
+    }
+    JsonNumberInfo info;
+    if (impl.scalarRoot)
+    {
+        std::string_view token;
+        const auto tokenError = impl.document.raw_json_token().get(token);
+        simdjson::ondemand::number number{};
+        const auto error = impl.document.get_number().get(number);
+        if (!error)
+        {
+            switch (number.get_number_type())
+            {
+                case simdjson::ondemand::number_type::signed_integer:
+                    info.kind = JsonNumberKind::SignedInteger;
+                    info.signedValue = number.get_int64();
+                    info.unsignedValue =
+                        static_cast<uint64_t>(info.signedValue);
+                    info.doubleValue =
+                        static_cast<double>(info.signedValue);
+                    break;
+                case simdjson::ondemand::number_type::unsigned_integer:
+                    info.kind = JsonNumberKind::UnsignedInteger;
+                    info.unsignedValue = number.get_uint64();
+                    info.signedValue =
+                        static_cast<int64_t>(info.unsignedValue);
+                    info.doubleValue =
+                        static_cast<double>(info.unsignedValue);
+                    break;
+                case simdjson::ondemand::number_type::floating_point_number:
+                    info.kind = JsonNumberKind::FloatingPoint;
+                    info.doubleValue = number.get_double();
+                    break;
+                default:
+                    return impl.fail(
+                        "simdjson bridge: integer out of range");
+            }
+            impl.numberCache = info;
+            impl.numberCached = true;
+            return true;
+        }
+        if (error == simdjson::BIGINT_ERROR &&
+            fillBigIntNumber(impl, token, !tokenError, info))
+        {
+            impl.numberCache = info;
+            impl.numberCached = true;
+            return true;
+        }
+        if (impl.failed)
+        {
+            return false;
+        }
+        return impl.fail(simdErrorString(error ? error : tokenError));
+    }
+    const std::string_view rawToken = impl.current.raw_json_token();
+    simdjson::ondemand::number number{};
+    const auto error = impl.current.get_number().get(number);
+    if (!error)
+    {
+        switch (number.get_number_type())
+        {
+            case simdjson::ondemand::number_type::signed_integer:
+                info.kind = JsonNumberKind::SignedInteger;
+                info.signedValue = number.get_int64();
+                info.unsignedValue =
+                    static_cast<uint64_t>(info.signedValue);
+                info.doubleValue = static_cast<double>(info.signedValue);
+                break;
+            case simdjson::ondemand::number_type::unsigned_integer:
+                info.kind = JsonNumberKind::UnsignedInteger;
+                info.unsignedValue = number.get_uint64();
+                info.signedValue =
+                    static_cast<int64_t>(info.unsignedValue);
+                info.doubleValue =
+                    static_cast<double>(info.unsignedValue);
+                break;
+            case simdjson::ondemand::number_type::floating_point_number:
+                info.kind = JsonNumberKind::FloatingPoint;
+                info.doubleValue = number.get_double();
+                break;
+            default:
+                return impl.fail("simdjson bridge: integer out of range");
+        }
+        impl.numberCache = info;
+        impl.numberCached = true;
+        return true;
+    }
+    if (error == simdjson::BIGINT_ERROR &&
+        fillBigIntNumber(impl, rawToken, true, info))
+    {
+        impl.numberCache = info;
+        impl.numberCached = true;
+        return true;
+    }
+    if (impl.failed)
+    {
+        return false;
+    }
+    return impl.fail(simdErrorString(error));
+}
+
+JsonReader::JsonReader() noexcept = default;
+
+JsonReader::~JsonReader()
+{
+    if (impl_ != nullptr)
+    {
+        impl_->closeAndTrim();
+        impl_.reset();
+    }
+}
+
+JsonReader::JsonReader(JsonReader &&other) noexcept
+    : impl_(std::move(other.impl_))
+{
+}
+
+JsonReader &JsonReader::operator=(JsonReader &&other) noexcept
+{
+    if (this != &other)
+    {
+        if (impl_ != nullptr)
+        {
+            impl_->closeAndTrim();
+            impl_.reset();
+        }
+        impl_ = std::move(other.impl_);
+    }
+    return *this;
+}
+
+bool JsonReader::failed() const noexcept
+{
+    return impl_ != nullptr && impl_->failed;
+}
+
+const std::string &JsonReader::error() const
+{
+    if (impl_ == nullptr)
+    {
+        static const std::string empty;
+        return empty;
+    }
+    return impl_->error;
+}
+
+bool JsonReader::failWith(std::string message)
+{
+    if (impl_ == nullptr)
+    {
+        return false;
+    }
+    return impl_->fail(std::move(message));
+}
+
+JsonKind JsonReader::kind() const noexcept
+{
+    return impl_ != nullptr ? impl_->currentKind : JsonKind::Unknown;
+}
+
+bool JsonReader::numberInfo(JsonNumberInfo &out)
+{
+    if (impl_ == nullptr)
+    {
+        return false;
+    }
+    if (!isNumber())
+    {
+        return failJsonTypeMismatch(*this, "number");
+    }
+    if (!fillNumberCache(*impl_))
+    {
+        return false;
+    }
+    out = impl_->numberCache;
+    return true;
+}
+
+bool JsonReader::asBool(bool &out)
+{
+    if (impl_ == nullptr)
+    {
+        return false;
+    }
+    if (!isBool())
+    {
+        return failJsonTypeMismatch(*this, "bool");
+    }
+    const auto error = impl_->scalarRoot
+                           ? impl_->document.get_bool().get(out)
+                           : impl_->current.get_bool().get(out);
+    if (error)
+    {
+        return impl_->fail(simdErrorString(error));
+    }
+    return true;
+}
+
+bool JsonReader::asInt64(int64_t &out)
+{
+    JsonNumberInfo info;
+    if (!numberInfo(info))
+    {
+        return false;
+    }
+    switch (info.kind)
+    {
+        case JsonNumberKind::SignedInteger:
+            out = info.signedValue;
+            return true;
+        case JsonNumberKind::UnsignedInteger:
+            if (info.unsignedValue >
+                static_cast<uint64_t>(
+                    (std::numeric_limits<int64_t>::max)()))
+            {
+                return failJsonOutOfRange(*this);
+            }
+            out = static_cast<int64_t>(info.unsignedValue);
+            return true;
+        case JsonNumberKind::BigInt:
+            return failJsonOutOfRange(*this);
+        case JsonNumberKind::FloatingPoint:
+            return failJsonTypeMismatch(*this, "integer");
+    }
+    return failJsonTypeMismatch(*this, "integer");
+}
+
+bool JsonReader::asUint64(uint64_t &out)
+{
+    JsonNumberInfo info;
+    if (!numberInfo(info))
+    {
+        return false;
+    }
+    switch (info.kind)
+    {
+        case JsonNumberKind::UnsignedInteger:
+            out = info.unsignedValue;
+            return true;
+        case JsonNumberKind::SignedInteger:
+            if (info.signedValue < 0)
+            {
+                return failJsonOutOfRange(*this);
+            }
+            out = static_cast<uint64_t>(info.signedValue);
+            return true;
+        case JsonNumberKind::BigInt:
+            return failJsonOutOfRange(*this);
+        case JsonNumberKind::FloatingPoint:
+            return failJsonTypeMismatch(*this, "integer");
+    }
+    return failJsonTypeMismatch(*this, "integer");
+}
+
+bool JsonReader::asDouble(double &out)
+{
+    JsonNumberInfo info;
+    if (!numberInfo(info))
+    {
+        return false;
+    }
+    out = info.doubleValue;
+    return true;
+}
+
+bool JsonReader::asString(std::string_view &out)
+{
+    if (impl_ == nullptr)
+    {
+        return false;
+    }
+    if (!isString())
+    {
+        return failJsonTypeMismatch(*this, "string");
+    }
+    const auto error = impl_->scalarRoot
+                           ? impl_->document.get_string().get(out)
+                           : impl_->current.get_string().get(out);
+    if (error)
+    {
+        return impl_->fail(simdErrorString(error));
+    }
+    return true;
+}
+
+bool JsonReader::asJsonValue(JsonValue &out)
+{
+    if (impl_ == nullptr)
+    {
+        return false;
+    }
+    JsonValue converted;
+    if (impl_->scalarRoot)
+    {
+        switch (impl_->currentKind)
+        {
+            case JsonKind::Null:
+                out = JsonValue();
+                return true;
+            case JsonKind::Bool:
+            {
+                bool flag = false;
+                const auto err = impl_->document.get_bool().get(flag);
+                if (err)
+                {
+                    return impl_->fail(simdErrorString(err));
+                }
+                out = JsonValue(flag);
+                return true;
+            }
+            case JsonKind::String:
+            {
+                std::string_view text;
+                const auto err = impl_->document.get_string().get(text);
+                if (err)
+                {
+                    return impl_->fail(simdErrorString(err));
+                }
+                out = JsonValue(text);
+                return true;
+            }
+            case JsonKind::Number:
+            {
+                JsonNumberInfo info;
+                if (!numberInfo(info))
+                {
+                    return false;
+                }
+                switch (info.kind)
+                {
+                    case JsonNumberKind::SignedInteger:
+                        out = JsonValue(info.signedValue);
+                        return true;
+                    case JsonNumberKind::UnsignedInteger:
+                        out = JsonValue(info.unsignedValue);
+                        return true;
+                    case JsonNumberKind::FloatingPoint:
+                    case JsonNumberKind::BigInt:
+                        out = JsonValue(info.doubleValue);
+                        return true;
+                }
+                return impl_->fail(
+                    "simdjson bridge: integer out of range");
+            }
+            default:
+                return impl_->fail(
+                    "simdjson bridge: unknown element type");
+        }
+    }
+    if (!convertValueToOwn(impl_->current,
+                           converted,
+                           impl_->currentDepth,
+                           impl_->count,
+                           impl_->options,
+                           &impl_->error,
+                           false))
+    {
+        impl_->failed = true;
+        return false;
+    }
+    out = std::move(converted);
+    return true;
+}
+
+bool JsonReader::enterArray()
+{
+    if (impl_ == nullptr)
+    {
+        return false;
+    }
+    if (!isArray())
+    {
+        return failJsonTypeMismatch(*this, "array");
+    }
+    Impl::Frame frame;
+    frame.isArray = true;
+    frame.parent = impl_->current;
+    frame.parentKind = impl_->currentKind;
+    frame.parentDepth = impl_->currentDepth;
+    simdjson::ondemand::array array{};
+    const auto arrayError =
+        std::move(impl_->current.get_array()).get(array);
+    if (arrayError)
+    {
+        return impl_->fail(simdErrorString(arrayError));
+    }
+    frame.array = array;
+    const auto beginError =
+        std::move(array.begin()).get(frame.iterator);
+    if (beginError)
+    {
+        return impl_->fail(simdErrorString(beginError));
+    }
+    const auto endError = std::move(array.end()).get(frame.endIterator);
+    if (endError)
+    {
+        return impl_->fail(simdErrorString(endError));
+    }
+    impl_->frames.push_back(std::move(frame));
+    impl_->current = simdjson::ondemand::value{};
+    impl_->currentKind = JsonKind::Unknown;
+    impl_->currentFieldName = {};
+    impl_->numberCached = false;
+    return true;
+}
+
+bool JsonReader::nextArrayElement()
+{
+    if (impl_ == nullptr)
+    {
+        return false;
+    }
+    if (impl_->frames.empty() || !impl_->frames.back().isArray ||
+        impl_->frames.back().fieldLookup)
+    {
+        return impl_->fail(
+            "json binding: nextArrayElement outside array");
+    }
+    Impl::Frame &frame = impl_->frames.back();
+    if (frame.hasChild)
+    {
+        ++frame.iterator;
+        frame.hasChild = false;
+    }
+    if (frame.iterator == frame.endIterator)
+    {
+        impl_->currentKind = JsonKind::Unknown;
+        return false;
+    }
+    auto elemResult = *frame.iterator;
+    simdjson::ondemand::value elem{};
+    const auto elemError = std::move(elemResult).get(elem);
+    if (elemError)
+    {
+        return impl_->fail(simdErrorString(elemError));
+    }
+    JsonKind kind{JsonKind::Unknown};
+    if (!jsonValueKind(*impl_, elem, kind))
+    {
+        return false;
+    }
+    const std::size_t childDepth = frame.parentDepth + 1;
+    if (!impl_->enterNode(childDepth))
+    {
+        return false;
+    }
+    frame.hasChild = true;
+    impl_->setCurrent(elem, kind, childDepth);
+    return true;
+}
+
+bool JsonReader::enterObject()
+{
+    if (impl_ == nullptr)
+    {
+        return false;
+    }
+    if (!isObject())
+    {
+        return failJsonTypeMismatch(*this, "object");
+    }
+    Impl::Frame frame;
+    frame.isArray = false;
+    frame.parent = impl_->current;
+    frame.parentKind = impl_->currentKind;
+    frame.parentDepth = impl_->currentDepth;
+    simdjson::ondemand::object object{};
+    const auto objectError =
+        std::move(impl_->current.get_object()).get(object);
+    if (objectError)
+    {
+        return impl_->fail(simdErrorString(objectError));
+    }
+    frame.object = object;
+    const auto beginError =
+        std::move(object.begin()).get(frame.objectIterator);
+    if (beginError)
+    {
+        return impl_->fail(simdErrorString(beginError));
+    }
+    const auto endError =
+        std::move(object.end()).get(frame.objectEndIterator);
+    if (endError)
+    {
+        return impl_->fail(simdErrorString(endError));
+    }
+    impl_->frames.push_back(std::move(frame));
+    impl_->current = simdjson::ondemand::value{};
+    impl_->currentKind = JsonKind::Unknown;
+    impl_->currentFieldName = {};
+    impl_->numberCached = false;
+    return true;
+}
+
+bool JsonReader::nextObjectField()
+{
+    if (impl_ == nullptr)
+    {
+        return false;
+    }
+    if (impl_->frames.empty() || impl_->frames.back().isArray ||
+        impl_->frames.back().fieldLookup)
+    {
+        return impl_->fail(
+            "json binding: nextObjectField outside object");
+    }
+    Impl::Frame &frame = impl_->frames.back();
+    if (frame.hasChild)
+    {
+        ++frame.objectIterator;
+        frame.hasChild = false;
+    }
+    if (frame.objectIterator == frame.objectEndIterator)
+    {
+        impl_->currentKind = JsonKind::Unknown;
+        impl_->currentFieldName = {};
+        return false;
+    }
+    auto fieldResult = *frame.objectIterator;
+    std::string_view key;
+    const auto keyError = fieldResult.unescaped_key().get(key);
+    if (keyError)
+    {
+        return impl_->fail(simdErrorString(keyError));
+    }
+    simdjson::ondemand::value fieldValue{};
+    const auto valueError = fieldResult.value().get(fieldValue);
+    if (valueError)
+    {
+        return impl_->fail(simdErrorString(valueError));
+    }
+    JsonKind kind{JsonKind::Unknown};
+    if (!jsonValueKind(*impl_, fieldValue, kind))
+    {
+        return false;
+    }
+    const std::size_t childDepth = frame.parentDepth + 1;
+    if (!impl_->enterNode(childDepth))
+    {
+        return false;
+    }
+    frame.hasChild = true;
+    impl_->setCurrent(fieldValue, kind, childDepth);
+    impl_->currentFieldName = key;
+    return true;
+}
+
+bool JsonReader::leaveArray()
+{
+    if (impl_ == nullptr)
+    {
+        return false;
+    }
+    if (impl_->frames.empty() || !impl_->frames.back().isArray ||
+        impl_->frames.back().fieldLookup)
+    {
+        return impl_->fail("json binding: leaveArray outside array");
+    }
+    Impl::Frame frame = std::move(impl_->frames.back());
+    impl_->frames.pop_back();
+    impl_->setCurrent(frame.parent, frame.parentKind, frame.parentDepth);
+    return true;
+}
+
+bool JsonReader::leaveObject()
+{
+    if (impl_ == nullptr)
+    {
+        return false;
+    }
+    if (impl_->frames.empty() || impl_->frames.back().isArray ||
+        impl_->frames.back().fieldLookup)
+    {
+        return impl_->fail("json binding: leaveObject outside object");
+    }
+    Impl::Frame frame = std::move(impl_->frames.back());
+    impl_->frames.pop_back();
+    impl_->setCurrent(frame.parent, frame.parentKind, frame.parentDepth);
+    return true;
+}
+
+std::string_view JsonReader::fieldName() const
+{
+    return impl_ != nullptr ? impl_->currentFieldName
+                            : std::string_view{};
+}
+
+bool JsonReader::findField(std::string_view name)
+{
+    if (impl_ == nullptr)
+    {
+        return false;
+    }
+    if (!isObject())
+    {
+        return failJsonTypeMismatch(*this, "object");
+    }
+    simdjson::ondemand::object object{};
+    const auto objectError =
+        std::move(impl_->current.get_object()).get(object);
+    if (objectError)
+    {
+        return impl_->fail(simdErrorString(objectError));
+    }
+    simdjson::ondemand::value fieldValue{};
+    const auto findError =
+        object.find_field_unordered(name).get(fieldValue);
+    if (findError == simdjson::NO_SUCH_FIELD)
+    {
+        return false;
+    }
+    if (findError)
+    {
+        return impl_->fail(simdErrorString(findError));
+    }
+    JsonKind kind{JsonKind::Unknown};
+    if (!jsonValueKind(*impl_, fieldValue, kind))
+    {
+        return false;
+    }
+    const std::size_t childDepth = impl_->currentDepth + 1;
+    if (!impl_->enterNode(childDepth))
+    {
+        return false;
+    }
+    Impl::Frame frame;
+    frame.isArray = false;
+    frame.fieldLookup = true;
+    frame.parent = impl_->current;
+    frame.parentKind = impl_->currentKind;
+    frame.parentDepth = impl_->currentDepth;
+    impl_->frames.push_back(std::move(frame));
+    impl_->setCurrent(fieldValue, kind, childDepth);
+    impl_->currentFieldName = name;
+    return true;
+}
+
+bool JsonReader::leaveField()
+{
+    if (impl_ == nullptr)
+    {
+        return false;
+    }
+    if (impl_->frames.empty() || !impl_->frames.back().fieldLookup)
+    {
+        return impl_->fail("json binding: leaveField outside field");
+    }
+    Impl::Frame frame = std::move(impl_->frames.back());
+    impl_->frames.pop_back();
+    impl_->setCurrent(frame.parent, frame.parentKind, frame.parentDepth);
+    return true;
+}
+
+bool JsonReader::finish()
+{
+    if (impl_ == nullptr || impl_->failed)
+    {
+        return false;
+    }
+    if (impl_->scalarRoot)
+    {
+        return true;
+    }
+    const auto error = impl_->document.validate();
+    if (error)
+    {
+        return impl_->fail(simdErrorString(error));
+    }
+    return true;
+}
+
+bool openJsonReader(std::string_view utf8Json,
+                    const JsonValueParseOptions &options,
+                    JsonReader &reader,
+                    std::string *errorOut)
+{
+    if (errorOut != nullptr)
+    {
+        errorOut->clear();
+    }
+    if (reader.isOpen())
+    {
+        return failWith(errorOut, "simdjson bridge: reader already open");
+    }
+    if (utf8Json.empty())
+    {
+        return failWith(errorOut, "simdjson bridge: empty JSON input");
+    }
+    const auto bridgeOptions = toBridgeParseOptions(options);
+    if (utf8Json.size() > bridgeOptions.maxBytes)
+    {
+        return failWith(errorOut,
+                        "simdjson bridge: input size limit exceeded");
+    }
+    if (onDemandReaderActive)
+    {
+        return failWith(errorOut,
+                        "simdjson bridge: nested JsonReader is not "
+                        "supported");
+    }
+    auto impl = std::make_unique<JsonReader::Impl>(
+        simdjson::padded_string(utf8Json.data(), utf8Json.size()),
+        bridgeOptions);
+    onDemandReaderActive = true;
+    const auto failOpen = [&]() {
+        impl->closeAndTrim();
+        return false;
+    };
+    if (!ensureOnDemandParserCapacity(impl->input.size(), bridgeOptions,
+                                      errorOut))
+    {
+        return failOpen();
+    }
+    auto &state = threadLocalOnDemandParserState();
+    auto documentResult = state.parser.iterate(
+        static_cast<simdjson::padded_string_view>(impl->input));
+    simdjson::ondemand::document document;
+    const auto documentError =
+        std::move(documentResult).get(document);
+    if (documentError)
+    {
+        failWith(errorOut, simdErrorString(documentError));
+        return failOpen();
+    }
+    impl->document = std::move(document);
+    if (!impl->enterNode(0))
+    {
+        if (errorOut != nullptr && errorOut->empty())
+        {
+            *errorOut = impl->error;
+        }
+        return failOpen();
+    }
+    auto valueResult = impl->document.get_value();
+    simdjson::ondemand::value root{};
+    const auto valueError = std::move(valueResult).get(root);
+    if (valueError == simdjson::SCALAR_DOCUMENT_AS_VALUE)
+    {
+        impl->scalarRoot = true;
+        simdjson::ondemand::json_type dtype{};
+        const auto typeError = impl->document.type().get(dtype);
+        if (typeError)
+        {
+            if (errorOut != nullptr && errorOut->empty())
+            {
+                *errorOut = simdErrorString(typeError);
+            }
+            return failOpen();
+        }
+        impl->currentKind = jsonKindOf(dtype);
+    }
+    else if (valueError)
+    {
+        if (errorOut != nullptr && errorOut->empty())
+        {
+            *errorOut = simdErrorString(valueError);
+        }
+        return failOpen();
+    }
+    else
+    {
+        JsonKind kind{JsonKind::Unknown};
+        if (!jsonValueKind(*impl, root, kind))
+        {
+            if (errorOut != nullptr && errorOut->empty())
+            {
+                *errorOut = impl->error;
+            }
+            return failOpen();
+        }
+        impl->setCurrent(root, kind, 0);
+    }
+    reader.impl_ = std::move(impl);
+    return true;
+}
+
 bool tryParseJsonFastPadded(const char *data,
                             size_t len,
                             JsonValue &out,
@@ -836,6 +1768,21 @@ void appendJsonInt64(std::string &out, int64_t value)
 void appendJsonUInt64(std::string &out, uint64_t value)
 {
     appendJsonInteger(out, value);
+}
+
+SimdJsonParseOptions toBridgeParseOptions(
+    const JsonValueParseOptions &options)
+{
+    SimdJsonParseOptions bridgeOptions;
+    bridgeOptions.maxDepth = options.maxDepth;
+    bridgeOptions.maxElements = options.maxElements;
+    bridgeOptions.maxBytes = options.maxBytes;
+    bridgeOptions.bigintAsDouble = options.bigintAsDouble;
+    bridgeOptions.maxRetainedBytes =
+        options.maxRetainedBytes == kJsonDefaultMaxRetainedBytes
+            ? defaultJsonMaxRetainedBytes()
+            : options.maxRetainedBytes;
+    return bridgeOptions;
 }
 
 std::size_t simdjsonDomParserRetainedCapacity() noexcept

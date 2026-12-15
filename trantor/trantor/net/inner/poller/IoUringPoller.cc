@@ -310,22 +310,25 @@ bool IoUringPoller::cancelMultishotRecv(Channel *channel)
     return true;
 }
 
-bool IoUringPoller::prepareIoUringSend(int fd,
-                                       const void *data,
-                                       std::size_t len,
-                                       bool zeroCopy,
-                                       SendCompletion completion)
+IoUringPoller::IoUringSendStatus IoUringPoller::prepareIoUringSend(
+    int fd,
+    const void *data,
+    std::size_t len,
+    bool zeroCopy,
+    SendCompletion completion)
 {
-    if (!ringValid_ || fd < 0 || data == nullptr || len == 0)
-        return false;
+    if (!ringValid_)
+        return IoUringSendStatus::kUnavailable;
+    if (fd < 0 || data == nullptr || len == 0)
+        return IoUringSendStatus::kInvalidArgument;
     if (zeroCopy)
     {
         if (!supportsSendZc_)
-            return false;
+            return IoUringSendStatus::kUnsupported;
     }
     else if (!supportsSend_)
     {
-        return false;
+        return IoUringSendStatus::kUnsupported;
     }
     // Ownership guard: the same (fd, buffer, length) must not be
     // submitted twice while the first SQE is still outstanding. The
@@ -335,13 +338,13 @@ bool IoUringPoller::prepareIoUringSend(int fd,
     // so a rejected duplicate does not consume an SQE slot.
     const PendingSendKey key{fd, data, len};
     if (pendingSendKeys_.count(key) != 0)
-        return false;
+        return IoUringSendStatus::kDuplicatePending;
     const std::uint64_t id = nextSendId_;
     if (pendingSends_.count(id) != 0)
-        return false;
+        return IoUringSendStatus::kDuplicatePending;
     struct io_uring_sqe *sqe = getSqe();
     if (sqe == nullptr)
-        return false;
+        return IoUringSendStatus::kUnavailable;
     ++nextSendId_;
     if (zeroCopy)
         io_uring_prep_send_zc(sqe, fd, data, len, 0, 0);
@@ -351,7 +354,7 @@ bool IoUringPoller::prepareIoUringSend(int fd,
     pendingSends_.emplace(id, std::move(completion));
     sendKeyById_.emplace(id, key);
     pendingSendKeys_.insert(key);
-    return true;
+    return IoUringSendStatus::kSubmitted;
 }
 
 bool IoUringPoller::channelUsesMultishotRecv(Channel *channel) const

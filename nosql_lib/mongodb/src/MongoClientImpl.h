@@ -2,6 +2,7 @@
 
 #include <drogon/nosql/MongoClient.h>
 #include <trantor/utils/NonCopyable.h>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
@@ -81,6 +82,16 @@ class MongoClientImpl final
                     const JsonValue &filter,
                     MongoResultCallback &&resultCallback,
                     MongoExceptionCallback &&exceptionCallback) override;
+    void findStream(const std::string &db,
+                    const std::string &collection,
+                    const JsonValue &filter,
+                    size_t maxDocs,
+                    size_t skip,
+                    const JsonValue &sort,
+                    MongoRowCallback &&rowCallback,
+                    MongoResultCallback &&resultCallback,
+                    MongoExceptionCallback &&exceptionCallback) override;
+    void setMaxInFlight(size_t maxInFlight) override;
 
   private:
     using Operation = std::function<MongoResult(mongoc_client_t *)>;
@@ -107,6 +118,14 @@ class MongoClientImpl final
                        size_t maxDocs,
                        size_t skip,
                        const JsonValue &sort);
+    MongoResult doFindStream(mongoc_client_t *client,
+                             const std::string &db,
+                             const std::string &collection,
+                             const JsonValue &filter,
+                             size_t maxDocs,
+                             size_t skip,
+                             const JsonValue &sort,
+                             const MongoRowCallback &rowCallback);
     MongoResult doUpdate(mongoc_client_t *client,
                          const std::string &db,
                          const std::string &collection,
@@ -122,6 +141,8 @@ class MongoClientImpl final
 
     mongoc_client_pool_t *pool_{nullptr};
     mongoc_uri_t *uri_{nullptr};
+    std::atomic<size_t> maxInFlight_{0};
+    std::atomic<size_t> inFlightOps_{0};
 };
 }
 }

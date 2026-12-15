@@ -1,5 +1,6 @@
 #include <drogon/security/Oidc.h>
 #include <drogon/security/Crypto.h>
+#include <drogon/security/SecureString.h>
 #include <drogon/utils/Utilities.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
@@ -201,11 +202,17 @@ std::string formEncode(
 std::string basicAuthValue(std::string_view clientId,
                            std::string_view clientSecret)
 {
-    std::string credentials =
+    std::string idEncoded =
         drogon::utils::urlEncodeComponent(std::string(clientId));
-    credentials.push_back(':');
-    credentials.append(
-        drogon::utils::urlEncodeComponent(std::string(clientSecret)));
+    std::string secretEncoded =
+        drogon::utils::urlEncodeComponent(std::string(clientSecret));
+    std::string joined = idEncoded;
+    joined.push_back(':');
+    joined.append(secretEncoded);
+    wipeStdString(idEncoded);
+    wipeStdString(secretEncoded);
+    const SecureString credentials(joined);
+    wipeStdString(joined);
     std::string value = "Basic ";
     value.append(drogon::utils::base64Encode(
         reinterpret_cast<const unsigned char *>(credentials.data()),
@@ -568,14 +575,36 @@ JwksCache::JwksCache(std::size_t maxKeys,
 {
 }
 
+std::shared_ptr<const JwksCache::JwksState> JwksCache::loadState() const
+{
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+    return state_.load();
+#else
+    std::lock_guard<std::mutex> lock(mutex_);
+    return state_;
+#endif
+}
+
+void JwksCache::storeState(std::shared_ptr<const JwksState> state)
+{
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+    state_.store(std::move(state));
+#else
+    std::lock_guard<std::mutex> lock(mutex_);
+    state_ = std::move(state);
+#endif
+}
+
 std::optional<JwtKey> JwksCache::resolve(std::string_view kid,
                                          JwtAlgorithm algorithm) const
 {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!hasExpiry_ ||
-        std::chrono::steady_clock::now() >= expiresAt_)
+    const auto state = loadState();
+    if (!state || !state->hasExpiry ||
+        std::chrono::steady_clock::now() >= state->expiresAt)
         return std::nullopt;
-    for (const auto &entry : entries_)
+    for (const auto &entry : state->entries)
     {
         if (entry.second.algorithm != algorithm)
             continue;
@@ -633,13 +662,13 @@ bool JwksCache::updateFromJwksJson(const JsonValue &jwks,
             return false;
         }
         const int64_t ttl = clampTtlSeconds(ttlSeconds, 300);
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            entries_ = std::move(entries);
-            expiresAt_ = std::chrono::steady_clock::now() +
-                         std::chrono::seconds(ttl);
-            hasExpiry_ = true;
-        }
+        JwksState nextState;
+        nextState.entries = std::move(entries);
+        nextState.expiresAt =
+            std::chrono::steady_clock::now() + std::chrono::seconds(ttl);
+        nextState.hasExpiry = true;
+        storeState(
+            std::make_shared<const JwksState>(std::move(nextState)));
         return true;
     }
     catch (...)
@@ -651,9 +680,9 @@ bool JwksCache::updateFromJwksJson(const JsonValue &jwks,
 
 bool JwksCache::isFresh() const noexcept
 {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return hasExpiry_ &&
-           std::chrono::steady_clock::now() < expiresAt_;
+    const auto state = loadState();
+    return state && state->hasExpiry &&
+           std::chrono::steady_clock::now() < state->expiresAt;
 }
 
 bool JwksCache::tryBeginRefetch() noexcept
@@ -680,8 +709,8 @@ void JwksCache::endRefetch() noexcept
 
 std::size_t JwksCache::size() const noexcept
 {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return entries_.size();
+    const auto state = loadState();
+    return state ? state->entries.size() : 0;
 }
 
 OidcClient::OidcClient(OidcClientConfig config)
@@ -708,12 +737,46 @@ HttpClientPtr OidcClient::makeClient(
     return client;
 }
 
+std::shared_ptr<const OidcClient::DiscoveryState>
+OidcClient::loadDiscoveryState() const
+{
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+    return discoveryState_.load();
+#else
+    std::lock_guard<std::mutex> lock(discoveryMutex_);
+    return discoveryState_;
+#endif
+}
+
+std::shared_ptr<const OidcClient::DiscoveryState>
+OidcClient::loadDiscoveryStateLocked() const
+{
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+    return discoveryState_.load();
+#else
+    return discoveryState_;
+#endif
+}
+
+void OidcClient::storeDiscoveryStateLocked(
+    std::shared_ptr<const DiscoveryState> state)
+{
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+    discoveryState_.store(std::move(state));
+#else
+    discoveryState_ = std::move(state);
+#endif
+}
+
 std::optional<OidcDiscovery> OidcClient::cachedDiscovery() const noexcept
 {
-    std::lock_guard<std::mutex> lock(discoveryMutex_);
-    if (discovery_ &&
-        std::chrono::steady_clock::now() < discoveryExpiresAt_)
-        return discovery_;
+    const auto state = loadDiscoveryState();
+    if (state &&
+        std::chrono::steady_clock::now() < state->expiresAt)
+        return state->discovery;
     return std::nullopt;
 }
 
@@ -722,15 +785,30 @@ void OidcClient::fetchDiscoveryAsync(bool forceRefresh,
 {
     if (!callback)
         return;
+    if (!forceRefresh)
+    {
+        const auto cachedState = loadDiscoveryState();
+        if (cachedState &&
+            std::chrono::steady_clock::now() < cachedState->expiresAt)
+        {
+            auto cached = cachedState->discovery;
+            callback(cached, std::string());
+            return;
+        }
+    }
     {
         std::unique_lock<std::mutex> lock(discoveryMutex_);
         const auto now = std::chrono::steady_clock::now();
-        if (!forceRefresh && discovery_ && now < discoveryExpiresAt_)
+        if (!forceRefresh)
         {
-            auto cached = *discovery_;
-            lock.unlock();
-            callback(cached, std::string());
-            return;
+            const auto state = loadDiscoveryStateLocked();
+            if (state && now < state->expiresAt)
+            {
+                auto cached = state->discovery;
+                lock.unlock();
+                callback(cached, std::string());
+                return;
+            }
         }
         if (discoveryInFlight_)
         {
@@ -759,11 +837,15 @@ void OidcClient::fetchDiscoveryAsync(bool forceRefresh,
             discoveryInFlight_ = false;
             if (discovery)
             {
-                discovery_ = discovery;
-                discoveryExpiresAt_ =
+                DiscoveryState nextState;
+                nextState.discovery = *discovery;
+                nextState.expiresAt =
                     std::chrono::steady_clock::now() +
                     std::chrono::seconds(clampTtlSeconds(
                         config_.discoveryTtlSeconds, 3600));
+                storeDiscoveryStateLocked(
+                    std::make_shared<const DiscoveryState>(
+                        std::move(nextState)));
             }
             waiters = std::move(discoveryWaiters_);
             discoveryWaiters_.clear();

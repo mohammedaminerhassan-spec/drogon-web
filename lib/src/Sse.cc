@@ -307,7 +307,40 @@ bool SseEmitter::bindStream(ResponseStreamPtr stream)
     std::lock_guard<std::mutex> lock(mutex_);
     if (closed_ || !stream)
         return false;
+    if (autoProbeInstalled_)
+    {
+        // The auto-probe points at the previous stream; drop it
+        // before replacing stream_ so it can never be called on a
+        // dead stream.
+        options_.pendingBytesProbe = nullptr;
+        autoProbeState_.reset();
+        autoProbeInstalled_ = false;
+    }
     stream_ = std::move(stream);
+    if (!options_.pendingBytesProbe)
+    {
+        // Auto-install the SPEC-D probe from the bound stream. The
+        // capability rule lives in the probe: a stream proves it can
+        // report its queue only by reporting a non-zero count. Until
+        // proven, the probe contributes 0 (legacy no-probe behavior:
+        // the emitter never claims the underlying queue is empty on
+        // an unproven report). Once proven, 0 is trusted.
+        auto state = std::make_shared<StreamProbeState>();
+        state->stream = stream_.get();
+        autoProbeState_ = state;
+        options_.pendingBytesProbe =
+            [weakState = std::weak_ptr<StreamProbeState>(state)]()
+            -> std::size_t {
+            auto locked = weakState.lock();
+            if (!locked || !locked->stream)
+                return 0;
+            const std::size_t pending = locked->stream->pendingBytes();
+            if (pending > 0)
+                locked->proven = true;
+            return locked->proven ? pending : 0;
+        };
+        autoProbeInstalled_ = true;
+    }
     return flushLocked();
 }
 
@@ -477,6 +510,8 @@ void SseEmitter::close()
     sink_ = nullptr;
     stream_.reset();
     options_.pendingBytesProbe = nullptr;
+    autoProbeState_.reset();
+    autoProbeInstalled_ = false;
 }
 
 bool SseEmitter::closed() const
@@ -518,6 +553,10 @@ std::size_t SseEmitter::underlyingPendingBytesLocked() const
 void SseEmitter::setPendingBytesProbe(std::function<std::size_t()> probe)
 {
     std::lock_guard<std::mutex> lock(mutex_);
+    // An explicit probe (including nullptr) replaces any auto-probe
+    // and disables auto-installation at the next bind.
+    autoProbeState_.reset();
+    autoProbeInstalled_ = false;
     options_.pendingBytesProbe = std::move(probe);
 }
 

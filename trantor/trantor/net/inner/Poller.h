@@ -38,6 +38,20 @@ class Poller : NonCopyable
     {
     }
     using SendCompletion = std::function<void(std::int64_t)>;
+    // Result of prepareIoUringSend(). kDuplicatePending means the
+    // exact (fd, buffer, length) is already owned by an outstanding
+    // SQE: the caller must neither resubmit it nor send the same
+    // buffer synchronously, and should wait for its completion.
+    // The other negative results mean nothing was submitted and the
+    // caller may fall back to a synchronous send.
+    enum class IoUringSendStatus
+    {
+        kSubmitted,
+        kUnsupported,
+        kDuplicatePending,
+        kInvalidArgument,
+        kUnavailable
+    };
     virtual bool supportsIoUringSend() const
     {
         return false;
@@ -50,18 +64,19 @@ class Poller : NonCopyable
     {
         return false;
     }
-    virtual bool prepareIoUringSend(int fd,
-                                    const void *data,
-                                    std::size_t len,
-                                    bool zeroCopy,
-                                    SendCompletion completion)
+    virtual IoUringSendStatus prepareIoUringSend(
+        int fd,
+        const void *data,
+        std::size_t len,
+        bool zeroCopy,
+        SendCompletion completion)
     {
         (void)fd;
         (void)data;
         (void)len;
         (void)zeroCopy;
         (void)completion;
-        return false;
+        return IoUringSendStatus::kUnsupported;
     }
     virtual bool channelUsesMultishotRecv(Channel *channel) const
     {

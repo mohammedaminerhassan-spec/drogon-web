@@ -21,6 +21,10 @@ class RedisTransactionImpl final
                           RedisExceptionCallback &&exceptionCallback,
                           std::string command,
                           ...) noexcept override;
+    void execCommandsBatch(
+        const std::vector<std::vector<std::string>> &commands,
+        RedisBatchResultCallback &&resultCallback,
+        RedisBatchExceptionCallback &&exceptionCallback) override;
 
     std::shared_ptr<RedisSubscriber> newSubscriber() noexcept override
     {

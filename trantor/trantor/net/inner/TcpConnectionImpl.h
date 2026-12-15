@@ -179,6 +179,7 @@ class TcpConnectionImpl : public TcpConnection,
                       size_t readBufferInitCap = 512);
     ~TcpConnectionImpl() override;
     void sendv(std::vector<IoSlice> &&slices) override;
+    void sendv(const IoSlice *slices, std::size_t count) override;
     std::size_t sendPendingBytes() const noexcept override
     {
         return queuedMemBytes();
@@ -312,6 +313,11 @@ class TcpConnectionImpl : public TcpConnection,
         TLSPolicyPtr policy,
         bool isServer,
         std::function<void(const TcpConnectionPtr &)> upgradeCallback) override;
+    void startEncryption(
+        TLSPolicyPtr policy,
+        bool isServer,
+        SSLContextPtr context,
+        std::function<void(const TcpConnectionPtr &)> upgradeCallback) override;
     AsyncStreamPtr sendAsyncStream(bool disableKickoff) override;
 
     void enableKickingOff(
@@ -389,6 +395,7 @@ class TcpConnectionImpl : public TcpConnection,
     std::function<void(const TcpConnectionPtr &)> upgradeCallback_;
     NodeQueue<BufferNodePtr> pendingTlsWriteBufferList_;
     TLSPolicyPtr pendingTlsPolicy_;
+    SSLContextPtr pendingTlsContext_;
     std::function<void(const TcpConnectionPtr &)> pendingUpgradeCallback_;
     size_t tlsHandshakeTimeout_{0};
     uint64_t tlsHandshakeGeneration_{0};

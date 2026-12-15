@@ -1,5 +1,6 @@
 #include <drogon/security/Crypto.h>
 #include <drogon/security/Jwt.h>
+#include <drogon/security/SecureString.h>
 #include <drogon/utils/Utilities.h>
 #include <openssl/bio.h>
 #include <openssl/bn.h>
@@ -801,6 +802,14 @@ void clearJwtEvpKeyCache() noexcept
     }
 }
 
+void wipeJwtKeyMaterial(JwtKey &key) noexcept
+{
+    invalidateJwtKeyEvpCache(key);
+    wipeStdString(key.secret);
+    wipeStdString(key.pem);
+    wipeStdString(key.der);
+}
+
 std::string base64UrlEncode(std::string_view data)
 {
     return encodeSegment(data);
@@ -1284,10 +1293,13 @@ std::optional<JwtKey> keyFromJwk(const JsonValue &jwk)
                 return std::nullopt;
             std::optional<std::string> secret =
                 base64UrlDecodeStrict(*encoded);
+            wipeStdString(*encoded);
             if (!secret || secret->size() < kMinHmacSecretBytes ||
                 secret->size() > kMaxJwkComponentLength)
                 return std::nullopt;
-            return JwtKey::symmetricSecret(*secret);
+            JwtKey result = JwtKey::symmetricSecret(*secret);
+            wipeStdString(*secret);
+            return result;
         }
 #if OPENSSL_VERSION_MAJOR >= 3
         if (*kty == "RSA")

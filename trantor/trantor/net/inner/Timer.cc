@@ -5,6 +5,10 @@
 namespace trantor
 {
 std::atomic<TimerId> Timer::timersCreated_ = ATOMIC_VAR_INIT(InvalidTimerId);
+Timer::Timer()
+    : callback_(), when_(), interval_(0), repeat_(false), id_(0)
+{
+}
 Timer::Timer(const TimerCallback &cb,
              const TimePoint &when,
              const TimeInterval &interval)

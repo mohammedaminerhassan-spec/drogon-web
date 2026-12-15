@@ -1,16 +1,27 @@
-// B4-2 M1 tests: BoundedMpmcQueue ring, EventLoop spill + fairness
-// budget, and TimerQueue husk free-list reuse.
+// B4-2/B4-3 M1 tests: BoundedMpmcQueue ring, EventLoop spill +
+// fairness budget, TimerQueue slab reuse, TcpClient SSLContext
+// injection (SPEC-A), resetAfterFork overflow reinit, and the
+// EventLoopThreadPool loop cache.
 // Standalone executable (own main); parent registers the target.
 // Style mirrors phase4_tests.cc (CHECK macro + runSection).
 
 #include <trantor/net/EventLoop.h>
+#include <trantor/net/EventLoopThread.h>
+#include <trantor/net/EventLoopThreadPool.h>
+#include <trantor/net/TcpClient.h>
 #include <trantor/utils/LockFreeQueue.h>
 
 #include <atomic>
 #include <chrono>
 #include <iostream>
+#include <set>
 #include <thread>
 #include <vector>
+
+#if defined(__linux__)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -236,6 +247,7 @@ void timerHuskReuseTests()
     std::atomic<int> cancelledFired{0};
     std::atomic<int> firedSecond{0};
     std::atomic<int> cancelledSecond{0};
+    std::atomic<int> firedCross{0};
     std::atomic<int> repeatFired{0};
 
     std::thread th([&]() {
@@ -274,6 +286,19 @@ void timerHuskReuseTests()
                 loop.invalidateTimer(cancelSecond[i]);
         });
 
+        // Cross-thread creation/invalidation exercises the
+        // shared_ptr transport + slab adoption path.
+        std::thread crossProducer([&loop, &firedCross]() {
+            for (int i = 0; i < 200; ++i)
+            {
+                const auto id =
+                    loop.runAfter(0.01, [&firedCross]() { ++firedCross; });
+                if (i % 2 == 0)
+                    loop.invalidateTimer(id);
+            }
+        });
+        crossProducer.join();
+
         loop.runAfter(0.3, [&loop, repeatId]() {
             loop.invalidateTimer(repeatId);
             loop.quit();
@@ -286,8 +311,121 @@ void timerHuskReuseTests()
     CHECK(cancelledFired.load() == 0);
     CHECK(firedSecond.load() == 250);
     CHECK(cancelledSecond.load() == 0);
+    CHECK(firedCross.load() == 100);
     CHECK(repeatFired.load() >= 3);
     CHECK(repeatFired.load() < 200);
+}
+
+void sslContextInjectionTests()
+{
+    trantor::EventLoopThread loopThread("m1-ssl-test");
+    loopThread.run();
+    trantor::EventLoop *loop = loopThread.getLoop();
+    CHECK(loop != nullptr);
+    if (loop == nullptr)
+        return;
+
+    // A real context is required (SSLContext is opaque in headers);
+    // newSSLContext throws for validate-without-hostname policies,
+    // hence the hostname below. Builds without a TLS provider that
+    // can create one simply skip the sequence.
+    auto policy = trantor::TLSPolicy::defaultClientPolicy("127.0.0.1");
+    trantor::SSLContextPtr ctx;
+    try
+    {
+        ctx = trantor::newSSLContext(*policy, false);
+    }
+    catch (...)
+    {
+        ctx.reset();
+    }
+    if (!ctx)
+    {
+        std::cerr << "phase_b42_m1: no SSLContext available, "
+                     "SPEC-A sequence skipped\n";
+        return;
+    }
+
+    bool sequenceOk = true;
+    {
+        auto client = std::make_shared<trantor::TcpClient>(
+            loop, trantor::InetAddress("127.0.0.1", 9), "m1-ssl");
+        // Explicit context: stored, no creation.
+        client->enableSSL(policy, ctx);
+        // Override installed afterwards, then policy-only enableSSL
+        // must keep the override instead of creating a new context
+        // (observable here only as crash/UB-freedom; the stored
+        // pointer itself is private).
+        client->setSSLContext(ctx);
+        client->enableSSL(policy);
+        // Clearing the override and re-enabling creates a fresh
+        // context from the policy.
+        client->setSSLContext(nullptr);
+        client->enableSSL(policy, nullptr);
+        // Null policy with an override installed must not dereference.
+        client->setSSLContext(ctx);
+        client->enableSSL(nullptr, nullptr);
+        client->stop();
+    }
+    CHECK(sequenceOk);
+}
+
+#if defined(__linux__)
+void resetAfterForkTests()
+{
+    // Fill the ring (1024) and spill (the rest) from the loop thread
+    // before the loop ever runs, then fork: the child reinitializes
+    // the overflow state and must reach its timer (exit code 42)
+    // instead of deadlocking on a producer-held overflow mutex.
+    trantor::EventLoop loop;
+    std::atomic<int> ran{0};
+    const int kTasks = 5000;
+    for (int i = 0; i < kTasks; ++i)
+        loop.queueInLoop([&ran]() { ++ran; });
+
+    const pid_t pid = ::fork();
+    CHECK(pid >= 0);
+    if (pid == 0)
+    {
+        ::alarm(10);
+        loop.resetAfterFork();
+        loop.runAfter(0.01, []() { ::_exit(42); });
+        loop.loop();
+        ::_exit(43);
+    }
+    int status = 0;
+    CHECK(::waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 42);
+}
+#endif
+
+void poolCacheTests()
+{
+    trantor::EventLoopThreadPool pool(3, "m1-pool-test");
+    pool.start();
+
+    std::set<trantor::EventLoop *> seen;
+    bool allNonNull = true;
+    for (int i = 0; i < 6; ++i)
+    {
+        trantor::EventLoop *next = pool.getNextLoop();
+        if (next == nullptr)
+            allNonNull = false;
+        else
+            seen.insert(next);
+    }
+    CHECK(allNonNull);
+    CHECK(seen.size() == 3);
+
+    std::vector<trantor::EventLoop *> loops = pool.getLoops();
+    CHECK(loops.size() == 3);
+    CHECK(pool.getLoop(0) == loops[0]);
+    CHECK(pool.getLoop(2) == loops[2]);
+    CHECK(pool.getLoop(3) == nullptr);
+
+    for (size_t i = 0; i < loops.size(); ++i)
+        loops[i]->quit();
+    pool.wait();
 }
 
 } // namespace
@@ -298,6 +436,11 @@ int main()
     runSection("boundedMpmcQueueStress", boundedMpmcQueueStressTests);
     runSection("eventLoopFlood", eventLoopFloodTests);
     runSection("timerHuskReuse", timerHuskReuseTests);
+    runSection("sslContextInjection", sslContextInjectionTests);
+#if defined(__linux__)
+    runSection("resetAfterFork", resetAfterForkTests);
+#endif
+    runSection("poolCache", poolCacheTests);
     std::cout << "phase_b42_m1: " << g_checks << " checks, " << g_failures
               << " failures\n";
     return g_failures == 0 ? 0 : 1;

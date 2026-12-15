@@ -239,10 +239,33 @@ void TcpClient::enableSSL(
         .setHostname(hostname)
         .setCaPath(caPath);
     sslContextPtr_ = newSSLContext(*tlsPolicyPtr_, false);
+    sslContextOverride_ = false;
 }
 
 void TcpClient::enableRetry()
 {
     retry_ = true;
     connector_->enableRetry();
+}
+
+void TcpClient::enableSSL(TLSPolicyPtr policy, SSLContextPtr context)
+{
+    tlsPolicyPtr_ = std::move(policy);
+    if (context)
+    {
+        sslContextPtr_ = std::move(context);
+        sslContextOverride_ = true;
+    }
+    else if (!sslContextOverride_ && tlsPolicyPtr_)
+    {
+        sslContextPtr_ = newSSLContext(*tlsPolicyPtr_, false);
+    }
+    // Otherwise a context installed via setSSLContext() (or a
+    // context-taking enableSSL()) is kept and reused as-is.
+}
+
+void TcpClient::setSSLContext(SSLContextPtr context)
+{
+    sslContextPtr_ = std::move(context);
+    sslContextOverride_ = sslContextPtr_ != nullptr;
 }

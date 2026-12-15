@@ -104,6 +104,13 @@ inline bool pgResultIsMissingPreparedStatement(PGresult *result)
     const char *state = PQresultErrorField(result, PG_DIAG_SQLSTATE);
     return state != nullptr && std::string_view{state} == "26000";
 }
+inline bool pgResultIsQueryCanceled(PGresult *result)
+{
+    if (result == nullptr)
+        return false;
+    const char *state = PQresultErrorField(result, PG_DIAG_SQLSTATE);
+    return state != nullptr && std::string_view{state} == "57014";
+}
 }
 
 class PgConnection;

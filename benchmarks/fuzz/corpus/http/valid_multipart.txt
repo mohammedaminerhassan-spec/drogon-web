@@ -1,0 +1,10 @@
+--drogonfuzzboundary
+Content-Disposition: form-data; name="field1"
+
+value1
+--drogonfuzzboundary
+Content-Disposition: form-data; name="file1"; filename="hello.txt"
+Content-Type: text/plain
+
+hello fuzz
+--drogonfuzzboundary--

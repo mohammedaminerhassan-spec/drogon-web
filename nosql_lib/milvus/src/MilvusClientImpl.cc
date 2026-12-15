@@ -231,21 +231,52 @@ void MilvusClientImpl::launch(MilvusResultCallback &&resultCallback,
                               MilvusExceptionCallback &&exceptionCallback,
                               Operation operation)
 {
+    const bool counted = options_.maxInFlight > 0;
+    if (counted && inFlightOps_.fetch_add(1) >= options_.maxInFlight)
+    {
+        inFlightOps_.fetch_sub(1);
+        if (exceptionCallback)
+        {
+            exceptionCallback(MilvusException(
+                MilvusErrorCode::kOverloaded,
+                "Milvus operation rejected: maxInFlight reached"));
+        }
+        return;
+    }
     auto self = shared_from_this();
     auto onRejected = exceptionCallback;
     const bool submitted = sharedBoundedExecutor().trySubmit(
         [self,
+         counted,
          resultCallback = std::move(resultCallback),
          exceptionCallback = std::move(exceptionCallback),
          operation = std::move(operation)]() mutable {
-            self->runOp(std::move(resultCallback),
-                        std::move(exceptionCallback), operation);
+            try
+            {
+                self->runOp(std::move(resultCallback),
+                            std::move(exceptionCallback), operation);
+            }
+            catch (...)
+            {
+            }
+            if (counted)
+            {
+                self->inFlightOps_.fetch_sub(1);
+            }
         });
-    if (!submitted && onRejected)
+    if (!submitted)
     {
-        onRejected(MilvusException(MilvusErrorCode::kOverloaded,
-                                   "Milvus operation rejected: shared "
-                                   "worker pool is overloaded"));
+        if (counted)
+        {
+            inFlightOps_.fetch_sub(1);
+        }
+        if (onRejected)
+        {
+            onRejected(MilvusException(
+                MilvusErrorCode::kOverloaded,
+                "Milvus operation rejected: shared worker pool is "
+                "overloaded"));
+        }
     }
 }
 

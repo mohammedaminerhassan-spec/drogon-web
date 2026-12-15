@@ -53,6 +53,12 @@ class RedisClusterClient
         // the background refresher (MOVED redirects and on-demand refresh
         // still update the slot table).
         double slotsRefreshPeriodSeconds;
+        // Pending/queued/command-size caps forwarded to every node client;
+        // 0 selects the library hard cap, larger values are clamped down
+        // to it (see RedisClient::setPendingLimits).
+        size_t maxPendingCommands{0};
+        size_t maxQueuedBytes{0};
+        size_t maxCommandBytes{0};
     };
     using RefreshCallback =
         std::function<void(bool ok, const std::string &errorMessage)>;
@@ -297,6 +303,66 @@ class RedisClusterClient
         state->hasSlot = true;
         routeState(state);
     }
+    // Sequential batch through the routed (any-node) exec path: per-index
+    // callbacks fire in submission order and the first error fails every
+    // later index with that error. No slot-aware pipelining is attempted
+    // (commands may span slots); elements containing spaces split into
+    // multiple arguments (formatRedisCommandLiteral limitation).
+    void execCommandsBatch(
+        const std::vector<std::vector<std::string>> &commands,
+        RedisBatchResultCallback &&resultCallback,
+        RedisBatchExceptionCallback &&exceptionCallback)
+    {
+        struct SeqState
+        {
+            std::shared_ptr<RedisClusterClient> self;
+            std::vector<std::vector<std::string>> commands;
+            RedisBatchResultCallback resultCallback;
+            RedisBatchExceptionCallback exceptionCallback;
+            std::function<void(size_t)> step;
+        };
+        auto state = std::make_shared<SeqState>();
+        state->self = shared_from_this();
+        state->commands = commands;
+        state->resultCallback = std::move(resultCallback);
+        state->exceptionCallback = std::move(exceptionCallback);
+        state->step = [state](size_t index) {
+            if (index >= state->commands.size())
+            {
+                state->step = nullptr;
+                return;
+            }
+            state->self->execCommandAsync(
+                [state, index](const RedisResult &result) {
+                    if (state->resultCallback)
+                    {
+                        state->resultCallback(index, result);
+                    }
+                    if (state->step)
+                    {
+                        state->step(index + 1);
+                    }
+                },
+                [state, index](const RedisException &error) {
+                    state->step = nullptr;
+                    if (state->exceptionCallback)
+                    {
+                        for (size_t j = index;
+                             j < state->commands.size();
+                             ++j)
+                        {
+                            state->exceptionCallback(j, error);
+                        }
+                    }
+                },
+                formatRedisCommandLiteral(state->commands[index]));
+        };
+        if (!state->commands.empty())
+        {
+            state->step(0);
+        }
+    }
+
     template <typename F, typename... Args>
     std::invoke_result_t<F, const RedisResult &> execCommandOnKeySync(
         F &&processFunc,
@@ -497,6 +563,30 @@ class RedisClusterClient
         for (const auto &client : clients)
         {
             client->setTimeout(timeoutSeconds);
+        }
+    }
+
+    void setPendingLimits(size_t maxPendingCommands,
+                          size_t maxQueuedBytes,
+                          size_t maxCommandBytes)
+    {
+        options_.maxPendingCommands = maxPendingCommands;
+        options_.maxQueuedBytes = maxQueuedBytes;
+        options_.maxCommandBytes = maxCommandBytes;
+        std::vector<RedisClientPtr> clients;
+        {
+            std::lock_guard<std::mutex> lock(nodesMutex_);
+            clients.reserve(nodes_.size());
+            for (const auto &entry : nodes_)
+            {
+                clients.push_back(entry.second);
+            }
+        }
+        for (const auto &client : clients)
+        {
+            client->setPendingLimits(maxPendingCommands,
+                                     maxQueuedBytes,
+                                     maxCommandBytes);
         }
     }
 
@@ -821,6 +911,9 @@ class RedisClusterClient
         {
             created->setTimeout(options_.commandTimeoutSeconds);
         }
+        created->setPendingLimits(options_.maxPendingCommands,
+                                  options_.maxQueuedBytes,
+                                  options_.maxCommandBytes);
         std::lock_guard<std::mutex> lock(nodesMutex_);
         const auto inserted =
             nodes_.emplace(std::move(key), created).first;

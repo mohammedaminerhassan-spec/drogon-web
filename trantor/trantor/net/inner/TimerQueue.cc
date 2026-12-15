@@ -175,10 +175,10 @@ TimerId TimerQueue::addTimer(const TimerCallback &cb,
     if (loop_->isInLoopThread())
     {
         // Same-thread insertion (runInLoop would also run inline),
-        // but sourced from the husk free list when possible.
-        TimerPtr timerPtr = acquireTimer(cb, when, interval);
-        addTimerInLoop(timerPtr);
-        return timerPtr->id();
+        // sourced from a slab slot when possible.
+        Timer *timer = acquireSlab(cb, when, interval);
+        insertTimerInLoop(timer);
+        return timer->id();
     }
     std::shared_ptr<Timer> timerPtr =
         std::make_shared<Timer>(cb, when, interval);
@@ -192,9 +192,9 @@ TimerId TimerQueue::addTimer(TimerCallback &&cb,
 {
     if (loop_->isInLoopThread())
     {
-        TimerPtr timerPtr = acquireTimer(std::move(cb), when, interval);
-        addTimerInLoop(timerPtr);
-        return timerPtr->id();
+        Timer *timer = acquireSlab(std::move(cb), when, interval);
+        insertTimerInLoop(timer);
+        return timer->id();
     }
     std::shared_ptr<Timer> timerPtr =
         std::make_shared<Timer>(std::move(cb), when, interval);
@@ -202,44 +202,73 @@ TimerId TimerQueue::addTimer(TimerCallback &&cb,
     loop_->runInLoop([this, timerPtr]() { addTimerInLoop(timerPtr); });
     return timerPtr->id();
 }
-TimerPtr TimerQueue::acquireTimer(const TimerCallback &cb,
-                                  const TimePoint &when,
-                                  const TimeInterval &interval)
+Timer *TimerQueue::acquireSlab(const TimerCallback &cb,
+                               const TimePoint &when,
+                               const TimeInterval &interval)
 {
     loop_->assertInLoopThread();
-    if (!freeTimers_.empty())
+    if (!freeSlots_.empty())
     {
-        TimerPtr timerPtr = freeTimers_.back();
-        freeTimers_.pop_back();
-        timerPtr->resetForReuse(cb, when, interval);
-        return timerPtr;
+        const std::uint32_t index = freeSlots_.back();
+        freeSlots_.pop_back();
+        Timer *timer = &slab_[index];
+        timer->resetForReuse(cb, when, interval);
+        return timer;
     }
-    return std::make_shared<Timer>(cb, when, interval);
+    const std::uint32_t index = static_cast<std::uint32_t>(slab_.size());
+    slab_.emplace_back(cb, when, interval);
+    Timer *timer = &slab_.back();
+    timer->setSlotIndex(index);
+    return timer;
 }
-TimerPtr TimerQueue::acquireTimer(TimerCallback &&cb,
-                                  const TimePoint &when,
-                                  const TimeInterval &interval)
+Timer *TimerQueue::acquireSlab(TimerCallback &&cb,
+                               const TimePoint &when,
+                               const TimeInterval &interval)
 {
     loop_->assertInLoopThread();
-    if (!freeTimers_.empty())
+    if (!freeSlots_.empty())
     {
-        TimerPtr timerPtr = freeTimers_.back();
-        freeTimers_.pop_back();
-        timerPtr->resetForReuse(std::move(cb), when, interval);
-        return timerPtr;
+        const std::uint32_t index = freeSlots_.back();
+        freeSlots_.pop_back();
+        Timer *timer = &slab_[index];
+        timer->resetForReuse(std::move(cb), when, interval);
+        return timer;
     }
-    return std::make_shared<Timer>(std::move(cb), when, interval);
+    const std::uint32_t index = static_cast<std::uint32_t>(slab_.size());
+    slab_.emplace_back(std::move(cb), when, interval);
+    Timer *timer = &slab_.back();
+    timer->setSlotIndex(index);
+    return timer;
 }
-void TimerQueue::recycleTimer(const TimerPtr &timer)
+Timer *TimerQueue::adoptTimer(Timer &&timer)
 {
     loop_->assertInLoopThread();
-    if (freeTimers_.size() < static_cast<size_t>(kMaxFreeTimers))
+    std::uint32_t index;
+    if (!freeSlots_.empty())
     {
-        timer->clearCallback();
-        freeTimers_.push_back(timer);
+        index = freeSlots_.back();
+        freeSlots_.pop_back();
     }
+    else
+    {
+        index = static_cast<std::uint32_t>(slab_.size());
+        slab_.emplace_back();
+    }
+    Timer *slot = &slab_[index];
+    // The transported Timer already carries its id; move it into
+    // the slot wholesale, then restore the slot's own index (the
+    // move overwrote it with the transport object's sentinel).
+    *slot = std::move(timer);
+    slot->setSlotIndex(index);
+    return slot;
 }
-void TimerQueue::addTimerInLoop(const TimerPtr &timer)
+void TimerQueue::recycleSlot(Timer *timer)
+{
+    loop_->assertInLoopThread();
+    timer->clearCallback();
+    freeSlots_.push_back(timer->slotIndex());
+}
+void TimerQueue::insertTimerInLoop(Timer *timer)
 {
     loop_->assertInLoopThread();
     timerIdInsert(timer->id());
@@ -252,21 +281,27 @@ void TimerQueue::addTimerInLoop(const TimerPtr &timer)
 #endif
     }
 }
+void TimerQueue::addTimerInLoop(const TimerPtr &timer)
+{
+    loop_->assertInLoopThread();
+    Timer *slot = adoptTimer(std::move(*timer));
+    insertTimerInLoop(slot);
+}
 
 void TimerQueue::invalidateTimer(TimerId id)
 {
     loop_->runInLoop([this, id]() { timerIdErase(id); });
 }
 
-bool TimerQueue::insert(const TimerPtr &timerPtr)
+bool TimerQueue::insert(Timer *timer)
 {
     loop_->assertInLoopThread();
     bool earliestChanged = false;
-    if (timers_.size() == 0 || *timerPtr < *timers_.top())
+    if (timers_.size() == 0 || *timer < *timers_.top())
     {
         earliestChanged = true;
     }
-    timers_.push(timerPtr);
+    timers_.push(timer);
     return earliestChanged;
 }
 #ifndef __linux__
@@ -285,7 +320,7 @@ int64_t TimerQueue::getTimeout() const
 #endif
 
 void TimerQueue::getExpired(const TimePoint &now,
-                            std::vector<TimerPtr> &expired)
+                            std::vector<Timer *> &expired)
 {
     while (!timers_.empty())
     {
@@ -298,7 +333,7 @@ void TimerQueue::getExpired(const TimePoint &now,
             break;
     }
 }
-void TimerQueue::reset(const std::vector<TimerPtr> &expired,
+void TimerQueue::reset(const std::vector<Timer *> &expired,
                        const TimePoint &now)
 {
     loop_->assertInLoopThread();
@@ -314,14 +349,14 @@ void TimerQueue::reset(const std::vector<TimerPtr> &expired,
             else
             {
                 timerIdErase(timerPtr->id());
-                recycleTimer(timerPtr);
+                recycleSlot(timerPtr);
             }
         }
         else
         {
             // Invalidated before expiry: its id is already erased,
-            // so the husk can be recycled like a fired one-shot.
-            recycleTimer(timerPtr);
+            // so the slot can be recycled like a fired one-shot.
+            recycleSlot(timerPtr);
         }
     }
 #ifdef __linux__

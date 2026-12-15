@@ -1,4 +1,5 @@
 #include <drogon/plugins/JwtAuth.h>
+#include <drogon/security/SecureString.h>
 #include <drogon/utils/Utilities.h>
 #include <trantor/utils/Logger.h>
 #include <any>
@@ -135,7 +136,10 @@ std::optional<security::JwtKey> keyFromConfigObject(const JsonValue &object)
         }
         LOG_WARN << "JwtAuth plugin: literal HS256 secret in config is "
                     "discouraged; use secret_env instead";
-        return security::JwtKey::symmetricSecret(*secret);
+        security::JwtKey result =
+            security::JwtKey::symmetricSecret(*secret);
+        wipeStdString(*secret);
+        return result;
     }
     std::optional<std::string> pem = jsonString(object, "public_key_pem");
     if (!pem && object.isMember("public_key_path"))
@@ -171,8 +175,24 @@ std::optional<security::JwtKey> keyFromConfigObject(const JsonValue &object)
 
 security::JwtKeyResolver resolverForEntries(std::vector<KeyEntry> entries)
 {
-    auto captured = std::make_shared<const std::vector<KeyEntry>>(
-        std::move(entries));
+    // The captured entries are wiped when the last reference dies,
+    // which is after every in-flight filter call holding this
+    // resolver has finished. Wiping in place at reload time instead
+    // would race with concurrent verifications reading the entries.
+    std::shared_ptr<std::vector<KeyEntry>> owned(
+        new std::vector<KeyEntry>(std::move(entries)),
+        [](std::vector<KeyEntry> *ownedEntries) {
+            if (ownedEntries != nullptr)
+            {
+                for (auto &entry : *ownedEntries)
+                {
+                    security::wipeJwtKeyMaterial(entry.key);
+                }
+                delete ownedEntries;
+            }
+        });
+    const std::shared_ptr<const std::vector<KeyEntry>> captured(
+        std::move(owned));
     return [captured](std::string_view kid,
                       security::JwtAlgorithm algorithm)
            -> std::optional<security::JwtKey> {

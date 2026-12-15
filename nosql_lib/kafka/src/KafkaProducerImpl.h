@@ -31,6 +31,7 @@ class KafkaProducerImpl final
                  KafkaResultCallback &&resultCallback,
                  KafkaExceptionCallback &&exceptionCallback) override;
     int flush(int timeoutMs) override;
+    void flushAsync(KafkaFlushCallback callback) override;
     void setStatsCallback(KafkaStatsCallback callback) override;
     void startPollThread();
 
@@ -58,6 +59,8 @@ class KafkaProducerImpl final
         std::make_shared<std::atomic<bool>>(false)};
     std::atomic<bool> closed_{false};
     int flushTimeoutMs_{5000};
+    size_t maxInFlight_{0};
+    std::atomic<int64_t> inFlight_{0};
 };
 }
 }

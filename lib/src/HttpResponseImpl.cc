@@ -393,8 +393,9 @@ HttpResponsePtr HttpResponse::newFileResponse(
     return resp;
 }
 
-HttpResponsePtr HttpResponse::newFileResponseFromFd(
+static HttpResponsePtr makeFileResponseFromFdKnownSize(
     int fd,
+    size_t filesize,
     size_t offset,
     size_t length,
     bool setContentRange,
@@ -406,14 +407,6 @@ HttpResponsePtr HttpResponse::newFileResponseFromFd(
 #ifndef _WIN32
     LOG_TRACE << "send http file from fd:" << fd << " offset " << offset
               << " length " << length;
-    struct stat fileStat {};
-    if (fd < 0 || fstat(fd, &fileStat) != 0 || !S_ISREG(fileStat.st_mode))
-    {
-        if (fd >= 0)
-            close(fd);
-        return HttpResponse::newNotFoundResponse(req);
-    }
-    const size_t filesize = static_cast<size_t>(fileStat.st_size);
     if (offset > filesize || length > filesize ||
         offset + length > filesize)
     {
@@ -527,6 +520,83 @@ HttpResponsePtr HttpResponse::newFileResponseFromFd(
     return resp;
 #else
     (void)fd;
+    (void)filesize;
+    (void)offset;
+    (void)length;
+    (void)setContentRange;
+    (void)attachmentFileName;
+    (void)type;
+    (void)typeString;
+    return HttpResponse::newNotFoundResponse(req);
+#endif
+}
+
+HttpResponsePtr HttpResponse::newFileResponseFromFd(
+    int fd,
+    size_t offset,
+    size_t length,
+    bool setContentRange,
+    const std::string &attachmentFileName,
+    ContentType type,
+    const std::string &typeString,
+    const HttpRequestPtr &req)
+{
+#ifndef _WIN32
+    struct stat fileStat {};
+    if (fd < 0 || fstat(fd, &fileStat) != 0 || !S_ISREG(fileStat.st_mode))
+    {
+        if (fd >= 0)
+            close(fd);
+        return HttpResponse::newNotFoundResponse(req);
+    }
+    return makeFileResponseFromFdKnownSize(
+        fd,
+        static_cast<size_t>(fileStat.st_size),
+        offset,
+        length,
+        setContentRange,
+        attachmentFileName,
+        type,
+        typeString,
+        req);
+#else
+    (void)fd;
+    (void)offset;
+    (void)length;
+    (void)setContentRange;
+    (void)attachmentFileName;
+    (void)type;
+    (void)typeString;
+    return HttpResponse::newNotFoundResponse(req);
+#endif
+}
+
+HttpResponsePtr HttpResponse::newFileResponseFromFd(
+    int fd,
+    size_t fileSize,
+    size_t offset,
+    size_t length,
+    bool setContentRange,
+    const std::string &attachmentFileName,
+    ContentType type,
+    const std::string &typeString,
+    const HttpRequestPtr &req)
+{
+#ifndef _WIN32
+    if (fd < 0)
+        return HttpResponse::newNotFoundResponse(req);
+    return makeFileResponseFromFdKnownSize(fd,
+                                           fileSize,
+                                           offset,
+                                           length,
+                                           setContentRange,
+                                           attachmentFileName,
+                                           type,
+                                           typeString,
+                                           req);
+#else
+    (void)fd;
+    (void)fileSize;
     (void)offset;
     (void)length;
     (void)setContentRange;
@@ -1116,18 +1186,35 @@ void HttpResponseImpl::appendToIovecs(std::vector<trantor::IoSlice> &out)
         }
         return;
     }
+    trantor::IoSlice slices[2];
+    const size_t sliceCount = appendToIovecs(slices, 2);
+    for (size_t i = 0; i < sliceCount; ++i)
+    {
+        out.push_back(slices[i]);
+    }
+}
+
+size_t HttpResponseImpl::appendToIovecs(trantor::IoSlice *out,
+                                        size_t capacity)
+{
+    if (out == nullptr || capacity == 0 || expriedTime_ >= 0 ||
+        streamCallback_ || asyncStreamCallback_ || !sendfileName_.empty())
+        return 0;
     iovHeaderBuffer_.retrieveAll();
     renderHeaderForHeadMethod(iovHeaderBuffer_);
+    size_t sliceCount = 0;
     if (iovHeaderBuffer_.readableBytes() > 0)
     {
-        out.push_back(trantor::IoSlice{iovHeaderBuffer_.peek(),
-                                       iovHeaderBuffer_.readableBytes()});
+        out[sliceCount++] = trantor::IoSlice{iovHeaderBuffer_.peek(),
+                                             iovHeaderBuffer_.readableBytes()};
     }
-    if (bodyPtr_ && contentLengthIsAllowed() && bodyPtr_->length() > 0)
+    if (bodyPtr_ && contentLengthIsAllowed() && bodyPtr_->length() > 0 &&
+        sliceCount < capacity)
     {
-        out.push_back(
-            trantor::IoSlice{bodyPtr_->data(), bodyPtr_->length()});
+        out[sliceCount++] =
+            trantor::IoSlice{bodyPtr_->data(), bodyPtr_->length()};
     }
+    return sliceCount;
 }
 
 bool HttpResponseImpl::addHeader(std::string_view line)

@@ -220,10 +220,13 @@ class MysqlConnection : public DbConnection,
                 thisPtr->deadlineCancelled_ = true;
 #ifdef LIBMARIADB
                 mariadb_cancel(thisPtr->mysqlPtr_.get());
+#else
+                thisPtr->cancelCurrentQueryViaKill();
 #endif
             });
     }
 
+    void cancelCurrentQueryViaKill();
     void outputError();
     void startStmtPrepare();
     void onStmtPrepared(int err);

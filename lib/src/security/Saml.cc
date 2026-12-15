@@ -1,11 +1,19 @@
 #include <drogon/security/Saml.h>
 #include <drogon/security/Crypto.h>
 #include <drogon/utils/Utilities.h>
+#include <openssl/bio.h>
+#include <openssl/bn.h>
+#include <openssl/ec.h>
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/rsa.h>
 #include <zlib.h>
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <limits>
+#include <map>
 #include <set>
 #include <utility>
 #include <vector>
@@ -574,6 +582,303 @@ class XmlParser
     }
 };
 
+struct EvpPkeyDeleter
+{
+    void operator()(EVP_PKEY *p) const noexcept
+    {
+        EVP_PKEY_free(p);
+    }
+};
+struct EvpMdCtxDeleter
+{
+    void operator()(EVP_MD_CTX *p) const noexcept
+    {
+        EVP_MD_CTX_free(p);
+    }
+};
+struct BioDeleter
+{
+    void operator()(BIO *p) const noexcept
+    {
+        BIO_free(p);
+    }
+};
+struct BnDeleter
+{
+    void operator()(BIGNUM *p) const noexcept
+    {
+        BN_free(p);
+    }
+};
+struct EcdsaSigDeleter
+{
+    void operator()(ECDSA_SIG *p) const noexcept
+    {
+        ECDSA_SIG_free(p);
+    }
+};
+using EvpPkeyPtr = std::unique_ptr<EVP_PKEY, EvpPkeyDeleter>;
+using EvpMdCtxPtr = std::unique_ptr<EVP_MD_CTX, EvpMdCtxDeleter>;
+using BioPtr = std::unique_ptr<BIO, BioDeleter>;
+using BnPtr = std::unique_ptr<BIGNUM, BnDeleter>;
+using EcdsaSigPtr = std::unique_ptr<ECDSA_SIG, EcdsaSigDeleter>;
+
+// Inclusive canonical XML (W3C REC-xml-c14n-20010315) without
+// comments, over the XmlNode tree above. Subset limits inherited
+// from the parser model, all failing closed through digest
+// mismatch rather than acceptance: an element text node holds all
+// direct text concatenated, so mixed content is emitted as one text
+// block before child elements; comments and processing instructions
+// never reach the tree. Namespace nodes are rendered for moved
+// bindings only (apex renders every in-scope binding), sorted by
+// prefix, before attributes sorted by namespace URI then local
+// name. The xml prefix is implicitly bound and never rendered.
+constexpr const char *kXmlNamespaceUri =
+    "http://www.w3.org/XML/1998/namespace";
+constexpr const char *kEnvelopedSignatureTransform =
+    "http://www.w3.org/2000/09/xmldsig#enveloped-signature";
+constexpr const char *kInclusiveC14nTransform =
+    "http://www.w3.org/TR/2001/REC-xml-c14n-20010315";
+
+struct NsBinding
+{
+    std::string prefix;
+    std::string uri;
+};
+using NsContext = std::vector<NsBinding>;
+
+std::optional<std::string> lookupNs(const NsContext &context,
+                                    std::string_view prefix)
+{
+    for (auto it = context.rbegin(); it != context.rend(); ++it)
+    {
+        if (it->prefix == prefix)
+            return it->uri;
+    }
+    return std::nullopt;
+}
+
+bool isNsDeclarationName(std::string_view name) noexcept
+{
+    return name == "xmlns" ||
+           (name.size() > 6 && name.substr(0, 6) == "xmlns:");
+}
+
+NsContext nsContextWith(const NsContext &parent, const XmlNode &node)
+{
+    NsContext context = parent;
+    for (const auto &attr : node.attributes)
+    {
+        if (attr.first == "xmlns")
+        {
+            context.push_back(NsBinding{"", attr.second});
+        }
+        else if (attr.first.size() > 6 &&
+                 attr.first.compare(0, 6, "xmlns:") == 0)
+        {
+            context.push_back(
+                NsBinding{attr.first.substr(6), attr.second});
+        }
+    }
+    return context;
+}
+
+std::map<std::string, std::string> effectiveNsMap(const NsContext &context)
+{
+    std::map<std::string, std::string> effective;
+    for (const auto &binding : context)
+    {
+        effective[binding.prefix] = binding.uri;
+    }
+    return effective;
+}
+
+void appendC14nText(std::string &out, std::string_view value)
+{
+    for (const char ch : value)
+    {
+        switch (ch)
+        {
+            case '&':
+                out.append("&amp;");
+                break;
+            case '<':
+                out.append("&lt;");
+                break;
+            case '>':
+                out.append("&gt;");
+                break;
+            case '\r':
+                out.append("&#xD;");
+                break;
+            default:
+                out.push_back(ch);
+                break;
+        }
+    }
+}
+
+void appendC14nAttributeValue(std::string &out, std::string_view value)
+{
+    for (const char ch : value)
+    {
+        switch (ch)
+        {
+            case '&':
+                out.append("&amp;");
+                break;
+            case '<':
+                out.append("&lt;");
+                break;
+            case '"':
+                out.append("&quot;");
+                break;
+            case '\t':
+                out.append("&#x9;");
+                break;
+            case '\n':
+                out.append("&#xA;");
+                break;
+            case '\r':
+                out.append("&#xD;");
+                break;
+            default:
+                out.push_back(ch);
+                break;
+        }
+    }
+}
+
+bool canonicalizeNode(const XmlNode &node,
+                      const NsContext &parentContext,
+                      bool apex,
+                      std::string &out)
+{
+    const NsContext context = nsContextWith(parentContext, node);
+    const std::map<std::string, std::string> effective =
+        effectiveNsMap(context);
+    const std::map<std::string, std::string> parentEffective =
+        effectiveNsMap(parentContext);
+    std::vector<std::pair<std::string, std::string>> rendered;
+    for (const auto &entry : effective)
+    {
+        if (entry.first == "xml")
+            continue;
+        if (apex)
+        {
+            if (!entry.second.empty())
+            {
+                rendered.push_back(entry);
+            }
+            else if (entry.first.empty())
+            {
+                const auto parentDefault = parentEffective.find("");
+                if (parentDefault != parentEffective.end() &&
+                    !parentDefault->second.empty())
+                    rendered.push_back(entry);
+            }
+            continue;
+        }
+        const auto parentEntry = parentEffective.find(entry.first);
+        const bool parentHas = parentEntry != parentEffective.end() &&
+                               !parentEntry->second.empty();
+        if (entry.second.empty())
+        {
+            if (parentHas)
+                rendered.push_back(entry);
+        }
+        else if (parentEntry == parentEffective.end() ||
+                 parentEntry->second != entry.second)
+        {
+            rendered.push_back(entry);
+        }
+    }
+    struct SortedAttribute
+    {
+        std::string uri;
+        std::string localName;
+        std::string qualifiedName;
+        const std::string *value;
+    };
+    std::vector<SortedAttribute> attributes;
+    for (const auto &attr : node.attributes)
+    {
+        if (isNsDeclarationName(attr.first))
+            continue;
+        const std::size_t colon = attr.first.find(':');
+        const std::string prefix =
+            colon == std::string::npos
+                ? std::string()
+                : attr.first.substr(0, colon);
+        const std::string localName =
+            colon == std::string::npos
+                ? attr.first
+                : attr.first.substr(colon + 1);
+        std::string uri;
+        if (prefix.empty())
+        {
+            uri = "";
+        }
+        else if (prefix == "xml")
+        {
+            uri = kXmlNamespaceUri;
+        }
+        else
+        {
+            const auto found = lookupNs(context, prefix);
+            if (!found || found->empty())
+                return false;
+            uri = *found;
+        }
+        attributes.push_back(
+            SortedAttribute{uri, localName, attr.first, &attr.second});
+    }
+    std::sort(attributes.begin(),
+              attributes.end(),
+              [](const SortedAttribute &lhs, const SortedAttribute &rhs) {
+                  if (lhs.uri != rhs.uri)
+                      return lhs.uri < rhs.uri;
+                  return lhs.localName < rhs.localName;
+              });
+    out.push_back('<');
+    out.append(node.qualifiedName);
+    for (const auto &entry : rendered)
+    {
+        out.push_back(' ');
+        if (entry.first.empty())
+        {
+            out.append("xmlns=\"");
+        }
+        else
+        {
+            out.append("xmlns:");
+            out.append(entry.first);
+            out.append("=\"");
+        }
+        appendC14nAttributeValue(out, entry.second);
+        out.push_back('"');
+    }
+    for (const auto &attr : attributes)
+    {
+        out.push_back(' ');
+        out.append(attr.qualifiedName);
+        out.append("=\"");
+        appendC14nAttributeValue(out, *attr.value);
+        out.push_back('"');
+    }
+    out.push_back('>');
+    appendC14nText(out, node.text);
+    for (const XmlNode &child : node.children)
+    {
+        if (!canonicalizeNode(child, context, false, out))
+            return false;
+    }
+    out.append("</");
+    out.append(node.qualifiedName);
+    out.push_back('>');
+    return true;
+}
+
 bool isValidStdBase64(std::string_view text) noexcept
 {
     if (text.empty() || text.size() % 4 == 1)
@@ -722,6 +1027,475 @@ SamlAssertionResult failedResult(std::string error)
     return result;
 }
 
+int findByIdRec(XmlNode &node,
+                const NsContext &parentContext,
+                const std::string &id,
+                XmlNode *&target,
+                NsContext &targetParentContext)
+{
+    int count = 0;
+    const std::string *idAttr = node.findAttribute("ID");
+    if (idAttr != nullptr && *idAttr == id)
+    {
+        target = &node;
+        targetParentContext = parentContext;
+        ++count;
+    }
+    const NsContext context = nsContextWith(parentContext, node);
+    for (auto &child : node.children)
+    {
+        count += findByIdRec(child, context, id, target, targetParentContext);
+        if (count > 1)
+            break;
+    }
+    return count;
+}
+
+int findSignedInfoRec(XmlNode &node,
+                      const NsContext &parentContext,
+                      XmlNode *&target,
+                      NsContext &targetParentContext)
+{
+    int count = 0;
+    if (node.localName == "SignedInfo")
+    {
+        target = &node;
+        targetParentContext = parentContext;
+        ++count;
+    }
+    const NsContext context = nsContextWith(parentContext, node);
+    for (auto &child : node.children)
+    {
+        count += findSignedInfoRec(child,
+                                   context,
+                                   target,
+                                   targetParentContext);
+        if (count > 1)
+            break;
+    }
+    return count;
+}
+
+std::optional<std::string> decodeStdBase64(std::string_view input)
+{
+    if (!isValidStdBase64(input))
+        return std::nullopt;
+    auto valueOf = [](char ch) -> int {
+        if (ch >= 'A' && ch <= 'Z')
+            return ch - 'A';
+        if (ch >= 'a' && ch <= 'z')
+            return ch - 'a' + 26;
+        if (ch >= '0' && ch <= '9')
+            return ch - '0' + 52;
+        if (ch == '+')
+            return 62;
+        if (ch == '/')
+            return 63;
+        return -1;
+    };
+    std::string out;
+    out.reserve((input.size() / 4) * 3 + 3);
+    std::size_t pos = 0;
+    while (pos + 4 <= input.size())
+    {
+        const int v0 = valueOf(input[pos]);
+        const int v1 = valueOf(input[pos + 1]);
+        const char c2 = input[pos + 2];
+        const char c3 = input[pos + 3];
+        const int v2 = c2 == '=' ? 0 : valueOf(c2);
+        const int v3 = c3 == '=' ? 0 : valueOf(c3);
+        if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0)
+            return std::nullopt;
+        out.push_back(
+            static_cast<char>((v0 << 2) | (v1 >> 4)));
+        if (c2 != '=')
+        {
+            out.push_back(
+                static_cast<char>(((v1 & 0xf) << 4) | (v2 >> 2)));
+        }
+        if (c3 != '=')
+        {
+            out.push_back(
+                static_cast<char>(((v2 & 0x3) << 6) | v3));
+        }
+        pos += 4;
+    }
+    if (pos < input.size())
+    {
+        // Unpadded tail of two or three characters.
+        const std::size_t remaining = input.size() - pos;
+        if (remaining != 2 && remaining != 3)
+            return std::nullopt;
+        const int v0 = valueOf(input[pos]);
+        const int v1 = valueOf(input[pos + 1]);
+        if (v0 < 0 || v1 < 0)
+            return std::nullopt;
+        out.push_back(static_cast<char>((v0 << 2) | (v1 >> 4)));
+        if (remaining == 3)
+        {
+            const int v2 = valueOf(input[pos + 2]);
+            if (v2 < 0)
+                return std::nullopt;
+            out.push_back(
+                static_cast<char>(((v1 & 0xf) << 4) | (v2 >> 2)));
+        }
+    }
+    return out;
+}
+
+std::optional<std::string> digestWith(const EVP_MD *md, std::string_view data)
+{
+    EvpMdCtxPtr ctx(EVP_MD_CTX_new());
+    if (!ctx)
+        return std::nullopt;
+    if (EVP_DigestInit_ex(ctx.get(), md, nullptr) != 1)
+    {
+        ERR_clear_error();
+        return std::nullopt;
+    }
+    if (!data.empty() &&
+        EVP_DigestUpdate(ctx.get(), data.data(), data.size()) != 1)
+    {
+        ERR_clear_error();
+        return std::nullopt;
+    }
+    unsigned char digest[EVP_MAX_MD_SIZE] = {};
+    unsigned int digestLength = 0;
+    if (EVP_DigestFinal_ex(ctx.get(), digest, &digestLength) != 1)
+    {
+        ERR_clear_error();
+        return std::nullopt;
+    }
+    return std::string(reinterpret_cast<const char *>(digest),
+                       digestLength);
+}
+
+const EVP_MD *digestMdForUri(std::string_view uri) noexcept
+{
+    if (uri == "http://www.w3.org/2001/04/xmlenc#sha256")
+        return EVP_sha256();
+    if (uri == "http://www.w3.org/2001/04/xmlenc#sha384")
+        return EVP_sha384();
+    if (uri == "http://www.w3.org/2001/04/xmlenc#sha512")
+        return EVP_sha512();
+    return nullptr;
+}
+
+bool signaturePlanForUri(std::string_view uri,
+                         bool &isRsa,
+                         const EVP_MD *&md) noexcept
+{
+    if (uri == "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256")
+    {
+        isRsa = true;
+        md = EVP_sha256();
+        return true;
+    }
+    if (uri == "http://www.w3.org/2001/04/xmldsig-more#rsa-sha384")
+    {
+        isRsa = true;
+        md = EVP_sha384();
+        return true;
+    }
+    if (uri == "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512")
+    {
+        isRsa = true;
+        md = EVP_sha512();
+        return true;
+    }
+    if (uri == "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256")
+    {
+        isRsa = false;
+        md = EVP_sha256();
+        return true;
+    }
+    if (uri == "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384")
+    {
+        isRsa = false;
+        md = EVP_sha384();
+        return true;
+    }
+    if (uri == "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512")
+    {
+        isRsa = false;
+        md = EVP_sha512();
+        return true;
+    }
+    return false;
+}
+
+bool ecGroupMatchesDigest(const EVP_PKEY *pkey,
+                          const EVP_MD *md,
+                          std::size_t &componentSize)
+{
+    const char *expectedGroup = nullptr;
+    int expectedBits = 0;
+    if (md == EVP_sha256())
+    {
+        expectedGroup = "P-256";
+        expectedBits = 256;
+        componentSize = 32;
+    }
+    else if (md == EVP_sha384())
+    {
+        expectedGroup = "P-384";
+        expectedBits = 384;
+        componentSize = 48;
+    }
+    else if (md == EVP_sha512())
+    {
+        expectedGroup = "P-521";
+        expectedBits = 521;
+        componentSize = 66;
+    }
+    else
+    {
+        return false;
+    }
+#if OPENSSL_VERSION_MAJOR >= 3
+    char groupName[64] = {};
+    std::size_t groupLength = 0;
+    if (EVP_PKEY_get_group_name(pkey,
+                                groupName,
+                                sizeof(groupName),
+                                &groupLength) != 1)
+    {
+        ERR_clear_error();
+        return false;
+    }
+    const std::string_view group(groupName, groupLength);
+    if (expectedBits == 256 &&
+        (group == "P-256" || group == "prime256v1"))
+        return true;
+    return group == expectedGroup;
+#else
+    return EVP_PKEY_bits(pkey) == expectedBits;
+#endif
+}
+
+bool verifyPinnedSignature(const std::string &pinnedPem,
+                           const SamlSignatureContext &context)
+{
+    try
+    {
+        if (context.documentXml.empty() ||
+            context.documentXml.size() > kMaxAssertionBytes ||
+            context.signedInfoXml.empty() ||
+            context.digestValueBase64.empty() ||
+            context.signatureValueBase64.empty() ||
+            context.canonicalizationMethod != kInclusiveC14nTransform)
+            return false;
+        if (context.transforms.size() != 2 ||
+            context.transforms[0] != kEnvelopedSignatureTransform ||
+            context.transforms[1] != kInclusiveC14nTransform)
+            return false;
+        if (context.referenceUri.size() < 2 ||
+            context.referenceUri[0] != '#')
+            return false;
+        const EVP_MD *digestMd = digestMdForUri(context.digestMethod);
+        if (digestMd == nullptr)
+            return false;
+        bool signatureIsRsa = false;
+        const EVP_MD *signatureMd = nullptr;
+        if (!signaturePlanForUri(context.signatureMethod,
+                                 signatureIsRsa,
+                                 signatureMd))
+            return false;
+        if (!isValidStdBase64(context.digestValueBase64) ||
+            !isValidStdBase64(context.signatureValueBase64))
+            return false;
+
+        XmlParser parser(context.documentXml);
+        XmlNode root;
+        if (!parser.parseDocument(root))
+            return false;
+        XmlNode *target = nullptr;
+        NsContext targetParentContext;
+        const std::string targetId(context.referenceUri.substr(1));
+        if (findByIdRec(root,
+                        NsContext{},
+                        targetId,
+                        target,
+                        targetParentContext) != 1 ||
+            target == nullptr)
+            return false;
+        XmlNode *signedInfoNode = nullptr;
+        NsContext signedInfoParentContext;
+        if (findSignedInfoRec(root,
+                              NsContext{},
+                              signedInfoNode,
+                              signedInfoParentContext) != 1 ||
+            signedInfoNode == nullptr)
+            return false;
+        std::string canonicalSignedInfo;
+        if (!canonicalizeNode(*signedInfoNode,
+                              signedInfoParentContext,
+                              true,
+                              canonicalSignedInfo))
+            return false;
+
+        std::size_t signatureIndex = 0;
+        std::size_t signatureCount = 0;
+        for (std::size_t i = 0; i < target->children.size(); ++i)
+        {
+            if (target->children[i].localName == "Signature")
+            {
+                signatureIndex = i;
+                ++signatureCount;
+            }
+        }
+        if (signatureCount != 1)
+            return false;
+        target->children.erase(
+            target->children.begin() +
+            static_cast<std::ptrdiff_t>(signatureIndex));
+
+        std::string canonicalTarget;
+        if (!canonicalizeNode(*target,
+                              targetParentContext,
+                              true,
+                              canonicalTarget))
+            return false;
+        const auto computedDigest = digestWith(digestMd, canonicalTarget);
+        if (!computedDigest)
+            return false;
+        const std::string computedB64 = drogon::utils::base64Encode(
+            reinterpret_cast<const unsigned char *>(computedDigest->data()),
+            computedDigest->size(),
+            false,
+            true);
+        if (!constantTimeEqual(computedB64, context.digestValueBase64))
+            return false;
+
+        const auto signatureBytes =
+            decodeStdBase64(context.signatureValueBase64);
+        if (!signatureBytes)
+            return false;
+
+        BioPtr bio(BIO_new_mem_buf(pinnedPem.data(),
+                                   static_cast<int>(pinnedPem.size())));
+        if (!bio)
+            return false;
+        EvpPkeyPtr pkey(PEM_read_bio_PUBKEY(bio.get(), nullptr, nullptr,
+                                            nullptr));
+        ERR_clear_error();
+        if (!pkey)
+            return false;
+        const int baseId = EVP_PKEY_base_id(pkey.get());
+        std::string derSignature;
+        const unsigned char *signatureData =
+            reinterpret_cast<const unsigned char *>(signatureBytes->data());
+        std::size_t signatureLength = signatureBytes->size();
+        if (signatureIsRsa)
+        {
+            if (baseId != EVP_PKEY_RSA ||
+                EVP_PKEY_bits(pkey.get()) < 2048)
+                return false;
+        }
+        else
+        {
+            if (baseId != EVP_PKEY_EC)
+                return false;
+            std::size_t componentSize = 0;
+            if (!ecGroupMatchesDigest(pkey.get(),
+                                      signatureMd,
+                                      componentSize))
+                return false;
+            if (signatureBytes->size() != 2 * componentSize)
+                return false;
+            BnPtr r(BN_bin2bn(signatureData,
+                              static_cast<int>(componentSize),
+                              nullptr));
+            BnPtr s(BN_bin2bn(signatureData + componentSize,
+                              static_cast<int>(componentSize),
+                              nullptr));
+            EcdsaSigPtr ecdsaSig(ECDSA_SIG_new());
+            if (!r || !s || !ecdsaSig ||
+                ECDSA_SIG_set0(ecdsaSig.get(), r.release(), s.release()) !=
+                    1)
+            {
+                ERR_clear_error();
+                return false;
+            }
+            const int derLength = i2d_ECDSA_SIG(ecdsaSig.get(), nullptr);
+            if (derLength <= 0)
+            {
+                ERR_clear_error();
+                return false;
+            }
+            derSignature.resize(static_cast<std::size_t>(derLength));
+            unsigned char *derPtr =
+                reinterpret_cast<unsigned char *>(derSignature.data());
+            if (i2d_ECDSA_SIG(ecdsaSig.get(), &derPtr) != derLength)
+            {
+                ERR_clear_error();
+                return false;
+            }
+            signatureData =
+                reinterpret_cast<const unsigned char *>(derSignature.data());
+            signatureLength = derSignature.size();
+        }
+
+        EvpMdCtxPtr verifyCtx(EVP_MD_CTX_new());
+        if (!verifyCtx)
+            return false;
+        EVP_PKEY_CTX *pctx = nullptr;
+        if (EVP_DigestVerifyInit(verifyCtx.get(),
+                                 &pctx,
+                                 signatureMd,
+                                 nullptr,
+                                 pkey.get()) != 1)
+        {
+            ERR_clear_error();
+            return false;
+        }
+        if (signatureIsRsa && pctx != nullptr)
+        {
+            (void)EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PADDING);
+            (void)EVP_PKEY_CTX_set_signature_md(pctx, signatureMd);
+        }
+        if (EVP_DigestVerifyUpdate(verifyCtx.get(),
+                                   canonicalSignedInfo.data(),
+                                   canonicalSignedInfo.size()) != 1)
+        {
+            ERR_clear_error();
+            return false;
+        }
+        const int rc = EVP_DigestVerifyFinal(verifyCtx.get(),
+                                             signatureData,
+                                             signatureLength);
+        if (rc != 1)
+            ERR_clear_error();
+        return rc == 1;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+}
+
+std::optional<SamlSignatureVerifier> makePinnedSamlSignatureVerifier(
+    std::string_view pinnedPublicKeyPem)
+{
+    if (pinnedPublicKeyPem.empty() ||
+        pinnedPublicKeyPem.size() > 1024 * 1024)
+        return std::nullopt;
+    BioPtr bio(BIO_new_mem_buf(pinnedPublicKeyPem.data(),
+                               static_cast<int>(pinnedPublicKeyPem.size())));
+    if (!bio)
+        return std::nullopt;
+    EvpPkeyPtr probe(PEM_read_bio_PUBKEY(bio.get(), nullptr, nullptr,
+                                          nullptr));
+    ERR_clear_error();
+    if (!probe)
+        return std::nullopt;
+    std::string pinned(pinnedPublicKeyPem);
+    return SamlSignatureVerifier{
+        [pinned](const SamlSignatureContext &context) {
+            return verifyPinnedSignature(pinned, context);
+        }};
 }
 
 std::optional<int64_t> parseSamlDateTime(std::string_view value) noexcept
@@ -1233,6 +2007,39 @@ SamlAssertionResult consumeSamlAssertion(
                 context.digestMethod = digestMethod;
                 context.signatureMethod = signatureMethod;
                 context.signatureValueBase64 = cleaned;
+                if (signedInfo->endOffset > signedInfo->startOffset &&
+                    signedInfo->endOffset <= xml.size())
+                {
+                    context.signedInfoXml = std::string(xml.substr(
+                        signedInfo->startOffset,
+                        signedInfo->endOffset - signedInfo->startOffset));
+                }
+                if (const XmlNode *canonNode =
+                        firstDirectChild(*signedInfo,
+                                         "CanonicalizationMethod"))
+                {
+                    context.canonicalizationMethod =
+                        canonNode->attributeOrEmpty("Algorithm");
+                }
+                if (const XmlNode *digestValueNode =
+                        firstDirectChild(*referenceNode, "DigestValue"))
+                {
+                    bool digestTextOk = false;
+                    const std::string digestText =
+                        trimmedDescendantText(*digestValueNode, digestTextOk);
+                    if (digestTextOk)
+                    {
+                        std::string cleanedDigest;
+                        cleanedDigest.reserve(digestText.size());
+                        for (const char ch : digestText)
+                        {
+                            if (ch != ' ' && ch != '\t' && ch != '\n' &&
+                                ch != '\r')
+                                cleanedDigest.push_back(ch);
+                        }
+                        context.digestValueBase64 = std::move(cleanedDigest);
+                    }
+                }
                 if (!expected.signatureVerifier(context))
                     return failedResult("signature verification failed");
                 result.signatureVerified = true;

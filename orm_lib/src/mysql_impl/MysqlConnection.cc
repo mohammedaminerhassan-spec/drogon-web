@@ -16,6 +16,7 @@
 #define POLLOUT (1U << 2)
 #endif
 #include <regex>
+#include <thread>
 
 using namespace drogon;
 using namespace drogon::orm;
@@ -1177,6 +1178,64 @@ void MysqlConnection::execSqlInLoop(
     {
         setChannel();
     }
+}
+
+// Server-side cancel for libmysqlclient builds, which have no cancel API
+// (MariaDB Connector/C uses mariadb_cancel instead). A dedicated thread
+// opens its own blocking connection and issues KILL QUERY for the server
+// thread id of the timed-out query; the loop-thread state machine then
+// observes the resulting error and maps it to TimeoutError. Known
+// limitation: thread ids are per-connection, so if the timed-out query
+// already finished and this connection started a new query on the same
+// server thread before the kill lands, KILL QUERY aborts that newer
+// query instead. Requires KILL privilege on the server thread; if the
+// kill connection or privilege fails, behavior degrades to the previous
+// flag-only mapping (deadline reported, server work runs to completion).
+void MysqlConnection::cancelCurrentQueryViaKill()
+{
+    const unsigned long threadId = mysql_thread_id(mysqlPtr_.get());
+    if (threadId == 0)
+    {
+        return;
+    }
+    const std::string host = host_;
+    const std::string user = user_;
+    const std::string passwd = passwd_;
+    const std::string dbname = dbname_;
+    const unsigned int port = port_.empty() ? 3306 : atol(port_.c_str());
+    std::thread([host, user, passwd, dbname, port, threadId]() {
+        MysqlThreadEnv env;
+        (void)env;
+        MYSQL *killConn = mysql_init(nullptr);
+        if (killConn == nullptr)
+        {
+            return;
+        }
+        int connectTimeout = 5;
+        mysql_options(killConn, MYSQL_OPT_CONNECT_TIMEOUT, &connectTimeout);
+        MYSQL *connected = mysql_real_connect(killConn,
+                                              host.empty() ? nullptr
+                                                           : host.c_str(),
+                                              user.empty() ? nullptr
+                                                           : user.c_str(),
+                                              passwd.empty() ? nullptr
+                                                             : passwd.c_str(),
+                                              dbname.empty() ? nullptr
+                                                             : dbname.c_str(),
+                                              port,
+                                              nullptr,
+                                              0);
+        if (connected != nullptr)
+        {
+            char killSql[64];
+            std::snprintf(killSql,
+                          sizeof(killSql),
+                          "KILL QUERY %lu",
+                          threadId);
+            mysql_query(killConn, killSql);
+        }
+        mysql_close(killConn);
+    }).detach();
 }
 
 void MysqlConnection::outputError()

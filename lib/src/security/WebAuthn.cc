@@ -12,7 +12,9 @@
 #include <openssl/rsa.h>
 #include <algorithm>
 #include <limits>
+#include <mutex>
 #include <set>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -510,13 +512,117 @@ EvpPkeyPtr coseToEvp(const CosePublicKey &) noexcept
 }
 #endif
 
+// Bounded content-addressed cache of parsed COSE public keys,
+// mirroring the Jwt EVP cache pattern. The cache key is a SHA-256
+// fingerprint of the exact key fields, so a changed key can never
+// hit a stale parse. Distinct credentials are unbounded over the
+// lifetime of a process, so the cache is capped and cleared when
+// full; in-flight verifications keep their own shared reference.
+using EvpPkeySharedPtr = std::shared_ptr<EVP_PKEY>;
+constexpr std::size_t kMaxCachedCoseKeys = 128;
+
+std::mutex &coseKeyCacheMutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::unordered_map<std::string, EvpPkeySharedPtr> &coseKeyCache()
+{
+    static std::unordered_map<std::string, EvpPkeySharedPtr> cache;
+    return cache;
+}
+
+#if OPENSSL_VERSION_MAJOR >= 3
+std::optional<std::string> coseCacheKey(const CosePublicKey &key)
+{
+    if (key.x.size() > kMaxCoseInput || key.y.size() > kMaxCoseInput ||
+        key.n.size() > kMaxCoseInput || key.e.size() > kMaxCoseInput)
+        return std::nullopt;
+    EvpMdCtxPtr ctx(EVP_MD_CTX_new());
+    if (!ctx)
+        return std::nullopt;
+    if (EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) != 1)
+    {
+        ERR_clear_error();
+        return std::nullopt;
+    }
+    auto updateBytes = [&ctx](const void *data, std::size_t size) {
+        return size == 0 || EVP_DigestUpdate(ctx.get(), data, size) == 1;
+    };
+    auto updateInt64 = [&updateBytes](int64_t value) {
+        const uint64_t bits = static_cast<uint64_t>(value);
+        unsigned char bytes[8] = {};
+        for (int shift = 56; shift >= 0; shift -= 8)
+        {
+            bytes[(56 - shift) / 8] =
+                static_cast<unsigned char>((bits >> shift) & 0xff);
+        }
+        return updateBytes(bytes, sizeof(bytes));
+    };
+    auto updateField = [&updateBytes, &updateInt64](const std::string &field) {
+        return updateInt64(static_cast<int64_t>(field.size())) &&
+               updateBytes(field.data(), field.size());
+    };
+    static constexpr char kCacheDomain[] = "drogon-webauthn-cose-evp-v1";
+    unsigned char digest[EVP_MAX_MD_SIZE] = {};
+    unsigned int digestLength = 0;
+    if (!updateBytes(kCacheDomain, sizeof(kCacheDomain) - 1) ||
+        !updateInt64(key.kty) || !updateInt64(key.algorithm) ||
+        !updateInt64(key.curve) || !updateField(key.x) ||
+        !updateField(key.y) || !updateField(key.n) ||
+        !updateField(key.e) ||
+        EVP_DigestFinal_ex(ctx.get(), digest, &digestLength) != 1 ||
+        digestLength != 32)
+    {
+        ERR_clear_error();
+        return std::nullopt;
+    }
+    return std::string(reinterpret_cast<const char *>(digest),
+                       digestLength);
+}
+
+EvpPkeySharedPtr coseToEvpCached(const CosePublicKey &key)
+{
+    const std::optional<std::string> cacheKey = coseCacheKey(key);
+    if (!cacheKey)
+    {
+        EvpPkeyPtr parsed = coseToEvp(key);
+        if (!parsed)
+            return nullptr;
+        return EvpPkeySharedPtr(parsed.release(), EvpPkeyDeleter{});
+    }
+    {
+        std::lock_guard<std::mutex> lock(coseKeyCacheMutex());
+        const auto found = coseKeyCache().find(*cacheKey);
+        if (found != coseKeyCache().end())
+            return found->second;
+    }
+    EvpPkeyPtr parsed = coseToEvp(key);
+    if (!parsed)
+        return nullptr;
+    EvpPkeySharedPtr shared(parsed.release(), EvpPkeyDeleter{});
+    std::lock_guard<std::mutex> lock(coseKeyCacheMutex());
+    auto &cache = coseKeyCache();
+    if (cache.size() >= kMaxCachedCoseKeys)
+        cache.clear();
+    cache.emplace(*cacheKey, shared);
+    return shared;
+}
+#else
+EvpPkeySharedPtr coseToEvpCached(const CosePublicKey &) noexcept
+{
+    return nullptr;
+}
+#endif
+
 bool verifyCoseSignature(const CosePublicKey &key,
                          std::string_view data,
                          std::string_view signature)
 {
     if (signature.empty() || signature.size() > kMaxSignatureLength)
         return false;
-    EvpPkeyPtr pkey = coseToEvp(key);
+    EvpPkeySharedPtr pkey = coseToEvpCached(key);
     if (!pkey)
         return false;
     EvpMdCtxPtr ctx(EVP_MD_CTX_new());

@@ -64,6 +64,16 @@ struct DROGON_EXPORT JwtKey
 DROGON_EXPORT void invalidateJwtKeyEvpCache(const JwtKey &key) noexcept;
 DROGON_EXPORT void clearJwtEvpKeyCache() noexcept;
 
+// Zeroes the secret, pem, and der material of a key in place and
+// then clears the strings, and drops any cached EVP parses of that
+// material first. The key is left empty and unusable for signing or
+// verification. This is for discarding a key object the caller
+// exclusively owns, for example when a configuration reload retires
+// a credential. It must not be called on a JwtKey that other threads
+// may still be reading, for example a key still reachable from a
+// live resolver. Retained capacities are zeroed, not released.
+DROGON_EXPORT void wipeJwtKeyMaterial(JwtKey &key) noexcept;
+
 struct JwtExpected
 {
     std::string issuer;

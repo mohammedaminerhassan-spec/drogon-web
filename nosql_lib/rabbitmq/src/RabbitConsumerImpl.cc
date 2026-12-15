@@ -624,12 +624,14 @@ bool RabbitConsumerImpl::pollTick()
     {
         auto error = makeRabbitExceptionFromReply(reply, "consume poll");
         LOG_ERROR << error.what();
-        if (reply.reply_type == AMQP_RESPONSE_LIBRARY_EXCEPTION)
+        if (reply.reply_type == AMQP_RESPONSE_LIBRARY_EXCEPTION &&
+            config_.autoReconnect)
         {
             // Socket/connection loss: reconnect with bounded backoff
             // instead of dying. Server exceptions (channel errors such as
             // precondition failures) stay fatal below, since reconnecting
-            // would deterministically replay the same failure.
+            // would deterministically replay the same failure. With
+            // autoReconnect disabled this also falls through to fatal.
             markConnectionLost(error);
             return true;
         }

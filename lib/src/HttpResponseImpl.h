@@ -247,6 +247,13 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
     std::shared_ptr<trantor::MsgBuffer> renderHeaderForHeadMethod();
     void renderHeaderForHeadMethod(trantor::MsgBuffer &buffer);
     void appendToIovecs(std::vector<trantor::IoSlice> &out);
+    // Stack-array variant: writes at most `capacity` slices (header
+    // rendered into iovHeaderBuffer_, then body) and returns the
+    // count. Returns 0 when the response needs the renderToBuffer()
+    // path (expired-cache, stream, or sendfile), leaving the caller
+    // to fall back to rendering. Slices reference members of this
+    // response and are valid only while it stays alive and unmodified.
+    size_t appendToIovecs(trantor::IoSlice *out, size_t capacity);
     void clear() override;
 
     void setExpiredTime(ssize_t expiredTime) override

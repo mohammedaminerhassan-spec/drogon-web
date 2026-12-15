@@ -48,7 +48,7 @@ AresResolver::LibraryInitializer::LibraryInitializer()
 
     hints_ = new ares_addrinfo_hints;
     hints_->ai_flags = 0;
-    hints_->ai_family = AF_INET;
+    hints_->ai_family = AF_UNSPEC;
     hints_->ai_socktype = 0;
     hints_->ai_protocol = 0;
 }
@@ -193,20 +193,17 @@ void AresResolver::onQueryResult(int status,
         }
         ares_freeaddrinfo(result);
     }
-    if (inets_ptr->empty())
-    {
-        struct sockaddr_in addr;
-        memset(&addr, 0, sizeof addr);
-        addr.sin_family = AF_INET;
-        addr.sin_port = 0;
-        InetAddress inet(addr);
-        inets_ptr->emplace_back(std::move(inet));
-    }
+    // Empty results are reported as-is and never cached (previously
+    // a bogus 0.0.0.0:0 address was synthesized and cached, which
+    // made every later lookup for the host return that address).
+    if (!inets_ptr->empty())
     {
         std::lock_guard<std::mutex> lock(globalMutex());
-        auto& addrItem = globalCache()[hostname];
-        addrItem.first = inets_ptr;
-        addrItem.second = trantor::Date::date();
+        insertCacheEntry(globalCache(),
+                         hostname,
+                         inets_ptr,
+                         trantor::Date::date(),
+                         timeout_);
     }
     callback(*inets_ptr);
 }

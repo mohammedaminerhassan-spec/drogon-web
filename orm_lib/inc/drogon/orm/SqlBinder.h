@@ -14,6 +14,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <algorithm>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -286,6 +287,36 @@ class CallbackHolder : public CallbackHolderBase
     }
 };
 
+struct ParamArena
+{
+    struct Chunk
+    {
+        std::vector<char> bytes;
+        size_t used{0};
+    };
+    std::vector<std::unique_ptr<Chunk>> chunks_;
+
+    char *copyBytes(const char *src, size_t n)
+    {
+        const size_t want = n == 0 ? 1 : n;
+        if (chunks_.empty() ||
+            chunks_.back()->used + want > chunks_.back()->bytes.size())
+        {
+            auto chunk = std::make_unique<Chunk>();
+            chunk->bytes.resize((std::max)(want, size_t{4096}));
+            chunks_.push_back(std::move(chunk));
+        }
+        Chunk &chunk = *chunks_.back();
+        char *dst = chunk.bytes.data() + chunk.used;
+        if (n > 0)
+        {
+            std::memcpy(dst, src, n);
+        }
+        chunk.used += want;
+        return dst;
+    }
+};
+
 class DROGON_EXPORT SqlBinder : public trantor::NonCopyable
 {
     using self = SqlBinder;
@@ -330,6 +361,7 @@ class DROGON_EXPORT SqlBinder : public trantor::NonCopyable
           lengths_(std::move(that.lengths_)),
           formats_(std::move(that.formats_)),
           objs_(std::move(that.objs_)),
+          arena_(std::move(that.arena_)),
           mode_(that.mode_),
           callbackHolder_(std::move(that.callbackHolder_)),
           exceptionCallback_(std::move(that.exceptionCallback_)),
@@ -743,6 +775,15 @@ class DROGON_EXPORT SqlBinder : public trantor::NonCopyable
     std::vector<int> lengths_;
     std::vector<int> formats_;
     std::vector<std::shared_ptr<void>> objs_;
+    std::shared_ptr<ParamArena> arena_;
+    char *arenaCopy(const char *src, size_t n)
+    {
+        if (!arena_)
+        {
+            arena_ = std::make_shared<ParamArena>();
+        }
+        return arena_->copyBytes(src, n);
+    }
     Mode mode_{Mode::NonBlocking};
     std::shared_ptr<CallbackHolderBase> callbackHolder_;
     DrogonDbExceptionCallback exceptionCallback_;

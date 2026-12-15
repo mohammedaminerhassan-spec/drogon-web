@@ -351,6 +351,13 @@ class HttpRequestImpl : public HttpRequest
 
     bool addHeader(std::string_view line);
 
+    // View-based counterpart of addHeader(field, value) for
+    // protocol-ingestion paths (HTTP/2, HTTP/3 pseudo-headers):
+    // stores arena copies and keeps the request on the unmaterialized
+    // view path. Duplicate fields replace the existing value, exactly
+    // like the public addHeader overloads.
+    void addHeaderView(std::string_view field, std::string_view value);
+
     void removeHeader(std::string key) override
     {
         internal::lowercaseAsciiInPlace(key);
@@ -712,6 +719,8 @@ class HttpRequestImpl : public HttpRequest
 
   private:
     void materializeHeaders() const;
+    void storeHeaderView(std::string_view fieldView,
+                         std::string_view valueView);
     bool addHeaderViewLine(std::string_view line);
     void parseCookieHeader(std::string_view value);
     void parseParameters() const;

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <drogon/exports.h>
+#include <drogon/nosql/RedisException.h>
+#include <cstddef>
 #include <vector>
 #include <string>
 #include <string_view>
@@ -57,6 +59,13 @@ class DROGON_EXPORT RedisResult
 using RedisResultCallback = std::function<void(const RedisResult &)>;
 using RedisMessageCallback =
     std::function<void(const std::string &channel, const std::string &message)>;
+// Per-index callbacks for RedisClient::execCommandsBatch. The index is the
+// command position in the submitted batch (0-based), delivered in
+// submission order on every supported execution path.
+using RedisBatchResultCallback =
+    std::function<void(size_t index, const RedisResult &result)>;
+using RedisBatchExceptionCallback =
+    std::function<void(size_t index, const RedisException &error)>;
 
 }
 }

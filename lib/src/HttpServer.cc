@@ -30,6 +30,7 @@
 #include "StaticFileRouter.h"
 #include "WebSocketConnectionImpl.h"
 #include "impl_forwards.h"
+#include "../../nosql_lib/BoundedExecutor.h"
 
 #if COZ_PROFILING
 #include <coz.h>
@@ -57,6 +58,10 @@ static const std::shared_ptr<std::atomic<size_t>> &requestsInFlight()
 static constexpr size_t kDefaultPipeliningLimit = 100;
 static constexpr size_t kHttpHighWaterMarkBytes = 1024 * 1024;
 static constexpr size_t kLargeBodyForStreamingCompress = 64 * 1024;
+// Bodies at or above this size are compressed/decompressed on the
+// shared bounded executor when the work would otherwise run on an IO
+// loop thread; smaller bodies stay inline (executor hop not worth it).
+static constexpr size_t kOffloopCompressMinBytes = 16 * 1024;
 static size_t effectivePipeliningLimit()
 {
     const size_t limit =
@@ -781,19 +786,28 @@ void HttpServer::onRequests(
                 std::make_shared<PendingHttpRequest>());
         }
 
-        auto errResp = tryDecompressRequest(req);
-        if (errResp)
+        if (tryDecompressRequestOffloop(paramPack))
         {
-            handleResponse(errResp, paramPack);
+            // Decompression continues on a bounded worker; routing
+            // resumes on this loop from the completion callback. The
+            // request is queued into pipelining below (!respReady).
         }
         else
         {
-            onHttpRequest(
-                req,
-                [paramPack = std::move(paramPack)](
-                    const HttpResponsePtr &response) {
-                    handleResponse(response, paramPack);
-                });
+            auto errResp = tryDecompressRequest(req);
+            if (errResp)
+            {
+                handleResponse(errResp, paramPack);
+            }
+            else
+            {
+                onHttpRequest(
+                    req,
+                    [paramPack = std::move(paramPack)](
+                        const HttpResponsePtr &response) {
+                        handleResponse(response, paramPack);
+                    });
+            }
         }
         if (!reqPipelined && !respReady)
         {
@@ -1186,6 +1200,57 @@ void HttpServer::websocketRequestHandling(
         ->handleNewConnection(request, wsConn);
 }
 
+// Mirrors the gating inside getCompressedResponse() (same encoding
+// priority br > zstd > gzip) without doing any compression work, so
+// handleResponse can decide whether the job is worth offloading.
+static bool compressionOffloopApplicable(const HttpRequestImplPtr &req,
+                                         const HttpResponsePtr &response,
+                                         bool isHeadMethod)
+{
+    if (isHeadMethod ||
+        !static_cast<HttpResponseImpl *>(response.get())
+             ->shouldBeCompressed())
+        return false;
+    if (response->getBody().length() < kOffloopCompressMinBytes)
+        return false;
+    const auto acceptEncoding = req->findHeaderView("accept-encoding");
+    if (acceptEncoding.empty())
+        return false;
+#ifdef USE_BROTLI
+    if (app().isBrotliEnabled() &&
+        acceptEncoding.find("br") != std::string_view::npos)
+        return true;
+#endif
+#ifdef USE_ZSTD
+    if (app().isZstdEnabled() &&
+        acceptEncoding.find("zstd") != std::string_view::npos)
+        return true;
+#endif
+    if (app().isGzipEnabled() &&
+        acceptEncoding.find("gzip") != std::string_view::npos)
+        return true;
+    return false;
+}
+
+void HttpServer::finishResponseOnLoop(
+    const std::shared_ptr<CallbackParamPack> &paramPack,
+    HttpResponsePtr &&newResp)
+{
+    auto pending = std::move(paramPack->response_.request);
+    auto &conn = paramPack->conn_;
+    if (!conn->connected())
+        return;
+    auto &requestParser = paramPack->requestParser_;
+    if (requestParser->pushResponseToPipelining(paramPack->req_,
+                                                std::move(newResp)))
+    {
+        auto &responseBuffer = requestParser->getResponseBuffer();
+        requestParser->popReadyResponses(responseBuffer);
+        sendResponses(conn, responseBuffer, requestParser->getBuffer());
+        responseBuffer.clear();
+    }
+}
+
 void HttpServer::handleResponse(
     const HttpResponsePtr &response,
     const std::shared_ptr<CallbackParamPack> &paramPack)
@@ -1217,8 +1282,33 @@ void HttpServer::handleResponse(
     applyConnectionDecision(req, resp);
     AopAdvice::instance().passPreSendingAdvices(req, resp);
 
-    auto newResp = getCompressedResponse(req, resp, isHeadMethod);
-    if (conn->getLoop()->isInLoopThread())
+    HttpResponsePtr newResp = resp;
+    auto *loop = conn->getLoop();
+    if (loop->isInLoopThread() &&
+        compressionOffloopApplicable(req, resp, isHeadMethod))
+    {
+        const bool submitted = drogon::nosql::sharedBoundedExecutor()
+                                   .trySubmit([paramPack, resp, isHeadMethod, loop]() mutable {
+                                       auto compressed = getCompressedResponse(
+                                           paramPack->req_, resp, isHeadMethod);
+                                       loop->queueInLoop(
+                                           [paramPack,
+                                            compressed = std::move(compressed)]() mutable {
+                                               finishResponseOnLoop(
+                                                   paramPack,
+                                                   std::move(compressed));
+                                           });
+                                   });
+        if (submitted)
+            return;
+        // Executor overloaded: serve the response uncompressed
+        // (always correct) instead of compressing on this loop.
+    }
+    else
+    {
+        newResp = getCompressedResponse(req, resp, isHeadMethod);
+    }
+    if (loop->isInLoopThread())
     {
         auto pending = std::move(paramPack->response_.request);
         if (requestParser->emptyPipelining())
@@ -1243,23 +1333,9 @@ void HttpServer::handleResponse(
     }
     else
     {
-        conn->getLoop()->queueInLoop(
+        loop->queueInLoop(
             [paramPack, newResp = std::move(newResp)]() mutable {
-                auto pending = std::move(paramPack->response_.request);
-                auto &conn = paramPack->conn_;
-                if (!conn->connected())
-                {
-                    return;
-                }
-                auto &requestParser = paramPack->requestParser_;
-                if (requestParser->pushResponseToPipelining(paramPack->req_,
-                                                            std::move(newResp)))
-                {
-                    auto &responseBuffer = requestParser->getResponseBuffer();
-                    requestParser->popReadyResponses(responseBuffer);
-                    sendResponses(conn, responseBuffer, requestParser->getBuffer());
-                    responseBuffer.clear();
-                }
+                finishResponseOnLoop(paramPack, std::move(newResp));
             });
     }
 }
@@ -1345,6 +1421,22 @@ static std::size_t chunkingCallback(
     return nHeaderSize + nDataSize + 2;
 }
 
+// Attempts the zero-copy gather send (header + body slices) with a
+// stack array instead of a heap vector. Slices are consumed
+// synchronously by sendv(), and they reference the response's own
+// header/body storage, which the caller keeps alive for the call.
+// Returns false when the response needs the renderToBuffer() path.
+static bool trySendResponseSlices(const TcpConnectionPtr &conn,
+                                  HttpResponseImpl *respImplPtr)
+{
+    trantor::IoSlice slices[4];
+    const size_t sliceCount = respImplPtr->appendToIovecs(slices, 4);
+    if (sliceCount == 0)
+        return false;
+    conn->sendv(slices, sliceCount);
+    return true;
+}
+
 void HttpServer::sendResponse(const TcpConnectionPtr &conn,
                               const HttpResponsePtr &response,
                               bool isHeadMethod)
@@ -1359,14 +1451,7 @@ void HttpServer::sendResponse(const TcpConnectionPtr &conn,
             !respImplPtr->streamCallback() &&
             respImplPtr->sendfileName().empty())
         {
-            std::vector<trantor::IoSlice> slices;
-            slices.reserve(2);
-            respImplPtr->appendToIovecs(slices);
-            if (!slices.empty())
-            {
-                conn->sendv(std::move(slices));
-                sentViaSendv = true;
-            }
+            sentViaSendv = trySendResponseSlices(conn, respImplPtr);
         }
         if (!sentViaSendv)
         {
@@ -1451,12 +1536,8 @@ void HttpServer::sendResponses(
             !respImplPtr->streamCallback() &&
             respImplPtr->sendfileName().empty())
         {
-            std::vector<trantor::IoSlice> slices;
-            slices.reserve(2);
-            respImplPtr->appendToIovecs(slices);
-            if (!slices.empty())
+            if (trySendResponseSlices(conn, respImplPtr))
             {
-                conn->sendv(std::move(slices));
                 if (responses[0].first->ifCloseConnection())
                     conn->shutdown();
                 return;
@@ -1583,19 +1664,9 @@ static inline bool isWebSocket(const HttpRequestImplPtr &req)
     }
     return false;
 }
-static inline HttpResponsePtr tryDecompressRequest(
-    const HttpRequestImplPtr &req)
+static inline HttpResponsePtr makeDecompressErrorResponse(
+    StreamDecompressStatus status)
 {
-    static const bool enableDecompression = app().isCompressedRequestEnabled();
-    if (!enableDecompression)
-    {
-        return nullptr;
-    }
-    auto status = req->decompressBody();
-    if (status == StreamDecompressStatus::Ok)
-    {
-        return nullptr;
-    }
     auto resp = HttpResponse::newHttpResponse();
     switch (status)
     {
@@ -1612,6 +1683,62 @@ static inline HttpResponsePtr tryDecompressRequest(
             return nullptr;
     }
     return resp;
+}
+
+static inline HttpResponsePtr tryDecompressRequest(
+    const HttpRequestImplPtr &req)
+{
+    static const bool enableDecompression = app().isCompressedRequestEnabled();
+    if (!enableDecompression)
+    {
+        return nullptr;
+    }
+    auto status = req->decompressBody();
+    if (status == StreamDecompressStatus::Ok)
+    {
+        return nullptr;
+    }
+    return makeDecompressErrorResponse(status);
+}
+
+bool HttpServer::tryDecompressRequestOffloop(
+    const std::shared_ptr<CallbackParamPack> &paramPack)
+{
+    static const bool enableDecompression =
+        app().isCompressedRequestEnabled();
+    if (!enableDecompression)
+        return false;
+    auto &req = paramPack->req_;
+    if (req->isStreamMode() ||
+        req->bodyLength() < kOffloopCompressMinBytes)
+        return false;
+    const auto encoding = req->findHeaderView("content-encoding");
+    if (encoding.empty() || encoding == "identity")
+        return false;
+    auto *loop = paramPack->conn_->getLoop();
+    const bool submitted = drogon::nosql::sharedBoundedExecutor().trySubmit(
+        [paramPack, loop]() mutable {
+            const auto status = paramPack->req_->decompressBody();
+            loop->queueInLoop([paramPack, status]() mutable {
+                // The synchronous onRequests window that owns
+                // respReadyPtr_ may already have returned.
+                paramPack->respReadyPtr_ = nullptr;
+                if (status == StreamDecompressStatus::Ok)
+                {
+                    onHttpRequest(
+                        paramPack->req_,
+                        [paramPack](const HttpResponsePtr &response) {
+                            handleResponse(response, paramPack);
+                        });
+                }
+                else
+                {
+                    handleResponse(makeDecompressErrorResponse(status),
+                                   paramPack);
+                }
+            });
+        });
+    return submitted;
 }
 static inline bool isCanonicalPath(std::string_view path)
 {

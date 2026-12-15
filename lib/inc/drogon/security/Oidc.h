@@ -4,6 +4,7 @@
 #include <drogon/JsonValue.h>
 #include <drogon/exports.h>
 #include <drogon/security/Jwt.h>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -120,11 +121,27 @@ class DROGON_EXPORT JwksCache
     std::size_t size() const noexcept;
 
   private:
+    // Immutable snapshot published atomically: readers load the
+    // pointer and scan without holding mutex_. The mutex guards only
+    // the refetch coalescing flags (and the C++17 fallback state).
+    struct JwksState
+    {
+        std::vector<std::pair<std::string, JwtKey>> entries;
+        std::chrono::steady_clock::time_point expiresAt{};
+        bool hasExpiry{false};
+    };
+    std::shared_ptr<const JwksState> loadState() const;
+    void storeState(std::shared_ptr<const JwksState> state);
     mutable std::mutex mutex_;
-    std::vector<std::pair<std::string, JwtKey>> entries_;
-    std::chrono::steady_clock::time_point expiresAt_{};
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+    std::atomic<std::shared_ptr<const JwksState>> state_{
+        std::make_shared<const JwksState>()};
+#else
+    std::shared_ptr<const JwksState> state_{
+        std::make_shared<const JwksState>()};
+#endif
     std::chrono::steady_clock::time_point lastRefetchAt_{};
-    bool hasExpiry_{false};
     bool hasRefetched_{false};
     bool refetchInFlight_{false};
     std::size_t maxKeys_{128};
@@ -201,9 +218,29 @@ class DROGON_EXPORT OidcClient
 
     OidcClientConfig config_;
     std::shared_ptr<JwksCache> jwks_;
+    // Immutable discovery snapshot published atomically together
+    // with its expiry. discoveryMutex_ guards only the fetch
+    // coalescing state (in-flight flag, waiters, retry cooldown) and
+    // the C++17 fallback state. loadDiscoveryState() is lock-free on
+    // the atomic path; loadDiscoveryStateLocked() assumes the caller
+    // already holds discoveryMutex_.
+    struct DiscoveryState
+    {
+        OidcDiscovery discovery;
+        std::chrono::steady_clock::time_point expiresAt{};
+    };
+    std::shared_ptr<const DiscoveryState> loadDiscoveryState() const;
+    std::shared_ptr<const DiscoveryState> loadDiscoveryStateLocked() const;
+    void storeDiscoveryStateLocked(
+        std::shared_ptr<const DiscoveryState> state);
     mutable std::mutex discoveryMutex_;
-    std::optional<OidcDiscovery> discovery_;
-    std::chrono::steady_clock::time_point discoveryExpiresAt_{};
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+    std::atomic<std::shared_ptr<const DiscoveryState>> discoveryState_{
+        nullptr};
+#else
+    std::shared_ptr<const DiscoveryState> discoveryState_{nullptr};
+#endif
     bool discoveryInFlight_{false};
     bool hasDiscoveryAttempt_{false};
     std::chrono::steady_clock::time_point lastDiscoveryAttemptAt_{};

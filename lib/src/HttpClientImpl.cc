@@ -137,6 +137,51 @@ TLSPolicyPtr HttpClientImpl::makeTlsPolicy() const
     return policy;
 }
 
+std::string HttpClientImpl::sslContextFingerprint() const
+{
+    std::string fingerprint;
+    const auto appendField = [&fingerprint](const std::string &value) {
+        fingerprint += std::to_string(value.size());
+        fingerprint.push_back(':');
+        fingerprint += value;
+        fingerprint.push_back('\x1f');
+    };
+    appendField(domain_);
+    appendField(validateCert_ ? "1" : "0");
+    appendField(clientCertPath_);
+    appendField(clientKeyPath_);
+    std::string alpn;
+#ifdef USE_HTTP2
+    if (http2Enabled_.load(std::memory_order_relaxed))
+        alpn = "h2\x1fhttp/1.1";
+#endif
+    appendField(alpn);
+    appendField(std::to_string(sslConfCmds_.size()));
+    for (const auto &cmd : sslConfCmds_)
+    {
+        appendField(cmd.first);
+        appendField(cmd.second);
+    }
+    return fingerprint;
+}
+
+// The fingerprint covers configuration identity, not the contents of
+// the files behind clientCertPath_ and clientKeyPath_. Replacing a
+// certificate file in place keeps the cached context until the
+// configuration changes or the client is recreated.
+trantor::SSLContextPtr HttpClientImpl::cachedSslContextFor(
+    const trantor::TLSPolicyPtr &policy)
+{
+    loop_->assertInLoopThread();
+    auto fingerprint = sslContextFingerprint();
+    if (cachedSslContext_ && cachedSslFingerprint_ == fingerprint)
+        return cachedSslContext_;
+    auto context = newSSLContext(*policy, false);
+    cachedSslContext_ = context;
+    cachedSslFingerprint_ = std::move(fingerprint);
+    return context;
+}
+
 const std::string &HttpClientImpl::connectionKey()
 {
     loop_->assertInLoopThread();
@@ -217,7 +262,8 @@ HttpClientImpl::ConnectionPtr HttpClientImpl::createConnection(
     if (useSSL_ && !usesTunnel() && utils::supportsTls())
     {
         LOG_TRACE << "domain=" << domain_;
-        conn->tcpClient->enableSSL(makeTlsPolicy());
+        auto policy = makeTlsPolicy();
+        conn->tcpClient->enableSSL(policy, cachedSslContextFor(policy));
     }
 
     std::weak_ptr<HttpClientImpl> weakPtr = shared_from_this();
@@ -384,9 +430,12 @@ void HttpClientImpl::onProxyConnectResponse(const ConnectionPtr &conn,
         }
         parser->setMaxHeaderSize(64 * 1024);
         std::weak_ptr<Connection> weakConn = conn;
+        auto policy = makeTlsPolicy();
+        auto context = cachedSslContextFor(policy);
         connPtr->startEncryption(
-            makeTlsPolicy(),
+            std::move(policy),
             false,
+            std::move(context),
             [weakPtr = weak_from_this(),
              weakConn](const TcpConnectionPtr &connection) {
                 auto thisPtr = weakPtr.lock();
@@ -815,6 +864,284 @@ void dnsNegativeCacheStore(const std::string &host, size_t ttlSeconds)
                            static_cast<long long>(negativeTtl)));
 }
 
+struct RedirectUrl
+{
+    bool valid{false};
+    std::string scheme;
+    std::string host;
+    uint16_t port{0};
+    bool portExplicit{false};
+    std::string path{"/"};
+    std::string query;
+    bool hasQuery{false};
+    std::string origin;
+    std::string normalized;
+};
+
+uint16_t redirectDefaultPort(const std::string &scheme)
+{
+    return scheme == "https" ? 443 : 80;
+}
+
+std::string redirectHostDisplay(const std::string &host)
+{
+    if (host.find(':') != std::string::npos)
+        return "[" + host + "]";
+    return host;
+}
+
+std::string removeDotSegments(const std::string &path)
+{
+    if (path.empty())
+        return "/";
+    const auto lastSlash = path.rfind('/');
+    const std::string lastSegment =
+        lastSlash == std::string::npos ? path : path.substr(lastSlash + 1);
+    const bool trailingSlash =
+        lastSegment.empty() || lastSegment == "." || lastSegment == "..";
+    std::vector<std::string> segments;
+    size_t pos = 0;
+    while (pos <= path.size())
+    {
+        const auto slash = path.find('/', pos);
+        const std::string segment =
+            slash == std::string::npos
+                ? path.substr(pos)
+                : path.substr(pos, slash - pos);
+        if (segment == "..")
+        {
+            if (!segments.empty())
+                segments.pop_back();
+        }
+        else if (!segment.empty() && segment != ".")
+        {
+            segments.push_back(segment);
+        }
+        if (slash == std::string::npos)
+            break;
+        pos = slash + 1;
+    }
+    std::string result = "/";
+    for (size_t i = 0; i < segments.size(); ++i)
+    {
+        if (i != 0)
+            result += "/";
+        result += segments[i];
+    }
+    if (trailingSlash && result.back() != '/')
+        result += "/";
+    return result;
+}
+
+void finishRedirectUrl(RedirectUrl &url)
+{
+    url.path = removeDotSegments(url.path);
+    const uint16_t defaultPort = redirectDefaultPort(url.scheme);
+    const uint16_t effectivePort =
+        url.portExplicit ? url.port : defaultPort;
+    url.port = effectivePort;
+    const std::string displayHost = redirectHostDisplay(url.host);
+    url.origin = url.scheme + "://" + displayHost + ":" +
+                 std::to_string(effectivePort);
+    url.normalized = url.scheme + "://" + displayHost;
+    if (url.portExplicit && effectivePort != defaultPort)
+        url.normalized += ":" + std::to_string(effectivePort);
+    url.normalized += url.path;
+    if (url.hasQuery)
+    {
+        url.normalized += "?";
+        url.normalized += url.query;
+    }
+    url.valid = true;
+}
+
+bool parseRedirectAuthority(std::string_view authority, RedirectUrl &url)
+{
+    const auto atPos = authority.rfind('@');
+    if (atPos != std::string_view::npos)
+        authority = authority.substr(atPos + 1);
+    if (authority.empty())
+        return false;
+    std::string host;
+    std::string portText;
+    bool hadColon = false;
+    if (authority.front() == '[')
+    {
+        const auto closePos = authority.find(']');
+        if (closePos == std::string_view::npos)
+            return false;
+        host = std::string(authority.substr(1, closePos - 1));
+        const auto rest = authority.substr(closePos + 1);
+        if (!rest.empty())
+        {
+            if (rest.front() != ':')
+                return false;
+            hadColon = true;
+            portText = std::string(rest.substr(1));
+        }
+    }
+    else
+    {
+        const auto colonPos = authority.find(':');
+        if (colonPos == std::string_view::npos)
+        {
+            host = std::string(authority);
+        }
+        else
+        {
+            hadColon = true;
+            host = std::string(authority.substr(0, colonPos));
+            portText = std::string(authority.substr(colonPos + 1));
+        }
+    }
+    if (host.empty())
+        return false;
+    for (const char ch : host)
+    {
+        const auto uch = static_cast<unsigned char>(ch);
+        if (uch <= ' ' || uch == 0x7f)
+            return false;
+    }
+    std::transform(host.begin(), host.end(), host.begin(),
+                   [](unsigned char c) { return tolower(c); });
+    url.host = std::move(host);
+    if (hadColon)
+    {
+        if (portText.empty())
+            return false;
+        uint16_t parsedPort = 0;
+        const auto *begin = portText.data();
+        const auto *end = begin + portText.size();
+        const auto parsed = std::from_chars(begin, end, parsedPort);
+        if (parsed.ec != std::errc() || parsed.ptr != end || parsedPort == 0)
+            return false;
+        url.port = parsedPort;
+        url.portExplicit = true;
+    }
+    else
+    {
+        url.port = redirectDefaultPort(url.scheme);
+        url.portExplicit = false;
+    }
+    return true;
+}
+
+bool parseAbsoluteRedirectUrl(std::string_view text, RedirectUrl &out)
+{
+    const auto schemeEnd = text.find("://");
+    if (schemeEnd == std::string_view::npos || schemeEnd == 0)
+        return false;
+    std::string scheme(text.substr(0, schemeEnd));
+    if (!std::isalpha(static_cast<unsigned char>(scheme.front())))
+        return false;
+    for (const char ch : scheme)
+    {
+        const auto uch = static_cast<unsigned char>(ch);
+        if (!std::isalnum(uch) && ch != '+' && ch != '-' && ch != '.')
+            return false;
+    }
+    std::transform(scheme.begin(), scheme.end(), scheme.begin(),
+                   [](unsigned char c) { return tolower(c); });
+    if (scheme != "http" && scheme != "https")
+        return false;
+    const auto rest = text.substr(schemeEnd + 3);
+    const auto authorityEnd = rest.find_first_of("/?");
+    const auto authority = authorityEnd == std::string_view::npos
+                               ? rest
+                               : rest.substr(0, authorityEnd);
+    const auto tail = authorityEnd == std::string_view::npos
+                          ? std::string_view{}
+                          : rest.substr(authorityEnd);
+    RedirectUrl url;
+    url.scheme = scheme;
+    if (!parseRedirectAuthority(authority, url))
+        return false;
+    const auto queryPos = tail.find('?');
+    if (queryPos == std::string_view::npos)
+    {
+        url.path = tail.empty() ? "/" : std::string(tail);
+    }
+    else
+    {
+        const auto pathPart = tail.substr(0, queryPos);
+        url.path = pathPart.empty() ? "/" : std::string(pathPart);
+        url.query = std::string(tail.substr(queryPos + 1));
+        url.hasQuery = true;
+    }
+    finishRedirectUrl(url);
+    out = std::move(url);
+    return out.valid;
+}
+
+RedirectUrl resolveRedirectLocation(const RedirectUrl &current,
+                                    std::string_view location)
+{
+    RedirectUrl out;
+    while (!location.empty() &&
+           (location.front() == ' ' || location.front() == '\t'))
+        location.remove_prefix(1);
+    while (!location.empty() &&
+           (location.back() == ' ' || location.back() == '\t'))
+        location.remove_suffix(1);
+    const auto hashPos = location.find('#');
+    if (hashPos != std::string_view::npos)
+        location = location.substr(0, hashPos);
+    if (location.empty())
+        return out;
+    if (location.find("://") != std::string_view::npos)
+    {
+        parseAbsoluteRedirectUrl(location, out);
+        return out;
+    }
+    const auto colonPos = location.find(':');
+    const auto slashQueryPos = location.find_first_of("/?");
+    if (colonPos != std::string_view::npos &&
+        (slashQueryPos == std::string_view::npos ||
+         colonPos < slashQueryPos))
+        return out;
+    if (location.size() >= 2 && location[0] == '/' && location[1] == '/')
+    {
+        parseAbsoluteRedirectUrl(current.scheme + ":" +
+                                     std::string(location),
+                                 out);
+        return out;
+    }
+    out = current;
+    out.valid = false;
+    out.origin.clear();
+    out.normalized.clear();
+    const auto queryPos = location.find('?');
+    const auto pathPart = queryPos == std::string_view::npos
+                              ? location
+                              : location.substr(0, queryPos);
+    const bool hasQuery = queryPos != std::string_view::npos;
+    if (!pathPart.empty() && pathPart.front() == '/')
+    {
+        out.path = std::string(pathPart);
+    }
+    else if (!pathPart.empty())
+    {
+        const auto lastSlash = current.path.rfind('/');
+        const std::string directory =
+            lastSlash == std::string::npos
+                ? "/"
+                : current.path.substr(0, lastSlash + 1);
+        out.path = directory + std::string(pathPart);
+    }
+    if (hasQuery)
+    {
+        out.query = std::string(location.substr(queryPos + 1));
+        out.hasQuery = true;
+    }
+    else if (!pathPart.empty())
+    {
+        out.query.clear();
+        out.hasQuery = false;
+    }
+    finishRedirectUrl(out);
+    return out;
+}
+
 void injectTraceHeaders(const HttpRequestPtr &req)
 {
     if (!req || !req->getHeader("traceparent").empty())
@@ -936,12 +1263,12 @@ static bool isValidIpAddr(const trantor::InetAddress &addr)
     return false;
 }
 
-void HttpClientImpl::armRequestDeadlineTimer()
+void HttpClientImpl::armDeadlineTimer()
 {
     loop_->assertInLoopThread();
-    if (requestDeadlines_.empty())
+    if (deadlines_.empty())
         return;
-    const auto earliest = requestDeadlines_.top().deadline;
+    const auto earliest = deadlines_.begin()->deadline;
     if (requestDeadlineTimerArmed_ &&
         requestDeadlineTimerId_ != trantor::InvalidTimerId &&
         requestDeadlineTimerAt_ == earliest)
@@ -964,25 +1291,36 @@ void HttpClientImpl::armRequestDeadlineTimer()
                 return;
             self->requestDeadlineTimerId_ = trantor::InvalidTimerId;
             self->requestDeadlineTimerArmed_ = false;
-            self->drainRequestDeadlines();
+            self->drainDeadlines();
         });
 }
 
-void HttpClientImpl::drainRequestDeadlines()
+void HttpClientImpl::drainDeadlines()
 {
     loop_->assertInLoopThread();
     const auto now = std::chrono::steady_clock::now();
-    while (!requestDeadlines_.empty() &&
-           requestDeadlines_.top().deadline <= now)
+    while (!deadlines_.empty() && deadlines_.begin()->deadline <= now)
     {
-        const auto entry = requestDeadlines_.top();
-        requestDeadlines_.pop();
-        auto params = entry.params.lock();
-        if (!params || params->timeoutFlag)
-            continue;
-        fireRequestDeadline(params);
+        const auto entry = *deadlines_.begin();
+        deadlines_.erase(deadlines_.begin());
+        if (entry.kind == DeadlineKind::RequestTimeout)
+        {
+            auto params = entry.params.lock();
+            if (!params || params->timeoutFlag)
+                continue;
+            fireRequestDeadline(params);
+        }
+        else
+        {
+            onStreamDeadlineFired(entry.conn.lock(),
+                                  entry.generation,
+                                  entry.tag,
+                                  entry.isHttp2,
+                                  entry.http2StreamId,
+                                  entry.kind == DeadlineKind::StreamIdle);
+        }
     }
-    armRequestDeadlineTimer();
+    armDeadlineTimer();
 }
 
 void HttpClientImpl::fireRequestDeadline(
@@ -1060,22 +1398,47 @@ void HttpClientImpl::sendRequestInLoop(const drogon::HttpRequestPtr &req,
                                        drogon::HttpReqCallback &&callback,
                                        double timeout)
 {
+    sendRequestInLoopImpl(req, std::move(callback), timeout, false);
+}
+
+void HttpClientImpl::sendRequestInLoopImpl(const drogon::HttpRequestPtr &req,
+                                           drogon::HttpReqCallback &&callback,
+                                           double timeout,
+                                           bool redirectHop)
+{
     loop_->assertInLoopThread();
+    if (!redirectHop &&
+        followRedirects_.load(std::memory_order_relaxed) &&
+        redirectFollowable(req))
+    {
+        auto state = std::make_shared<RedirectState>();
+        state->originClient = shared_from_this();
+        state->originalReq = req;
+        state->currentReq = req;
+        state->userCallback = std::move(callback);
+        state->timeout = timeout;
+        state->maxHops =
+            followRedirectMaxHops_.load(std::memory_order_relaxed);
+        state->currentUrl = initialRedirectUrl(req);
+        state->visited.insert(state->currentUrl);
+        callback = makeRedirectHopCallback(state);
+    }
     if (timeout > 0)
     {
         auto callbackParamsPtr = std::make_shared<RequestCallbackParams>(
             std::move(callback), shared_from_this());
         // Clamp absurd timeouts so the microsecond cast stays in range.
         const double cappedTimeout = (std::min)(timeout, 31557600.0);
-        const auto deadline =
+        DeadlineEntry entry;
+        entry.deadline =
             std::chrono::steady_clock::now() +
             std::chrono::microseconds(static_cast<int64_t>(
                 cappedTimeout * 1000000.0));
-        requestDeadlines_.push(DeadlineEntry{
-            deadline,
-            ++requestDeadlineSequence_,
-            std::weak_ptr<RequestCallbackParams>(callbackParamsPtr)});
-        armRequestDeadlineTimer();
+        entry.sequence = ++requestDeadlineSequence_;
+        entry.kind = DeadlineKind::RequestTimeout;
+        entry.params = callbackParamsPtr;
+        deadlines_.insert(std::move(entry));
+        armDeadlineTimer();
         callback = TimedRequestCallback{std::move(callbackParamsPtr)};
     }
     const auto inFlightLimit = maxInFlightRequests_.load(
@@ -1164,9 +1527,14 @@ void HttpClientImpl::sendRequestInLoop(const drogon::HttpRequestPtr &req,
         !static_cast<drogon::HttpRequestImpl *>(req.get())->passThrough())
     {
         std::shared_ptr<drogon::http3::Http3Client> client3;
+        std::string h3CacheKey;
+        const std::string h3Host =
+            domain_.empty() ? serverAddr_.toIp() : domain_;
+        const uint16_t h3Port = port();
         try
         {
-            client3 = drogon::http3::makeHttp3Client(loop_);
+            h3CacheKey = http3CacheKey(h3Host, h3Port);
+            client3 = http3ClientFor(h3Host, h3Port);
         }
         catch (...)
         {
@@ -1185,7 +1553,8 @@ void HttpClientImpl::sendRequestInLoop(const drogon::HttpRequestPtr &req,
                    HttpReqCallback h3Callback,
                    trantor::EventLoop *h3Loop,
                    std::weak_ptr<HttpClientImpl> weakSelf,
-                   bool h3Idempotent) mutable -> drogon::AsyncTask {
+                   bool h3Idempotent,
+                   std::string h3Key) mutable -> drogon::AsyncTask {
                 HttpResponsePtr h3Resp;
                 bool h3Threw = false;
                 try
@@ -1198,12 +1567,15 @@ void HttpClientImpl::sendRequestInLoop(const drogon::HttpRequestPtr &req,
                     h3Threw = true;
                 }
                 h3Loop->runInLoop(
-                    [weakSelf, h3Req = std::move(h3Req),
+                    [weakSelf, h3Client, h3Key = std::move(h3Key),
+                     h3Req = std::move(h3Req),
                      h3Callback = std::move(h3Callback),
                      h3Resp = std::move(h3Resp), h3Threw, h3Timeout,
                      h3Idempotent]() mutable {
                         if (auto self = weakSelf.lock())
                         {
+                            if (h3Threw || !h3Resp)
+                                self->eraseHttp3Client(h3Key, h3Client.get());
                             self->completeHttp3Attempt(h3Req,
                                                        std::move(h3Callback),
                                                        h3Resp,
@@ -1221,14 +1593,14 @@ void HttpClientImpl::sendRequestInLoop(const drogon::HttpRequestPtr &req,
             };
             auto http3Task = launchHttp3(client3,
                                          req,
-                                         domain_.empty() ? serverAddr_.toIp()
-                                                       : domain_,
-                                         port(),
+                                         h3Host,
+                                         h3Port,
                                          timeout,
                                          std::move(callback),
                                          loop_,
                                          weak_from_this(),
-                                         isIdempotentMethod(req->method()));
+                                         isIdempotentMethod(req->method()),
+                                         h3CacheKey);
             (void)http3Task;
             return;
         }
@@ -2536,6 +2908,8 @@ void HttpClientImpl::applyAddSSLConfigs(
     {
         sslConfCmds_.push_back(cmd);
     }
+    cachedSslContext_.reset();
+    cachedSslFingerprint_.clear();
     keyCacheValid_ = false;
 }
 void HttpClientImpl::setCertPath(const std::string &cert,
@@ -2545,6 +2919,8 @@ void HttpClientImpl::setCertPath(const std::string &cert,
     {
         clientCertPath_ = cert;
         clientKeyPath_ = key;
+        cachedSslContext_.reset();
+        cachedSslFingerprint_.clear();
         keyCacheValid_ = false;
         return;
     }
@@ -2554,6 +2930,8 @@ void HttpClientImpl::setCertPath(const std::string &cert,
             {
                 self->clientCertPath_ = std::move(cert);
                 self->clientKeyPath_ = std::move(key);
+                self->cachedSslContext_.reset();
+                self->cachedSslFingerprint_.clear();
                 self->keyCacheValid_ = false;
             }
         });
@@ -3027,6 +3405,12 @@ void HttpClientImpl::setStreamDeadlines(const StreamDeadlineConfig &config)
         loop_->queueInLoop(std::move(apply));
 }
 
+void HttpClientImpl::setFollowRedirects(bool enabled, size_t maxHops)
+{
+    followRedirectMaxHops_.store(maxHops, std::memory_order_relaxed);
+    followRedirects_.store(enabled, std::memory_order_relaxed);
+}
+
 bool HttpClientImpl::hasSsrfPolicy() const
 {
     return ssrfPolicySnapshot(ssrfPolicyMutex_, ssrfPolicy_) != nullptr;
@@ -3228,18 +3612,17 @@ void HttpClientImpl::recordRequestFailure()
 
 void HttpClientImpl::disarmStreamTimer(InflightRequest &entry)
 {
-    if (entry.streamTimerId != trantor::InvalidTimerId)
+    loop_->assertInLoopThread();
+    if (entry.streamTotalHeapIt)
     {
-        if (loop_)
-            loop_->invalidateTimer(entry.streamTimerId);
-        entry.streamTimerId = trantor::InvalidTimerId;
+        deadlines_.erase(*entry.streamTotalHeapIt);
+        entry.streamTotalHeapIt.reset();
     }
     ++entry.streamTimerGeneration;
-    if (entry.streamIdleTimerId != trantor::InvalidTimerId)
+    if (entry.streamIdleHeapIt)
     {
-        if (loop_)
-            loop_->invalidateTimer(entry.streamIdleTimerId);
-        entry.streamIdleTimerId = trantor::InvalidTimerId;
+        deadlines_.erase(*entry.streamIdleHeapIt);
+        entry.streamIdleHeapIt.reset();
     }
     ++entry.streamIdleGeneration;
 }
@@ -3257,27 +3640,19 @@ void HttpClientImpl::armStreamTotalTimer(const ConnectionPtr &conn,
     entry.streamTotalArmed = true;
     if (entry.streamTag == 0)
         entry.streamTag = ++streamSequence_;
-    if (entry.streamTimerId != trantor::InvalidTimerId)
-        loop_->invalidateTimer(entry.streamTimerId);
     ++entry.streamTimerGeneration;
-    const uint64_t generation = entry.streamTimerGeneration;
-    const uint64_t tag = entry.streamTag;
-    entry.streamTimerId = loop_->runAfter(
-        static_cast<double>(limit),
-        [weakPtr = weak_from_this(),
-         weakConn = std::weak_ptr<Connection>(conn),
-         generation,
-         tag,
-         isHttp2,
-         http2StreamId]() {
-            if (auto self = weakPtr.lock())
-                self->onStreamDeadlineFired(weakConn.lock(),
-                                            generation,
-                                            tag,
-                                            isHttp2,
-                                            http2StreamId,
-                                            false);
-        });
+    DeadlineEntry deadline;
+    deadline.deadline = std::chrono::steady_clock::now() +
+                        std::chrono::seconds(static_cast<long long>(limit));
+    deadline.sequence = ++requestDeadlineSequence_;
+    deadline.kind = DeadlineKind::StreamTotal;
+    deadline.conn = conn;
+    deadline.generation = entry.streamTimerGeneration;
+    deadline.tag = entry.streamTag;
+    deadline.isHttp2 = isHttp2;
+    deadline.http2StreamId = http2StreamId;
+    entry.streamTotalHeapIt = deadlines_.insert(deadline).first;
+    armDeadlineTimer();
 }
 
 void HttpClientImpl::rearmStreamIdleTimer(const ConnectionPtr &conn,
@@ -3292,27 +3667,24 @@ void HttpClientImpl::rearmStreamIdleTimer(const ConnectionPtr &conn,
         return;
     if (entry.streamTag == 0)
         entry.streamTag = ++streamSequence_;
-    if (entry.streamIdleTimerId != trantor::InvalidTimerId)
-        loop_->invalidateTimer(entry.streamIdleTimerId);
+    if (entry.streamIdleHeapIt)
+    {
+        deadlines_.erase(*entry.streamIdleHeapIt);
+        entry.streamIdleHeapIt.reset();
+    }
     ++entry.streamIdleGeneration;
-    const uint64_t generation = entry.streamIdleGeneration;
-    const uint64_t tag = entry.streamTag;
-    entry.streamIdleTimerId = loop_->runAfter(
-        static_cast<double>(limit),
-        [weakPtr = weak_from_this(),
-         weakConn = std::weak_ptr<Connection>(conn),
-         generation,
-         tag,
-         isHttp2,
-         http2StreamId]() {
-            if (auto self = weakPtr.lock())
-                self->onStreamDeadlineFired(weakConn.lock(),
-                                            generation,
-                                            tag,
-                                            isHttp2,
-                                            http2StreamId,
-                                            true);
-        });
+    DeadlineEntry deadline;
+    deadline.deadline = std::chrono::steady_clock::now() +
+                        std::chrono::seconds(static_cast<long long>(limit));
+    deadline.sequence = ++requestDeadlineSequence_;
+    deadline.kind = DeadlineKind::StreamIdle;
+    deadline.conn = conn;
+    deadline.generation = entry.streamIdleGeneration;
+    deadline.tag = entry.streamTag;
+    deadline.isHttp2 = isHttp2;
+    deadline.http2StreamId = http2StreamId;
+    entry.streamIdleHeapIt = deadlines_.insert(deadline).first;
+    armDeadlineTimer();
 }
 
 void HttpClientImpl::noteStreamProgress(const ConnectionPtr &conn,
@@ -3350,6 +3722,10 @@ void HttpClientImpl::onStreamDeadlineFired(const ConnectionPtr &conn,
                       : it->second.streamTimerGeneration;
         if (entryGeneration != generation || it->second.streamTag != tag)
             return;
+        if (idlePhase)
+            it->second.streamIdleHeapIt.reset();
+        else
+            it->second.streamTotalHeapIt.reset();
         conn->http2Session->cancelStream(http2StreamId,
                                          ReqResult::Timeout);
         return;
@@ -3361,8 +3737,86 @@ void HttpClientImpl::onStreamDeadlineFired(const ConnectionPtr &conn,
         idlePhase ? front.streamIdleGeneration : front.streamTimerGeneration;
     if (entryGeneration != generation || front.streamTag != tag)
         return;
+    if (idlePhase)
+        front.streamIdleHeapIt.reset();
+    else
+        front.streamTotalHeapIt.reset();
     failConnection(conn, ReqResult::Timeout);
 }
+
+#ifdef DROGON_HTTPCLIENTIMPL_HAVE_HTTP3
+std::string HttpClientImpl::http3CacheKey(const std::string &host,
+                                          uint16_t port) const
+{
+    std::string key = host;
+    key += "|";
+    key += std::to_string(port);
+    key += "|";
+    key += validateCert_ ? "1" : "0";
+    key += "|";
+    key += clientCertPath_;
+    key += "|";
+    key += clientKeyPath_;
+    key += "|";
+    key += std::to_string(sslConfCmds_.size());
+    for (const auto &cmd : sslConfCmds_)
+    {
+        key += "|";
+        key += std::to_string(cmd.first.size());
+        key += ":";
+        key += cmd.first;
+        key += "|";
+        key += std::to_string(cmd.second.size());
+        key += ":";
+        key += cmd.second;
+    }
+    return key;
+}
+
+std::shared_ptr<http3::Http3Client> HttpClientImpl::http3ClientFor(
+    const std::string &host,
+    uint16_t port)
+{
+    loop_->assertInLoopThread();
+    const auto key = http3CacheKey(host, port);
+    for (auto it = http3ClientCache_.begin();
+         it != http3ClientCache_.end();)
+    {
+        if (it->second.expired())
+            it = http3ClientCache_.erase(it);
+        else
+            ++it;
+    }
+    auto it = http3ClientCache_.find(key);
+    if (it != http3ClientCache_.end())
+    {
+        if (auto alive = it->second.lock())
+            return alive;
+    }
+    auto client = drogon::http3::makeHttp3Client(loop_);
+    client->setTlsPolicy(makeTlsPolicy());
+    http3ClientCache_[key] = client;
+    return client;
+}
+
+void HttpClientImpl::eraseHttp3Client(const std::string &key,
+                                      const http3::Http3Client *client)
+{
+    loop_->assertInLoopThread();
+    auto it = http3ClientCache_.find(key);
+    if (it == http3ClientCache_.end())
+        return;
+    if (auto alive = it->second.lock())
+    {
+        if (alive.get() == client)
+            http3ClientCache_.erase(it);
+    }
+    else
+    {
+        http3ClientCache_.erase(it);
+    }
+}
+#endif
 
 void HttpClientImpl::completeHttp3Attempt(const HttpRequestPtr &req,
                                           HttpReqCallback &&callback,
@@ -3405,6 +3859,323 @@ void HttpClientImpl::completeHttp3Attempt(const HttpRequestPtr &req,
     if (callback)
         callback(ReqResult::NetworkFailure, nullptr);
 }
+bool HttpClientImpl::redirectFollowable(const HttpRequestPtr &req) const
+{
+    if (streamCallback_)
+        return false;
+    auto *impl = static_cast<HttpRequestImpl *>(req.get());
+    if (!impl || impl->passThrough() || impl->isStreamMode())
+        return false;
+    if (dynamic_cast<HttpFileUploadRequest *>(req.get()) != nullptr)
+        return false;
+    return true;
+}
+
+std::string HttpClientImpl::initialRedirectUrl(
+    const HttpRequestPtr &req) const
+{
+    RedirectUrl url;
+    url.scheme = useSSL_ ? "https" : "http";
+    url.host = domain_.empty() ? serverAddr_.toIp() : domain_;
+    std::transform(url.host.begin(),
+                   url.host.end(),
+                   url.host.begin(),
+                   [](unsigned char c) { return tolower(c); });
+    url.port = port();
+    url.portExplicit = url.port != redirectDefaultPort(url.scheme);
+    std::string path = req->path();
+    std::string embeddedQuery;
+    bool embeddedHasQuery = false;
+    const auto queryPos = path.find('?');
+    if (queryPos != std::string::npos)
+    {
+        embeddedHasQuery = true;
+        embeddedQuery = path.substr(queryPos + 1);
+        path = path.substr(0, queryPos);
+    }
+    url.path = path.empty() ? "/" : std::move(path);
+    const std::string &query = req->query();
+    if (embeddedHasQuery && !query.empty())
+    {
+        url.query = embeddedQuery + "&" + query;
+        url.hasQuery = true;
+    }
+    else if (embeddedHasQuery)
+    {
+        url.query = std::move(embeddedQuery);
+        url.hasQuery = true;
+    }
+    else if (!query.empty())
+    {
+        url.query = query;
+        url.hasQuery = true;
+    }
+    finishRedirectUrl(url);
+    return url.normalized;
+}
+
+HttpReqCallback HttpClientImpl::makeRedirectHopCallback(
+    const std::shared_ptr<RedirectState> &state)
+{
+    return [weakSelf = weak_from_this(),
+            state](ReqResult result, const HttpResponsePtr &resp) {
+        if (auto self = weakSelf.lock())
+        {
+            self->handleRedirectCompletion(state, result, resp);
+            return;
+        }
+        if (!state->finished)
+        {
+            state->finished = true;
+            if (state->userCallback)
+                state->userCallback(result, resp);
+        }
+    };
+}
+
+HttpRequestPtr HttpClientImpl::buildRedirectRequest(
+    const HttpRequestPtr &currentReq,
+    HttpMethod newMethod,
+    bool preserveBody,
+    bool crossOrigin,
+    const std::string &path,
+    const std::string &query,
+    bool hasQuery)
+{
+    auto next = HttpRequest::newHttpRequest();
+    next->setMethod(newMethod);
+    auto *nextImpl = static_cast<HttpRequestImpl *>(next.get());
+    nextImpl->setPath(path);
+    if (hasQuery)
+        nextImpl->setQuery(query);
+    for (const auto &header : currentReq->headers())
+    {
+        const std::string &name = header.first;
+        if (name == "host" || name == "content-length")
+            continue;
+        if (!preserveBody && name == "content-type")
+            continue;
+        if (crossOrigin && (name == "authorization" || name == "cookie"))
+            continue;
+        next->addHeader(name, header.second);
+    }
+    if (!crossOrigin)
+    {
+        for (const auto &cookie : currentReq->cookies())
+            next->addCookie(cookie.first, cookie.second);
+    }
+    if (preserveBody)
+    {
+        next->setBody(std::string(currentReq->body()));
+        if (currentReq->getHeader("content-type").empty())
+        {
+            const auto contentType = currentReq->contentType();
+            if (contentType != CT_NONE && contentType != CT_CUSTOM)
+                next->setContentTypeCode(contentType);
+        }
+        if (currentReq->contentType() == CT_APPLICATION_X_FORM)
+        {
+            for (const auto &param : currentReq->parameters())
+                next->setParameter(param.first, param.second);
+        }
+    }
+    if (currentReq->version() != Version::kUnknown)
+        nextImpl->setVersion(currentReq->version());
+    return next;
+}
+
+void HttpClientImpl::copySettingsToRedirectClient(
+    HttpClientImpl &other,
+    bool stripSensitiveHeaders) const
+{
+    other.connectTimeoutSeconds_.store(
+        connectTimeoutSeconds_.load(std::memory_order_relaxed),
+        std::memory_order_relaxed);
+    other.dnsCacheTimeout_.store(
+        dnsCacheTimeout_.load(std::memory_order_relaxed),
+        std::memory_order_relaxed);
+    other.maxRetries_.store(maxRetries_.load(std::memory_order_relaxed),
+                            std::memory_order_relaxed);
+    other.retryNonIdempotent_.store(
+        retryNonIdempotent_.load(std::memory_order_relaxed),
+        std::memory_order_relaxed);
+    other.maxResponseBodySize_.store(
+        maxResponseBodySize_.load(std::memory_order_relaxed),
+        std::memory_order_relaxed);
+    other.maxInFlightRequests_.store(
+        maxInFlightRequests_.load(std::memory_order_relaxed),
+        std::memory_order_relaxed);
+    other.maxIdleConnections_.store(
+        maxIdleConnections_.load(std::memory_order_relaxed),
+        std::memory_order_relaxed);
+    other.maxPooledConnections_.store(
+        maxPooledConnections_.load(std::memory_order_relaxed),
+        std::memory_order_relaxed);
+    other.poolIdleTimeoutSeconds_.store(
+        poolIdleTimeoutSeconds_.load(std::memory_order_relaxed),
+        std::memory_order_relaxed);
+    other.maxPooledBytes_.store(
+        maxPooledBytes_.load(std::memory_order_relaxed),
+        std::memory_order_relaxed);
+    other.http2Enabled_.store(http2Enabled_.load(std::memory_order_relaxed),
+                              std::memory_order_relaxed);
+    other.http3Enabled_.store(http3Enabled_.load(std::memory_order_relaxed),
+                              std::memory_order_relaxed);
+    other.connectionSharing_.store(
+        connectionSharing_.load(std::memory_order_relaxed),
+        std::memory_order_relaxed);
+    other.breakerEnabled_.store(
+        breakerEnabled_.load(std::memory_order_relaxed),
+        std::memory_order_relaxed);
+    other.breakerFailureThreshold_.store(
+        breakerFailureThreshold_.load(std::memory_order_relaxed),
+        std::memory_order_relaxed);
+    other.breakerCooldownSeconds_.store(
+        breakerCooldownSeconds_.load(std::memory_order_relaxed),
+        std::memory_order_relaxed);
+    other.streamMaxDurationSeconds_.store(
+        streamMaxDurationSeconds_.load(std::memory_order_relaxed),
+        std::memory_order_relaxed);
+    other.streamIdleTimeoutSeconds_.store(
+        streamIdleTimeoutSeconds_.load(std::memory_order_relaxed),
+        std::memory_order_relaxed);
+    other.followRedirects_.store(false, std::memory_order_relaxed);
+    other.followRedirectMaxHops_.store(
+        followRedirectMaxHops_.load(std::memory_order_relaxed),
+        std::memory_order_relaxed);
+    other.userAgent_ = userAgent_;
+    other.sockOptCallback_ = sockOptCallback_;
+    other.enableCookies_ = enableCookies_;
+    for (const auto &header : headers_)
+    {
+        if (stripSensitiveHeaders &&
+            (header.first == "authorization" || header.first == "cookie"))
+            continue;
+        other.headers_[header.first] = header.second;
+    }
+    const auto snapshot = ssrfPolicySnapshot(ssrfPolicyMutex_, ssrfPolicy_);
+    if (snapshot)
+        other.setSsrfPolicy(*snapshot);
+    else
+        other.disableSsrfGuard();
+}
+
+void HttpClientImpl::handleRedirectCompletion(
+    const std::shared_ptr<RedirectState> &state,
+    ReqResult result,
+    const HttpResponsePtr &resp)
+{
+    loop_->assertInLoopThread();
+    if (state->finished)
+        return;
+    const auto finish = [&state](ReqResult finalResult,
+                                       const HttpResponsePtr &finalResp) {
+        state->finished = true;
+        finishClientSpanForRequest(
+            state->originalReq,
+            finalResp ? static_cast<uint16_t>(finalResp->statusCode()) : 0);
+        if (state->userCallback)
+            state->userCallback(finalResult, finalResp);
+    };
+    if (result != ReqResult::Ok || !resp)
+    {
+        finish(result, nullptr);
+        return;
+    }
+    const int code = static_cast<int>(resp->statusCode());
+    if (code != 301 && code != 302 && code != 303 && code != 307 &&
+        code != 308)
+    {
+        finish(ReqResult::Ok, resp);
+        return;
+    }
+    const std::string &location = resp->getHeader("location");
+    if (location.empty())
+    {
+        finish(ReqResult::Ok, resp);
+        return;
+    }
+    RedirectUrl current;
+    if (!parseAbsoluteRedirectUrl(state->currentUrl, current))
+    {
+        finish(ReqResult::Ok, resp);
+        return;
+    }
+    const auto target = resolveRedirectLocation(current, location);
+    if (!target.valid)
+    {
+        finish(ReqResult::Ok, resp);
+        return;
+    }
+    const bool crossOrigin = target.origin != current.origin;
+    if (crossOrigin && proxy_)
+    {
+        finish(ReqResult::Ok, resp);
+        return;
+    }
+    if (state->hopsUsed >= state->maxHops)
+    {
+        LOG_WARN << "HttpClient redirect chain exceeded maxHops="
+                 << state->maxHops << " at " << target.normalized;
+        finish(ReqResult::NetworkFailure, nullptr);
+        return;
+    }
+    if (state->visited.count(target.normalized) != 0)
+    {
+        LOG_WARN << "HttpClient redirect loop detected at "
+                 << target.normalized;
+        finish(ReqResult::NetworkFailure, nullptr);
+        return;
+    }
+    const HttpMethod currentMethod = state->currentReq->method();
+    HttpMethod newMethod = currentMethod;
+    bool preserveBody = true;
+    if (code == 303)
+    {
+        if (currentMethod != Head)
+        {
+            newMethod = Get;
+            preserveBody = false;
+        }
+    }
+    else if (code == 301 || code == 302)
+    {
+        if (currentMethod == Post)
+        {
+            newMethod = Get;
+            preserveBody = false;
+        }
+    }
+    auto nextReq = buildRedirectRequest(state->currentReq,
+                                        newMethod,
+                                        preserveBody,
+                                        crossOrigin,
+                                        target.path,
+                                        target.query,
+                                        target.hasQuery);
+    state->visited.insert(target.normalized);
+    ++state->hopsUsed;
+    state->currentUrl = target.normalized;
+    state->currentReq = nextReq;
+    auto hopCallback = makeRedirectHopCallback(state);
+    if (!crossOrigin)
+    {
+        state->hopClient.reset();
+        sendRequestInLoopImpl(nextReq, std::move(hopCallback), state->timeout,
+                              true);
+        return;
+    }
+    std::string originUrl =
+        target.scheme + "://" + redirectHostDisplay(target.host);
+    if (target.portExplicit)
+        originUrl += ":" + std::to_string(target.port);
+    auto hopClient =
+        std::make_shared<HttpClientImpl>(loop_, originUrl, validateCert_);
+    copySettingsToRedirectClient(*hopClient, true);
+    state->hopClient = hopClient;
+    hopClient->sendRequest(nextReq, std::move(hopCallback), state->timeout);
+}
+
 void HttpClientImpl::trimIdlePool()
 {
     loop_->assertInLoopThread();

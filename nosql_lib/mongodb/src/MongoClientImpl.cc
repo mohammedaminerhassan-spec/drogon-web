@@ -1178,27 +1178,67 @@ void MongoClientImpl::launch(MongoResultCallback &&resultCallback,
                              MongoExceptionCallback &&exceptionCallback,
                              Operation operation)
 {
+    const size_t limit = maxInFlight_.load();
+    const bool counted = limit > 0;
+    if (counted && inFlightOps_.fetch_add(1) >= limit)
+    {
+        inFlightOps_.fetch_sub(1);
+        if (exceptionCallback)
+        {
+            invokeCallbackSafely(
+                [&]() {
+                    exceptionCallback(MongoException(
+                        MongoErrorCode::kOverloaded,
+                        "MongoDB operation rejected: maxInFlight reached"));
+                },
+                "exception");
+        }
+        return;
+    }
     auto self = shared_from_this();
     auto onRejected = exceptionCallback;
     const bool submitted = sharedBoundedExecutor().trySubmit(
         [self,
+         counted,
          resultCallback = std::move(resultCallback),
          exceptionCallback = std::move(exceptionCallback),
          operation = std::move(operation)]() mutable {
-            self->runPooled(std::move(resultCallback),
-                            std::move(exceptionCallback), operation);
+            try
+            {
+                self->runPooled(std::move(resultCallback),
+                                std::move(exceptionCallback), operation);
+            }
+            catch (...)
+            {
+            }
+            if (counted)
+            {
+                self->inFlightOps_.fetch_sub(1);
+            }
         });
-    if (!submitted && onRejected)
+    if (!submitted)
     {
-        invokeCallbackSafely(
-            [&]() {
-                onRejected(MongoException(
-                    MongoErrorCode::kOverloaded,
-                    "MongoDB operation rejected: shared worker pool is "
-                    "overloaded"));
-            },
-            "exception");
+        if (counted)
+        {
+            inFlightOps_.fetch_sub(1);
+        }
+        if (onRejected)
+        {
+            invokeCallbackSafely(
+                [&]() {
+                    onRejected(MongoException(
+                        MongoErrorCode::kOverloaded,
+                        "MongoDB operation rejected: shared worker pool is "
+                        "overloaded"));
+                },
+                "exception");
+        }
     }
+}
+
+void MongoClientImpl::setMaxInFlight(size_t maxInFlight)
+{
+    maxInFlight_.store(maxInFlight);
 }
 
 void MongoClientImpl::ping(MongoResultCallback &&resultCallback,
@@ -1503,6 +1543,125 @@ MongoResult MongoClientImpl::doFind(mongoc_client_t *client,
         }
     }
     return MongoResult(std::move(documents));
+}
+
+void MongoClientImpl::findStream(const std::string &db,
+                                 const std::string &collection,
+                                 const JsonValue &filter,
+                                 size_t maxDocs,
+                                 size_t skip,
+                                 const JsonValue &sort,
+                                 MongoRowCallback &&rowCallback,
+                                 MongoResultCallback &&resultCallback,
+                                 MongoExceptionCallback &&exceptionCallback)
+{
+    launch(std::move(resultCallback),
+           std::move(exceptionCallback),
+           [this, db, collection, filter, maxDocs, skip, sort,
+            rowCallback = std::move(rowCallback)](
+               mongoc_client_t *client) mutable {
+               return doFindStream(client,
+                                   db,
+                                   collection,
+                                   filter,
+                                   maxDocs,
+                                   skip,
+                                   sort,
+                                   rowCallback);
+           });
+}
+
+MongoResult MongoClientImpl::doFindStream(
+    mongoc_client_t *client,
+    const std::string &db,
+    const std::string &collection,
+    const JsonValue &filter,
+    size_t maxDocs,
+    size_t skip,
+    const JsonValue &sort,
+    const MongoRowCallback &rowCallback)
+{
+    requireDbColl(db, collection);
+    if (maxDocs > kHardMaxDocs)
+    {
+        throw MongoException(
+            MongoErrorCode::kInvalidArgument,
+            "maxDocs exceeds the hard limit of " +
+                std::to_string(kHardMaxDocs) +
+                " documents; paginate with skip instead");
+    }
+    auto filterDoc = jsonToBson(filter, "filter");
+    BsonPtr opts(bson_new());
+    if (maxDocs > 0)
+    {
+        appendInt64(opts.get(), "limit", static_cast<int64_t>(maxDocs));
+    }
+    if (skip > 0)
+    {
+        appendInt64(opts.get(), "skip", static_cast<int64_t>(skip));
+    }
+    if (!sort.isNull())
+    {
+        auto sortDoc = jsonToBson(sort, "sort");
+        if (!bson_append_document(opts.get(), "sort", -1, sortDoc.get()))
+        {
+            throw MongoException(MongoErrorCode::kInternalError,
+                                 "failed to build find options (sort)");
+        }
+    }
+    auto coll = getCollection(client, db, collection);
+    CursorPtr cursor(mongoc_collection_find_with_opts(
+        coll.get(), filterDoc.get(), opts.get(), nullptr));
+    if (!cursor)
+    {
+        throw MongoException(MongoErrorCode::kInternalError,
+                             "mongoc_collection_find_with_opts returned "
+                             "null cursor");
+    }
+    size_t delivered = 0;
+    const bson_t *doc = nullptr;
+    bool capped = false;
+    while (mongoc_cursor_next(cursor.get(), &doc))
+    {
+        JsonValue row = bsonToJson(doc);
+        if (rowCallback)
+        {
+            try
+            {
+                rowCallback(row);
+            }
+            catch (const std::exception &e)
+            {
+                throw MongoException(
+                    MongoErrorCode::kInternalError,
+                    std::string("findStream row callback threw: ") +
+                        e.what());
+            }
+            catch (...)
+            {
+                throw MongoException(
+                    MongoErrorCode::kInternalError,
+                    "findStream row callback threw unknown exception");
+            }
+        }
+        ++delivered;
+        if (maxDocs > 0 && delivered >= maxDocs)
+        {
+            capped = true;
+            break;
+        }
+    }
+    if (!capped)
+    {
+        bson_error_t error{};
+        if (mongoc_cursor_error(cursor.get(), &error))
+        {
+            throw makeException(error, "findStream");
+        }
+    }
+    MongoResult result;
+    result.setMatchedCount(static_cast<int64_t>(delivered));
+    return result;
 }
 
 MongoResult MongoClientImpl::doUpdate(mongoc_client_t *client,

@@ -153,8 +153,9 @@ public:
 
     // Enable bounded asynchronous handler execution before start(). The same
     // Handler is then invoked on a fixed worker pool; it must be thread-safe.
-    // If the task queue is full, the connection is closed as explicit overload
-    // backpressure rather than blocking the epoll loop or allocating more work.
+    // If the task queue is full, the connection is rejected with an explicit
+    // 503 + Retry-After overload response rather than blocking the epoll loop,
+    // allocating more work, or silently dropping the request.
     void enable_async_workers(std::size_t worker_count) {
         if (listener_fd_ >= 0 || stopped_ || async_pool_)
             throw std::logic_error("async workers must be enabled once before start");
@@ -744,6 +745,7 @@ private:
         static constexpr char response[] =
             "HTTP/1.1 503 Service Unavailable\r\n"
             "Content-Length: 0\r\n"
+            "Retry-After: 1\r\n"
             "Connection: close\r\n\r\n";
         connection.close_after_response = true;
         if (!connection.state.begin_response(

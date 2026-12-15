@@ -48,11 +48,11 @@ class IoUringPoller : public Poller
     {
         return multishotRecvEnabled_;
     }
-    bool prepareIoUringSend(int fd,
-                            const void *data,
-                            std::size_t len,
-                            bool zeroCopy,
-                            SendCompletion completion) override;
+    IoUringSendStatus prepareIoUringSend(int fd,
+                                         const void *data,
+                                         std::size_t len,
+                                         bool zeroCopy,
+                                         SendCompletion completion) override;
     bool channelUsesMultishotRecv(Channel *channel) const override;
     std::size_t stagedRecvBytes(Channel *channel) const override;
     bool takeStagedRecv(Channel *channel,

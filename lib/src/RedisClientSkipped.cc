@@ -15,5 +15,13 @@ std::shared_ptr<RedisClient> RedisClient::newRedisClient(
                  "hiredis library first.";
     abort();
 }
+
+void RedisClient::execCommandsBatch(
+    const std::vector<std::vector<std::string>> &,
+    RedisBatchResultCallback &&,
+    RedisBatchExceptionCallback &&)
+{
+    // Redis support not compiled in; newRedisClient() aborts first.
+}
 }
 }

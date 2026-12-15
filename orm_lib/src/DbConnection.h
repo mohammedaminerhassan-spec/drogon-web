@@ -67,6 +67,7 @@ struct SqlCmd
 };
 
 inline constexpr size_t kDefaultMaxQueuedBytes = 128 * 1024 * 1024;
+inline constexpr size_t kMaxQueuedTransactions = 10000;
 
 inline size_t sqlCmdApproxBytes(std::string_view sql,
                                 const std::vector<int> &lengths) noexcept

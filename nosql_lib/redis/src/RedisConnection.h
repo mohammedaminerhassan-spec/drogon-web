@@ -15,6 +15,9 @@
 #include <hiredis/hiredis.h>
 #include <memory>
 #include <atomic>
+#include <mutex>
+#include <optional>
+#include <vector>
 
 #include "SubscribeContext.h"
 
@@ -78,6 +81,45 @@ class RedisConnection : public trantor::NonCopyable,
 
     static std::string getFormattedCommand(const std::string &command,
                                            va_list ap) noexcept(false);
+
+    // Format one command from its argv array (binary-safe). Throws
+    // RedisException(kTooLarge) when the result would exceed the hard
+    // formatted-command cap.
+    static std::string formatArgvCommand(
+        const std::vector<std::string> &argv);
+
+    // Effective limit: 0 selects the hard cap, any other value is clamped
+    // down to the hard cap (options may only lower the caps).
+    static size_t clampLimit(size_t value, size_t hardCap) noexcept
+    {
+        return value == 0 ? hardCap : (value < hardCap ? value : hardCap);
+    }
+
+    // Apply pending/queued/command-size limits (see clampLimit). Safe to
+    // call from any thread; the limits are atomics read on the loop thread.
+    void setLimits(size_t maxPendingCommands,
+                   size_t maxQueuedBytes,
+                   size_t maxCommandBytes)
+    {
+        maxPendingCommands_ =
+            clampLimit(maxPendingCommands, kMaxPendingCommands);
+        maxQueuedBytes_ = clampLimit(maxQueuedBytes, kMaxQueuedBytes);
+        maxCommandBytes_ =
+            clampLimit(maxCommandBytes, kMaxFormattedCommandBytes);
+    }
+
+    size_t maxPendingCommands() const
+    {
+        return maxPendingCommands_.load();
+    }
+    size_t maxQueuedBytes() const
+    {
+        return maxQueuedBytes_.load();
+    }
+    size_t maxCommandBytes() const
+    {
+        return maxCommandBytes_.load();
+    }
     void startConnection();
 
     void sendFormattedCommand(std::string &&command,
@@ -230,6 +272,9 @@ class RedisConnection : public trantor::NonCopyable,
     };
     std::deque<PendingCallback> pendingCallbacks_;
     size_t queuedBytes_{0};
+    std::atomic<size_t> maxPendingCommands_{kMaxPendingCommands};
+    std::atomic<size_t> maxQueuedBytes_{kMaxQueuedBytes};
+    std::atomic<size_t> maxCommandBytes_{kMaxFormattedCommandBytes};
     std::string formatScratch_;
     ConnectStatus status_{ConnectStatus::kNone};
     bool unhandledErrorLogged_{false};
@@ -261,5 +306,179 @@ class RedisConnection : public trantor::NonCopyable,
 };
 
 using RedisConnectionPtr = std::shared_ptr<RedisConnection>;
+
+namespace detail
+{
+// Shared completion state for execCommandsBatch pipelining on ONE
+// connection (per-connection FIFO reply order is guaranteed by hiredis).
+// Results are delivered per index as replies arrive; the first error
+// (transport reply error, cap rejection, or a preset oversize/empty
+// command) fails every later index with that same error without invoking
+// its result callback, matching sequential execution semantics. Commands
+// after a preset-error index are never sent by the caller.
+struct RedisBatchState
+{
+    RedisBatchResultCallback resultCallback;
+    RedisBatchExceptionCallback exceptionCallback;
+    size_t total{0};
+
+    void setPresetError(size_t index, RedisException error)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        presetIndex = index;
+        presetError = std::move(error);
+        hasPreset = true;
+    }
+
+    void onResult(size_t index, const RedisResult &result)
+    {
+        std::vector<BatchAction> actions;
+        RedisBatchResultCallback resultCb;
+        RedisBatchExceptionCallback exceptionCb;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            resultCb = resultCallback;
+            exceptionCb = exceptionCallback;
+            if (index == nextToDeliver)
+            {
+                ++nextToDeliver;
+            }
+            if (failed)
+            {
+                actions.push_back(
+                    BatchAction{index, true, nullptr, firstError});
+            }
+            else if (hasPreset && index > presetIndex)
+            {
+                actions.push_back(
+                    BatchAction{index, true, nullptr, *presetError});
+            }
+            else
+            {
+                actions.push_back(BatchAction{index, false, &result, placeholderError()});
+            }
+            pumpLocked(actions);
+        }
+        invokeActions(actions, resultCb, exceptionCb);
+    }
+
+    void onError(size_t index, const RedisException &error)
+    {
+        std::vector<BatchAction> actions;
+        RedisBatchExceptionCallback exceptionCb;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            exceptionCb = exceptionCallback;
+            if (index == nextToDeliver)
+            {
+                ++nextToDeliver;
+            }
+            if (!failed)
+            {
+                failed = true;
+                firstError = error;
+            }
+            actions.push_back(BatchAction{index, true, nullptr, firstError});
+            pumpLocked(actions);
+        }
+        invokeActions(actions, RedisBatchResultCallback{}, exceptionCb);
+    }
+
+    // Deliver a preset error (and failures for all later indices) once the
+    // sent prefix has completed. Call after sending when nothing was sent.
+    void deliverPreset()
+    {
+        std::vector<BatchAction> actions;
+        RedisBatchExceptionCallback exceptionCb;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            exceptionCb = exceptionCallback;
+            pumpLocked(actions);
+        }
+        invokeActions(actions, RedisBatchResultCallback{}, exceptionCb);
+    }
+
+  private:
+    struct BatchAction
+    {
+        size_t index;
+        bool isError;
+        const RedisResult *resultPtr{nullptr};
+        RedisException error;
+    };
+
+    static RedisException placeholderError()
+    {
+        return RedisException(RedisErrorCode::kInternalError, "");
+    }
+
+    static void invokeActions(const std::vector<BatchAction> &actions,
+                              const RedisBatchResultCallback &resultCb,
+                              const RedisBatchExceptionCallback &exceptionCb)
+    {
+        for (const auto &action : actions)
+        {
+            if (action.isError)
+            {
+                if (exceptionCb)
+                {
+                    exceptionCb(action.index, action.error);
+                }
+            }
+            else if (resultCb)
+            {
+                resultCb(action.index, *action.resultPtr);
+            }
+        }
+    }
+
+    void pumpLocked(std::vector<BatchAction> &actions)
+    {
+        if (!hasPreset || presetDelivered || nextToDeliver < presetIndex)
+        {
+            return;
+        }
+        presetDelivered = true;
+        if (!failed)
+        {
+            failed = true;
+            firstError = *presetError;
+        }
+        for (size_t i = presetIndex; i < total; ++i)
+        {
+            actions.push_back(
+                BatchAction{i, true, nullptr, firstError});
+        }
+        nextToDeliver = total;
+    }
+
+    std::mutex mutex;
+    size_t nextToDeliver{0};
+    bool failed{false};
+    RedisException firstError{placeholderError()};
+    bool hasPreset{false};
+    bool presetDelivered{false};
+    size_t presetIndex{0};
+    std::optional<RedisException> presetError;
+};
+
+inline void sendRedisBatchOnConnection(
+    const RedisConnectionPtr &conn,
+    std::vector<std::string> formatted,
+    const std::shared_ptr<RedisBatchState> &state)
+{
+    for (size_t i = 0; i < formatted.size(); ++i)
+    {
+        conn->sendFormattedCommand(
+            std::move(formatted[i]),
+            [state, i](const RedisResult &result) {
+                state->onResult(i, result);
+            },
+            [state, i](const RedisException &error) {
+                state->onError(i, error);
+            });
+    }
+}
+} // namespace detail
 }
 }

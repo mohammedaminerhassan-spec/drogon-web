@@ -308,6 +308,18 @@ int PgConnection::sendBatchEnd()
     return 1;
 }
 
+// Pipeline cancel is connection-granular: PQcancel aborts the statement
+// the backend is currently executing, which is the front of
+// batchCommandsForWaitingResults_ (results arrive in FIFO order) or the
+// preparing front of batchSqlCommands_. Only that command receives a
+// PGRES_FATAL_ERROR with SQLSTATE 57014; every later pipelined command
+// receives PGRES_PIPELINE_ABORTED and keeps the existing abort Failure
+// semantics in handleFatalError. TimeoutError is therefore mapped only
+// when deadlineCancelled_ is set and the result state is 57014, never on
+// pipeline-abort results. The timer is armed for the earliest deadline
+// among queued and waiting commands, so a queued command expiring can
+// cancel the currently executing earlier command; that attribution is
+// inherent to connection-granular cancel in pipeline mode.
 void PgConnection::refreshBatchDeadlineTimer()
 {
     loop_->assertInLoopThread();
@@ -367,6 +379,13 @@ void PgConnection::refreshBatchDeadlineTimer()
                                 waiting = true;
                                 break;
                             }
+                        }
+                        if (!waiting && !thisPtr->batchSqlCommands_.empty())
+                        {
+                            const auto &front =
+                                thisPtr->batchSqlCommands_.front();
+                            waiting = front &&
+                                      !front->preparingStatement_.empty();
                         }
                         if (!waiting)
                         {
@@ -762,7 +781,8 @@ void PgConnection::handleFatalError(bool clearAll,
             {
                 auto command = batchSqlCommands_.front();
                 auto commandError =
-                    deadlineCancelled_
+                    (deadlineCancelled_ && result != nullptr &&
+                     detail::pgResultIsQueryCanceled(result))
                         ? std::make_exception_ptr(TimeoutError(
                               "SQL execution deadline exceeded"))
                         : (result && !isAbortPipeline
@@ -784,7 +804,8 @@ void PgConnection::handleFatalError(bool clearAll,
             if (cmd->exceptionCallback_)
             {
                 auto commandError =
-                    deadlineCancelled_
+                    (deadlineCancelled_ && result != nullptr &&
+                     detail::pgResultIsQueryCanceled(result))
                         ? std::make_exception_ptr(TimeoutError(
                               "SQL execution deadline exceeded"))
                         : (result && !isAbortPipeline

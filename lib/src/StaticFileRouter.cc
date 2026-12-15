@@ -1304,6 +1304,7 @@ void StaticFileRouter::sendStaticFileResponse(
                         rangePinned->fd = -1;
                         resp = HttpResponse::newFileResponseFromFd(
                             fd,
+                            fileStat.fileSize_,
                             firstRange.start,
                             firstRange.end - firstRange.start,
                             true,
@@ -1541,6 +1542,7 @@ void StaticFileRouter::sendStaticFileResponse(
         int fd = pinned->fd;
         pinned->fd = -1;
         resp = HttpResponse::newFileResponseFromFd(fd,
+                                                   pinned->stat.fileSize_,
                                                    0,
                                                    0,
                                                    false,

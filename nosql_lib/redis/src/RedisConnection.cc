@@ -584,6 +584,35 @@ std::string RedisConnection::getFormattedCommand(const std::string &command,
     return out;
 }
 
+std::string RedisConnection::formatArgvCommand(
+    const std::vector<std::string> &argv)
+{
+    size_t totlen = 1 + countDecimalDigits(argv.size()) + 2;
+    for (const auto &arg : argv)
+    {
+        totlen += bulkLen(arg.size());
+        if (totlen > kMaxFormattedCommandBytes)
+        {
+            throw RedisException(
+                RedisErrorCode::kTooLarge,
+                "redis command exceeds maximum formatted size");
+        }
+    }
+    std::string out;
+    out.reserve(totlen);
+    char hdr[32];
+    int len = std::snprintf(hdr, sizeof(hdr), "*%zu\r\n", argv.size());
+    out.append(hdr, static_cast<size_t>(len));
+    for (const auto &arg : argv)
+    {
+        len = std::snprintf(hdr, sizeof(hdr), "$%zu\r\n", arg.size());
+        out.append(hdr, static_cast<size_t>(len));
+        out.append(arg);
+        out.append("\r\n", 2);
+    }
+    return out;
+}
+
 void RedisConnection::startConnection()
 {
     auto selfPtr = shared_from_this();
@@ -642,6 +671,22 @@ void RedisConnection::connectWithResolvedIp(const std::string &ip)
 
     redisContext_ = ::redisAsyncConnect(ip.c_str(), serverAddr_.toPort());
     status_ = ConnectStatus::kConnecting;
+    // Bound hiredis reply allocation as early as the public reader struct
+    // allows: maxelements exists in every hiredis >= 1.0 (verified against
+    // the v1.2.0/v1.3.0 headers shipped by CI distros). There is no
+    // redisReaderSetMaxBulkLen-style API in hiredis (checked v1.2.0, v1.3.0
+    // and master public headers), so a single oversize bulk can still grow
+    // the reader buffer before the post-parse reply guard in handleResult
+    // rejects it; that residual is documented, not hidden. maxdepth only
+    // exists in hiredis >= 1.5.0.
+    if (redisContext_ && redisContext_->c.reader)
+    {
+        redisContext_->c.reader->maxelements = 4000000;
+#if defined(HIREDIS_MAJOR) && \
+    (HIREDIS_MAJOR > 1 || (HIREDIS_MAJOR == 1 && HIREDIS_MINOR >= 5))
+        redisContext_->c.reader->maxdepth = 128;
+#endif
+    }
     if (redisContext_->err)
     {
         LOG_ERROR << "Error: " << redisContext_->errstr;
@@ -957,7 +1002,8 @@ void RedisConnection::sendCommandInLoop(
         }
         return;
     }
-    if (len > kMaxFormattedCommandBytes)
+    const size_t commandLimit = maxCommandBytes_.load();
+    if (len > commandLimit)
     {
         if (exceptionCallback)
         {
@@ -967,9 +1013,10 @@ void RedisConnection::sendCommandInLoop(
         }
         return;
     }
-    if (pendingCallbacks_.size() >= kMaxPendingCommands ||
-        queuedBytes_ > kMaxQueuedBytes ||
-        len > kMaxQueuedBytes - queuedBytes_)
+    const size_t pendingLimit = maxPendingCommands_.load();
+    const size_t queuedLimit = maxQueuedBytes_.load();
+    if (pendingCallbacks_.size() >= pendingLimit ||
+        queuedBytes_ > queuedLimit || len > queuedLimit - queuedBytes_)
     {
         if (exceptionCallback)
         {

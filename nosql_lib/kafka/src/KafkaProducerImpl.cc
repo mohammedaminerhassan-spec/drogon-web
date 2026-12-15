@@ -1,8 +1,11 @@
 #include "KafkaProducerImpl.h"
+#include "../../BoundedExecutor.h"
 
 #include <trantor/utils/Logger.h>
 #include <algorithm>
 #include <cstring>
+#include <limits>
+#include <thread>
 #include <utility>
 
 namespace drogon
@@ -20,7 +23,8 @@ std::shared_ptr<KafkaProducer> KafkaProducer::newKafkaProducer(
 }
 
 KafkaProducerImpl::KafkaProducerImpl(const KafkaProducerConfig &config)
-    : flushTimeoutMs_(std::clamp(config.flushTimeoutMs, 0, 60000))
+    : flushTimeoutMs_(std::clamp(config.flushTimeoutMs, 0, 60000)),
+      maxInFlight_(config.maxInFlight)
 {
     if (config.brokers.empty())
     {
@@ -249,6 +253,19 @@ void KafkaProducerImpl::produce(
             }
         }
     }
+    bool counted = false;
+    if (maxInFlight_ > 0)
+    {
+        if (inFlight_.fetch_add(1) >= static_cast<int64_t>(maxInFlight_))
+        {
+            inFlight_.fetch_sub(1);
+            fail(KafkaException(KafkaErrorCode::kQueueFull,
+                                "kafka producer maxInFlight reached",
+                                true));
+            return;
+        }
+        counted = true;
+    }
     std::unique_ptr<Pending> pending(new Pending{
         std::move(resultCallback), std::move(exceptionCallback)});
     HeadersPtr hdrs;
@@ -312,7 +329,16 @@ void KafkaProducerImpl::produce(
     }
     if (err != RD_KAFKA_RESP_ERR_NO_ERROR)
     {
-        fail(makeKafkaException(err, "produce"));
+        if (counted)
+        {
+            inFlight_.fetch_sub(1);
+        }
+        // exceptionCallback was moved into pending above; invoke from
+        // there (the fail() helper would see the moved-from original).
+        if (pending->exceptionCallback)
+        {
+            pending->exceptionCallback(makeKafkaException(err, "produce"));
+        }
         return;
     }
     (void)pending.release();
@@ -326,6 +352,58 @@ int KafkaProducerImpl::flush(int timeoutMs)
         return rk_ ? rd_kafka_flush(rk_.get(), 0) : 0;
     }
     return rd_kafka_flush(rk_.get(), timeoutMs);
+}
+
+void KafkaProducer::flushAsync(KafkaFlushCallback callback)
+{
+    if (!sharedBoundedExecutor().trySubmit([this, callback]() {
+            const int remaining =
+                flush((std::numeric_limits<int>::max)());
+            if (callback)
+            {
+                callback(remaining);
+            }
+        }))
+    {
+        if (callback)
+        {
+            callback(-1);
+        }
+    }
+}
+
+void KafkaProducerImpl::flushAsync(KafkaFlushCallback callback)
+{
+    if (!rk_)
+    {
+        if (callback)
+        {
+            callback(0);
+        }
+        return;
+    }
+    if (!sharedBoundedExecutor().trySubmit([this, callback]() {
+            int remaining = 0;
+            while (!closed_.load(std::memory_order_relaxed))
+            {
+                remaining = rk_ ? rd_kafka_flush(rk_.get(), 0) : 0;
+                if (remaining == 0)
+                {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            if (callback)
+            {
+                callback(remaining);
+            }
+        }))
+    {
+        if (callback)
+        {
+            callback(-1);
+        }
+    }
 }
 
 void KafkaProducerImpl::setStatsCallback(KafkaStatsCallback callback)
@@ -436,6 +514,10 @@ void KafkaProducerImpl::handleDelivery(const rd_kafka_message_t *message)
         return;
     }
     std::unique_ptr<Pending> pending(raw);
+    if (maxInFlight_ > 0)
+    {
+        inFlight_.fetch_sub(1);
+    }
     if (message->err == RD_KAFKA_RESP_ERR_NO_ERROR)
     {
         if (!pending->resultCallback)

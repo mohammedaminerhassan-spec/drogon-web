@@ -83,6 +83,8 @@ class FileBufferNode : public BufferNode
             fileBytesToSend_ = length;
         }
         lseek(sendFd_, offset, SEEK_SET);
+        currentOffset_ = offset;
+        readPos_ = offset;
     }
 
   public:
@@ -93,6 +95,10 @@ class FileBufferNode : public BufferNode
     int getFd() const override
     {
         return sendFd_;
+    }
+    long long currentOffset() const override
+    {
+        return currentOffset_;
     }
     void getData(const char *&data, size_t &len) override
     {
@@ -105,6 +111,19 @@ class FileBufferNode : public BufferNode
         if (msgBufferPtr_->readableBytes() == 0 && fileBytesToSend_ > 0 &&
             sendFd_ >= 0)
         {
+            // The buffer is empty here, so the next byte to send is
+            // currentOffset_. Explicit-offset sendfile() calls do
+            // not move the file position, so after such sends
+            // readPos_ lags currentOffset_; resync only then (the
+            // pure read() path never diverges and never lseeks).
+            if (readPos_ != currentOffset_)
+            {
+                if (::lseek(sendFd_, static_cast<off_t>(currentOffset_),
+                            SEEK_SET) != static_cast<off_t>(-1))
+                {
+                    readPos_ = currentOffset_;
+                }
+            }
             msgBufferPtr_->ensureWritableBytes(
                 (std::min)(kMaxSendFileBufferSize,
                            static_cast<size_t>(fileBytesToSend_)));
@@ -115,6 +134,7 @@ class FileBufferNode : public BufferNode
             if (n > 0)
             {
                 msgBufferPtr_->hasWritten(n);
+                readPos_ += n;
             }
             else if (n == 0)
             {
@@ -137,6 +157,7 @@ class FileBufferNode : public BufferNode
         fileBytesToSend_ -= static_cast<long long>(len);
         if (fileBytesToSend_ < 0)
             fileBytesToSend_ = 0;
+        currentOffset_ += static_cast<long long>(len);
     }
     long long remainingBytes() const override
     {
@@ -159,6 +180,12 @@ class FileBufferNode : public BufferNode
   private:
     int sendFd_{-1};
     long long fileBytesToSend_{0};
+    // Offset of the next byte to be sent (advanced by retrieve())
+    // and a mirror of the fd file position (advanced by read()).
+    // They diverge only across explicit-offset sendfile() sends,
+    // which do not move the file position.
+    long long currentOffset_{0};
+    long long readPos_{0};
     std::unique_ptr<MsgBuffer> msgBufferPtr_;
 };
 

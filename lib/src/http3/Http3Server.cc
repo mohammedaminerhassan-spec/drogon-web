@@ -150,7 +150,17 @@ struct Http3ResponseHolder
     std::string asyncPending;
     std::size_t asyncOffset{0};
     bool asyncClosed{false};
-    std::vector<std::string> storage;
+    // One contiguous block holding every header name and value of
+    // this response, mirroring the HTTP/2 holder arena. nghttp3_nv
+    // entries point into it and are fixed up only after the block is
+    // fully built, so reallocation while appending cannot dangle
+    // them; nghttp3 copies the fields at submit time and the holder
+    // stays alive in the stream state until close regardless. This
+    // block is independent of retainedChunks below: data vec bases
+    // point into deque elements (stable across push_back) until the
+    // ACK callback retires them, and the arena is never touched
+    // after submit.
+    std::string headerArena;
     std::vector<nghttp3_nv> nvs;
 };
 
@@ -181,6 +191,12 @@ class Http3AsyncStream final : public trantor::AsyncStream
         }
         wakeLoop();
         return true;
+    }
+
+    std::size_t pendingBytes() const override
+    {
+        std::lock_guard<std::mutex> lock(holder_->asyncMutex);
+        return holder_->asyncPending.size() - holder_->asyncOffset;
     }
 
     void close() override
@@ -295,6 +311,126 @@ struct Http3Server::QuicConnection
     uint64_t nextDeadlineGeneration{0};
 
     std::unordered_map<int64_t, std::shared_ptr<Http3StreamState>> streams;
+
+    // Pooled response holders with retained arena/async capacity,
+    // mirroring the HTTP/2 session pools. Retention honors the same
+    // ceilings as the aggregate cap (16 MiB default, explicit
+    // retained budget when configured) so pooled bytes stay inside
+    // the per-connection budget instead of beside it.
+    std::vector<Http3ResponseHolder *> holderPool;
+    std::size_t pooledHolderBytes{0};
+    bool holderPoolClosed{false};
+    static constexpr std::size_t kHolderPoolCap = 128;
+    static constexpr std::size_t kHolderPoolRetainedCap = 16 * 1024 * 1024;
+
+    ~QuicConnection()
+    {
+        closeHolderPool();
+    }
+    std::size_t holderPoolRetainedCap() const
+    {
+        std::size_t cap = kHolderPoolRetainedCap;
+        if (aggregateCapBytes > 0 && aggregateCapBytes < cap)
+            cap = aggregateCapBytes;
+        return cap;
+    }
+    static std::size_t holderRetainedBytes(const Http3ResponseHolder *p)
+    {
+        return p->asyncPending.capacity() + p->headerArena.capacity();
+    }
+    static void resetResponseHolder(Http3ResponseHolder *p)
+    {
+        p->kind = Http3ResponseHolder::Kind::kEmpty;
+        p->keepAliveResp.reset();
+        p->bodyView = std::string_view{};
+        p->offset = 0;
+        if (p->file.is_open())
+        {
+            p->file.close();
+        }
+        p->remaining = 0;
+        p->retainedChunks.clear();
+        p->offeredBytes = 0;
+        p->ackedBytes = 0;
+        p->retiredBytes = 0;
+        p->streamCallback = {};
+        p->streamFinished = false;
+        {
+            std::lock_guard<std::mutex> lock(p->asyncMutex);
+            p->asyncPending.clear();
+            p->asyncOffset = 0;
+            p->asyncClosed = false;
+            if (p->asyncPending.capacity() > 256 * 1024)
+            {
+                std::string{}.swap(p->asyncPending);
+            }
+        }
+        p->headerArena.clear();
+        if (p->headerArena.capacity() > 256 * 1024)
+        {
+            std::string{}.swap(p->headerArena);
+        }
+        p->nvs.clear();
+    }
+    std::shared_ptr<Http3ResponseHolder> acquireResponseHolder()
+    {
+        Http3ResponseHolder *raw = nullptr;
+        if (!holderPool.empty())
+        {
+            raw = holderPool.back();
+            holderPool.pop_back();
+            const std::size_t retained = holderRetainedBytes(raw);
+            pooledHolderBytes =
+                pooledHolderBytes >= retained ? pooledHolderBytes - retained
+                                              : 0;
+        }
+        else
+        {
+            raw = new Http3ResponseHolder();
+        }
+        auto deleter = [weakSelf = weak_from_this()](
+                           Http3ResponseHolder *p) {
+            if (auto conn = weakSelf.lock())
+            {
+                conn->releaseResponseHolder(p);
+            }
+            else
+            {
+                delete p;
+            }
+        };
+        return std::shared_ptr<Http3ResponseHolder>(raw, deleter);
+    }
+    void releaseResponseHolder(Http3ResponseHolder *p)
+    {
+        if (holderPoolClosed)
+        {
+            delete p;
+            return;
+        }
+        resetResponseHolder(p);
+        const std::size_t bytes = holderRetainedBytes(p);
+        if (holderPool.size() < kHolderPoolCap &&
+            pooledHolderBytes + bytes <= holderPoolRetainedCap())
+        {
+            pooledHolderBytes += bytes;
+            holderPool.push_back(p);
+        }
+        else
+        {
+            delete p;
+        }
+    }
+    void closeHolderPool()
+    {
+        holderPoolClosed = true;
+        for (auto *p : holderPool)
+        {
+            delete p;
+        }
+        holderPool.clear();
+        pooledHolderBytes = 0;
+    }
 };
 
 namespace
@@ -479,13 +615,29 @@ void buildResponseHeaders(HttpResponseImpl *respPtr,
                           const std::optional<size_t> &knownLength,
                           Http3ResponseHolder &holder)
 {
-    auto &storage = holder.storage;
-    storage.emplace_back(":status");
-    storage.emplace_back(std::to_string(status));
-
+    auto &arena = holder.headerArena;
+    struct FieldRef
+    {
+        std::size_t nameOff{0};
+        std::size_t nameLen{0};
+        std::size_t valueOff{0};
+        std::size_t valueLen{0};
+    };
+    std::vector<FieldRef> fields;
     const auto &headers = respPtr->headers();
-    storage.reserve(storage.size() + 2 * (headers.size() +
-                                          respPtr->cookies().size() + 4));
+    fields.reserve(headers.size() + respPtr->cookies().size() + 4);
+    const auto appendField = [&](const std::string &name,
+                                 const std::string &value) {
+        FieldRef ref{};
+        ref.nameOff = arena.size();
+        arena.append(name);
+        ref.nameLen = name.size();
+        ref.valueOff = arena.size();
+        arena.append(value);
+        ref.valueLen = value.size();
+        fields.push_back(ref);
+    };
+    appendField(":status", std::to_string(status));
     const bool hasContentType =
         headers.find("content-type") != headers.end();
     const bool hasContentLength =
@@ -495,14 +647,12 @@ void buildResponseHeaders(HttpResponseImpl *respPtr,
         auto ct = respPtr->contentTypeString();
         if (!ct.empty())
         {
-            storage.emplace_back("content-type");
-            storage.emplace_back(std::move(ct));
+            appendField("content-type", ct);
         }
     }
     if (knownLength && !hasContentLength)
     {
-        storage.emplace_back("content-length");
-        storage.emplace_back(std::to_string(*knownLength));
+        appendField("content-length", std::to_string(*knownLength));
     }
 
     static constexpr std::string_view kSkip[] = {
@@ -539,18 +689,15 @@ void buildResponseHeaders(HttpResponseImpl *respPtr,
             LOG_TRACE << "HTTP/3 skipping invalid response header " << name;
             continue;
         }
-        storage.emplace_back(name);
-        storage.emplace_back(kv.second);
+        appendField(name, kv.second);
     }
     if (hasContentLength)
     {
-        storage.emplace_back("content-length");
-        storage.emplace_back(headers.at("content-length"));
+        appendField("content-length", headers.at("content-length"));
     }
     if (hasContentType)
     {
-        storage.emplace_back("content-type");
-        storage.emplace_back(headers.at("content-type"));
+        appendField("content-type", headers.at("content-type"));
     }
 
     for (const auto &kv : respPtr->cookies())
@@ -569,8 +716,7 @@ void buildResponseHeaders(HttpResponseImpl *respPtr,
         }
         if (!line.empty())
         {
-            storage.emplace_back("set-cookie");
-            storage.emplace_back(std::move(line));
+            appendField("set-cookie", line);
         }
     }
 
@@ -590,26 +736,27 @@ void buildResponseHeaders(HttpResponseImpl *respPtr,
         }
         if (!value.empty())
         {
-            storage.emplace_back("server");
-            storage.emplace_back(std::move(value));
+            appendField("server", value);
         }
     }
     if (framework.sendDateHeader())
     {
-        storage.emplace_back("date");
-        storage.emplace_back(
-            utils::getHttpFullDateStr(trantor::Date::date()));
+        appendField("date",
+                    utils::getHttpFullDateStr(trantor::Date::date()));
     }
 
-    holder.nvs.reserve(storage.size() / 2);
-    for (std::size_t i = 0; i + 1 < holder.storage.size(); i += 2)
+    // Fix up nv pointers only now that the arena will not grow
+    // again for this response.
+    holder.nvs.reserve(fields.size());
+    for (const auto &field : fields)
     {
         nghttp3_nv nv{};
-        nv.name = reinterpret_cast<uint8_t *>(holder.storage[i].data());
+        nv.name =
+            reinterpret_cast<uint8_t *>(arena.data() + field.nameOff);
         nv.value =
-            reinterpret_cast<uint8_t *>(holder.storage[i + 1].data());
-        nv.namelen = holder.storage[i].size();
-        nv.valuelen = holder.storage[i + 1].size();
+            reinterpret_cast<uint8_t *>(arena.data() + field.valueOff);
+        nv.namelen = field.nameLen;
+        nv.valuelen = field.valueLen;
         nv.flags = NGHTTP3_NV_FLAG_NONE;
         holder.nvs.push_back(nv);
     }
@@ -1112,7 +1259,22 @@ int http3RecvHeaderImpl(QuicConnection *qc,
             else
             {
                 state->authoritySeen = true;
-                req->addHeader(std::string("host"), std::string(valueSv));
+                // Ingest through the arena-backed view path like
+                // every other header on this stream, instead of the
+                // materializing overload (which forced the whole
+                // header map into existence on the first field).
+                // Duplicate or invalid host values return false and
+                // are rejected with 400, matching the HTTP/1 view
+                // path duplicate-host rule.
+                auto &line = state->headerScratch;
+                line.clear();
+                line.reserve(6 + valueSv.size());
+                line.append("host: ");
+                line.append(valueSv.data(), valueSv.size());
+                if (!req->addHeader(std::string_view(line)))
+                {
+                    setStreamError(state, k400BadRequest);
+                }
             }
         }
         else if (nameSv == ":scheme")
@@ -1892,6 +2054,11 @@ void Http3Server::destroyConnection(
         return;
     }
     conn->destroyed = true;
+    // Close the holder pool first: holders still referenced by
+    // stream states are dropped by streams.clear() below and their
+    // deleters must delete them instead of pooling them into a
+    // dying connection.
+    conn->closeHolderPool();
 
     if (loop_ != nullptr && conn->expiryArmed)
     {
@@ -3246,7 +3413,7 @@ void Http3Server::sendResponse(
         return;
     }
 
-    auto holder = std::make_shared<Http3ResponseHolder>();
+    auto holder = conn.acquireResponseHolder();
 
     if (respImpl->asyncStreamCallback() && !state->isHead &&
         respImpl->contentLengthIsAllowed())

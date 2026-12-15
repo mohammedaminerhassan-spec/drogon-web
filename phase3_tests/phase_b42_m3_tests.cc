@@ -9,12 +9,18 @@
 #include "../lib/src/RangeParser.h"
 
 #include <cmath>
+#include <cstdio>
 #include <deque>
+#include <filesystem>
 #include <iostream>
 #include <limits>
 #include <memory>
 #include <string>
 #include <vector>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 using namespace drogon;
 
@@ -324,6 +330,118 @@ void responseHeaderLineTests()
     CHECK(!impl->addHeader("NoColonHere"));
 }
 
+void addHeaderViewTests()
+{
+    auto req = std::make_shared<HttpRequestImpl>(nullptr);
+    req->setVersion(Version::kHttp11);
+    req->addHeaderView("Host", "view.example");
+    CHECK(req->findHeaderView("host") == "view.example");
+    // Duplicate replaces in place, like the public addHeader.
+    req->addHeaderView("X-Token", "first");
+    req->addHeaderView("x-token", "second");
+    CHECK(req->findHeaderView("x-token") == "second");
+    // Invalid field names are ignored.
+    req->addHeaderView("Bad Header", "v");
+    CHECK(req->findHeaderView("bad header").empty());
+    // Materialization keeps view-path values.
+    CHECK(req->getHeaderBy("host") == "view.example");
+    CHECK(req->getHeaderBy("x-token") == "second");
+    // Post-materialization adds go through the map.
+    req->addHeaderView("X-After", "map");
+    CHECK(req->getHeaderBy("x-after") == "map");
+}
+
+void stackSlicesTests()
+{
+    auto resp = HttpResponse::newHttpResponse();
+    resp->setBody("hello");
+    auto *impl = static_cast<HttpResponseImpl *>(resp.get());
+    trantor::IoSlice slices[4];
+    const size_t count = impl->appendToIovecs(slices, 4);
+    CHECK(count == 2);
+    if (count == 2)
+    {
+        const std::string header{slices[0].data != nullptr
+                                     ? static_cast<const char *>(
+                                           slices[0].data)
+                                     : "",
+                                 slices[0].size};
+        CHECK(header.rfind("HTTP/1.1 200", 0) == 0);
+        CHECK(std::string_view{static_cast<const char *>(slices[1].data),
+                               slices[1].size} == "hello");
+    }
+    // Expired-cache responses signal the renderToBuffer fallback.
+    resp->setExpiredTime(60);
+    CHECK(impl->appendToIovecs(slices, 4) == 0);
+}
+
+void fileResponseFromFdTests()
+{
+#ifndef _WIN32
+    const auto path =
+        std::filesystem::temp_directory_path() /
+        "phase_b42_m3_file_response_test.txt";
+    {
+        FILE *file = std::fopen(path.string().c_str(), "w");
+        CHECK(file != nullptr);
+        if (file != nullptr)
+        {
+            CHECK(std::fputs("0123456789", file) >= 0);
+            std::fclose(file);
+        }
+    }
+    // Known-size overload: range slice with trusted size.
+    {
+        const int fd = ::open(path.string().c_str(), O_RDONLY);
+        CHECK(fd >= 0);
+        auto resp = HttpResponse::newFileResponseFromFd(fd,
+                                                        10,
+                                                        2,
+                                                        3,
+                                                        true,
+                                                        "",
+                                                        CT_TEXT_PLAIN,
+                                                        "",
+                                                        HttpRequestPtr());
+        CHECK(resp->statusCode() == k206PartialContent);
+        CHECK(resp->body() == "234");
+        CHECK(resp->getHeader("Content-Range") == "bytes 2-4/10");
+    }
+    // Known-size overload: out-of-range offset is a 416.
+    {
+        const int fd = ::open(path.string().c_str(), O_RDONLY);
+        CHECK(fd >= 0);
+        auto resp = HttpResponse::newFileResponseFromFd(fd,
+                                                        10,
+                                                        20,
+                                                        3,
+                                                        true,
+                                                        "",
+                                                        CT_TEXT_PLAIN,
+                                                        "",
+                                                        HttpRequestPtr());
+        CHECK(resp->statusCode() == k416RequestedRangeNotSatisfiable);
+        CHECK(resp->getHeader("Content-Range") == "bytes */10");
+    }
+    // Legacy overload still fstats and behaves the same.
+    {
+        const int fd = ::open(path.string().c_str(), O_RDONLY);
+        CHECK(fd >= 0);
+        auto resp = HttpResponse::newFileResponseFromFd(fd,
+                                                        0,
+                                                        0,
+                                                        false,
+                                                        "",
+                                                        CT_TEXT_PLAIN,
+                                                        "",
+                                                        HttpRequestPtr());
+        CHECK(resp->statusCode() == k200OK);
+        CHECK(resp->body() == "0123456789");
+    }
+    std::remove(path.string().c_str());
+#endif
+}
+
 }  // namespace
 
 int main()
@@ -336,6 +454,9 @@ int main()
         routerTests();
         rangeViewTests();
         responseHeaderLineTests();
+        addHeaderViewTests();
+        stackSlicesTests();
+        fileResponseFromFdTests();
     }
     catch (const std::exception &err)
     {

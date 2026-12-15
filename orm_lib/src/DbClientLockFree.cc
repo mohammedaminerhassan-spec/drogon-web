@@ -317,6 +317,11 @@ void DbClientLockFree::newTransactionAsyncImpl(
         }
     }
 
+    if (transCallbacks_.size() >= kMaxQueuedTransactions)
+    {
+        callback(nullptr);
+        return;
+    }
     auto callbackPtr = std::make_shared<
         std::function<void(const std::shared_ptr<Transaction> &)>>(callback);
     if (waitTimeout)

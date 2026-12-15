@@ -3,12 +3,15 @@
 
 #include "../lib/src/WebSocketConnectionImpl.h"
 
+#include <trantor/net/EventLoop.h>
+#include <trantor/net/TcpConnection.h>
 #include <zlib.h>
 
 #include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -467,6 +470,401 @@ void webSocketParserTests()
     });
 }
 
+// ---------------- B4-3: SPEC-D passthrough + SSE auto-probe ----------------
+
+class FakeAsyncStream : public trantor::AsyncStream
+{
+  public:
+    bool send(const char *data, size_t len) override
+    {
+        if (!accept)
+            return false;
+        received.append(data, len);
+        return true;
+    }
+    void close() override
+    {
+    }
+    std::size_t pendingBytes() const override
+    {
+        return pending;
+    }
+    std::string received;
+    std::size_t pending{0};
+    bool accept{true};
+};
+
+ResponseStreamPtr makeStream(FakeAsyncStream **rawOut,
+                             std::size_t pending,
+                             bool accept = true)
+{
+    auto fake = std::make_unique<FakeAsyncStream>();
+    fake->pending = pending;
+    fake->accept = accept;
+    *rawOut = fake.get();
+    auto stream = std::make_unique<ResponseStream>(std::move(fake));
+    stream->setRawMode(true);
+    return stream;
+}
+
+void specDTests()
+{
+    runSection("specd-response-stream-passthrough", [] {
+        FakeAsyncStream *raw = nullptr;
+        auto stream = makeStream(&raw, 1234);
+        CHECK(stream->pendingBytes() == 1234);
+        raw->pending = 0;
+        CHECK(stream->pendingBytes() == 0);
+    });
+
+    runSection("specd-auto-probe-blocks-and-drains", [] {
+        auto [resp, emitter] =
+            SseEmitter::newHttpResponse(SseEmitter::Options(64));
+        FakeAsyncStream *raw = nullptr;
+        resp->asyncStreamCallback()(makeStream(&raw, 1000));
+        const std::string frame =
+            SseEmitter::formatEvent({}, {}, "hello", {});
+        // First probe reads 1000 queued bytes: support proven, the
+        // frame is buffered instead of growing the queue.
+        CHECK(!emitter->sendEvent("hello"));
+        CHECK(raw->received.empty());
+        CHECK(emitter->wouldBlock());
+        CHECK(emitter->pendingBytes() == frame.size() + 1000);
+        // Queue drains: proven stream reporting 0 is trusted empty.
+        raw->pending = 0;
+        CHECK(emitter->flush());
+        CHECK(raw->received == frame);
+        CHECK(!emitter->wouldBlock());
+        CHECK(emitter->pendingBytes() == 0);
+    });
+
+    runSection("specd-legacy-stream-never-proven", [] {
+        auto [resp, emitter] =
+            SseEmitter::newHttpResponse(SseEmitter::Options(64));
+        FakeAsyncStream *raw = nullptr;
+        resp->asyncStreamCallback()(makeStream(&raw, 0));
+        // A stream that only ever reports 0 is indistinguishable
+        // from a legacy one: auto-probe contributes nothing and the
+        // frame goes straight out (legacy semantics).
+        CHECK(emitter->sendEvent("hello"));
+        CHECK(raw->received ==
+              SseEmitter::formatEvent({}, {}, "hello", {}));
+        CHECK(!emitter->wouldBlock());
+    });
+
+    runSection("specd-explicit-probe-precedence", [] {
+        auto [resp, emitter] =
+            SseEmitter::newHttpResponse(SseEmitter::Options(64));
+        emitter->setPendingBytesProbe([]() -> std::size_t {
+            return 0;
+        });
+        FakeAsyncStream *raw = nullptr;
+        resp->asyncStreamCallback()(makeStream(&raw, 1000));
+        // Explicit probe (0) wins over the stream's 1000 queued
+        // bytes: auto-install must not happen.
+        CHECK(emitter->sendEvent("hello"));
+        CHECK(!raw->received.empty());
+    });
+
+    runSection("specd-explicit-probe-blocks", [] {
+        auto [resp, emitter] =
+            SseEmitter::newHttpResponse(SseEmitter::Options(64));
+        emitter->setPendingBytesProbe([]() -> std::size_t {
+            return 1000;
+        });
+        FakeAsyncStream *raw = nullptr;
+        resp->asyncStreamCallback()(makeStream(&raw, 0));
+        CHECK(!emitter->sendEvent("hello"));
+        CHECK(raw->received.empty());
+        emitter->setPendingBytesProbe(nullptr);
+        CHECK(emitter->flush());
+        CHECK(raw->received ==
+              SseEmitter::formatEvent({}, {}, "hello", {}));
+    });
+}
+
+// ---------------- B4-3: WS masked gather ----------------
+
+class FakeTcpConnection : public trantor::TcpConnection
+{
+  public:
+    FakeTcpConnection(trantor::EventLoop *loop, bool ssl)
+        : loop_(loop),
+          local_("127.0.0.1", 12345),
+          peer_("127.0.0.1", 54321),
+          ssl_(ssl)
+    {
+    }
+
+    void send(const char *msg, size_t len) override
+    {
+        wire.append(msg, len);
+    }
+    void send(const void *msg, size_t len) override
+    {
+        wire.append(static_cast<const char *>(msg), len);
+    }
+    void send(const std::string &msg) override
+    {
+        wire.append(msg);
+    }
+    void send(std::string &&msg) override
+    {
+        wire.append(msg);
+    }
+    void send(const trantor::MsgBuffer &buffer) override
+    {
+        wire.append(buffer.peek(), buffer.readableBytes());
+    }
+    void send(trantor::MsgBuffer &&buffer) override
+    {
+        wire.append(buffer.peek(), buffer.readableBytes());
+    }
+    void send(const std::shared_ptr<std::string> &msgPtr) override
+    {
+        if (msgPtr)
+            wire.append(*msgPtr);
+    }
+    void send(const std::shared_ptr<trantor::MsgBuffer> &msgPtr) override
+    {
+        if (msgPtr)
+            wire.append(msgPtr->peek(), msgPtr->readableBytes());
+    }
+    void sendv(std::vector<trantor::IoSlice> &&slices) override
+    {
+        ++sendvCalls;
+        for (const auto &slice : slices)
+        {
+            if (slice.data)
+                wire.append(static_cast<const char *>(slice.data),
+                            slice.size);
+        }
+    }
+    void sendv(const trantor::IoSlice *slices, std::size_t count) override
+    {
+        ++sendvCalls;
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            if (slices[i].data)
+                wire.append(static_cast<const char *>(slices[i].data),
+                            slices[i].size);
+        }
+    }
+    void sendFile(const char *, long long, long long) override
+    {
+    }
+    void sendFile(const wchar_t *, long long, long long) override
+    {
+    }
+    void sendStream(std::function<std::size_t(char *, std::size_t>) override
+    {
+    }
+    trantor::AsyncStreamPtr sendAsyncStream(bool) override
+    {
+        return nullptr;
+    }
+    const trantor::InetAddress &localAddr() const override
+    {
+        return local_;
+    }
+    const trantor::InetAddress &peerAddr() const override
+    {
+        return peer_;
+    }
+    bool connected() const override
+    {
+        return connected_;
+    }
+    bool disconnected() const override
+    {
+        return !connected_;
+    }
+    void setHighWaterMarkCallback(
+        const trantor::HighWaterMarkCallback &, size_t) override
+    {
+    }
+    void setTcpNoDelay(bool) override
+    {
+    }
+    void shutdown() override
+    {
+        connected_ = false;
+    }
+    void forceClose() override
+    {
+        connected_ = false;
+    }
+    trantor::EventLoop *getLoop() override
+    {
+        return loop_;
+    }
+    std::string applicationProtocol() const override
+    {
+        return "";
+    }
+    void keepAlive() override
+    {
+    }
+    bool isKeepAlive() const override
+    {
+        return true;
+    }
+    size_t bytesSent() const override
+    {
+        return wire.size();
+    }
+    size_t bytesReceived() const override
+    {
+        return 0;
+    }
+    bool isSSLConnection() const override
+    {
+        return ssl_;
+    }
+    trantor::MsgBuffer *getRecvBuffer() override
+    {
+        return &recvBuffer_;
+    }
+    trantor::CertificatePtr peerCertificate() const override
+    {
+        return nullptr;
+    }
+    trantor::CertificatePtr localCertificate() const override
+    {
+        return nullptr;
+    }
+    std::string sniName() const override
+    {
+        return "";
+    }
+    void startEncryption(
+        trantor::TLSPolicyPtr,
+        bool,
+        std::function<void(const trantor::TcpConnectionPtr &)> =
+            nullptr) override
+    {
+    }
+    void connectEstablished() override
+    {
+    }
+    void connectDestroyed() override
+    {
+    }
+    void enableKickingOff(size_t,
+                          const std::shared_ptr<trantor::TimingWheel> &) override
+    {
+    }
+    void forwardToTLSBuffer(trantor::MsgBuffer *) override
+    {
+    }
+
+    std::string wire;
+    int sendvCalls{0};
+
+  private:
+    trantor::EventLoop *loop_;
+    trantor::InetAddress local_;
+    trantor::InetAddress peer_;
+    bool ssl_{false};
+    bool connected_{true};
+    trantor::MsgBuffer recvBuffer_;
+};
+
+std::string binaryPattern(std::size_t n, unsigned seed)
+{
+    std::string out;
+    out.resize(n);
+    for (std::size_t i = 0; i < n; ++i)
+        out[i] = static_cast<char>((i * 31 + seed * 17) & 0xff);
+    return out;
+}
+
+bool roundTripWire(const std::string &wire,
+                   bool serverSide,
+                   std::string &out,
+                   WebSocketMessageType &type)
+{
+    WebSocketMessageParser parser;
+    parser.setPermessageDeflateEnabled(true);
+    trantor::MsgBuffer buffer;
+    buffer.append(wire.data(), wire.size());
+    return parseOne(parser, buffer, serverSide, out, type);
+}
+
+void webSocketSendTests()
+{
+    runSection("ws-masked-gather-roundtrip", [] {
+        trantor::EventLoop loop;
+        auto fake = std::make_shared<FakeTcpConnection>(&loop, false);
+        auto impl = std::make_shared<WebSocketConnectionImpl>(fake, false);
+        std::string out;
+        WebSocketMessageType type = WebSocketMessageType::Unknown;
+
+        const std::string payloadA = binaryPattern(5000, 1);
+        impl->send(payloadA.data(), payloadA.size(),
+                   WebSocketMessageType::Binary);
+        CHECK(fake->sendvCalls >= 1);
+        CHECK(roundTripWire(fake->wire, true, out, type));
+        CHECK(type == WebSocketMessageType::Binary);
+        CHECK(out == payloadA);
+        fake->wire.clear();
+
+        // Second large masked send reuses the scratch buffer.
+        const std::string payloadB = binaryPattern(700, 2);
+        impl->send(payloadB.data(), payloadB.size(),
+                   WebSocketMessageType::Binary);
+        CHECK(roundTripWire(fake->wire, true, out, type));
+        CHECK(out == payloadB);
+        fake->wire.clear();
+
+        // Masked + permessage-deflate gather.
+        impl->setPermessageDeflateEnabled(true);
+        const std::string payloadC(4000, 'z');
+        impl->send(payloadC.data(), payloadC.size(),
+                   WebSocketMessageType::Binary);
+        CHECK(roundTripWire(fake->wire, true, out, type));
+        CHECK(out == payloadC);
+        fake->wire.clear();
+
+        // Incompressible payload with deflate on: falls back to a
+        // plain masked frame, still through the gather path.
+        const std::string payloadD = binaryPattern(3000, 3);
+        impl->send(payloadD.data(), payloadD.size(),
+                   WebSocketMessageType::Binary);
+        CHECK(roundTripWire(fake->wire, true, out, type));
+        CHECK(out == payloadD);
+    });
+
+    runSection("ws-masked-tls-contiguous", [] {
+        trantor::EventLoop loop;
+        auto fake = std::make_shared<FakeTcpConnection>(&loop, true);
+        auto impl = std::make_shared<WebSocketConnectionImpl>(fake, false);
+        const std::string payload = binaryPattern(5000, 4);
+        impl->send(payload.data(), payload.size(),
+                   WebSocketMessageType::Binary);
+        // TLS connections keep the contiguous frame path (no sendv).
+        CHECK(fake->sendvCalls == 0);
+        std::string out;
+        WebSocketMessageType type = WebSocketMessageType::Unknown;
+        CHECK(roundTripWire(fake->wire, true, out, type));
+        CHECK(out == payload);
+    });
+
+    runSection("ws-unmasked-server-large", [] {
+        trantor::EventLoop loop;
+        auto fake = std::make_shared<FakeTcpConnection>(&loop, false);
+        auto impl = std::make_shared<WebSocketConnectionImpl>(fake, true);
+        const std::string payload = binaryPattern(5000, 5);
+        impl->send(payload.data(), payload.size(),
+                   WebSocketMessageType::Binary);
+        CHECK(fake->sendvCalls >= 1);
+        std::string out;
+        WebSocketMessageType type = WebSocketMessageType::Unknown;
+        CHECK(roundTripWire(fake->wire, false, out, type));
+        CHECK(out == payload);
+    });
+}
+
 }  // namespace
 
 int main()
@@ -474,6 +872,8 @@ int main()
     sseParserTests();
     sseEmitterTests();
     webSocketParserTests();
+    specDTests();
+    webSocketSendTests();
     std::cout << "phase_b42_m5_tests: " << (g_checks - g_failures) << "/"
               << g_checks << " checks passed";
     if (g_failures > 0)

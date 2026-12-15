@@ -48,6 +48,16 @@ class RedisSentinelClient
         // the background refresher (failover-shaped command errors and
         // on-demand refresh still trigger discovery).
         double rediscoveryPeriodSeconds;
+        // Pending/queued/command-size caps forwarded to master and
+        // sentinel clients; 0 selects the library hard cap, larger values
+        // are clamped down to it (see RedisClient::setPendingLimits).
+        size_t maxPendingCommands{0};
+        size_t maxQueuedBytes{0};
+        size_t maxCommandBytes{0};
+        // Subscribe to sentinel +switch-master notifications and trigger
+        // re-discovery on failover (subscriber auto-reconnects inside the
+        // sentinel client). Started only via newSentinelClient().
+        bool enableSwitchMasterWatch{true};
     };
     using RefreshCallback =
         std::function<void(bool ok, const std::string &errorMessage)>;
@@ -74,6 +84,7 @@ class RedisSentinelClient
     ~RedisSentinelClient()
     {
         stopPeriodicRediscovery();
+        stopSentinelWatch();
         try
         {
             closeAll();
@@ -96,6 +107,7 @@ class RedisSentinelClient
             std::move(options));
         client->refreshAsync([](bool, const std::string &) {});
         client->startPeriodicRediscovery();
+        client->startSentinelWatch();
         return client;
     }
     static std::shared_ptr<RedisSentinelClient> newSentinelClient(
@@ -340,6 +352,80 @@ class RedisSentinelClient
         }
     }
 
+    void setPendingLimits(size_t maxPendingCommands,
+                          size_t maxQueuedBytes,
+                          size_t maxCommandBytes)
+    {
+        options_.maxPendingCommands = maxPendingCommands;
+        options_.maxQueuedBytes = maxQueuedBytes;
+        options_.maxCommandBytes = maxCommandBytes;
+        if (auto master = masterClient())
+        {
+            master->setPendingLimits(maxPendingCommands,
+                                     maxQueuedBytes,
+                                     maxCommandBytes);
+        }
+    }
+
+    // Sequential batch through the routed master exec path: per-index
+    // callbacks fire in submission order and the first error fails every
+    // later index with that error. Elements containing spaces split into
+    // multiple arguments (formatRedisCommandLiteral limitation).
+    void execCommandsBatch(
+        const std::vector<std::vector<std::string>> &commands,
+        RedisBatchResultCallback &&resultCallback,
+        RedisBatchExceptionCallback &&exceptionCallback)
+    {
+        struct SeqState
+        {
+            std::shared_ptr<RedisSentinelClient> self;
+            std::vector<std::vector<std::string>> commands;
+            RedisBatchResultCallback resultCallback;
+            RedisBatchExceptionCallback exceptionCallback;
+            std::function<void(size_t)> step;
+        };
+        auto state = std::make_shared<SeqState>();
+        state->self = shared_from_this();
+        state->commands = commands;
+        state->resultCallback = std::move(resultCallback);
+        state->exceptionCallback = std::move(exceptionCallback);
+        state->step = [state](size_t index) {
+            if (index >= state->commands.size())
+            {
+                state->step = nullptr;
+                return;
+            }
+            state->self->execCommandAsync(
+                [state, index](const RedisResult &result) {
+                    if (state->resultCallback)
+                    {
+                        state->resultCallback(index, result);
+                    }
+                    if (state->step)
+                    {
+                        state->step(index + 1);
+                    }
+                },
+                [state, index](const RedisException &error) {
+                    state->step = nullptr;
+                    if (state->exceptionCallback)
+                    {
+                        for (size_t j = index;
+                             j < state->commands.size();
+                             ++j)
+                        {
+                            state->exceptionCallback(j, error);
+                        }
+                    }
+                },
+                formatRedisCommandLiteral(state->commands[index]));
+        };
+        if (!state->commands.empty())
+        {
+            state->step(0);
+        }
+    }
+
     void closeAll()
     {
         RedisClientPtr old;
@@ -392,6 +478,13 @@ class RedisSentinelClient
     std::mutex refreshThreadMutex_;
     std::condition_variable refreshThreadCv_;
     bool refreshThreadStop_{false};
+
+    std::thread watchThread_;
+    std::mutex watchMutex_;
+    std::condition_variable watchCv_;
+    bool watchStop_{false};
+    RedisClientPtr watchClient_;
+    std::shared_ptr<RedisSubscriber> watchSubscriber_;
 
     static bool parsePort(std::string_view text, uint16_t &port) noexcept
     {
@@ -592,6 +685,124 @@ class RedisSentinelClient
         }
     }
 
+    static bool isSwitchMasterFor(const std::string &message,
+                                  const std::string &masterName) noexcept
+    {
+        const std::string_view view(message);
+        const size_t firstSpace = view.find(' ');
+        if (firstSpace == std::string_view::npos ||
+            view.substr(0, firstSpace) != "+switch-master")
+        {
+            return false;
+        }
+        const size_t nameBegin = view.find_first_not_of(' ', firstSpace);
+        if (nameBegin == std::string_view::npos)
+        {
+            return false;
+        }
+        const size_t nameEnd = view.find(' ', nameBegin);
+        const std::string_view name =
+            nameEnd == std::string_view::npos
+                ? view.substr(nameBegin)
+                : view.substr(nameBegin, nameEnd - nameBegin);
+        return name == std::string_view(masterName);
+    }
+
+    void startSentinelWatch()
+    {
+        if (!options_.enableSwitchMasterWatch || watchThread_.joinable())
+        {
+            return;
+        }
+        std::weak_ptr<RedisSentinelClient> weakSelf = weak_from_this();
+        const std::string masterName = masterName_;
+        try
+        {
+            watchClient_ = RedisClient::newRedisClient(
+                sentinels_[0],
+                1,
+                options_.sentinelPassword,
+                0,
+                options_.sentinelUsername);
+            watchClient_->setPendingLimits(options_.maxPendingCommands,
+                                           options_.maxQueuedBytes,
+                                           options_.maxCommandBytes);
+            watchSubscriber_ = watchClient_->newSubscriber();
+            watchSubscriber_->subscribe(
+                "__sentinel__:meta",
+                [weakSelf, masterName](
+                    const std::string &,
+                    const std::string &message) {
+                    if (!isSwitchMasterFor(message, masterName))
+                    {
+                        return;
+                    }
+                    auto self = weakSelf.lock();
+                    if (!self)
+                    {
+                        return;
+                    }
+                    self->refreshAsync(
+                        [](bool ok, const std::string &error) {
+                            if (!ok)
+                            {
+                                LOG_WARN
+                                    << "RedisSentinelClient: "
+                                       "switch-master triggered "
+                                       "rediscovery failed: "
+                                    << error;
+                            }
+                        });
+                });
+            watchThread_ = std::thread([this]() {
+                std::unique_lock<std::mutex> lock(watchMutex_);
+                watchCv_.wait(lock, [this]() { return watchStop_; });
+            });
+        }
+        catch (const std::exception &e)
+        {
+            LOG_ERROR << "RedisSentinelClient: failed to start "
+                         "switch-master watcher: "
+                      << e.what();
+            watchSubscriber_.reset();
+            if (watchClient_)
+            {
+                watchClient_->closeAll();
+                watchClient_.reset();
+            }
+        }
+        catch (...)
+        {
+            LOG_ERROR << "RedisSentinelClient: failed to start "
+                         "switch-master watcher (unknown error)";
+            watchSubscriber_.reset();
+            if (watchClient_)
+            {
+                watchClient_->closeAll();
+                watchClient_.reset();
+            }
+        }
+    }
+
+    void stopSentinelWatch()
+    {
+        {
+            std::lock_guard<std::mutex> lock(watchMutex_);
+            watchStop_ = true;
+        }
+        watchCv_.notify_all();
+        if (watchThread_.joinable())
+        {
+            watchThread_.join();
+        }
+        watchSubscriber_.reset();
+        if (watchClient_)
+        {
+            watchClient_->closeAll();
+            watchClient_.reset();
+        }
+    }
+
     void startPeriodicRediscovery()
     {
         if (options_.rediscoveryPeriodSeconds <= 0.0 ||
@@ -690,6 +901,9 @@ class RedisSentinelClient
             0,
             options_.sentinelUsername);
         sentinelClient->setTimeout(options_.discoveryTimeoutSeconds);
+        sentinelClient->setPendingLimits(options_.maxPendingCommands,
+                                         options_.maxQueuedBytes,
+                                         options_.maxCommandBytes);
         Deadline deadline = options_.discoveryTimeoutSeconds > 0.0
                                 ? Deadline::after(
                                       std::chrono::duration_cast<
@@ -814,6 +1028,9 @@ class RedisSentinelClient
         {
             master->setTimeout(options_.commandTimeoutSeconds);
         }
+        master->setPendingLimits(options_.maxPendingCommands,
+                                 options_.maxQueuedBytes,
+                                 options_.maxCommandBytes);
         RedisClientPtr oldMaster;
         {
             std::lock_guard<std::mutex> lock(masterMutex_);

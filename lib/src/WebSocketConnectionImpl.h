@@ -145,6 +145,12 @@ class WebSocketConnectionImpl final
     std::mutex deflateMutex_;
     z_stream deflateStream_{};
     bool deflateStreamReady_{false};
+    // Reused masked-payload scratch for large client frames sent
+    // through sendv gather. Recursive because the transport invokes
+    // its high-water callback inline during send (after slices are
+    // copied); a reentrant send must not deadlock on this lock.
+    std::recursive_mutex maskedScratchMutex_;
+    std::string maskedScratch_;
 
     std::function<void(std::string &&,
                        const WebSocketConnectionImplPtr &,

@@ -1600,15 +1600,22 @@ void test_http_server_async_overload()
     require(saw_503, "full async worker queue returns HTTP 503");
     unsigned successes = 0;
     unsigned overloads = 0;
+    unsigned retry_after_responses = 0;
     for (std::size_t i = 0; i < responses.size(); ++i) {
         const std::string_view view{responses[i].data(), response_sizes[i]};
         if (view.find("HTTP/1.1 200 OK") != std::string_view::npos)
             ++successes;
         if (view.find("HTTP/1.1 503 Service Unavailable") != std::string_view::npos)
             ++overloads;
+        if (view.find("Retry-After: 1\r\n") != std::string_view::npos)
+            ++retry_after_responses;
     }
     require(successes == 3 && overloads == 1,
             "async server bounds queued work and serves the accepted set");
+    require(retry_after_responses == 1,
+            "overload rejection carries Retry-After backoff signal");
+    require(server.stats().overload_responses == 1,
+            "overload rejection is counted in server stats");
 }
 
 
