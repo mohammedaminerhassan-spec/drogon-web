@@ -57,12 +57,15 @@ struct DROGON_EXPORT JwtKey
     // steady-state verifies skip the PEM/DER fingerprint hash. The
     // slots hold shared_ptr<void> (EVP_PKEY with its deleter
     // attached in Jwt.cc) to keep OpenSSL types out of this header.
-    // Key material must be treated as immutable while a slot is
-    // populated: call invalidateJwtKeyEvpCache() or
-    // wipeJwtKeyMaterial() before mutating or discarding material
-    // through this object.
+    // Slots are validated against a fingerprint of the current
+    // material on every use (see loadEvpKeyForKey in Jwt.cc), so
+    // mutating material through a copy can never hit a stale parse;
+    // invalidateJwtKeyEvpCache() / wipeJwtKeyMaterial() remain the
+    // explicit invalidation paths.
     mutable std::shared_ptr<void> cachedEvpPublic_;
     mutable std::shared_ptr<void> cachedEvpPrivate_;
+    mutable std::string cachedEvpPublicFingerprint_;
+    mutable std::string cachedEvpPrivateFingerprint_;
     mutable std::shared_ptr<std::mutex> evpCacheMutex_{
         std::make_shared<std::mutex>()};
 };

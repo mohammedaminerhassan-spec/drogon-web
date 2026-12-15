@@ -291,12 +291,19 @@ EvpPkeySharedPtr loadEvpKeyForKey(const JwtKey &key, bool wantPrivate)
         // Moved-from key object: no shared slot to fill.
         return loadEvpKeyCached(key, wantPrivate);
     }
+    // Validate the slot against the CURRENT material fingerprint:
+    // copies share the slot, so mutated material (key rotation)
+    // must miss the slot instead of hitting a stale parse.
+    const auto fingerprint = evpKeyCacheKey(key, wantPrivate);
+    auto &slotFingerprint = wantPrivate
+                                ? key.cachedEvpPrivateFingerprint_
+                                : key.cachedEvpPublicFingerprint_;
     std::lock_guard<std::mutex> lock(*mutexPtr);
-    if (slot)
+    if (slot && fingerprint && *fingerprint == slotFingerprint)
         return std::static_pointer_cast<EVP_PKEY>(slot);
     EvpPkeySharedPtr parsed = loadEvpKeyCached(key, wantPrivate);
-    if (parsed)
-        slot = parsed;
+    slot = parsed;
+    slotFingerprint = fingerprint.value_or(std::string{});
     return parsed;
 }
 
@@ -810,6 +817,8 @@ void invalidateJwtKeyEvpCache(const JwtKey &key) noexcept
             keyLock = std::unique_lock<std::mutex>(*mutexPtr);
         key.cachedEvpPublic_.reset();
         key.cachedEvpPrivate_.reset();
+        key.cachedEvpPublicFingerprint_.clear();
+        key.cachedEvpPrivateFingerprint_.clear();
         for (const bool wantPrivate : {false, true})
         {
             const std::optional<std::string> cacheKey =

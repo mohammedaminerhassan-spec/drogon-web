@@ -251,6 +251,11 @@ static void redisBufferedCapTests()
     using namespace drogon::nosql;
     auto client = RedisClient::newRedisClient(
         trantor::InetAddress("127.0.0.1", 6399), 1);
+    // Raise limits to the hard ceilings so the buffered-TASK count
+    // (not the Phase-1 sane byte defaults) is what rejects below.
+    client->setPendingLimits(RedisConnection::kMaxBufferedTasks,
+                             RedisConnection::kMaxBufferedBytes,
+                             RedisConnection::kMaxFormattedCommandBytes);
     auto fullCount = std::make_shared<std::atomic<int>>(0);
     size_t submitted = 0;
     for (; submitted < 200000; ++submitted)
@@ -326,16 +331,17 @@ static void configDefaultTests()
     CHECK(drogon::nosql::KafkaProducerConfig{}.maxInFlight == 0);
     CHECK(drogon::nosql::RedisClusterClient::Options{}
                   .slotsRefreshPeriodSeconds == 30.0);
+    // Phase-1 sane defaults (were 0 = hard-cap ceilings).
     CHECK(drogon::nosql::RedisClusterClient::Options{}
-                  .maxPendingCommands == 0);
+                  .maxPendingCommands == 10000);
     CHECK(drogon::nosql::RedisClusterClient::Options{}.maxQueuedBytes ==
-          0);
+          16 * 1024 * 1024);
     CHECK(drogon::nosql::RedisClusterClient::Options{}.maxCommandBytes ==
-          0);
+          64 * 1024 * 1024);
     CHECK(drogon::nosql::RedisSentinelClient::Options{}
                   .rediscoveryPeriodSeconds == 30.0);
     CHECK(drogon::nosql::RedisSentinelClient::Options{}.maxPendingCommands ==
-          0);
+          10000);
     CHECK(drogon::nosql::RedisSentinelClient::Options{}
               .enableSwitchMasterWatch);
     CHECK(drogon::nosql::ClickHouseOptions{}.maxInFlight == 0);

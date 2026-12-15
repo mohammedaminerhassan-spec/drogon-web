@@ -2,6 +2,7 @@
 #include <drogon/HttpClient.h>
 #include <drogon/HttpRequest.h>
 #include <drogon/HttpResponse.h>
+#include <drogon/security/SsrfGuard.h>
 
 #include <atomic>
 #include <chrono>
@@ -35,6 +36,21 @@ static int g_failures = 0;
 namespace
 {
 constexpr uint16_t kPort = 18242;
+
+// Loopback test-server clients: the Phase-1 strict SSRF default
+// blocks loopback/private destinations, so tests opt into the old
+// tiered policy (metadata/link-local still blocked; the redir-ssrf
+// section still exercises BadServerAddress on the redirect hop).
+HttpClientPtr newLoopbackClient(const std::string &url,
+                                trantor::EventLoop *loop)
+{
+    auto client = HttpClient::newHttpClient(url, loop);
+    security::SsrfPolicy policy;
+    policy.blockPrivate = false;
+    policy.blockLoopback = false;
+    client->setSsrfPolicy(policy);
+    return client;
+}
 
 std::vector<std::function<void(const HttpResponsePtr &)>> g_slowCallbacks;
 
@@ -390,7 +406,7 @@ void networkTests()
     startedFuture.get();
 
     {
-        auto client = HttpClient::newHttpClient(
+        auto client = newLoopbackClient(
             "http://127.0.0.1:" + std::to_string(kPort), app().getLoop());
         client->setConnectTimeout(2.5);
         CHECK(client->connectTimeout() == 2.5);
@@ -410,7 +426,7 @@ void networkTests()
     }
 
     {
-        auto client = HttpClient::newHttpClient(
+        auto client = newLoopbackClient(
             "http://127.0.0.1:" + std::to_string(kPort), app().getLoop());
         const auto outcome = doGet(client, "/m4/slow", 0.25, 5.0);
         CHECK(outcome.completed);
@@ -422,7 +438,7 @@ void networkTests()
     }
 
     {
-        auto client = HttpClient::newHttpClient(
+        auto client = newLoopbackClient(
             "http://127.0.0.1:" + std::to_string(kPort), app().getLoop());
         client->setMaxPooledConnections(1);
         auto first = sendTracked(client, "/m4/slow", 30.0);
@@ -447,7 +463,7 @@ void networkTests()
     }
 
     {
-        auto client = HttpClient::newHttpClient(
+        auto client = newLoopbackClient(
             "http://127.0.0.1:" + std::to_string(kPort), app().getLoop());
         auto order = std::make_shared<std::vector<std::string>>();
         auto orderMutex = std::make_shared<std::mutex>();
@@ -496,7 +512,7 @@ void networkTests()
     }
 
     {
-        auto client = HttpClient::newHttpClient(
+        auto client = newLoopbackClient(
             "http://127.0.0.1:" + std::to_string(kPort), app().getLoop());
         client->enableCookies(true);
         for (int i = 0; i < 600; ++i)
@@ -521,7 +537,7 @@ void networkTests()
     }
 
     {
-        auto client = HttpClient::newHttpClient(
+        auto client = newLoopbackClient(
             "http://127.0.0.1:" + std::to_string(kPort), app().getLoop());
         client->enableCookies(true);
         for (int round = 0; round < 6; ++round)
@@ -540,7 +556,7 @@ void networkTests()
     }
 
     {
-        auto client = HttpClient::newHttpClient(
+        auto client = newLoopbackClient(
             "http://nonexistent.invalid:" + std::to_string(kPort),
             app().getLoop());
         const auto first = doGet(client, "/anything", 20.0, 30.0);
@@ -553,7 +569,7 @@ void networkTests()
     }
 
     {
-        auto client = HttpClient::newHttpClient(
+        auto client = newLoopbackClient(
             "http://localhost:" + std::to_string(kPort), app().getLoop());
         const auto outcome = doGet(client, "/m4/hello", 10.0, 15.0);
         CHECK(outcome.completed);
@@ -562,7 +578,7 @@ void networkTests()
     }
 
     {
-        auto client = HttpClient::newHttpClient(
+        auto client = newLoopbackClient(
             "http://127.0.0.1:" + std::to_string(kPort), app().getLoop());
         client->setStreamDeadlines(HttpClient::StreamDeadlineConfig{
             std::chrono::seconds(1), std::chrono::seconds(0)});
@@ -574,7 +590,7 @@ void networkTests()
     }
 
     {
-        auto client = HttpClient::newHttpClient(
+        auto client = newLoopbackClient(
             "http://127.0.0.1:" + std::to_string(kPort), app().getLoop());
         auto collected = std::make_shared<std::string>();
         auto collectedMutex = std::make_shared<std::mutex>();
@@ -598,7 +614,7 @@ void networkTests()
     }
 
     {
-        auto client = HttpClient::newHttpClient(
+        auto client = newLoopbackClient(
             "http://127.0.0.1:" + std::to_string(kPort), app().getLoop());
         CHECK(!client->followRedirectsEnabled());
         const auto outcome = doSend(
@@ -612,7 +628,7 @@ void networkTests()
     }
 
     {
-        auto client = HttpClient::newHttpClient(
+        auto client = newLoopbackClient(
             "http://127.0.0.1:" + std::to_string(kPort), app().getLoop());
         client->setFollowRedirects(true, 5);
         CHECK(client->followRedirectsEnabled());
@@ -683,7 +699,7 @@ void networkTests()
     }
 
     {
-        auto client = HttpClient::newHttpClient(
+        auto client = newLoopbackClient(
             "http://127.0.0.1:" + std::to_string(kPort), app().getLoop());
         client->setFollowRedirects(true, 1);
         CHECK(client->followRedirectMaxHops() == 1);
@@ -694,7 +710,7 @@ void networkTests()
     }
 
     {
-        auto client = HttpClient::newHttpClient(
+        auto client = newLoopbackClient(
             "http://127.0.0.1:" + std::to_string(kPort), app().getLoop());
         client->setFollowRedirects(true, 5);
         client->enableCookies(true);
@@ -711,7 +727,7 @@ void networkTests()
     }
 
     {
-        auto client = HttpClient::newHttpClient(
+        auto client = newLoopbackClient(
             "http://127.0.0.1:" + std::to_string(kPort), app().getLoop());
         client->setFollowRedirects(true, 5);
         client->setStreamCallback(
@@ -723,7 +739,7 @@ void networkTests()
     }
 
     {
-        auto client = HttpClient::newHttpClient(
+        auto client = newLoopbackClient(
             "https://127.0.0.1:" + std::to_string(kPort), app().getLoop());
         const auto first = doGet(client, "/m4/hello", 5.0, 10.0);
         CHECK(first.completed);
@@ -748,7 +764,7 @@ void networkTests()
 
 #ifdef USE_HTTP3
     {
-        auto client = HttpClient::newHttpClient(
+        auto client = newLoopbackClient(
             "https://127.0.0.1:" + std::to_string(kPort), app().getLoop());
         client->disableSsrfGuard();
         client->setHttp3Enabled(true);

@@ -15,6 +15,7 @@
 #include <drogon/HttpMiddleware.h>
 #include <drogon/HttpRequest.h>
 #include <drogon/HttpResponse.h>
+#include <drogon/security/SsrfGuard.h>
 #include <drogon/utils/HttpConstraint.h>
 #include <drogon/JsonValue.h>
 #include <drogon/graphql/GraphQL.h>
@@ -875,6 +876,14 @@ static void integrationTests()
 
     auto client = HttpClient::newHttpClient("http://127.0.0.1:18099",
                                             app().getLoop());
+    // Loopback test server: opt into the pre-Phase-1 tiered policy
+    // (strict default blocks loopback/private destinations).
+    {
+        drogon::security::SsrfPolicy loopbackPolicy;
+        loopbackPolicy.blockPrivate = false;
+        loopbackPolicy.blockLoopback = false;
+        client->setSsrfPolicy(loopbackPolicy);
+    }
     const auto hello = doGet(client, "/t/hello");
     CHECK(hello.first == ReqResult::Ok);
     CHECK(hello.second == "hello");
@@ -908,6 +917,12 @@ static void integrationTests()
     // BadResponse without materializing the expanded body.
     auto bombClient =
         HttpClient::newHttpClient("http://127.0.0.1:18099", app().getLoop());
+    {
+        drogon::security::SsrfPolicy loopbackPolicy;
+        loopbackPolicy.blockPrivate = false;
+        loopbackPolicy.blockLoopback = false;
+        bombClient->setSsrfPolicy(loopbackPolicy);
+    }
     bombClient->setMaxResponseBodySize(64 * 1024);
     const auto bomb = doGetFull(bombClient, "/t/bomb");
     CHECK(bomb.result != ReqResult::Ok);

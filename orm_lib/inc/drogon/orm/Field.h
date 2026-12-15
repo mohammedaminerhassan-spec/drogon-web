@@ -313,16 +313,11 @@ inline int Field::as<int>() const
     {
         return fast;
     }
-    const long long parsed = std::strtoll(data, nullptr, 10);
-    if (parsed > static_cast<long long>((std::numeric_limits<int>::max)()))
-    {
-        return (std::numeric_limits<int>::max)();
-    }
-    if (parsed < static_cast<long long>((std::numeric_limits<int>::min)()))
-    {
-        return (std::numeric_limits<int>::min)();
-    }
-    return static_cast<int>(parsed);
+    // Historical contract for int: garbled or out-of-range text
+    // throws via std::stoi (invalid_argument / out_of_range),
+    // unlike the clamping narrower/wider specializations.
+    return std::stoi(
+        std::string(data, result_.getLength(row_, column_)));
 }
 
 template <>
@@ -387,12 +382,14 @@ inline unsigned int Field::as<unsigned int>() const
     {
         return fast;
     }
-    const unsigned long long parsed = std::strtoull(data, nullptr, 10);
+    // Same throwing contract as as<int>().
+    const unsigned long parsed = std::stoul(
+        std::string(data, result_.getLength(row_, column_)));
     if (parsed >
-        static_cast<unsigned long long>(
+        static_cast<unsigned long>(
             (std::numeric_limits<unsigned int>::max)()))
     {
-        return (std::numeric_limits<unsigned int>::max)();
+        throw std::out_of_range("Field::as<unsigned int> overflow");
     }
     return static_cast<unsigned int>(parsed);
 }

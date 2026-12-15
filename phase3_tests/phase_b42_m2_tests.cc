@@ -269,7 +269,9 @@ void memBufferNodeSlabTest()
     CHECK_PHASE_B42_M2(node->remainingBytes() ==
                        static_cast<long long>(expected.size()));
     CHECK_PHASE_B42_M2(node->capacityBytes() >= expected.size());
-    CHECK_PHASE_B42_M2(node->capacityBytes() % (64 * 1024) == 0);
+    // Size-class slabs (4/16/64 KiB) since Phase-1: capacity is a
+    // whole number of 4 KiB pages, not necessarily 64 KiB multiples.
+    CHECK_PHASE_B42_M2(node->capacityBytes() % (4 * 1024) == 0);
 
     auto slices = node->getSlices();
     CHECK_PHASE_B42_M2(slices.size() >= 3);
