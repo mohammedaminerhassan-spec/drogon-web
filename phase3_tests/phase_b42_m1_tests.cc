@@ -142,7 +142,7 @@ void boundedMpmcQueueStressTests()
     std::vector<std::thread> producers;
     for (int p = 0; p < kProducers; ++p)
     {
-        producers.emplace_back([&queue, p, kPerProducer]() {
+        producers.emplace_back([&queue, p]() {
             for (long long i = 0; i < kPerProducer; ++i)
             {
                 long long value = static_cast<long long>(p) * 1000000 + i;
@@ -202,7 +202,7 @@ void eventLoopFloodTests()
         loop.runInLoop([&]() { inLoopRan = true; });
         loop.runAfter(0.002, [&]() { doneAtTimer = done.load(); });
 
-        std::thread producer([&loop, &done, &sum, &order, kFlood]() {
+        std::thread producer([&loop, &done, &sum, &order]() {
             for (int i = 0; i < kFlood; ++i)
             {
                 loop.queueInLoop([&done, &sum, &order, i]() {
@@ -270,7 +270,7 @@ void timerHuskReuseTests()
         // At 50 ms the first batch has fired and its one-shot husks
         // have been recycled; the second batch reuses that storage
         // and must behave exactly like fresh timers.
-        loop.runAfter(0.05, [&loop, &firedSecond, &cancelledSecond]() {
+        loop.runAfter(0.05, [&loop, &firedSecond]() {
             const int kSecond = 500;
             std::vector<ultrantor::TimerId> cancelSecond;
             for (int i = 0; i < kSecond; ++i)

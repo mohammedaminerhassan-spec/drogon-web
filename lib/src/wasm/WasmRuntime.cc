@@ -35,7 +35,9 @@ WasmStatus notSupported(const char *runtimeName, const char *operation)
     return status;
 }
 
-WasmStatus makeStatus(WasmError error, std::string message)
+// Used by the Wasmtime-backed runtime; the NullWasmRuntime-only build
+// (DROGON_USE_WASMTIME=OFF, what CI compiles) never calls it.
+[[maybe_unused]] WasmStatus makeStatus(WasmError error, std::string message)
 {
     WasmStatus status;
     status.error = error;

@@ -97,18 +97,22 @@ DbClientImpl::DbClientImpl(
     ClientType type,
     const std::vector<std::string> &initializationQueries)
 #endif
+    // Initializer order matches the DbClientImpl member declaration
+    // order (numberOfConnections_ -> loops_ -> initializationQueries_
+    // -> autoBatch_); -Wreorder.
     : numberOfConnections_(connNum),
-      initializationQueries_(initializationQueries),
-#if LIBPQ_SUPPORTS_BATCH_MODE
-      autoBatch_(autoBatch),
-#endif
       loops_(type == ClientType::Sqlite3 || type == ClientType::Oracle ||
                      type == ClientType::Mssql
                  ? 1
                  : (connNum < std::thread::hardware_concurrency()
                         ? connNum
                         : std::thread::hardware_concurrency()),
-             "DbLoop")
+             "DbLoop"),
+      initializationQueries_(initializationQueries)
+#if LIBPQ_SUPPORTS_BATCH_MODE
+      ,
+      autoBatch_(autoBatch)
+#endif
 {
     type_ = type;
     connectionInfo_ = connInfo;

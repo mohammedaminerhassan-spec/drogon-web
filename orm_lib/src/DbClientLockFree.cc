@@ -37,12 +37,16 @@ DbClientLockFree::DbClientLockFree(const std::string &connInfo,
 #else
                                    size_t connectionNumberPerLoop)
 #endif
+    // Initializer order matches the DbClientLockFree member declaration
+    // order (connectionInfo_ -> loop_ -> numberOfConnections_ ->
+    // autoBatch_); -Wreorder.
     : connectionInfo_(connInfo),
       loop_(loop),
-#if LIBPQ_SUPPORTS_BATCH_MODE
-      autoBatch_(autoBatch),
-#endif
       numberOfConnections_(connectionNumberPerLoop)
+#if LIBPQ_SUPPORTS_BATCH_MODE
+      ,
+      autoBatch_(autoBatch)
+#endif
 {
     type_ = type;
     LOG_TRACE << "type=" << (int)type;

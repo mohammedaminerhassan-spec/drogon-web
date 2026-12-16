@@ -691,10 +691,16 @@ class DROGON_EXPORT GrpcClient
                     resultCallback(response, result);
                 }
             };
+        // startClientStreamCall takes the exception callback by rvalue
+        // reference; pass a copy so the handle below (and the lambda's
+        // captured userExceptionCallback) keep valid copies. The
+        // once-wrapper shares its delivered-state across copies, so
+        // exactly-once semantics are preserved.
+        auto callException = onceException;
         auto inner = startClientStreamCall(method,
                                            options,
                                            std::move(bytesCallback),
-                                           onceException);
+                                           std::move(callException));
         if (!inner)
         {
             return {};

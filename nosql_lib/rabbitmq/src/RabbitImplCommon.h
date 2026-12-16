@@ -560,7 +560,9 @@ headersFromTable(const amqp_table_t &table)
         return out;
     }
     out.reserve(table.num_entries);
-    for (size_t i = 0; i < table.num_entries; ++i)
+    // num_entries is a C int (amqp_table_t); keep the loop index int to
+    // avoid a signed/unsigned comparison.
+    for (int i = 0; i < table.num_entries; ++i)
     {
         const amqp_table_entry_t &tableEntry = table.entries[i];
         out.emplace_back(bytesToString(tableEntry.key),

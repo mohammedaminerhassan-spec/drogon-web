@@ -383,7 +383,9 @@ void fieldParseTests()
 struct M7TestModel
 {
     using PrimaryKeyType = int;
-    inline static const std::string primaryKeyName{"id"};
+    // primaryKeyName removed: the exercised Mapper paths read
+    // PrimaryKeyType + tableName only (unused static member tripped
+    // -Wunneeded-internal-declaration under -Werror).
     inline static const std::string tableName{"tm3"};
     int id{0};
     std::string name;

@@ -657,7 +657,7 @@ class FakeTcpConnection : public ultrantor::TcpConnection
     void sendFile(const wchar_t *, long long, long long) override
     {
     }
-    void sendStream(std::function<std::size_t(char *, std::size_t)> callback) override
+    void sendStream(std::function<std::size_t(char *, std::size_t)> /*callback*/) override
     {
     }
     ultrantor::AsyncStreamPtr sendAsyncStream(bool) override

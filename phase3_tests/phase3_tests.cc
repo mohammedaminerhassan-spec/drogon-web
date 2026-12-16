@@ -317,11 +317,13 @@ static void graphqlTests()
           "String!",
           [](const JsonValue &,
              const JsonValue &,
-             const GraphQLContext &) { return JsonValue("world"); }},
+             const GraphQLContext &) { return JsonValue("world"); },
+          {}},
          {"echo",
           "String",
           [](const JsonValue &, const JsonValue &args,
-             const GraphQLContext &) { return args["msg"]; }},
+             const GraphQLContext &) { return args["msg"]; },
+          {}},
          {"user",
           "User",
           [](const JsonValue &, const JsonValue &,
@@ -330,10 +332,11 @@ static void graphqlTests()
               u["name"] = JsonValue("ghassan");
               u["age"] = JsonValue(42);
               return u;
-          }}});
+          },
+          {}}});
     schema.addType("User",
-                   {{"name", "String!", {}},
-                    {"age", "Int", {}}});
+                   {{"name", "String!", {}, {}},
+                    {"age", "Int", {}, {}}});
 
     GraphQLExecuteParams params;
     auto out = schema.executeDetailed("{ hello }", params);

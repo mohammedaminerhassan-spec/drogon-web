@@ -58,7 +58,9 @@ namespace
 struct Ub16Model
 {
     using PrimaryKeyType = int;
-    inline static const std::string primaryKeyName{"id"};
+    // primaryKeyName removed: assertMetaColumn() reads T::metaData_
+    // and the guard paths need PrimaryKeyType + tableName only
+    // (unused static member tripped -Wunneeded-internal-declaration).
     inline static const std::string tableName{"ub16_model"};
     struct MetaData
     {

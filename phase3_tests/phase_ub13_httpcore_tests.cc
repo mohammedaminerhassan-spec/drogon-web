@@ -161,7 +161,12 @@ void customStatusMessageOwnershipTest()
         // Transient buffer: the response must own the message copy,
         // not view it (the view would dangle by render time).
         std::string transient = "Custom Gone";
-        resp->setCustomStatusCode(
+        // Public 2-arg wrapper on HttpResponse: the 3-arg virtual on
+        // HttpResponseImpl is private and hides it in unqualified
+        // lookup. The qualified call routes through virtual dispatch
+        // to the impl override whose message-ownership fix this test
+        // verifies (transient buffer must not dangle by render time).
+        resp->HttpResponse::setCustomStatusCode(
             499, std::string_view{transient.data(), transient.size()});
     }
     auto buf = resp->renderToBuffer();
@@ -1161,17 +1166,17 @@ void runIntegrationTests()
 #ifndef _WIN32
     // Loopback server + raw-socket protocol tests.
     registerHandlers();
-    app().addListener("0.0.0.0", kPort);
+    drogon::app().addListener("0.0.0.0", kPort);
     // CSWSH hardening config for the WS tests (finding 13).
-    app().setWebSocketAllowedOrigins(
+    drogon::app().setWebSocketAllowedOrigins(
         {"https://allowed.example"});
 
     std::promise<void> started;
     auto startedFuture = started.get_future();
     std::thread thread([&started]() {
-        app().getLoop()->queueInLoop(
+        drogon::app().getLoop()->queueInLoop(
             [&started]() { started.set_value(); });
-        app().run();
+        drogon::app().run();
     });
     startedFuture.get();
 
@@ -1188,7 +1193,7 @@ void runIntegrationTests()
     testIdempotencyScopeSeparation();
 #endif
 
-    app().getLoop()->queueInLoop([]() { app().quit(); });
+    drogon::app().getLoop()->queueInLoop([]() { drogon::app().quit(); });
     if (thread.joinable())
         thread.join();
 #else

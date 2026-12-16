@@ -125,7 +125,8 @@ void testNoOverlapLiveBlocks()
     for (std::size_t classIdx = 0; classIdx < kClassCount; ++classIdx)
     {
         const bool dropEven = (classIdx % 2) == 0;
-        const std::size_t size = kClasses[classIdx];
+        // (the per-class size is implicit: live blocks carry their own
+        // size in Live::size; the unused local tripped -Werror)
         for (int i = 0; i < kPerClass; ++i)
         {
             const Live &l = all[base + static_cast<std::size_t>(i)];
@@ -248,7 +249,18 @@ void testConcurrentSmoke()
                     continue;
                 }
                 static_cast<char *>(p)[0] = static_cast<char>(i);
+#if defined(__GNUC__) && !defined(__clang__)
+                // GCC models the custom slab allocator's returned region
+                // as size 0 and false-positives -Wstringop-overflow on
+                // this in-bounds write (size >= 16 always, the class is
+                // rounded up). Scoped, documented ignore.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wstringop-overflow"
+#endif
                 static_cast<char *>(p)[size - 1] = static_cast<char>(t);
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
                 if (i % 5000 == 4999)
                 {
                     void *big = SlabAllocator::allocate(100 * 1024);

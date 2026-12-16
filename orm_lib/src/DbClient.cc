@@ -93,8 +93,11 @@ std::shared_ptr<DbClient> DbClient::newSqlite3Client(
 #endif
 }
 
-std::shared_ptr<DbClient> DbClient::newOracleClient(const std::string &connInfo,
-                                                    size_t connNum)
+std::shared_ptr<DbClient> DbClient::newOracleClient(
+    // connInfo/connNum are consumed under DROGON_USE_ODBC; CI builds
+    // without ODBC, so the parameters must be marked maybe_unused.
+    [[maybe_unused]] const std::string &connInfo,
+    [[maybe_unused]] size_t connNum)
 {
 #if defined(DROGON_USE_ODBC)
     auto client = std::make_shared<DbClientImpl>(connInfo,
@@ -114,8 +117,9 @@ std::shared_ptr<DbClient> DbClient::newOracleClient(const std::string &connInfo,
 #endif
 }
 
-std::shared_ptr<DbClient> DbClient::newMSSqlClient(const std::string &connInfo,
-                                                   size_t connNum)
+std::shared_ptr<DbClient> DbClient::newMSSqlClient(
+    [[maybe_unused]] const std::string &connInfo,
+    [[maybe_unused]] size_t connNum)
 {
 #if defined(DROGON_USE_ODBC)
     auto client = std::make_shared<DbClientImpl>(connInfo,

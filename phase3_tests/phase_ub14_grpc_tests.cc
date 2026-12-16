@@ -13,6 +13,25 @@
 #include <memory>
 #include <string>
 
+// Minimal check harness: the phase_ub* suites are standalone
+// executables with their own main(); same pattern as
+// phase_ub16_sqlite_tests.cc. (This file referenced CHECK/g_checks/
+// g_failures without defining them.)
+static int g_checks = 0;
+static int g_failures = 0;
+
+#define CHECK(cond)                                                          \
+    do                                                                       \
+    {                                                                        \
+        ++g_checks;                                                          \
+        if (!(cond))                                                         \
+        {                                                                    \
+            ++g_failures;                                                    \
+            std::cerr << "FAIL phase_ub14_grpc " << __FILE__ << ":"          \
+                      << __LINE__ << "  " << #cond << "\n";                  \
+        }                                                                    \
+    } while (0)
+
 #if defined(USE_GRPC)
 #include <drogon/grpc/GrpcClient.h>
 #include <drogon/grpc/GrpcServer.h>

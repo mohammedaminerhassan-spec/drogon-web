@@ -83,7 +83,7 @@ void testStopWithPendingSyncTasks()
     queue.runTaskInQueue([&]() {
         gateStarted.set_value();
         std::unique_lock<std::mutex> lk(gateMutex);
-        gateCv.wait(lk, []() { return gateOpen; });
+        gateCv.wait(lk, [&gateOpen]() { return gateOpen; });
     });
     gateStarted.get_future().wait();  // worker is now blocked
 

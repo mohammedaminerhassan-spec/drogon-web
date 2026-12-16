@@ -230,7 +230,9 @@ class DROGON_EXPORT LiveStreamEngine
         const std::shared_ptr<ChannelState> &state) const;
 
     const std::chrono::milliseconds segmentDuration_;
-    const std::size_t ringSegments_;
+    // Retained from EngineOptions for the segment-ring sizing contract;
+    // no current reader (segment retention is driven by ChannelState).
+    [[maybe_unused]] const std::size_t ringSegments_;
     const EngineOptions engineOptions_;
     std::string defaultChannelName_{"default"};
     mutable std::mutex channelsMutex_;

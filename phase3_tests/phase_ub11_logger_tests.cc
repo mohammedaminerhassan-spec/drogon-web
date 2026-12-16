@@ -177,7 +177,7 @@ void testIndexedOutputFunctions()
     // slot was replaced above only for index 1; restore-safe sink for
     // the default slot keeps this deterministic).
     Logger::setOutputFunction(
-        [&indexedCount](const char *msg, const uint64_t len) {
+        [](const char *msg, const uint64_t len) {
             (void)msg;
             (void)len;
         },

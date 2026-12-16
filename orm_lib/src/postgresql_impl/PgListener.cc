@@ -169,7 +169,7 @@ void PgListener::listenInLoop(const std::string &channel,
             {},
             {},
             {},
-            [listen, channel, sql](const Result &r) {
+            [listen, channel, sql](const Result &/*r*/) {
                 if (listen)
                 {
                     LOG_TRACE << "Listen channel " << channel;

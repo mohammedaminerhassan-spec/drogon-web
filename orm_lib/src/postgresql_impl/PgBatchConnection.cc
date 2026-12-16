@@ -109,12 +109,14 @@ int PgConnection::flush()
 PgConnection::PgConnection(ultrantor::EventLoop *loop,
                            const std::string &connInfo,
                            bool autoBatch)
+    // Initializer order matches the PgConnection member declaration
+    // order (connectionPtr_ -> channel_ -> autoBatch_); -Wreorder.
     : DbConnection(loop),
-      autoBatch_(autoBatch),
       connectionPtr_(
           std::shared_ptr<PGconn>(PQconnectStart(connInfo.c_str()),
                                   [](PGconn *conn) { PQfinish(conn); })),
-      channel_(loop, PQsocket(connectionPtr_.get()))
+      channel_(loop, PQsocket(connectionPtr_.get())),
+      autoBatch_(autoBatch)
 {
     if (channel_.fd() < 0)
     {

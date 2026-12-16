@@ -174,7 +174,7 @@ RedisConnectionPtr RedisClientLockFree::newSubscribeConnection(
                 });
         });
     conn->setIdleCallback(
-        [weakThis, weakSub](const RedisConnectionPtr &connPtr) {
+        [weakThis, weakSub](const RedisConnectionPtr &/*connPtr*/) {
             auto thisPtr = weakThis.lock();
             if (!thisPtr)
                 return;

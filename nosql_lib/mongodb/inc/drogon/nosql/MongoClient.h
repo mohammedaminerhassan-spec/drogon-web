@@ -168,7 +168,7 @@ class DROGON_EXPORT MongoClient
 
     // Per-client in-flight bound on top of the shared executor queue;
     // 0 (default) means only the shared queue bounds this client.
-    virtual void setMaxInFlight(size_t maxInFlight)
+    virtual void setMaxInFlight(size_t /*maxInFlight*/)
     {
     }
 

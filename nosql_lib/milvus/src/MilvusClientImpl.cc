@@ -57,7 +57,10 @@ size_t estimateJsonPayloadBytes(const JsonValue &value)
     }
     return total;
 }
-size_t estimateJsonPayloadBytes(const std::vector<JsonValue> &values)
+// Vector overload kept for batch-payload accounting; the current call
+// sites pass single JsonValue payloads (the scalar overload above).
+[[maybe_unused]] size_t estimateJsonPayloadBytes(
+    const std::vector<JsonValue> &values)
 {
     size_t total = 0;
     for (const auto &value : values)
