@@ -126,13 +126,14 @@ void Acceptor::readCallback()
             }
             continue;
         }
-        if (errno == EAGAIN || errno == EWOULDBLOCK)
+        const int savedErrno = errno;
+        if (savedErrno == EAGAIN || savedErrno == EWOULDBLOCK)
         {
             break;
         }
         LOG_SYSERR << "Acceptor::readCallback";
 #ifndef _WIN32
-        if (errno == EMFILE)
+        if (savedErrno == EMFILE)
         {
             ::close(idleFd_);
             idleFd_ = sock_.accept(&peer);

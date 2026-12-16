@@ -89,8 +89,21 @@ int Socket::accept(InetAddress *peeraddr)
 #endif
     if (connfd >= 0)
     {
-        peeraddr->setSockAddrInet6(addr6);
+        if (peeraddr != nullptr)
+            peeraddr->setSockAddrInet6(addr6);
     }
+#ifdef _WIN32
+    else
+    {
+        const int wsaErr = ::WSAGetLastError();
+        if (wsaErr == WSAEWOULDBLOCK)
+            errno = EWOULDBLOCK;
+        else if (wsaErr == WSAEMFILE)
+            errno = EMFILE;
+        else
+            errno = wsaErr;
+    }
+#endif
     return connfd;
 }
 void Socket::closeWrite()
@@ -216,14 +229,14 @@ void Socket::setKeepAlive(bool on)
 
 int Socket::getSocketError()
 {
-#ifdef _WIN32
-    char optval;
-#else
-    int optval;
-#endif
+    int optval = 0;
     socklen_t optlen = static_cast<socklen_t>(sizeof optval);
 
-    if (::getsockopt(sockFd_, SOL_SOCKET, SO_ERROR, &optval, &optlen) < 0)
+    if (::getsockopt(sockFd_,
+                     SOL_SOCKET,
+                     SO_ERROR,
+                     reinterpret_cast<char *>(&optval),
+                     &optlen) < 0)
     {
 #ifdef _WIN32
         return ::WSAGetLastError();

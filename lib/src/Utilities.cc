@@ -120,7 +120,9 @@ class Base64CharMap
 
     char getIndex(const char c) const noexcept
     {
-        return charMap_[static_cast<int>(c)];
+        // Index with unsigned char: a signed negative index for
+        // bytes >= 0x80 would read below the table (UB).
+        return charMap_[static_cast<unsigned char>(c)];
     }
 
   private:
@@ -179,6 +181,20 @@ bool isValidUTF8(std::string_view str)
 {
     for (size_t i = 0; i < str.size();)
     {
+        // SWAR fast path: 8 ASCII bytes at a time. memcpy loads avoid
+        // unaligned-access UB; the high-bit test is exact (no false
+        // negatives), and the scalar loop below re-checks any word
+        // containing a non-ASCII byte plus the tail (<8 bytes).
+        if (i + 8 <= str.size())
+        {
+            std::uint64_t word = 0;
+            std::memcpy(&word, str.data() + i, sizeof(word));
+            if ((word & 0x8080808080808080ULL) == 0)
+            {
+                i += 8;
+                continue;
+            }
+        }
         const auto first = static_cast<unsigned char>(str[i]);
         if (first <= 0x7f)
         {
@@ -250,102 +266,60 @@ std::string genRandomString(int length)
     return str;
 }
 
+namespace
+{
+// Returns -1 for a non-hex byte. Table-driven scalar conversion keeps
+// the original reject-on-invalid contract without duplicating the
+// two-digit decode logic in both public helpers.
+inline int hexDigitValue(unsigned char c) noexcept
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+}  // namespace
+
 std::vector<char> hexToBinaryVector(const char *ptr, size_t length)
 {
-    assert(length % 2 == 0);
+    // An odd length or null data with nonzero length cannot be
+    // decoded; the previous assert-only guard read one byte past
+    // the end in release builds for odd lengths.
+    if (length % 2 != 0 || (ptr == nullptr && length != 0))
+        return std::vector<char>();
     std::vector<char> ret(length / 2, '\0');
     for (size_t i = 0; i < ret.size(); ++i)
     {
-        auto p = i * 2;
-        char c1 = ptr[p];
-        if (c1 >= '0' && c1 <= '9')
-        {
-            c1 -= '0';
-        }
-        else if (c1 >= 'a' && c1 <= 'f')
-        {
-            c1 -= 'a';
-            c1 += 10;
-        }
-        else if (c1 >= 'A' && c1 <= 'F')
-        {
-            c1 -= 'A';
-            c1 += 10;
-        }
-        else
-        {
+        const size_t p = i * 2;
+        const int hi =
+            hexDigitValue(static_cast<unsigned char>(ptr[p]));
+        const int lo =
+            hexDigitValue(static_cast<unsigned char>(ptr[p + 1]));
+        if (hi < 0 || lo < 0)
             return std::vector<char>();
-        }
-        char c2 = ptr[p + 1];
-        if (c2 >= '0' && c2 <= '9')
-        {
-            c2 -= '0';
-        }
-        else if (c2 >= 'a' && c2 <= 'f')
-        {
-            c2 -= 'a';
-            c2 += 10;
-        }
-        else if (c2 >= 'A' && c2 <= 'F')
-        {
-            c2 -= 'A';
-            c2 += 10;
-        }
-        else
-        {
-            return std::vector<char>();
-        }
-        ret[i] = c1 * 16 + c2;
+        ret[i] = static_cast<char>(hi * 16 + lo);
     }
     return ret;
 }
 
 std::string hexToBinaryString(const char *ptr, size_t length)
 {
-    assert(length % 2 == 0);
+    if (length % 2 != 0 || (ptr == nullptr && length != 0))
+        return std::string();
     std::string ret(length / 2, '\0');
     for (size_t i = 0; i < ret.length(); ++i)
     {
-        auto p = i * 2;
-        char c1 = ptr[p];
-        if (c1 >= '0' && c1 <= '9')
-        {
-            c1 -= '0';
-        }
-        else if (c1 >= 'a' && c1 <= 'f')
-        {
-            c1 -= 'a';
-            c1 += 10;
-        }
-        else if (c1 >= 'A' && c1 <= 'F')
-        {
-            c1 -= 'A';
-            c1 += 10;
-        }
-        else
-        {
-            return "";
-        }
-        char c2 = ptr[p + 1];
-        if (c2 >= '0' && c2 <= '9')
-        {
-            c2 -= '0';
-        }
-        else if (c2 >= 'a' && c2 <= 'f')
-        {
-            c2 -= 'a';
-            c2 += 10;
-        }
-        else if (c2 >= 'A' && c2 <= 'F')
-        {
-            c2 -= 'A';
-            c2 += 10;
-        }
-        else
-        {
-            return "";
-        }
-        ret[i] = c1 * 16 + c2;
+        const size_t p = i * 2;
+        const int hi =
+            hexDigitValue(static_cast<unsigned char>(ptr[p]));
+        const int lo =
+            hexDigitValue(static_cast<unsigned char>(ptr[p + 1]));
+        if (hi < 0 || lo < 0)
+            return std::string();
+        ret[i] = static_cast<char>(hi * 16 + lo);
     }
     return ret;
 }
@@ -397,8 +371,16 @@ std::string binaryStringToHex(const unsigned char *ptr,
                               size_t length,
                               bool lowercase)
 {
+    if (length > (std::numeric_limits<size_t>::max)() / 2)
+        throw std::length_error("binaryStringToHex: length overflow");
+    if (ptr == nullptr && length != 0)
+        throw std::invalid_argument("binaryStringToHex: null data");
     std::string idString(length * 2, '\0');
-    binaryStringToHex((const char *)ptr, length, &idString[0], lowercase);
+    if (length != 0)
+        binaryStringToHex((const char *)ptr,
+                          length,
+                          idString.data(),
+                          lowercase);
     return idString;
 }
 
@@ -406,6 +388,16 @@ std::set<std::string> splitStringToSet(const std::string &str,
                                        const std::string &separator)
 {
     std::set<std::string> ret;
+    // An empty separator matches at every position and would spin
+    // forever below (pos never advances). Treat the whole input as
+    // the single token, mirroring splitStringView's empty-separator
+    // handling.
+    if (separator.empty())
+    {
+        if (!str.empty())
+            ret.insert(str);
+        return ret;
+    }
     std::string::size_type pos1, pos2;
     pos2 = 0;
     pos1 = str.find(separator);

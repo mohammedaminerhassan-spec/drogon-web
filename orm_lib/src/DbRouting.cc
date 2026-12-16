@@ -21,6 +21,11 @@ void DbRouting::registerPrimary(const std::string &logicalName,
         return;
     }
     std::unique_lock<std::shared_mutex> lock(mutex_);
+    auto existingIt = primaries_.find(logicalName);
+    if (existingIt != primaries_.end() && existingIt->second)
+    {
+        primaryNameByClient_.erase(existingIt->second.get());
+    }
     DbClient *raw = client.get();
     primaries_[logicalName] = std::move(client);
     primaryNameByClient_[raw] = logicalName;

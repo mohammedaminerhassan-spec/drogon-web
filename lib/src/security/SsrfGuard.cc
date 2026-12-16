@@ -94,7 +94,6 @@ std::optional<std::array<std::uint8_t, 4>> parseV4(std::string_view ip)
 std::optional<std::array<std::uint8_t, 16>> parseV6(std::string_view ip)
 {
     std::array<std::uint8_t, 16> bytes{};
-#if defined(_WIN32) || defined(__linux__)
     if (ip.size() >= 48)
         return std::nullopt;
     char text[48]{};
@@ -105,7 +104,6 @@ std::optional<std::array<std::uint8_t, 16>> parseV6(std::string_view ip)
         std::memcpy(bytes.data(), &addr6, bytes.size());
         return bytes;
     }
-#endif
     return std::nullopt;
 }
 

@@ -40,27 +40,28 @@ std::chrono::milliseconds PeriodicTask::Impl::nextDelay(bool success)
 
 void PeriodicTask::Impl::schedule(bool previousSuccess)
 {
-    if (!running || loop == nullptr)
+    if (!running.load(std::memory_order_acquire) || loop == nullptr)
         return;
     if (options.deadline.has_value() && options.deadline->expired())
     {
-        running = false;
+        running.store(false, std::memory_order_release);
         return;
     }
-    const uint64_t gen = generation;
+    const uint64_t gen = generation.load(std::memory_order_acquire);
     const auto delay = nextDelay(previousSuccess);
     auto self = shared_from_this();
     timer = loop->runAfter(
         std::chrono::duration<double>(delay).count(),
         [self, gen]() {
-            if (self->running && self->generation == gen)
+            if (self->running.load(std::memory_order_acquire) &&
+                self->generation.load(std::memory_order_acquire) == gen)
                 self->fire(gen);
         });
 }
 
 void PeriodicTask::Impl::fire(uint64_t gen)
 {
-    ++fires;
+    fires.fetch_add(1, std::memory_order_relaxed);
     bool success = true;
 #if defined(__cpp_impl_coroutine)
     if (coroTask)
@@ -82,7 +83,8 @@ void PeriodicTask::Impl::fire(uint64_t gen)
                 ok = false;
                 LOG_ERROR << "PeriodicTask: task threw unknown exception";
             }
-            if (self->running && self->generation == gen)
+            if (self->running.load(std::memory_order_acquire) &&
+                self->generation.load(std::memory_order_acquire) == gen)
             {
                 self->schedule(ok);
             }
@@ -108,7 +110,8 @@ void PeriodicTask::Impl::fire(uint64_t gen)
             LOG_ERROR << "PeriodicTask: task threw unknown exception";
         }
     }
-    if (running && generation == gen)
+    if (running.load(std::memory_order_acquire) &&
+        generation.load(std::memory_order_acquire) == gen)
     {
         schedule(success);
     }
@@ -160,6 +163,12 @@ void PeriodicTask::start()
 {
     if (impl_ == nullptr)
         return;
+    if (impl_->loop != nullptr && !impl_->loop->isInLoopThread())
+    {
+        auto self = impl_;
+        impl_->loop->runInLoop([self]() { self->schedule(true); });
+        return;
+    }
     impl_->schedule(true);
 }
 
@@ -167,12 +176,21 @@ void PeriodicTask::stop()
 {
     if (!impl_)
         return;
-    impl_->running = false;
-    ++impl_->generation;
-    if (impl_->timer != ultrantor::InvalidTimerId && impl_->loop != nullptr)
+    impl_->running.store(false, std::memory_order_release);
+    impl_->generation.fetch_add(1, std::memory_order_acq_rel);
+    if (impl_->loop != nullptr)
     {
-        impl_->loop->invalidateTimer(impl_->timer);
-        impl_->timer = ultrantor::InvalidTimerId;
+        auto cancelTimer = [self = impl_]() {
+            if (self->timer != ultrantor::InvalidTimerId)
+            {
+                self->loop->invalidateTimer(self->timer);
+                self->timer = ultrantor::InvalidTimerId;
+            }
+        };
+        if (impl_->loop->isInLoopThread())
+            cancelTimer();
+        else
+            impl_->loop->runInLoop(std::move(cancelTimer));
     }
 }
 

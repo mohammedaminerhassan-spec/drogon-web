@@ -5,7 +5,7 @@ on:
     paths:
       - "lib/**"
       - "orm_lib/**"
-      - "nosql_lib/**"
+      - "Nosql_lib/**"
       - "ultrantor/**"
       - "grpc_lib/**"
       - "phase3_tests/**"
@@ -21,7 +21,7 @@ on:
     paths:
       - "lib/**"
       - "orm_lib/**"
-      - "nosql_lib/**"
+      - "Nosql_lib/**"
       - "ultrantor/**"
       - "grpc_lib/**"
       - "phase3_tests/**"
@@ -39,7 +39,7 @@ permissions:
 
 jobs:
   build-and-test:
-    name: Linux Release build and phase3_tests
+    name: Linux Release build (Clang++) and full test suite
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -49,24 +49,27 @@ jobs:
         run: |
           sudo apt-get update -yqq
           sudo apt-get install -yqq --no-install-recommends \
-            ninja-build cmake g++ \
+            ninja-build cmake clang g++ \
             uuid-dev zlib1g-dev libc-ares-dev libssl-dev \
             libpq-dev libmariadb-dev libsqlite3-dev libhiredis-dev \
             libargon2-dev libmongoc-dev libnghttp2-dev \
             libgrpc++-dev libprotobuf-dev librdkafka-dev librabbitmq-dev \
             libbrotli-dev libzstd-dev
-      - name: Configure
+      - name: Configure (Clang++ Release - Drogon + ultrantor + tests + bench)
         shell: bash
         run: |
           cmake -S . -B build -GNinja \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CXX_STANDARD=20
+            -DCMAKE_CXX_STANDARD=20 \
+            -DDROGON_BUILD_BENCHMARKS=ON
       - name: Build
         shell: bash
         run: cmake --build build --parallel
-      - name: Test
+      - name: Test (Full framework + security tests)
         shell: bash
-        run: ctest --test-dir build -R 'phase3_tests|phase_b42|phase_ub' --output-on-failure
+        run: ctest --test-dir build --output-on-failure
 
   iouring-build-test:
     name: io_uring poller build and tests (permanent)
@@ -204,7 +207,7 @@ jobs:
         run: |
           sudo apt-get update -yqq
           sudo apt-get install -yqq --no-install-recommends \
-            ninja-build cmake g++ curl redis-server \
+            ninja-build cmake clang curl redis-server \
             uuid-dev zlib1g-dev libc-ares-dev libssl-dev \
             libpq-dev libmariadb-dev libsqlite3-dev libhiredis-dev \
             libargon2-dev libmongoc-dev libnghttp2-dev \
@@ -214,6 +217,8 @@ jobs:
         shell: bash
         run: |
           cmake -S . -B build -GNinja \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_STANDARD=20 \
             -DDROGON_BUILD_BENCHMARKS=ON
@@ -275,7 +280,7 @@ jobs:
         run: |
           sudo apt-get update -yqq
           sudo apt-get install -yqq --no-install-recommends \
-            ninja-build cmake g++ curl redis-server \
+            ninja-build cmake clang curl redis-server \
             uuid-dev zlib1g-dev libc-ares-dev libssl-dev \
             libpq-dev libmariadb-dev libsqlite3-dev libhiredis-dev \
             libargon2-dev libmongoc-dev libnghttp2-dev \
@@ -285,6 +290,8 @@ jobs:
         shell: bash
         run: |
           cmake -S . -B build -GNinja \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_STANDARD=20 \
             -DDROGON_BUILD_BENCHMARKS=ON

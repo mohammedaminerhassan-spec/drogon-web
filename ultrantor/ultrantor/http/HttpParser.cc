@@ -45,10 +45,32 @@ inline bool isValidHeaderName(std::string_view name) noexcept
     return true;
 }
 
+inline bool hasZeroByte64(std::uint64_t v) noexcept
+{
+    constexpr std::uint64_t kOnes = 0x0101010101010101ULL;
+    constexpr std::uint64_t kHigh = 0x8080808080808080ULL;
+    return ((v - kOnes) & ~v & kHigh) != 0;
+}
+
 inline bool isValidHeaderValue(std::string_view val) noexcept
 {
-    for (unsigned char c : val)
+    const char *p = val.data();
+    const std::size_t n = val.size();
+    std::size_t i = 0;
+    constexpr std::uint64_t kCrMask = 0x0D0D0D0D0D0D0D0DULL;
+    constexpr std::uint64_t kLfMask = 0x0A0A0A0A0A0A0A0AULL;
+    while (i + 8 <= n)
     {
+        std::uint64_t w = 0;
+        std::memcpy(&w, p + i, 8);
+        if (hasZeroByte64(w) || hasZeroByte64(w ^ kCrMask) ||
+            hasZeroByte64(w ^ kLfMask))
+            return false;
+        i += 8;
+    }
+    for (; i < n; ++i)
+    {
+        const unsigned char c = static_cast<unsigned char>(p[i]);
         if (c == '\0' || c == '\r' || c == '\n')
             return false;
     }

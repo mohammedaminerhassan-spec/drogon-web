@@ -4,6 +4,7 @@
 #include <ultrantor/net/EventLoop.h>
 #include <coroutine>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -56,11 +57,13 @@ class DROGON_EXPORT PeriodicTask
     void stop();
     bool running() const
     {
-        return impl_ != nullptr && impl_->running;
+        return impl_ != nullptr &&
+               impl_->running.load(std::memory_order_acquire);
     }
     uint64_t fireCount() const
     {
-        return impl_ != nullptr ? impl_->fires : 0;
+        return impl_ != nullptr ? impl_->fires.load(std::memory_order_acquire)
+                                : 0;
     }
 
   private:
@@ -73,9 +76,9 @@ class DROGON_EXPORT PeriodicTask
 #if defined(__cpp_impl_coroutine)
         std::function<Task<>()> coroTask;
 #endif
-        bool running{true};
-        uint64_t generation{0};
-        uint64_t fires{0};
+        std::atomic<bool> running{true};
+        std::atomic<uint64_t> generation{0};
+        std::atomic<uint64_t> fires{0};
         uint64_t backoffMultiplier{1};
         ultrantor::TimerId timer{ultrantor::InvalidTimerId};
 

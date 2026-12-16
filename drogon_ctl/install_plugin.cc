@@ -152,9 +152,20 @@ void install_plugin::handleCommand(std::vector<std::string> &parameters)
                           << std::endl;
                 return;
             }
+            const fs::path relPath(relative);
+            if (relPath.is_absolute() || relPath.has_root_name() ||
+                relPath.has_root_directory() ||
+                relative.find("..") != std::string::npos ||
+                relative.find('\\') != std::string::npos)
+            {
+                std::cout << "error: unsafe path '" << relative
+                          << "' in SHA256SUMS. Refusing to install."
+                          << std::endl;
+                return;
+            }
             bool fileOk = false;
             const std::string bytes =
-                readWholeFile(source / relative, fileOk);
+                readWholeFile(source / relPath, fileOk);
             if (!fileOk)
             {
                 std::cout << "error: packaged file '" << relative

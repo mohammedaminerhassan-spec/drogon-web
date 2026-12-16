@@ -7,13 +7,14 @@
 using namespace ultrantor;
 ConcurrentTaskQueue::ConcurrentTaskQueue(size_t threadNum,
                                          const std::string &name)
-    : queueCount_(threadNum), queueName_(name), stop_(false)
+    : queueCount_(threadNum == 0 ? 1 : threadNum),
+      queueName_(name),
+      stop_(false)
 {
-    assert(threadNum > 0);
-    for (unsigned int i = 0; i < queueCount_; ++i)
+    for (size_t i = 0; i < queueCount_; ++i)
     {
-        threads_.push_back(
-            std::thread(std::bind(&ConcurrentTaskQueue::queueFunc, this, i)));
+        threads_.push_back(std::thread(std::bind(
+            &ConcurrentTaskQueue::queueFunc, this, static_cast<int>(i))));
     }
 }
 void ConcurrentTaskQueue::runTaskInQueue(const std::function<void()> &task)
@@ -84,15 +85,17 @@ size_t ConcurrentTaskQueue::getTaskCount()
 
 void ConcurrentTaskQueue::stop()
 {
-    if (!stop_)
     {
-        {
-            std::lock_guard<std::mutex> lock(taskMutex_);
-            stop_ = true;
-        }
-        taskCond_.notify_all();
-        for (auto &t : threads_)
+        std::lock_guard<std::mutex> lock(taskMutex_);
+        if (stop_.exchange(true, std::memory_order_acq_rel))
+            return;
+    }
+    taskCond_.notify_all();
+    for (auto &t : threads_)
+    {
+        if (t.joinable())
             t.join();
+    }
         // The workers have exited: tasks still queued (or submitted
         // from here on) will never run. Fail the waits of every
         // outstanding synchronous task so blocked syncTaskInQueue()
@@ -108,7 +111,6 @@ void ConcurrentTaskQueue::stop()
             for (auto &state : outstandingSyncTasks_)
                 failSyncTaskState_(state);
         }
-    }
 }
 ConcurrentTaskQueue::~ConcurrentTaskQueue()
 {

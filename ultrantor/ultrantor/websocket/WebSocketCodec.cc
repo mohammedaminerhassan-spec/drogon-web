@@ -1,5 +1,9 @@
 #include <ultrantor/websocket/WebSocketCodec.h>
 #include <cstring>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
+    defined(_M_IX86)
+#include <immintrin.h>
+#endif
 
 namespace ultrantor
 {
@@ -24,15 +28,46 @@ void WebSocketCodec::applyMask(char *data,
         static_cast<std::uint8_t>(maskKey & 0xFF)};
 
     std::size_t i = 0;
-    // Align to 4 bytes if needed, then XOR 8 bytes per iteration using 64-bit mask.
     if (len >= 8)
     {
-        const std::uint64_t mask32 =
-            static_cast<std::uint64_t>(k[0]) |
-            (static_cast<std::uint64_t>(k[1]) << 8) |
-            (static_cast<std::uint64_t>(k[2]) << 16) |
-            (static_cast<std::uint64_t>(k[3]) << 24);
-        const std::uint64_t mask64 = mask32 | (mask32 << 32);
+        const std::uint32_t mask32 =
+            static_cast<std::uint32_t>(k[0]) |
+            (static_cast<std::uint32_t>(k[1]) << 8) |
+            (static_cast<std::uint32_t>(k[2]) << 16) |
+            (static_cast<std::uint32_t>(k[3]) << 24);
+#if defined(__AVX2__)
+        if (len >= 32)
+        {
+            const __m256i vmask =
+                _mm256_set1_epi32(static_cast<int>(mask32));
+            while (i + 32 <= len)
+            {
+                __m256i v = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i *>(data + i));
+                v = _mm256_xor_si256(v, vmask);
+                _mm256_storeu_si256(reinterpret_cast<__m256i *>(data + i), v);
+                i += 32;
+            }
+        }
+#endif
+#if defined(__SSE2__) || defined(_M_X64) || \
+    (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+        if (i + 16 <= len)
+        {
+            const __m128i vmask128 = _mm_set1_epi32(static_cast<int>(mask32));
+            while (i + 16 <= len)
+            {
+                __m128i v = _mm_loadu_si128(
+                    reinterpret_cast<const __m128i *>(data + i));
+                v = _mm_xor_si128(v, vmask128);
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(data + i), v);
+                i += 16;
+            }
+        }
+#endif
+        const std::uint64_t mask64 =
+            static_cast<std::uint64_t>(mask32) |
+            (static_cast<std::uint64_t>(mask32) << 32);
         while (i + 8 <= len)
         {
             std::uint64_t word = 0;

@@ -58,7 +58,11 @@
 //
 // Tested by phase3_tests/phase_ub1_slab_tests.cc.
 
+#if defined(__has_include) && __has_include(<bit>) && \
+    (__cplusplus >= 202002L || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002L))
 #include <bit>
+#define ULTRANTOR_SLAB_HAS_BIT 1
+#endif
 #include <cstddef>
 #include <new>
 
@@ -161,13 +165,34 @@ class SlabAllocator final
     static std::size_t classSizeOf(std::size_t bytes) noexcept
     {
         // bytes is in [kMinBlockSize, kMaxPooledBlockSize] here.
+#ifdef ULTRANTOR_SLAB_HAS_BIT
         return std::bit_ceil<std::size_t>(bytes);
+#else
+        std::size_t v = bytes - 1;
+        v |= v >> 1;
+        v |= v >> 2;
+        v |= v >> 4;
+        v |= v >> 8;
+        v |= v >> 16;
+        return v + 1;
+#endif
     }
 
     static std::size_t classIndexOf(std::size_t classBytes) noexcept
     {
         // classBytes is a power of two in [2^4, 2^16].
+#ifdef ULTRANTOR_SLAB_HAS_BIT
         return std::countr_zero(classBytes) - 4;
+#else
+        std::size_t idx = 0;
+        std::size_t v = classBytes >> 4;
+        while ((v & 1u) == 0u)
+        {
+            v >>= 1;
+            ++idx;
+        }
+        return idx;
+#endif
     }
 };
 

@@ -131,7 +131,8 @@ void AsyncFile::readAll(std::string path, ReadCallback callback)
             impl_->deliver(
                 [cb = std::move(callback), data = std::move(data),
                  error = std::move(error)]() mutable {
-                    cb(std::string_view(data), std::move(error));
+                    if (cb)
+                        cb(std::string_view(data), std::move(error));
                 });
         };
     if (!impl_->enqueue(job))

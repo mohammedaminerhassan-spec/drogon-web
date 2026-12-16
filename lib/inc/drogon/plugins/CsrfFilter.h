@@ -14,7 +14,7 @@ class DROGON_EXPORT CsrfFilter : public HttpFilter<CsrfFilter>
     {
         std::string cookieName{"drogon_csrf"};
         std::string headerName{"X-CSRF-Token"};
-        bool exemptBearerAuthorization{true};
+        bool exemptBearerAuthorization{false};
         bool requireCookiePresent{true};
     };
 
