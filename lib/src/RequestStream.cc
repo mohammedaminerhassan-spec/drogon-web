@@ -108,7 +108,7 @@ class DefaultStreamReader : public RequestStreamReader
 class NullStreamReader : public RequestStreamReader
 {
   public:
-    void onStreamData(const char *, size_t length) override
+    void onStreamData(const char *, size_t /*length*/) override
     {
     }
 

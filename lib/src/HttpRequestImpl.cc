@@ -784,7 +784,12 @@ std::string_view HttpRequestImpl::findHeaderView(
     }
     if (alreadyLower)
     {
-        auto it = headers_.find(lowerField);
+        // SafeStringMap::find takes const std::string& (its unordered
+        // index is not transparent); one key construction keeps the
+        // O(1) hash lookup instead of falling back to the O(header
+        // count) case-insensitive scan below.
+        const std::string lowerKey(lowerField);
+        auto it = headers_.find(lowerKey);
         return it != headers_.end() ? it->second : std::string_view{};
     }
     for (auto it = headers_.begin(); it != headers_.end(); ++it)
@@ -1534,7 +1539,8 @@ StreamDecompressStatus HttpRequestImpl::decompressBodyBrotli() noexcept
     size_t availableIn = compressed.size();
     auto nextIn = (const uint8_t *)(compressed.data());
     auto decompressed = std::string(minVal(maxMemorySize, availableIn * 3), 0);
-    auto nextOut = (uint8_t *)(decompressed.data());
+    // The Brotli output pointer is re-derived per iteration below
+    // (decompressed may reallocate); no separate cursor is kept.
     size_t totalOut{0};
     auto s = BrotliDecoderCreateInstance(nullptr, nullptr, nullptr);
     size_t lastOut = 0;

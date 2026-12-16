@@ -403,7 +403,9 @@ static HttpResponsePtr makeFileResponseFromFdKnownSize(
     const std::string &attachmentFileName,
     ContentType type,
     const std::string &typeString,
-    const HttpRequestPtr &req)
+    const HttpRequestPtr &/*req: kept for signature symmetry with the
+      path-based variant, which uses it for 404/416 responses; the
+      fd-known-size path never needs it*/)
 {
 #ifndef _WIN32
     LOG_TRACE << "send http file from fd:" << fd << " offset " << offset
@@ -614,7 +616,9 @@ HttpResponsePtr HttpResponse::newStreamResponse(
     const std::string &attachmentFileName,
     ContentType type,
     const std::string &typeString,
-    const HttpRequestPtr &req)
+    const HttpRequestPtr &/*req: kept for API symmetry with the other
+      new*Response factories (they pass it to newNotFoundResponse);
+      the stream path has no not-found fallback that needs it*/)
 {
     LOG_TRACE << "send stream as "s
               << (attachmentFileName.empty() ? "raw data"s
