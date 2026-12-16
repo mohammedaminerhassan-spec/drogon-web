@@ -1,8 +1,10 @@
 #pragma once
 #include <ultrantor/utils/NonCopyable.h>
+#include <ultrantor/utils/SlabAllocator.h>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <type_traits>
 #include <memory>
 #include <assert.h>
@@ -13,7 +15,7 @@ class MpscQueue : public NonCopyable
 {
   public:
     MpscQueue()
-        : head_(new BufferNode), tail_(head_.load(std::memory_order_relaxed))
+        : head_(newNode()), tail_(head_.load(std::memory_order_relaxed))
     {
     }
     ~MpscQueue()
@@ -23,17 +25,17 @@ class MpscQueue : public NonCopyable
         {
         }
         BufferNode *front = head_.load(std::memory_order_relaxed);
-        delete front;
+        deleteNode(front);
     }
     void enqueue(T &&input)
     {
-        BufferNode *node{new BufferNode(std::move(input))};
+        BufferNode *node{newNode(std::move(input))};
         BufferNode *prevhead{head_.exchange(node, std::memory_order_acq_rel)};
         prevhead->next_.store(node, std::memory_order_release);
     }
     void enqueue(const T &input)
     {
-        BufferNode *node{new BufferNode(input)};
+        BufferNode *node{newNode(input)};
         BufferNode *prevhead{head_.exchange(node, std::memory_order_acq_rel)};
         prevhead->next_.store(node, std::memory_order_release);
     }
@@ -48,7 +50,7 @@ class MpscQueue : public NonCopyable
         }
         output = std::move(next->data_);
         tail_.store(next, std::memory_order_release);
-        delete tail;
+        deleteNode(tail);
         return true;
     }
 
@@ -72,21 +74,58 @@ class MpscQueue : public NonCopyable
         T data_;
         std::atomic<BufferNode *> next_{nullptr};
     };
+
+    // Node storage goes through SlabAllocator (size-class free lists)
+    // instead of the global heap: enqueue is the hottest path of the
+    // queue, and the slab reduces the steady-state node alloc/free to
+    // a thread-local free-list pop/push. Nodes are allocated by
+    // producers and reclaimed by the single consumer, so blocks
+    // migrate across threads' free lists — harmless by SlabAllocator's
+    // design (regions live for the process lifetime; see its header).
+    // All atomic operations and their memory orders are unchanged;
+    // only node storage/reclaim differs.
+    static BufferNode *newNode()
+    {
+        void *mem = SlabAllocator::allocate(sizeof(BufferNode));
+        try
+        {
+            return new (mem) BufferNode();
+        }
+        catch (...)
+        {
+            SlabAllocator::deallocate(mem, sizeof(BufferNode));
+            throw;
+        }
+    }
+    template <typename Arg>
+    static BufferNode *newNode(Arg &&arg)
+    {
+        void *mem = SlabAllocator::allocate(sizeof(BufferNode));
+        try
+        {
+            return new (mem) BufferNode(std::forward<Arg>(arg));
+        }
+        catch (...)
+        {
+            SlabAllocator::deallocate(mem, sizeof(BufferNode));
+            throw;
+        }
+    }
+    // Not noexcept: matches the pre-slab `delete` semantics, which
+    // let a throwing ~T propagate (T is std::function in practice).
+    static void deleteNode(BufferNode *node)
+    {
+        if (node == nullptr)
+        {
+            return;
+        }
+        node->~BufferNode();
+        SlabAllocator::deallocate(node, sizeof(BufferNode));
+    }
+
     alignas(64) std::atomic<BufferNode *> head_;
     alignas(64) std::atomic<BufferNode *> tail_;
 };
-// Bounded lock-free MPMC queue based on per-slot sequence numbers
-// (Vyukov scheme). Capacity is fixed at construction (rounded up to a
-// power of two) and the ring storage is allocated exactly once, so
-// steady-state enqueue/dequeue never allocates. tryEnqueue returns
-// false when every cell is claimed but not yet consumed; callers must
-// apply explicit overflow handling (EventLoop spills to a deque).
-// Every tryEnqueue call consumes one ticket from an internal counter
-// (returned through ticketOut even on failure) and stores it in the
-// claimed cell, so a consumer can merge this ring with an overflow
-// deque by ticket order and preserve per-producer FIFO.
-// T must be default-constructible and move-assignable; after a
-// successful dequeue the cell value is reset to a default T.
 template <typename T>
 class BoundedMpmcQueue : public NonCopyable
 {
@@ -213,11 +252,6 @@ class BoundedMpmcQueue : public NonCopyable
         cell->sequence.store(position + capacity_, std::memory_order_release);
         return true;
     }
-    // Ticket of the oldest ready cell, for merging this ring with an
-    // overflow deque by ticket order. Single-consumer use only: the
-    // caller must be the only thread calling tryDequeue (EventLoop
-    // guarantees this), otherwise the peeked cell may be claimed by
-    // another consumer before the caller acts on the ticket.
     bool peekHeadTicket(std::uint64_t &ticket) const
     {
         const std::size_t position =
@@ -232,9 +266,6 @@ class BoundedMpmcQueue : public NonCopyable
     {
         return capacity_;
     }
-    // Approximate under concurrency; telemetry only, never for
-    // correctness decisions (a false "empty" is possible while a
-    // producer has claimed but not yet published a cell).
     std::size_t sizeApprox() const
     {
         const std::size_t enqueued =
@@ -246,9 +277,6 @@ class BoundedMpmcQueue : public NonCopyable
     }
 
   private:
-    // One cell per cache line: producers claim neighbouring cells
-    // while the consumer frees them, so an unpadded cell stride
-    // (~48B for Func) makes adjacent cells ping-pong between cores.
     struct alignas(64) Cell
     {
         std::atomic<std::size_t> sequence;
@@ -265,8 +293,6 @@ class BoundedMpmcQueue : public NonCopyable
     std::size_t capacity_;
     std::size_t mask_;
     std::unique_ptr<Cell[]> cells_;
-    // ticketCounter_ intentionally shares the enqueuePos_ cache
-    // line: producers already bounce that line with the claim CAS.
     alignas(64) std::atomic<std::size_t> enqueuePos_{0};
     std::atomic<std::uint64_t> ticketCounter_{0};
     alignas(64) std::atomic<std::size_t> dequeuePos_{0};

@@ -503,11 +503,6 @@ static DateFields parseDbString(const std::string &datetime)
                 auto seconds = splitString(time[2], ".");
                 if (seconds.empty())
                 {
-                    // splitString drops empty tokens, so a trailing
-                    // "." (e.g. "08:23:.") yields an empty vector and
-                    // seconds[0] was an out-of-bounds read. The
-                    // surrounding catch() converts this into the
-                    // documented invalid_argument.
                     throw std::invalid_argument(
                         "Invalid date string: " + datetime);
                 }
@@ -660,9 +655,6 @@ Date Date::fromISOString(const std::string &datetime)
         auto secParts = splitString(timeParts[2], ".");
         if (secParts.empty())
         {
-            // Same empty-vector hazard as parseDbString: indexing
-            // secParts[0] for input like "HH:MM:." was an
-            // out-of-bounds read before std::stol ever ran.
             throw std::invalid_argument("Invalid time string: " + datetime);
         }
         second = std::stol(secParts[0]);

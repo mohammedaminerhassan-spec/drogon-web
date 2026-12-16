@@ -2,6 +2,7 @@
 #include <ultrantor/utils/Funcs.h>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <string.h>
 #ifdef _WIN32
 #include <winsock2.h>
@@ -16,9 +17,6 @@ using namespace ultrantor;
 namespace ultrantor
 {
 static constexpr size_t kBufferOffset{8};
-// Buffers up to this size are retained across retrieveAll() without a
-// shrink realloc. Matches TcpConnectionImpl's 64 KiB release band so
-// pooled read buffers stop paying alloc/free on every drain cycle.
 static constexpr size_t kShrinkMinBufferSize{64 * 1024};
 }
 
@@ -100,6 +98,18 @@ void MsgBuffer::ensureWritableBytes(size_t len)
 {
     if (writableBytes() >= len)
         return;
+    // Overflow guard: readable + len + kBufferOffset must not wrap
+    // size_t. Without it, a wrapped sum could satisfy the compaction
+    // test below (or the growth test) while the caller still memcpys
+    // len bytes into a far-too-small buffer. Contract: a length that
+    // cannot fit in any representable buffer is rejected with
+    // std::length_error instead of corrupting memory.
+    const size_t readableForGuard = readableBytes();
+    if (len > (std::numeric_limits<size_t>::max)() - kBufferOffset -
+               readableForGuard)
+    {
+        throw std::length_error("MsgBuffer: requested length overflows buffer size");
+    }
     if (head_ + writableBytes() >= (len + kBufferOffset))
     {
         if (readableBytes() > 0)
@@ -306,7 +316,15 @@ std::string MsgBuffer::read(size_t len)
 {
     if (len > readableBytes())
         len = readableBytes();
-    std::string ret(peek(), len);
+    std::string ret;
+    // peek() is nullptr on a never-allocated (empty) buffer, and
+    // constructing std::string from (nullptr, 0) is undefined
+    // behavior; only build the string when there is something to read.
+    // len > 0 implies readableBytes() > 0, hence a live buffer.
+    if (len > 0)
+    {
+        ret.assign(peek(), len);
+    }
     retrieve(len);
     return ret;
 }
@@ -337,6 +355,12 @@ uint64_t MsgBuffer::readInt64()
 
 void MsgBuffer::addInFront(const char *buf, size_t len)
 {
+    // Nothing to prepend; also avoids nullptr arithmetic on a
+    // never-allocated buffer (begin() + head_ - len with
+    // bufferData_ == nullptr would be UB even with len == 0, and
+    // memcpy from a null buf is UB regardless of length).
+    if (len == 0)
+        return;
     if (bufferData_ != nullptr && head_ >= len)
     {
         memcpy(begin() + head_ - len, buf, len);

@@ -21,13 +21,9 @@
 namespace ultrantor
 {
 static constexpr std::chrono::seconds kLogFlushTimeout{1};
-// Largest single message accepted; also the fill level at which a
-// buffer is handed to the writer thread. Buffers only reserve the
-// smaller initial size and grow on demand (std::string append).
 static constexpr size_t kMemBufferSize{4 * 1024 * 1024};
 static constexpr size_t kInitialBufferSize{64 * 1024};
 static constexpr size_t kFreeBufferCap{4};
-// Total capacity retained in idle (next + free) buffers.
 static constexpr size_t kMaxRetainedFreeBytes{4 * 1024 * 1024};
 extern const char *strerror_tl(int savedErrno);
 }
@@ -71,6 +67,19 @@ AsyncFileLogger::~AsyncFileLogger()
 
 void AsyncFileLogger::output(const char *msg, const uint64_t len)
 {
+    // HOT-PATH DESIGN NOTE: the global mutex below serializes every
+    // log line from every thread, which is the hottest lock on the
+    // logging path. Per-thread staging buffers handed off in batches
+    // would remove the lock, but they were evaluated and rejected:
+    // they would (1) reorder lines across threads (a thread's earlier
+    // line could land after another thread's later line once its
+    // staging buffer is handed off), (2) weaken flush() durability —
+    // Logger flushes on kError+ lines, but staged lines would not
+    // reach the file until handoff, and (3) complicate the destructor
+    // drain, which would have to collect staging from every thread.
+    // The ordering/durability guarantees below are kept instead; the
+    // mutex is only held for buffer appends, never for file I/O (the
+    // writer thread does that outside the lock).
     std::lock_guard<std::mutex> guard_(mutex_);
     if (len > kMemBufferSize)
     {
@@ -192,6 +201,18 @@ void AsyncFileLogger::logThreadFunc()
 
 void AsyncFileLogger::startLogging()
 {
+    // Guard against double-start: overwriting a joinable threadPtr_
+    // destroys a joinable std::thread, which calls std::terminate().
+    // The writer thread is only stopped by the destructor, so a
+    // joinable thread here means logging is already running; reject
+    // the duplicate start instead of crashing.
+    if (threadPtr_ && threadPtr_->joinable())
+    {
+        std::cerr << "AsyncFileLogger::startLogging: logging thread already "
+                     "running; ignoring duplicate start"
+                  << std::endl;
+        return;
+    }
     threadPtr_ = std::unique_ptr<std::thread>(
         new std::thread(std::bind(&AsyncFileLogger::logThreadFunc, this)));
 }
@@ -263,7 +284,7 @@ void AsyncFileLogger::LoggerFile::open()
 #endif
 }
 
-uint64_t AsyncFileLogger::LoggerFile::fileSeq_{0};
+std::atomic<uint64_t> AsyncFileLogger::LoggerFile::fileSeq_{0};
 void AsyncFileLogger::LoggerFile::writeLog(const StringPtr buf)
 {
 #if !defined(_WIN32) || defined(__MINGW32__)
@@ -398,11 +419,12 @@ void AsyncFileLogger::LoggerFile::switchLog(bool openNewOne)
         closeFile();
 
         char seq[12];
+        const uint64_t currentSeq =
+            fileSeq_.fetch_add(1, std::memory_order_relaxed);
         snprintf(seq,
                  sizeof(seq),
                  ".%06llu",
-                 static_cast<long long unsigned int>(fileSeq_ % 1000000));
-        ++fileSeq_;
+                 static_cast<long long unsigned int>(currentSeq % 1000000));
         std::string newName =
             filePath_ + fileBaseName_ + "." +
             creationDate_.toCustomFormattedString("%y%m%d-%H%M%S") +

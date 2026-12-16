@@ -4,9 +4,11 @@
 #include <ultrantor/utils/Date.h>
 #include <ultrantor/utils/LogStream.h>
 #include <ultrantor/exports.h>
+#include <atomic>
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <mutex>
 #include <vector>
 namespace spdlog
 {
@@ -91,32 +93,36 @@ class ULTRANTOR_EXPORT Logger : public NonCopyable
         std::function<void()> flushFunc,
         int index = -1)
     {
+        std::lock_guard<std::mutex> lock(configMutex_());
         if (index < 0)
         {
-            outputFunc_() = outputFunc;
-            flushFunc_() = flushFunc;
+            defaultOutputFunc_() =
+                std::make_shared<OutputFunction>(std::move(outputFunc));
+            defaultFlushFunc_() =
+                std::make_shared<FlushFunction>(std::move(flushFunc));
         }
         else
         {
-            outputFunc_(index) = outputFunc;
-            flushFunc_(index) = flushFunc;
+            setIndexedFuncsLocked_(std::move(outputFunc),
+                                   std::move(flushFunc),
+                                   static_cast<size_t>(index));
         }
     }
     static void setLogLevel(LogLevel level)
     {
-        logLevel_() = level;
+        logLevel_().store(level, std::memory_order_relaxed);
     }
     static LogLevel logLevel()
     {
-        return logLevel_();
+        return logLevel_().load(std::memory_order_relaxed);
     }
     static bool displayLocalTime()
     {
-        return displayLocalTime_();
+        return displayLocalTime_().load(std::memory_order_relaxed);
     }
     static void setDisplayLocalTime(bool showLocalTime)
     {
-        displayLocalTime_() = showLocalTime;
+        displayLocalTime_().store(showLocalTime, std::memory_order_relaxed);
     }
     static bool hasSpdLogSupport();
     static void enableSpdLog(int index,
@@ -143,62 +149,73 @@ class ULTRANTOR_EXPORT Logger : public NonCopyable
         fflush(stdout);
     }
     void formatTime();
-    static bool &displayLocalTime_()
+
+    using OutputFunction =
+        std::function<void(const char *msg, const uint64_t len)>;
+    using FlushFunction = std::function<void()>;
+
+    static std::mutex &configMutex_()
     {
-        static bool showLocalTime = false;
+        static std::mutex mtx;
+        return mtx;
+    }
+    static std::atomic<bool> &displayLocalTime_()
+    {
+        static std::atomic<bool> showLocalTime{false};
         return showLocalTime;
     }
-
-    static LogLevel &logLevel_()
+    static std::atomic<LogLevel> &logLevel_()
     {
 #ifdef RELEASE
-        static LogLevel logLevel = LogLevel::kInfo;
+        static std::atomic<LogLevel> logLevel{LogLevel::kInfo};
 #else
-        static LogLevel logLevel = LogLevel::kDebug;
+        static std::atomic<LogLevel> logLevel{LogLevel::kDebug};
 #endif
         return logLevel;
     }
-    static std::function<void(const char *msg, const uint64_t len)> &
-    outputFunc_()
+    static std::shared_ptr<OutputFunction> &defaultOutputFunc_();
+    static std::shared_ptr<FlushFunction> &defaultFlushFunc_();
+    static std::vector<std::shared_ptr<OutputFunction>> &outputFuncs_();
+    static std::vector<std::shared_ptr<FlushFunction>> &flushFuncs_();
+
+    static void setIndexedFuncsLocked_(OutputFunction outputFunc,
+                                       FlushFunction flushFunc,
+                                       size_t index)
     {
-        static std::function<void(const char *msg, const uint64_t len)>
-            outputFunc = Logger::defaultOutputFunction;
-        return outputFunc;
-    }
-    static std::function<void()> &flushFunc_()
-    {
-        static std::function<void()> flushFunc = Logger::defaultFlushFunction;
-        return flushFunc;
-    }
-    static std::function<void(const char *msg, const uint64_t len)> &
-    outputFunc_(size_t index)
-    {
-        static std::vector<
-            std::function<void(const char *msg, const uint64_t len)>>
-            outputFuncs;
-        if (index < outputFuncs.size())
+        auto &outputFuncs = outputFuncs_();
+        auto &flushFuncs = flushFuncs_();
+        if (outputFuncs.size() <= index)
         {
-            return outputFuncs[index];
+            outputFuncs.resize(index + 1);
+            for (size_t i = 0; i < outputFuncs.size(); ++i)
+            {
+                if (!outputFuncs[i])
+                {
+                    outputFuncs[i] =
+                        std::make_shared<OutputFunction>(*defaultOutputFunc_());
+                }
+            }
         }
-        while (index >= outputFuncs.size())
+        if (flushFuncs.size() <= index)
         {
-            outputFuncs.emplace_back(outputFunc_());
+            flushFuncs.resize(index + 1);
+            for (size_t i = 0; i < flushFuncs.size(); ++i)
+            {
+                if (!flushFuncs[i])
+                {
+                    flushFuncs[i] =
+                        std::make_shared<FlushFunction>(*defaultFlushFunc_());
+                }
+            }
         }
-        return outputFuncs[index];
+        outputFuncs[index] =
+            std::make_shared<OutputFunction>(std::move(outputFunc));
+        flushFuncs[index] =
+            std::make_shared<FlushFunction>(std::move(flushFunc));
     }
-    static std::function<void()> &flushFunc_(size_t index)
-    {
-        static std::vector<std::function<void()>> flushFuncs;
-        if (index < flushFuncs.size())
-        {
-            return flushFuncs[index];
-        }
-        while (index >= flushFuncs.size())
-        {
-            flushFuncs.emplace_back(flushFunc_());
-        }
-        return flushFuncs[index];
-    }
+
+    static std::shared_ptr<OutputFunction> outputFuncSnapshot_(int index);
+    static std::shared_ptr<FlushFunction> flushFuncSnapshot_(int index);
     friend class RawLogger;
     LogStream logStream_;
     Date date_{Date::now()};

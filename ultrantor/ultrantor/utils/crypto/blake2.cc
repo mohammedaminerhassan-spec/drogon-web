@@ -58,7 +58,10 @@ typedef struct blake2b_state
     size_t buflen;
     size_t outlen;
 } blake2b_state;
-#define ROTR64(w, c) ((w) >> (c)) | ((w) << (64 - (c)))
+// Outer parentheses are load-bearing: without them, an expression
+// like `ROTR64(a, b) ^ ROTR64(c, d)` would bind `^` tighter than the
+// `|` joining the two shift halves (precedence trap).
+#define ROTR64(w, c) ((((w) >> (c)) | ((w) << (64 - (c)))))
 #if defined(NATIVE_LITTLE_ENDIAN)
 #define LOAD64(dest, src) memcpy(&(dest), (src), sizeof(dest))
 #else
@@ -187,15 +190,6 @@ void ultrantor_blake2b_init(blake2b_state* state,
     size_t i;
     uint64_t dest;
 
-    // BLAKE2b spec bounds: digest length 1..64 bytes, key length 0..64
-    // bytes. This void-return entry point cannot report invalid
-    // parameters, so enforce memory safety: outlen feeds
-    // P.digest_length (a uint8_t) and state->outlen, which final() uses
-    // as the memcpy length out of a 64-byte stack buffer; keylen is
-    // memcpy'd into a 128-byte stack block. Valid-input behavior is
-    // unchanged (all in-tree callers use keylen=0 and outlen<=64);
-    // misuse trips the assert in debug builds. outlen==0 is left
-    // alone on purpose: it writes zero bytes, which is memory-safe.
     assert((outlen >= 1 && outlen <= BLAKE2B_OUTBYTES) || outlen == 0);
     assert(keylen <= BLAKE2B_KEYBYTES);
     if (outlen > BLAKE2B_OUTBYTES)

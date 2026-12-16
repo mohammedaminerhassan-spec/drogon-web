@@ -31,9 +31,15 @@
 void ultrantor_md5_transform(MD5_CTX *ctx, const uint8_t data[])
 {
     uint32_t a, b, c, d, m[16], i, j;
+    // Little-endian word assembly. The uint32_t casts matter: a bare
+    // `data[j + 3] << 24` promotes to int, and bytes >= 0x80 overflow
+    // the signed shift (undefined behavior); the casts keep the
+    // arithmetic in uint32_t.
     for (i = 0, j = 0; i < 16; ++i, j += 4)
-        m[i] = (data[j]) + (data[j + 1] << 8) + (data[j + 2] << 16) +
-               (data[j + 3] << 24);
+        m[i] = static_cast<uint32_t>(data[j]) +
+               (static_cast<uint32_t>(data[j + 1]) << 8) +
+               (static_cast<uint32_t>(data[j + 2]) << 16) +
+               (static_cast<uint32_t>(data[j + 3]) << 24);
 
     a = ctx->state[0];
     b = ctx->state[1];

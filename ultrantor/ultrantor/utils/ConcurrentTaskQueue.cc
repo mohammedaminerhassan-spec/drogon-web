@@ -93,6 +93,21 @@ void ConcurrentTaskQueue::stop()
         taskCond_.notify_all();
         for (auto &t : threads_)
             t.join();
+        // The workers have exited: tasks still queued (or submitted
+        // from here on) will never run. Fail the waits of every
+        // outstanding synchronous task so blocked syncTaskInQueue()
+        // callers throw TaskQueueStoppedError instead of hanging
+        // forever on a promise that can never be set. States whose
+        // tasks already ran are no-ops (exchange-guarded in the base
+        // class). Submitters racing with this call are covered by the
+        // base class's post-submission isStopped() check: a state
+        // registered before the fail pass is failed here, and one
+        // registered after it observes stop_ == true and fails itself.
+        {
+            std::lock_guard<std::mutex> lock(syncMutex_);
+            for (auto &state : outstandingSyncTasks_)
+                failSyncTaskState_(state);
+        }
     }
 }
 ConcurrentTaskQueue::~ConcurrentTaskQueue()

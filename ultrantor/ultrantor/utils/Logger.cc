@@ -89,7 +89,8 @@ void Logger::formatTime()
     uint64_t microSec =
         static_cast<uint64_t>(date_.microSecondsSinceEpoch() -
                               date_.roundSecond().microSecondsSinceEpoch());
-    const bool showLocalTime = displayLocalTime_();
+    const bool showLocalTime =
+        displayLocalTime_().load(std::memory_order_relaxed);
     if (now != lastSecond_)
     {
         lastSecond_ = now;
@@ -392,6 +393,84 @@ void Logger::disableSpdLog(int index)
 #endif
 }
 
+// Logger configuration storage (see the configuration comment in
+// Logger.h). The snapshot pointers themselves are function-local
+// statics (initialized once, thread-safe); their pointees are
+// immutable and swapped by re-binding the pointer under configMutex_.
+std::shared_ptr<Logger::OutputFunction> &Logger::defaultOutputFunc_()
+{
+    static std::shared_ptr<OutputFunction> func =
+        std::make_shared<OutputFunction>(Logger::defaultOutputFunction);
+    return func;
+}
+
+std::shared_ptr<Logger::FlushFunction> &Logger::defaultFlushFunc_()
+{
+    static std::shared_ptr<FlushFunction> func =
+        std::make_shared<FlushFunction>(Logger::defaultFlushFunction);
+    return func;
+}
+
+std::vector<std::shared_ptr<Logger::OutputFunction>> &Logger::outputFuncs_()
+{
+    static std::vector<std::shared_ptr<OutputFunction>> funcs;
+    return funcs;
+}
+
+std::vector<std::shared_ptr<Logger::FlushFunction>> &Logger::flushFuncs_()
+{
+    static std::vector<std::shared_ptr<FlushFunction>> funcs;
+    return funcs;
+}
+
+std::shared_ptr<Logger::OutputFunction> Logger::outputFuncSnapshot_(int index)
+{
+    std::lock_guard<std::mutex> lock(configMutex_());
+    if (index < 0)
+    {
+        return defaultOutputFunc_();
+    }
+    auto &funcs = outputFuncs_();
+    const size_t idx = static_cast<size_t>(index);
+    if (funcs.size() <= idx)
+    {
+        funcs.resize(idx + 1);
+        for (size_t i = 0; i < funcs.size(); ++i)
+        {
+            if (!funcs[i])
+            {
+                funcs[i] =
+                    std::make_shared<OutputFunction>(*defaultOutputFunc_());
+            }
+        }
+    }
+    return funcs[idx];
+}
+
+std::shared_ptr<Logger::FlushFunction> Logger::flushFuncSnapshot_(int index)
+{
+    std::lock_guard<std::mutex> lock(configMutex_());
+    if (index < 0)
+    {
+        return defaultFlushFunc_();
+    }
+    auto &funcs = flushFuncs_();
+    const size_t idx = static_cast<size_t>(index);
+    if (funcs.size() <= idx)
+    {
+        funcs.resize(idx + 1);
+        for (size_t i = 0; i < funcs.size(); ++i)
+        {
+            if (!funcs[i])
+            {
+                funcs[i] =
+                    std::make_shared<FlushFunction>(*defaultFlushFunc_());
+            }
+        }
+    }
+    return funcs[idx];
+}
+
 RawLogger::~RawLogger()
 {
 #ifdef ULTRANTOR_SPDLOG_SUPPORT
@@ -405,20 +484,10 @@ RawLogger::~RawLogger()
         return;
     }
 #endif
-    if (index_ < 0)
-    {
-        auto &oFunc = Logger::outputFunc_();
-        if (!oFunc)
-            return;
-        oFunc(logStream_.bufferData(), logStream_.bufferLength());
-    }
-    else
-    {
-        auto &oFunc = Logger::outputFunc_(index_);
-        if (!oFunc)
-            return;
-        oFunc(logStream_.bufferData(), logStream_.bufferLength());
-    }
+    auto oFunc = Logger::outputFuncSnapshot_(index_);
+    if (!oFunc || !*oFunc)
+        return;
+    (*oFunc)(logStream_.bufferData(), logStream_.bufferLength());
 }
 
 Logger::~Logger()
@@ -450,23 +519,15 @@ Logger::~Logger()
         logStream_ << T(" - ", 3) << sourceFile_ << ':' << fileLine_ << '\n';
     else
         logStream_ << '\n';
-    if (index_ < 0)
+    auto oFunc = Logger::outputFuncSnapshot_(index_);
+    if (!oFunc || !*oFunc)
+        return;
+    (*oFunc)(logStream_.bufferData(), logStream_.bufferLength());
+    if (level_ >= kError)
     {
-        auto &oFunc = Logger::outputFunc_();
-        if (!oFunc)
-            return;
-        oFunc(logStream_.bufferData(), logStream_.bufferLength());
-        if (level_ >= kError)
-            Logger::flushFunc_()();
-    }
-    else
-    {
-        auto &oFunc = Logger::outputFunc_(index_);
-        if (!oFunc)
-            return;
-        oFunc(logStream_.bufferData(), logStream_.bufferLength());
-        if (level_ >= kError)
-            Logger::flushFunc_(index_)();
+        auto fFunc = Logger::flushFuncSnapshot_(index_);
+        if (fFunc && *fFunc)
+            (*fFunc)();
     }
 }
 LogStream &Logger::stream()

@@ -26,6 +26,10 @@ class ULTRANTOR_EXPORT ConcurrentTaskQueue : public TaskQueue
     };
     size_t getTaskCount();
     void stop();
+    bool isStopped() const override
+    {
+        return stop_.load(std::memory_order_relaxed);
+    }
 
     ~ConcurrentTaskQueue();
 

@@ -36,10 +36,17 @@ class ULTRANTOR_EXPORT SerialTaskQueue : public TaskQueue
                    : false;
     }
     void stop();
+    bool isStopped() const override
+    {
+        return stop_.load(std::memory_order_relaxed);
+    }
 
   protected:
     std::string queueName_;
     EventLoopThread loopThread_;
-    bool stop_{false};
+    // Touched cross-thread (stop() from any thread, read by the
+    // destructor and by isStopped() on submitting threads), so it must
+    // be atomic rather than a plain bool.
+    std::atomic_bool stop_{false};
 };
 }

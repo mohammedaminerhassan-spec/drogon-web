@@ -131,7 +131,10 @@ class ULTRANTOR_EXPORT AsyncFileLogger : NonCopyable
         std::string filePath_;
         std::string fileBaseName_;
         std::string fileExtName_;
-        static uint64_t fileSeq_;
+        // Rotation sequence shared by every LoggerFile across all
+        // AsyncFileLogger instances; incremented from writer threads,
+        // so it must be atomic.
+        static std::atomic<uint64_t> fileSeq_;
         bool switchOnLimitOnly_{false};
         size_t maxFiles_{0};
         std::deque<std::string> filenameQueue_;
@@ -140,9 +143,6 @@ class ULTRANTOR_EXPORT AsyncFileLogger : NonCopyable
 
     uint64_t lostCounter_{0};
     void swapBuffer();
-    // Caller must hold mutex_. Retains buf as the next log buffer or
-    // in the free list only while total retained capacity stays
-    // within the cap defined in the .cc file; returns whether kept.
     bool recycleBufferLocked(const StringPtr &buf);
 };
 
