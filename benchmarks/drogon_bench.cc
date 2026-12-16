@@ -840,6 +840,12 @@ int runRedis(const Options &opt)
 #if defined(USE_REDIS)
     auto client = drogon::nosql::RedisClient::newRedisClient(
         ultrantor::InetAddress(opt.host, opt.port), 4);
+    // The NOSQL-FIX loop guard refuses unbounded blocking sync waits
+    // without a configured timeout; the bench's redis workload is a
+    // single-threaded CLI tool, so a bounded 30 s per-command timeout
+    // keeps the sync API legitimate here (replies arrive on the
+    // client's own loop threads - no deadlock possible).
+    client->setTimeout(30);
     const std::string key = "drogon_bench:key";
     const std::string value = "value";
     auto ping = client->execCommandSync(

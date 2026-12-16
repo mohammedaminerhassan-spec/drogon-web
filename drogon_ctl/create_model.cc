@@ -367,7 +367,7 @@ void create_model::createModelClassFromPG(
                "AND pg_constraint.contype = 'p'"
             << tableName << Mode::Blocking >>
         [&](bool isNull,
-            const std::string &pkName,
+            const std::string &/*pkName*/,
             const std::vector<std::shared_ptr<short>> &pk) {
             if (!isNull)
             {
@@ -396,7 +396,7 @@ void create_model::createModelClassFromPG(
                 << tableName << Mode::Blocking >>
             [&](bool isNull,
                 const std::string &colName,
-                const std::string &type) {
+                const std::string &/*type*/) {
                 if (isNull)
                     return;
 
@@ -435,7 +435,7 @@ void create_model::createModelClassFromPG(
                        "WHERE pg_class.relname = $2 and "
                        "pg_constraint.contype='p'"
                     << (int)i << tableName << Mode::Blocking >>
-                [&](bool isNull, std::string colName, const std::string &type) {
+                [&](bool isNull, std::string colName, const std::string &/*type*/) {
                     if (isNull)
                         return;
                     pkNames.push_back(colName);
@@ -523,9 +523,9 @@ void create_model::createModelFromPG(
                "AND a.relkind = 'r' ORDER BY a.relname"
             << schema << Mode::Blocking >>
         [&](bool isNull,
-            size_t oid,
+            size_t /*oid*/,
             std::string &&tableName,
-            const std::string &comment) {
+            const std::string &/*comment*/) {
             if (!isNull)
             {
                 std::cout << "table name:" << tableName << std::endl;
@@ -827,7 +827,7 @@ void create_model::createModelClassFromSqlite3(
                                 }
                             }
                         } >>
-                        [](const DrogonDbException &e) {
+                        [](const DrogonDbException &/*e*/) {
 
                         };
                 }

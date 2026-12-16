@@ -16,7 +16,7 @@ static const char banner[] =
                  |___/
 )";
 
-void version::handleCommand(std::vector<std::string> &parameters)
+void version::handleCommand(std::vector<std::string> &/*parameters*/)
 {
     const auto tlsBackend = ultrantor::utils::tlsBackend();
     const bool tlsSupported = drogon::utils::supportsTls();
@@ -33,7 +33,8 @@ void version::handleCommand(std::vector<std::string> &parameters)
               << (LIBPQ_SUPPORTS_BATCH_MODE ? "yes)\n" : "no)\n")
               << "  mariadb: " << (USE_MYSQL ? "yes\n" : "no\n")
               << "  sqlite3: " << (USE_SQLITE3 ? "yes\n" : "no\n");
-    std::cout << "  ssl/tls backend: " << tlsBackend << "\n";
+    std::cout << "  ssl/tls backend: " << tlsBackend << " (supported: "
+              << (tlsSupported ? "yes" : "no") << ")\n";
 #ifdef USE_BROTLI
     std::cout << "  brotli: yes\n";
 #else

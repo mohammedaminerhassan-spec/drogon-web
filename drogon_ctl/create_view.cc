@@ -598,8 +598,12 @@ void create_view::newViewSourceFile(std::ofstream &file,
     }
     file << "using namespace drogon;\n\n";
 
+    // The (void) cast keeps -Wunused-parameter quiet for static
+    // templates (e.g. config_json.csp) whose body never references the
+    // view-data parameter; harmless when data nodes do use it.
     file << "std::string " << className << "::genText(const DrTemplateData &"
          << viewDataName << ")\n{\n"
+         << "\t(void)" << viewDataName << ";\n"
          << "\tdrogon::OStringStream " << streamName << ";\n";
 
     for (auto &node : nodeList)
