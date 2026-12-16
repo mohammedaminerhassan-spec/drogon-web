@@ -98,3 +98,17 @@ Each client/db/redis run ends with `*.peak_rss_kb` (process peak RSS)
 and `*.cpu_seconds` from `getrusage`. For the server, watch its RSS/CPU
 with your usual tools while the client runs, or read
 `/proc/<server pid>/status` (`VmHWM`) afterwards.
+
+## Full benchmark reruns (GitHub Actions)
+
+A push whose head commit message starts with `[full-benchmark]` and
+that touches a CI trigger path (e.g. `benchmarks/**`) runs the
+marker-gated `FULL drogon_bench run` and `drogon_bench ASan upload
+diagnosis` jobs in `.github/workflows/drogon-web-ci.yml`, alongside the
+permanent build/test jobs. Publish the raw `key=value` lines from the
+run log with the exact commands above; numbers are only comparable
+under identical runner hardware.
+
+Rerun requested 2026-12-16 after vendoring `ultrantor/` in-tree
+(single-repo layout, no submodule checkout) to confirm the full suite
+still passes and to record fresh numbers for that layout.
