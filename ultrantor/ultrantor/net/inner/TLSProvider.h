@@ -36,8 +36,11 @@ struct TLSProvider : public std::enable_shared_from_this<TLSProvider>
     {
         return false;
     }
-    virtual ssize_t sendFileData(int , std::size_t )
+    virtual ssize_t sendFileData(int fd, std::size_t size, long long offset)
     {
+        (void)fd;
+        (void)size;
+        (void)offset;
         errno = ENOSYS;
         return -1;
     }

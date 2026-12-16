@@ -9,6 +9,7 @@
 #include <sys/types.h>
 
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ultrantor
@@ -23,6 +24,12 @@ class KqueuePoller : public Poller
     void updateChannel(Channel *channel) override;
     void removeChannel(Channel *channel, bool fdClosed) override;
     void resetAfterFork() override;
+    // Registry-only cleanup (see Poller::onChannelDestroyed): drops
+    // the live-channel entry so a kevent still carrying the dying
+    // channel's udata is rejected by pointer value before any
+    // dereference. No kevent() call and no loop-thread access: the
+    // fd filter dies with the fd (or at the next EV_DELETE).
+    void onChannelDestroyed(Channel *channel) override;
     bool isValid() const
     {
         return valid_;
@@ -42,6 +49,11 @@ class KqueuePoller : public Poller
     bool valid_{false};
     std::vector<struct kevent> events_;
     std::unordered_map<int, ChannelState> channels_;
+    // Pointer-value registry of live channels. A kevent's udata can
+    // outlive its Channel (destruction without a prior removeChannel
+    // leaves the kernel filter registered), so fillActiveChannels
+    // validates udata against this set BEFORE dereferencing it.
+    std::unordered_set<Channel *> liveChannels_;
     bool applyFilters(Channel *channel,
                       bool wantRead,
                       bool wantWrite,

@@ -93,7 +93,19 @@ void AresResolver::init()
         int status = ares_init_options(&ctx_, &options, optmask);
         if (status != ARES_SUCCESS)
         {
-            assert(0);
+            // Do not assert(0) only: in release builds execution
+            // would continue with a null channel and crash on the
+            // first query. Report the failure, drop any partially
+            // initialized channel, and leave ctx_ null so
+            // resolveInLoop() can fail the query cleanly.
+            LOG_ERROR << "ares_init_options failed: "
+                      << ares_strerror(status);
+            if (ctx_ != nullptr)
+            {
+                ares_destroy(ctx_);
+                ctx_ = nullptr;
+            }
+            return;
         }
         ares_set_socket_callback(ctx_,
                                  &AresResolver::ares_sock_createcallback_,
@@ -120,6 +132,17 @@ void AresResolver::resolveInLoop(const std::string& hostname,
     }
 #endif
     init();
+    if (ctx_ == nullptr)
+    {
+        // c-ares could not be initialized (see init()): fail the
+        // query with an empty result instead of dereferencing a null
+        // channel. Callers already treat an empty result as "no
+        // addresses found".
+        LOG_ERROR << "DNS resolution unavailable; failing query for "
+                  << hostname;
+        cb({});
+        return;
+    }
     QueryData* queryData = new QueryData(this, cb, hostname);
     ares_getaddrinfo(ctx_,
                      hostname.c_str(),
@@ -193,9 +216,6 @@ void AresResolver::onQueryResult(int status,
         }
         ares_freeaddrinfo(result);
     }
-    // Empty results are reported as-is and never cached (previously
-    // a bogus 0.0.0.0:0 address was synthesized and cached, which
-    // made every later lookup for the host return that address).
     if (!inets_ptr->empty())
     {
         std::lock_guard<std::mutex> lock(globalMutex());

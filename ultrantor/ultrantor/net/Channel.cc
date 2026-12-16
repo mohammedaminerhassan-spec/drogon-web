@@ -17,16 +17,14 @@ Channel::Channel(EventLoop *loop, int fd)
 
 Channel::~Channel()
 {
-    // Drop this channel from the poller's intrusive registry (if
-    // any) so neighbors never dereference a dangling node when a
-    // channel is destroyed without a prior removeChannel() — e.g.
-    // member destruction order in ~EventLoop, or a connection
-    // destroyed without handleClose. List-only bookkeeping: no
-    // epoll_ctl and no loop-thread assertion, so it is safe from
-    // any destroying thread while the poller itself is alive
-    // (poller_ is declared before owned channels' containers in
-    // EventLoop and outlives TcpConnectionImpl channels by the
-    // usual loop-outlives-connections contract).
+    // DESTRUCTION CONTRACT (hard): a Channel must be destroyed on
+    // its loop thread, or while the loop is stopped. Off-thread
+    // destruction while the loop runs races the poller registries:
+    // onChannelDestroyed below is list-only bookkeeping (no syscall,
+    // no loop-thread assertion) and keeps the registry consistent,
+    // but a concurrent poller mutation or an in-flight event
+    // delivery for this channel is a data race. TcpServer/Acceptor
+    // teardown routes through the loop thread for this reason.
     if (loop_ != nullptr)
     {
         if (auto *poller = loop_->poller())

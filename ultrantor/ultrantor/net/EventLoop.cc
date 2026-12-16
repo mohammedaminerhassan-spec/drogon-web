@@ -49,11 +49,6 @@ int createEventfd()
 const int kPollTimeMs = 10000;
 #endif
 thread_local EventLoop *t_loopInThisThread = nullptr;
-// Fairness budget for doRunInLoopFuncs: at most this many queued
-// functors (and at most ~2 ms, checked every 256 functors) run per
-// loop iteration. Leftover work is deferred to the next iteration,
-// which is reached promptly because an exhausted budget re-wakes
-// the loop (see doRunInLoopFuncs).
 const std::size_t kMaxFuncsPerTurn = 1024;
 
 EventLoop::EventLoop()
@@ -108,12 +103,6 @@ void EventLoop::resetAfterFork()
     if (timerQueue_)
         timerQueue_->resetAfterFork();
 #endif
-    // The wakeup eventfd/pipe is inherited across fork and shared
-    // with the parent: a wakeup written here would wake the
-    // parent's loop (and vice versa). Recreate it and its channel.
-    // The fork callers run this before loop() on the loop's own
-    // thread, so recreation is normally synchronous; queue it
-    // otherwise, mirroring TimerQueue::reset().
 #if defined(__linux__)
     {
         auto recreateWakeup = [this]() {
@@ -157,13 +146,6 @@ void EventLoop::resetAfterFork()
             queueInLoop(recreateWakeup);
     }
 #endif
-    // The overflow mutex may have been held by a producer thread
-    // that does not exist in the child. try_lock never blocks: in
-    // the normal unlocked case the deque is cleared under the lock
-    // as usual. If it was locked by a vanished thread, the child is
-    // single-threaded at this point, so clearing without the lock
-    // and reconstructing the mutex is the standard fork reinit
-    // idiom and cannot deadlock the child's first spill.
     if (overflowMutex_.try_lock())
     {
         overflowFuncs_.clear();
@@ -176,6 +158,25 @@ void EventLoop::resetAfterFork()
         overflowPending_.store(false, std::memory_order_relaxed);
         overflowMutex_.~mutex();
         new (&overflowMutex_) std::mutex();
+    }
+    // Drop every closure the parent had queued but not yet run: the
+    // child inherits their memory, but the parent's threads, sockets
+    // and objects behind the captures do not exist here, so running
+    // them in the child would dereference dangling state. The child
+    // is single-threaded at this point, so draining the ring and the
+    // on-quit queue single-consumer is safe.
+    {
+        Func dropped;
+        while (funcs_.tryDequeue(dropped))
+        {
+        }
+    }
+    postIterationFuncs_.clear();
+    {
+        Func dropped;
+        while (funcsOnQuit_.dequeue(dropped))
+        {
+        }
     }
 }
 EventLoop::~EventLoop()
@@ -198,11 +199,6 @@ EventLoop::~EventLoop()
 #endif
     }
 
-    // NOTE: no wakeup-channel removal here. ~Channel unlinks
-    // itself from the poller's intrusive registry, and calling
-    // remove() here would trip assertInLoopThread when the loop
-    // is destroyed from a non-loop thread (the common test and
-    // EventLoopThread teardown pattern).
 #ifdef __linux__
     close(wakeupFd_);
 #elif defined _WIN32
@@ -235,6 +231,16 @@ void EventLoop::removeChannel(Channel *channel, bool fdClosed)
 void EventLoop::quit()
 {
     quit_.store(true, std::memory_order_release);
+    if (!looping_.load(std::memory_order_acquire))
+    {
+        // quit() before the first loop(): latch it. loop() resets
+        // quit_ to give a never-quit loop a fresh start; without the
+        // latch a pre-start quit() would be silently undone and the
+        // loop would run forever (e.g. quit() from another thread
+        // between construction and loop(), or quit-after-run followed
+        // by a restart that should honor the request).
+        quitBeforeStart_.store(true, std::memory_order_release);
+    }
 
     if (!isInLoopThread())
     {
@@ -268,7 +274,10 @@ void EventLoop::loop()
     assert(!looping_);
     assertInLoopThread();
     looping_.store(true, std::memory_order_release);
-    quit_.store(false, std::memory_order_release);
+    // A quit() issued before this loop() started must survive: only
+    // reset quit_ when no pre-start quit was latched.
+    if (!quitBeforeStart_.exchange(false, std::memory_order_acq_rel))
+        quit_.store(false, std::memory_order_release);
 
     std::exception_ptr loopException;
     try
@@ -392,12 +401,6 @@ bool EventLoop::enqueueToRing(const Func &cb, std::uint64_t &ticket)
 {
     if (funcs_.tryEnqueue(cb, &ticket))
         return true;
-    // Ring full: a concurrent consumer may free a cell at any moment.
-    // A short bounded retry covers that transient; the loop thread
-    // itself cannot free cells while it is producing, so it spills
-    // immediately instead of spinning. Each retry consumes a fresh
-    // ticket; the ticket handed to the spill path is the last one,
-    // which keeps this producer's tickets strictly increasing.
     if (isInLoopThread())
         return false;
     for (int attempt = 0; attempt < 32; ++attempt)
@@ -546,10 +549,6 @@ void EventLoop::doRunInLoopFuncs()
         {
             Func func;
             bool gotFunc = false;
-            // Merge ring and spill by enqueue ticket so a producer's
-            // tasks keep FIFO order across the two tiers (including
-            // tasks queued before loop() started, where the ring
-            // holds the oldest tickets and the spill the rest).
             std::uint64_t ringTicket = 0;
             const bool ringReady = funcs_.peekHeadTicket(ringTicket);
             if (overflowPending_.load(std::memory_order_relaxed))
@@ -592,12 +591,6 @@ void EventLoop::doRunInLoopFuncs()
         }
         if (budgetExhausted)
         {
-            // Remaining work stays queued for the next iteration.
-            // Wake the loop so the next poll returns promptly even
-            // when the leftover tasks were queued from this thread
-            // (which never writes the wakeup fd itself). If a
-            // cross-thread producer already wrote the eventfd,
-            // wakeup() sees the pending flag and does nothing.
             wakeup();
         }
     }
@@ -605,18 +598,28 @@ void EventLoop::doRunInLoopFuncs()
 void EventLoop::wakeup()
 {
     uint64_t tmp = 1;
+#ifndef _WIN32
+    if (wakeupPending_.exchange(true))
+        return;
+    int ret;
 #ifdef __linux__
-    if (wakeupPending_.exchange(true))
-        return;
-    int ret = write(wakeupFd_, &tmp, sizeof(tmp));
-    (void)ret;
-#elif defined _WIN32
-    poller_->postEvent(1);
+    ret = write(wakeupFd_, &tmp, sizeof(tmp));
 #else
-    if (wakeupPending_.exchange(true))
-        return;
-    int ret = write(wakeupFd_[1], &tmp, sizeof(tmp));
-    (void)ret;
+    ret = write(wakeupFd_[1], &tmp, sizeof(tmp));
+#endif
+    if (ret < 0)
+    {
+        // A failed write (closed fd, saturated nonblocking fd) must
+        // not leave wakeupPending_ stuck true forever, which would
+        // silently suppress every later cross-thread wakeup. Clear
+        // the flag so the next wakeup retries; log once.
+        wakeupPending_.store(false, std::memory_order_relaxed);
+        static std::atomic<bool> errorLogged{false};
+        if (!errorLogged.exchange(true))
+            LOG_SYSERR << "EventLoop wakeup write failed";
+    }
+#else
+    poller_->postEvent(1);
 #endif
 }
 void EventLoop::wakeupRead()

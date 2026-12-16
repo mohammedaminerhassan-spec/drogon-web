@@ -43,14 +43,6 @@ using namespace ultrantor;
 
 namespace internal
 {
-// kTLS socket-BIO mode is the default when compiled in: it
-// removes the memory-BIO double copy of every TLS byte, and the
-// kernel silently stays in user-space crypto when it cannot take
-// the connection over after the handshake. The environment
-// variable is now an emergency opt-out
-// (ULTRANTOR_OPENSSL_KTLS=0/false/off/no); any other value, or an
-// unset variable, keeps kTLS enabled. Setup failure at
-// SSL_set_fd time still falls back to memory BIOs.
 static bool ktlsRequestedByEnvironment()
 {
     static const bool requested = []() {
@@ -508,12 +500,6 @@ struct SSLContext
     bool allowBrokenChain{false};
     bool requestClientCertificate{false};
     bool requireClientCertificate{false};
-    // Single-entry SNI server-certificate cache: the provider is
-    // consulted per handshake, but the PEM it returns for a given
-    // SNI is parsed only once and the parsed leaf/chain/key are
-    // re-applied (by refcount) to each new SSL. Keyed by the exact
-    // certificate+key PEM strings, so a provider returning new
-    // material transparently replaces the entry.
     mutable std::mutex serverCertCacheMutex;
     mutable std::string serverCertCacheCertPem;
     mutable std::string serverCertCacheKeyPem;
@@ -675,12 +661,6 @@ bool loadCertificatePem(SSL_CTX *ctx,
     return SSL_CTX_check_private_key(ctx) == 1;
 }
 
-// Parse-once-apply-many variant of the former per-connection
-// loadCertificatePem(SSL*): see the single-entry cache on
-// SSLContext. The cache lock is held across apply so the parsed
-// objects cannot be replaced mid-apply by another thread; the
-// SSL_* calls only incref, so releasing the lock afterwards is
-// safe against later replacement.
 bool applyCachedServerCertificate(SSL *ssl,
                                   SSLContext *ctx,
                                   const std::string &certificatePem,
@@ -1081,12 +1061,12 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
         return socketBioMode_;
     }
 
-    ssize_t sendFileData(int fd, std::size_t size) override
+    ssize_t sendFileData(int fd, std::size_t size, long long offset) override
     {
 #if defined(SSL_OP_ENABLE_KTLS) && !defined(LIBRESSL_VERSION_NUMBER) && \
     !defined(OPENSSL_NO_SOCK) &&                                        \
     OPENSSL_VERSION_NUMBER >= 0x30000000L
-        if (!socketBioMode_ || fd < 0 || size == 0)
+        if (!socketBioMode_ || fd < 0 || size == 0 || offset < 0)
         {
             errno = ENOSYS;
             return -1;
@@ -1101,19 +1081,12 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
             errno = EAGAIN;
             return 0;
         }
-#ifndef _WIN32
-        const off_t pos = ::lseek(fd, 0, SEEK_CUR);
-        if (pos == static_cast<off_t>(-1))
-        {
-            errno = ENOSYS;
-            return -1;
-        }
-#else
-        (void)fd;
-        const off_t pos = 0;
-#endif
         ERR_clear_error();
-        const auto n = SSL_sendfile(ssl_, fd, pos, size, 0);
+        const auto n = SSL_sendfile(ssl_,
+                                    fd,
+                                    static_cast<off_t>(offset),
+                                    size,
+                                    0);
         if (n > 0)
             return static_cast<ssize_t>(n);
         if (n == 0)
@@ -1130,6 +1103,7 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
 #else
         (void)fd;
         (void)size;
+        (void)offset;
         errno = ENOSYS;
         return -1;
 #endif

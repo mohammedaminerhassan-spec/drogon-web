@@ -147,6 +147,9 @@ class ULTRANTOR_EXPORT EventLoop : NonCopyable
     std::atomic<bool> looping_;
     std::thread::id threadId_;
     std::atomic<bool> quit_;
+    // Latches a quit() issued before loop() started so loop() does
+    // not undo it with its fresh-start quit_ reset (see quit()).
+    std::atomic<bool> quitBeforeStart_{false};
     std::unique_ptr<Poller> poller_;
 
     ChannelList activeChannels_;
@@ -154,11 +157,6 @@ class ULTRANTOR_EXPORT EventLoop : NonCopyable
 
     bool eventHandling_;
     std::vector<std::shared_ptr<void>> deferredReleases_;
-    // Bounded ring for cross-thread work; overflow spills to the
-    // mutex-protected ticket-ordered deque below so queueInLoop
-    // never drops a task and never blocks the loop thread. The
-    // drain merges ring and spill by enqueue ticket, preserving
-    // per-producer FIFO across the two tiers.
     BoundedMpmcQueue<Func> funcs_{1024};
     std::mutex overflowMutex_;
     std::deque<std::pair<std::uint64_t, Func>> overflowFuncs_;

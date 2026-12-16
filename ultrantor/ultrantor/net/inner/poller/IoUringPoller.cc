@@ -72,6 +72,7 @@ IoUringPoller::~IoUringPoller()
         ringValid_ = false;
     }
     pendingSends_.clear();
+    pendingSendResults_.clear();
     sendKeyById_.clear();
     pendingSendKeys_.clear();
 }
@@ -327,12 +328,6 @@ IoUringPoller::IoUringSendStatus IoUringPoller::prepareIoUringSend(
     {
         return IoUringSendStatus::kUnsupported;
     }
-    // Ownership guard: the same (fd, buffer, length) must not be
-    // submitted twice while the first SQE is still outstanding. The
-    // kernel reads the buffer asynchronously until the completion
-    // CQE (for SEND_ZC, until the non-notification CQE), so a second
-    // submission would double-own the buffer. Checked before getSqe()
-    // so a rejected duplicate does not consume an SQE slot.
     const PendingSendKey key{fd, data, len};
     if (pendingSendKeys_.count(key) != 0)
         return IoUringSendStatus::kDuplicatePending;
@@ -418,10 +413,6 @@ bool IoUringPoller::takeMultishotEof(Channel *channel)
 
 void IoUringPoller::onChannelDestroyed(Channel *channel)
 {
-    // Registry cleanup only (see Poller::onChannelDestroyed): on
-    // the normal path removeChannel already erased these; this
-    // covers destruction without a prior remove so the dirty list
-    // and fd map never hold a dangling Channel*.
     const auto it = channelsByFd_.find(channel->fd());
     if (it != channelsByFd_.end() && it->second.channel == channel)
     {
@@ -437,11 +428,6 @@ void IoUringPoller::onChannelDestroyed(Channel *channel)
     removeAwaiting_.erase(channel);
     multishotExcluded_.erase(channel);
     multishotEofPending_.erase(channel);
-    // removeChannel() erases these; destruction without a prior
-    // removeChannel() must not leave the staged multishot bytes or the
-    // fd mapping behind — a later Channel reusing the same heap address
-    // would otherwise inherit the dead connection's staged data
-    // (cross-connection delivery) and the staged vectors would leak.
     stagedByChannel_.erase(channel);
     fdByChannel_.erase(channel);
 }
@@ -460,6 +446,7 @@ void IoUringPoller::resetAfterFork()
     supportsSendZc_ = false;
     supportsRecv_ = false;
     pendingSends_.clear();
+    pendingSendResults_.clear();
     sendKeyById_.clear();
     pendingSendKeys_.clear();
     stagedByChannel_.clear();
@@ -468,7 +455,6 @@ void IoUringPoller::resetAfterFork()
     multishotExcluded_.clear();
     multishotEofPending_.clear();
     multishotDisabledFds_.clear();
-    timeoutPending_ = false;
     sqPending_ = false;
     removeAwaiting_.clear();
     pendingRemovals_.clear();
@@ -477,8 +463,19 @@ void IoUringPoller::resetAfterFork()
     for (auto &entry : channelsByFd_)
     {
         entry.second.inflightEvents = 0;
-        if (entry.second.channel != nullptr)
-            entry.second.channel->pollerDirty_ = false;
+        Channel *channel = entry.second.channel;
+        if (channel != nullptr)
+        {
+            channel->pollerDirty_ = false;
+            // The fresh ring has nothing in flight: re-arm every
+            // channel that wants events on the next poll turn
+            // (mirrors EpollPoller::resetAfterFork re-adding all
+            // registered channels). Without this the fork child is
+            // deaf — no listener or connection ever gets a
+            // poll_add/multishot SQE.
+            if (entry.second.desiredEvents != 0)
+                markDirty(channel);
+        }
     }
     if (initRing())
     {
@@ -513,9 +510,6 @@ struct io_uring_sqe *IoUringPoller::getSqe()
 
 int IoUringPoller::submitPending()
 {
-    // Skip the submit syscall when no SQE was obtained since the
-    // last submit (steady-state poll turns with everything already
-    // armed previously entered the kernel with an empty SQ tail).
     if (!sqPending_)
         return 0;
     sqPending_ = false;
@@ -688,9 +682,6 @@ void IoUringPoller::removeChannel(Channel *channel, bool fdClosed)
         setInflightEvents(it->second, 0);
         channelsByFd_.erase(it);
     }
-    // Any stale dirty-list entry for this channel is skipped at
-    // process time by the fdByChannel_ validity lookup (pointer
-    // value comparison only, never dereferenced first).
     channel->pollerDirty_ = false;
     if (multishotArmed_.count(channel) != 0)
         cancelMultishotRecv(channel);
@@ -802,22 +793,10 @@ void IoUringPoller::poll(int timeoutMs, ChannelList *activeChannels)
         return;
     }
     flushPendingRemovals();
-    // Dirty-list driven arming: only channels whose desired events
-    // changed since the last poll (updateChannel, or a completion
-    // that consumed their inflight poll) are visited here, instead
-    // of scanning every registered channel on every poll turn.
-    // In-place over dirtyChannels_ (capacity retained across
-    // polls), bounded by the entry count at loop entry: failure
-    // paths in processDirtyChannel() re-mark their channel for
-    // the next poll, and those entries sit past the snapshot and
-    // survive the prefix erase below.
     const size_t dirtySnapshot = dirtyChannels_.size();
     for (size_t i = 0; i < dirtySnapshot; ++i)
     {
         Channel *channel = dirtyChannels_[i];
-        // Validate by pointer-value map lookup before touching the
-        // channel: a stale entry (channel removed after being
-        // marked dirty) must never be dereferenced.
         auto fdIt = fdByChannel_.find(channel);
         if (fdIt == fdByChannel_.end())
             continue;
@@ -827,21 +806,9 @@ void IoUringPoller::poll(int timeoutMs, ChannelList *activeChannels)
     dirtyChannels_.erase(dirtyChannels_.begin(),
                          dirtyChannels_.begin() +
                              static_cast<std::ptrdiff_t>(dirtySnapshot));
-    if (timeoutMs >= 0 && !timeoutPending_)
-    {
-        struct io_uring_sqe *sqe = getSqe();
-        if (sqe != nullptr)
-        {
-            timeoutTs_.tv_sec = timeoutMs / 1000;
-            timeoutTs_.tv_nsec = (timeoutMs % 1000) * 1000000;
-            io_uring_prep_timeout(sqe, &timeoutTs_, 0, 0);
-            sqe->user_data = encodeUserData(nullptr, kTagTimeout);
-            timeoutPending_ = true;
-        }
-    }
     submitPending();
 
-    const bool anyPending = timeoutPending_ || !removeAwaiting_.empty() ||
+    const bool anyPending = !removeAwaiting_.empty() ||
                             !multishotArmed_.empty() || !pendingSends_.empty() ||
                             inflightChannelCount_ > 0;
     if (!anyPending)
@@ -851,13 +818,27 @@ void IoUringPoller::poll(int timeoutMs, ChannelList *activeChannels)
         return;
     }
 
+    // Bounded wait instead of the former per-iteration timeout SQE:
+    // the SQE forced an extra submit on every idle poll turn (~2
+    // syscalls/iteration) for nothing. io_uring_wait_cqe_timeout with
+    // the loop's own timeout also guarantees poll() returns even if a
+    // completion never arrives (stuck removal, dropped multishot):
+    // -ETIME returns to the loop, which re-evaluates next turn.
+    struct __kernel_timespec waitTs{};
+    struct __kernel_timespec *waitTsPtr = nullptr;
+    if (timeoutMs >= 0)
+    {
+        waitTs.tv_sec = timeoutMs / 1000;
+        waitTs.tv_nsec = static_cast<long>((timeoutMs % 1000) * 1000000L);
+        waitTsPtr = &waitTs;
+    }
     struct io_uring_cqe *cqe = nullptr;
-    const int ret = io_uring_wait_cqe(&ring_, &cqe);
+    const int ret = io_uring_wait_cqe_timeout(&ring_, &cqe, waitTsPtr);
     if (ret < 0)
     {
-        if (ret != -EINTR)
+        if (ret != -EINTR && ret != -ETIME)
         {
-            LOG_ERROR << "IoUringPoller: io_uring_wait_cqe failed: "
+            LOG_ERROR << "IoUringPoller: io_uring_wait_cqe_timeout failed: "
                       << std::strerror(-ret);
         }
         return;
@@ -866,8 +847,6 @@ void IoUringPoller::poll(int timeoutMs, ChannelList *activeChannels)
     if (activeChannels->capacity() < channelsByFd_.size())
         activeChannels->reserve(channelsByFd_.size());
 
-    // Per-CQE delivery dedup via a generation stamp on each
-    // channel instead of a fresh hash set allocation per poll.
     ++pollGeneration_;
     for (;;)
     {
@@ -881,28 +860,59 @@ void IoUringPoller::poll(int timeoutMs, ChannelList *activeChannels)
         io_uring_cqe_seen(&ring_, cur);
 
         const std::uintptr_t tag = userData & kTagMask;
-        if (tag == kTagTimeout)
-        {
-            timeoutPending_ = false;
-            continue;
-        }
         if (tag == kTagSend || tag == kTagSendNotif)
         {
-#if defined(IORING_CQE_F_NOTIF)
-            if ((cqeFlags & IORING_CQE_F_NOTIF) != 0)
-                continue;
-#endif
             const std::uint64_t sendId = userData >> 3;
+#if defined(IORING_CQE_F_NOTIF) && defined(IORING_CQE_F_MORE)
+            if ((cqeFlags & IORING_CQE_F_NOTIF) != 0)
+            {
+                // Notification CQE of a SEND_ZC send: the kernel is
+                // done with the buffer. Complete with the result
+                // recorded from the first CQE (this CQE's res is 0).
+                auto sendIt = pendingSends_.find(sendId);
+                if (sendIt != pendingSends_.end())
+                {
+                    SendCompletion completion = std::move(sendIt->second);
+                    pendingSends_.erase(sendIt);
+                    int result = res;
+                    auto resultIt = pendingSendResults_.find(sendId);
+                    if (resultIt != pendingSendResults_.end())
+                    {
+                        result = resultIt->second;
+                        pendingSendResults_.erase(resultIt);
+                    }
+                    auto keyIt = sendKeyById_.find(sendId);
+                    if (keyIt != sendKeyById_.end())
+                    {
+                        pendingSendKeys_.erase(keyIt->second);
+                        sendKeyById_.erase(keyIt);
+                    }
+                    if (completion)
+                        completion(static_cast<std::int64_t>(result));
+                }
+                continue;
+            }
+            if ((cqeFlags & IORING_CQE_F_MORE) != 0)
+            {
+                // First CQE of a zero-copy send with a notification
+                // still pending: record the result but keep the entry
+                // and the buffer key. The kernel may still DMA from
+                // the buffer until the NOTIF CQE; completing or
+                // releasing the pin here would recycle the slab
+                // mid-DMA and corrupt the wire data.
+                pendingSendResults_[sendId] = res;
+                continue;
+            }
+#endif
+            // Terminal CQE (plain send, or zero-copy send with no
+            // pending notification): the kernel is done with the
+            // buffer; complete now.
             auto sendIt = pendingSends_.find(sendId);
             if (sendIt != pendingSends_.end())
             {
                 SendCompletion completion = std::move(sendIt->second);
                 pendingSends_.erase(sendIt);
-                // Release the buffer key before invoking the
-                // completion so a resubmission from inside the
-                // callback is not rejected as a duplicate. The
-                // notification CQE of a SEND_ZC send was skipped
-                // above, so the kernel is done with the buffer here.
+                pendingSendResults_.erase(sendId);
                 auto keyIt = sendKeyById_.find(sendId);
                 if (keyIt != sendKeyById_.end())
                 {
@@ -953,7 +963,6 @@ void IoUringPoller::poll(int timeoutMs, ChannelList *activeChannels)
                 if (mFdIt != fdByChannel_.end())
                 {
                     multishotDisabledFds_.insert(mFdIt->second);
-                    // Fall back to poll_add on the next poll turn.
                     markDirty(mchannel);
                 }
                 if (res != -ECANCELED)
@@ -1009,8 +1018,6 @@ void IoUringPoller::poll(int timeoutMs, ChannelList *activeChannels)
                 LOG_TRACE << "IoUringPoller: poll_remove failed: "
                           << std::strerror(-res);
             }
-            // A completed poll_remove may unblock re-arming this
-            // channel (poll_add/multishot) on the next poll turn.
             if (fdByChannel_.count(channel) != 0)
                 markDirty(channel);
             continue;
@@ -1031,8 +1038,6 @@ void IoUringPoller::poll(int timeoutMs, ChannelList *activeChannels)
         }
         ChannelState &state = stateIt->second;
         setInflightEvents(state, 0);
-        // The one-shot poll_add is consumed; re-arm on the next
-        // poll turn through the dirty list.
         markDirty(channel);
         if (res < 0)
         {

@@ -34,6 +34,74 @@ TcpServer::TcpServer(EventLoop *loop,
 TcpServer::~TcpServer()
 {
     LOG_TRACE << "TcpServer::~TcpServer [" << serverName_ << "] destructing";
+    // ~Acceptor unregisters its channel from the poller, which
+    // asserts loop-thread confinement; an exception escaping a
+    // destructor calls std::terminate. Tear the acceptors down on
+    // their own loop threads, mirroring stop():
+    //  - on the owning loop thread: release now (deferred past the
+    //    current event-handling iteration if one is in progress, via
+    //    releaseAfterEventHandling);
+    //  - off-thread with a running loop: hand ownership to the loop
+    //    thread for deferred destruction. If the loop stops before
+    //    running the closure the acceptor leaks its fd — strictly
+    //    safer than throwing from a destructor;
+    //  - stopped loop (or no loop): destroy directly; ~Acceptor then
+    //    skips the poller unregistration and ~Channel/~Socket clean
+    //    up (nothing else touches the pollers while stopped).
+    if (loop_ != nullptr && loop_->isInLoopThread())
+    {
+        if (acceptorPtr_)
+            loop_->releaseAfterEventHandling(acceptorPtr_);
+        for (size_t i = 0; i < ioAcceptors_.size(); ++i)
+        {
+            std::unique_ptr<Acceptor> &acceptor = ioAcceptors_[i];
+            if (!acceptor)
+                continue;
+            EventLoop *ioLoop =
+                i < ioLoops_.size() ? ioLoops_[i] : loop_;
+            if (ioLoop->isInLoopThread())
+                ioLoop->releaseAfterEventHandling(acceptor);
+            else
+                ioLoop->queueInLoop([a = std::move(acceptor)]() {
+                    a->disableAccepting();
+                });
+        }
+        ioAcceptors_.clear();
+    }
+    else if (loop_ != nullptr && loop_->isRunning())
+    {
+        // One closure per acceptor: stop accepting first, then let
+        // the closure end destroy it on the loop thread. (Between
+        // this destructor's return and the closure running, a pending
+        // accept event could still reach the TcpServer callbacks —
+        // destroying a running server off-thread without stop() is an
+        // application-contract violation; this minimizes the window.)
+        if (acceptorPtr_)
+        {
+            loop_->queueInLoop([a = std::move(acceptorPtr_)]() {
+                a->disableAccepting();
+            });
+        }
+        for (size_t i = 0; i < ioAcceptors_.size(); ++i)
+        {
+            std::unique_ptr<Acceptor> &acceptor = ioAcceptors_[i];
+            if (!acceptor)
+                continue;
+            EventLoop *ioLoop =
+                i < ioLoops_.size() ? ioLoops_[i] : loop_;
+            ioLoop->queueInLoop([a = std::move(acceptor)]() {
+                a->disableAccepting();
+            });
+        }
+        ioAcceptors_.clear();
+    }
+    else
+    {
+        acceptorPtr_.reset();
+        ioAcceptors_.clear();
+    }
+    // connSet_ / shardConnSets_ / timingWheelMap_ / loopPoolPtr_ are
+    // destroyed by the remaining member teardown as before.
 }
 
 void TcpServer::setBeforeListenSockOptCallback(SockOptCallback cb)

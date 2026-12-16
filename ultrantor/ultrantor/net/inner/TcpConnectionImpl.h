@@ -136,9 +136,6 @@ class TcpConnectionImpl : public TcpConnection,
             if (storage_.capacity() == 0)
                 storage_.reserve(8);
         }
-        // Retain drained storage up to a small slot count so a
-        // burst/quiet cycle does not free and regrow the vector;
-        // only oversized capacities are returned to the allocator.
         void releaseIfOversized()
         {
             if (storage_.capacity() > kRetainSlots)
@@ -363,13 +360,8 @@ class TcpConnectionImpl : public TcpConnection,
   private:
     void extendLife();
     void releaseReadBufferIfOversized();
-    // Peak readableBytes() observed between release checks; drives
-    // slow-decay read-buffer retention (see .cc).
     void noteReadBufferPeak();
     size_t readBufferHighWater_{0};
-    // Cached sum of remainingBytes() over counting nodes in both
-    // write lists, maintained by appendQueued()/retrieveQueued().
-    // The TLS provider buffered bytes are added at query time (O(1)).
     size_t queuedMemBytesCache_{0};
     void appendQueued(BufferNode *node, const char *data, size_t len);
     void retrieveQueued(BufferNode *node, size_t len);
@@ -402,13 +394,10 @@ class TcpConnectionImpl : public TcpConnection,
     bool forceCloseDeferred_{false};
     bool zeroCopyEnabled_{false};
     bool zeroCopyFailed_{false};
-    bool zeroCopyTimerArmed_{false};
     struct ZeroCopyPending
     {
         BufferNodePtr node;
         std::chrono::steady_clock::time_point sentAt;
-        // Slice handed to MSG_ZEROCOPY; pinned on the node until the
-        // errqueue completion (or force-complete timeout) releases it.
         const char *data{nullptr};
         std::size_t len{0};
     };
@@ -440,8 +429,6 @@ class TcpConnectionImpl : public TcpConnection,
     {
         BufferNodePtr node;
         std::size_t submittedLen{0};
-        // Slice handed to io_uring SEND/SEND_ZC; pinned on the node
-        // until its CQE completion releases it.
         const char *data{nullptr};
         std::size_t len{0};
     };
@@ -464,7 +451,6 @@ class TcpConnectionImpl : public TcpConnection,
     ssize_t sendNodeInLoop(const BufferNodePtr &node);
     ssize_t sendZeroCopyInLoop(const char *data, size_t length);
     void drainZeroCopyCompletions();
-    void ensureZeroCopyTimer();
     size_t queuedMemBytes() const;
     bool checkQueuedWriteHardCap();
     void deferForceClose();

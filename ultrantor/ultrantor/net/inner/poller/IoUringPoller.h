@@ -59,7 +59,6 @@ class IoUringPoller : public Poller
     static constexpr std::uintptr_t kTagMask = 0x7;
     static constexpr std::uintptr_t kTagChannel = 0;
     static constexpr std::uintptr_t kTagPollRemove = 1;
-    static constexpr std::uintptr_t kTagTimeout = 2;
     static constexpr std::uintptr_t kTagMultishotRecv = 3;
     static constexpr std::uintptr_t kTagSend = 4;
     static constexpr std::uintptr_t kTagSendNotif = 5;
@@ -127,9 +126,6 @@ class IoUringPoller : public Poller
     bool preparePollRemove(Channel *channel);
     void queueRemoval(int fd, Channel *channel, int inflightEvents);
     void flushPendingRemovals();
-    // Dirty-list driving: channels whose desiredEvents changed are
-    // queued here by updateChannel() and processed once by the next
-    // poll(), instead of scanning every channel on every poll.
     void markDirty(Channel *channel);
     void setInflightEvents(ChannelState &state, int events);
     void processDirtyChannel(Channel *channel, int fd);
@@ -140,8 +136,6 @@ class IoUringPoller : public Poller
     std::size_t inflightChannelCount_{0};
     std::uint64_t pollGeneration_{0};
     bool sqPending_{false};
-    struct __kernel_timespec timeoutTs_{};
-    bool timeoutPending_{false};
     std::unordered_map<int, ChannelState> channelsByFd_;
     std::unordered_map<Channel *, int> fdByChannel_;
     std::vector<PendingRemoval> pendingRemovals_;
@@ -159,6 +153,10 @@ class IoUringPoller : public Poller
     struct io_uring_buf_ring *bufRing_{nullptr};
     std::vector<unsigned char> bufRingStorage_;
     std::unordered_map<std::uint64_t, SendCompletion> pendingSends_;
+    // SEND_ZC two-phase completion: result recorded from the first
+    // CQE (F_MORE set) and delivered to the completion when the
+    // NOTIF CQE arrives (its own res is 0).
+    std::unordered_map<std::uint64_t, int> pendingSendResults_;
     std::unordered_map<std::uint64_t, PendingSendKey> sendKeyById_;
     std::unordered_set<PendingSendKey, PendingSendKeyHash> pendingSendKeys_;
     std::uint64_t nextSendId_{1};

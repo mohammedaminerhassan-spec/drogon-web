@@ -156,23 +156,37 @@ void TimerQueue::reset()
 }
 void TimerQueue::resetAfterFork()
 {
-    // An inherited timerfd is shared with the parent process;
-    // recreate it exactly like reset() (runInLoop executes inline
-    // when already on the loop thread, as in the pre-loop fork
-    // path, and queues otherwise).
     reset();
 }
 #endif
 TimerQueue::~TimerQueue()
 {
 #ifdef __linux__
-    auto chlPtr = timerfdChannelPtr_;
-    auto fd = timerfd_;
-    loop_->runInLoop([chlPtr, fd]() {
-        chlPtr->disableAll();
-        chlPtr->remove();
-        ::close(fd);
-    });
+    if (loop_->isRunning())
+    {
+        // Loop still active: tear down on the loop thread. The
+        // captured channel keeps the Channel alive until the closure
+        // runs (disableAll/remove must run there).
+        auto chlPtr = timerfdChannelPtr_;
+        auto fd = timerfd_;
+        loop_->runInLoop([chlPtr, fd]() {
+            chlPtr->disableAll();
+            chlPtr->remove();
+            ::close(fd);
+        });
+    }
+    else
+    {
+        // Loop stopped (the only caller is ~EventLoop, which waits
+        // for loop() to exit): the queued closure would never run,
+        // leaking the timerfd and pinning the channel forever. Close
+        // directly; ~Channel drops the poller registry entry
+        // (list-only, safe off-thread) and closing the fd drops any
+        // kernel registration; no events can fire because the poller
+        // is not running.
+        timerfdChannelPtr_.reset();
+        ::close(timerfd_);
+    }
 #endif
 }
 
@@ -182,8 +196,6 @@ TimerId TimerQueue::addTimer(const TimerCallback &cb,
 {
     if (loop_->isInLoopThread())
     {
-        // Same-thread insertion (runInLoop would also run inline),
-        // sourced from a slab slot when possible.
         Timer *timer = acquireSlab(cb, when, interval);
         insertTimerInLoop(timer);
         return timer->id();
@@ -263,9 +275,6 @@ Timer *TimerQueue::adoptTimer(Timer &&timer)
         slab_.emplace_back();
     }
     Timer *slot = &slab_[index];
-    // The transported Timer already carries its id; move it into
-    // the slot wholesale, then restore the slot's own index (the
-    // move overwrote it with the transport object's sentinel).
     *slot = std::move(timer);
     slot->setSlotIndex(index);
     return slot;
@@ -362,8 +371,6 @@ void TimerQueue::reset(const std::vector<Timer *> &expired,
         }
         else
         {
-            // Invalidated before expiry: its id is already erased,
-            // so the slot can be recycled like a fired one-shot.
             recycleSlot(timerPtr);
         }
     }

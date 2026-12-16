@@ -31,7 +31,27 @@ Acceptor::Acceptor(EventLoop *loop,
 }
 Acceptor::~Acceptor()
 {
-    disableAccepting();
+    // Channel teardown (disableAll/remove) asserts loop-thread
+    // confinement; an exception escaping a destructor calls
+    // std::terminate. On the loop thread, tear down as before.
+    // Off-thread, skip the poller unregistration: ~Socket closes the
+    // fd (which also drops it from any epoll/kqueue interest list)
+    // and ~Channel removes the registry entry (list-only, safe from
+    // any destroying thread). The residual race — the loop thread
+    // delivering an event to the dying channel between ~Channel and
+    // ~Socket — is covered by the Channel destruction contract:
+    // channels must be destroyed on the loop thread or while the
+    // loop is stopped. TcpServer's destructor routes acceptor
+    // destruction onto the loop thread when one is running.
+    if (loop_ != nullptr && loop_->isInLoopThread())
+    {
+        disableAccepting();
+    }
+    else
+    {
+        LOG_WARN << "Acceptor destroyed off its loop thread; "
+                    "skipping poller unregistration";
+    }
 #ifndef _WIN32
     ::close(idleFd_);
 #endif
@@ -63,19 +83,46 @@ void Acceptor::readCallback()
         int newsock = sock_.accept(&peer);
         if (newsock >= 0)
         {
-            if (afterAcceptSetSockOptCallback_)
-                afterAcceptSetSockOptCallback_(newsock);
-            if (newConnectionCallback_)
+            // The accepted fd must not leak when a callback throws:
+            // the exception would otherwise unwind to the loop's
+            // channel handler and the fd would be lost forever. Both
+            // callbacks consume the fd only on success, so a throw
+            // means ownership was not transferred and the catch
+            // closes it. (A callback that takes ownership and then
+            // throws violates the fd-ownership contract; the close
+            // there is best-effort.) Swallow after logging so the
+            // accept batch keeps serving.
+            bool consumed = false;
+            try
             {
-                newConnectionCallback_(newsock, peer);
-            }
-            else
-            {
+                if (afterAcceptSetSockOptCallback_)
+                    afterAcceptSetSockOptCallback_(newsock);
+                if (newConnectionCallback_)
+                {
+                    newConnectionCallback_(newsock, peer);
+                }
+                else
+                {
 #ifndef _WIN32
-                ::close(newsock);
+                    ::close(newsock);
 #else
-                closesocket(newsock);
+                    closesocket(newsock);
 #endif
+                }
+                consumed = true;
+            }
+            catch (...)
+            {
+                if (!consumed)
+                {
+#ifndef _WIN32
+                    ::close(newsock);
+#else
+                    closesocket(newsock);
+#endif
+                }
+                LOG_ERROR << "Acceptor: new-connection callback threw; "
+                             "accepted fd closed";
             }
             continue;
         }
