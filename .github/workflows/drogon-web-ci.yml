@@ -1,8 +1,4 @@
 name: drogon-web framework CI
-# The full-benchmark job below runs only on pushes whose head commit
-# message starts with [full-benchmark].
-# Retrigger by pushing any commit starting with that marker that also
-# touches a path listed in the triggers above.
 
 on:
   push:
@@ -72,6 +68,42 @@ jobs:
         shell: bash
         run: ctest --test-dir build -R 'phase3_tests|phase_b42|phase_ub' --output-on-failure
 
+  iouring-build-test:
+    name: io_uring poller build and tests (permanent)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        shell: bash
+        run: |
+          sudo apt-get update -yqq
+          sudo apt-get install -yqq --no-install-recommends \
+            ninja-build cmake g++ liburing-dev \
+            uuid-dev zlib1g-dev libc-ares-dev libssl-dev \
+            libpq-dev libmariadb-dev libsqlite3-dev libhiredis-dev \
+            libargon2-dev libmongoc-dev libnghttp2-dev \
+            libgrpc++-dev libprotobuf-dev librdkafka-dev librabbitmq-dev \
+            libbrotli-dev libzstd-dev
+      - name: Configure with io_uring
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -GNinja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_STANDARD=20 \
+            -DDROGON_USE_IO_URING=ON 2>&1 | tee configure-iouring.log
+          # Fail loudly if the poller was not actually enabled (missing
+          # liburing or sources): this job exists precisely so that
+          # IoUringPoller.cc is compiled and exercised.
+          grep -q "io_uring poller enabled" configure-iouring.log
+      - name: Build
+        shell: bash
+        run: cmake --build build --parallel
+      - name: Test
+        shell: bash
+        run: ctest --test-dir build -R 'phase3_tests|phase_b42|phase_ub' --output-on-failure
+
   sanitizer-tests:
     name: ASan/UBSan build and tests (permanent)
     runs-on: ubuntu-latest
@@ -91,10 +123,6 @@ jobs:
             libbrotli-dev libzstd-dev
       - name: Configure ASan/UBSan
         shell: bash
-        # -Wno-array-bounds: GCC 15 false positive in libstdc++
-        # shared_ptr_base.h under ASan+UBSan -O3 (hits ultrantor
-        # TimingWheel.cc, which uses no shared_ptr directly). Scoped
-        # to this job only; the Release job stays full -Werror.
         run: |
           cmake -S . -B build -GNinja \
             -DCMAKE_BUILD_TYPE=Release \
@@ -328,13 +356,6 @@ jobs:
 
   perf-profile:
     name: CPU profile + CPU-split baseline (marker-gated)
-    # Evidence base for ultrantor/drogon performance work: runs the same
-    # /json workloads as FULL, samples the server's utime/stime/RSS at 1 Hz
-    # (portable awk, no perf dependency), and best-effort records a perf
-    # profile when the runner exposes a PMU. Artifacts answer "where does
-    # the time actually go" (syscall-bound vs compute-bound) before any
-    # optimization is attempted. Shared-runner caveat applies: numbers are
-    # indicative, like the FULL benchmark.
     if: github.event_name == 'push' && startsWith(github.event.head_commit.message, '[perf-profile]')
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -375,6 +396,16 @@ jobs:
           # instead of publishing a green "baseline" built on garbage.
           set -euo pipefail
           echo "runner: $(nproc) cores; RelWithDebInfo build (same -O2 + symbols)"
+          # Additive provenance (no workload, gating or fail-loud
+          # changes): record the runner kernel + CPU model next to the
+          # core count so samples can be compared across runner
+          # generations. CPU pinning (taskset) was deliberately NOT
+          # added: with --threads=4 on a 4-core runner, disjoint
+          # server/client affinity forces 2:1 server oversubscription
+          # and would invalidate the baseline comparisons this job
+          # exists to make.
+          echo "kernel: $(uname -srmo 2>/dev/null || echo unknown)"
+          grep -m1 "model name" /proc/cpuinfo 2>/dev/null || true
           ./build/benchmarks/drogon_bench server --port=18080 --threads=4 \
             > server.log 2>&1 &
           server_pid=$!

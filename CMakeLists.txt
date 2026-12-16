@@ -115,11 +115,8 @@ if(USE_SPDLOG)
   endif(spdlog_FOUND)
 endif(USE_SPDLOG)
 
-# CMAKE_PLATFORM_NAME is not a real CMake variable (it expanded empty and
-# made the guard always-true, applying -Werror on Windows/MinGW too).
-if (NOT WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES GNU)
-    target_compile_options(${PROJECT_NAME} PRIVATE -Wall -Wextra -Werror)
-endif ()
+include(cmake/StrictWarnings.cmake)
+drogon_apply_strict_warnings(${PROJECT_NAME})
 
 include(GenerateExportHeader)
 generate_export_header(${PROJECT_NAME} EXPORT_FILE_NAME ${CMAKE_CURRENT_BINARY_DIR}/exports/drogon/exports.h)
@@ -228,14 +225,7 @@ if(MSVC AND MSVC_VERSION GREATER_EQUAL 1914)
   add_compile_options(/Zc:__cplusplus)
 endif(MSVC AND MSVC_VERSION GREATER_EQUAL 1914)
 
-if(NOT
-   ${CMAKE_SYSTEM_NAME}
-   STREQUAL
-   "Windows"
-   AND CMAKE_CXX_COMPILER_ID MATCHES Clang|GNU
-)
-  target_compile_options(ultrantor PRIVATE -Wall -Wextra -Werror)
-endif()
+drogon_apply_strict_warnings(ultrantor)
 
 if(${CMAKE_SYSTEM_NAME} STREQUAL "Haiku")
   target_link_libraries(ultrantor PRIVATE network)
@@ -1430,13 +1420,7 @@ set_target_properties(drogon_jsonic PROPERTIES
                       CXX_STANDARD 17
                       CXX_STANDARD_REQUIRED ON
                       POSITION_INDEPENDENT_CODE ON)
-# drogon_jsonic is created after the _drogon_flag_targets blocks above
-# (which cover only drogon and ultrantor), so mirror those option blocks
-# here from the same option variables; otherwise this TU would be built
-# without sanitizers/hardening/PGO/native/LTO in such builds.
-# (Phase-1 validated by the permanent ASan/UBSan and fuzz-smoke jobs;
-# full-benchmark samples 2-3 follow for variance-aware comparison.
-# Sample 3 is this comment. Sample 4 confirms ASan m4 stability.)
+drogon_apply_strict_warnings(drogon_jsonic)
 if(NOT MSVC)
     set(_drogon_jsonic_sanitize "")
     if(DROGON_SANITIZE_ASAN)
@@ -1566,17 +1550,25 @@ if (BUILD_CTL)
     message(STATUS "bin:" ${INSTALL_BIN_DIR})
     install(TARGETS _drogon_ctl RUNTIME DESTINATION ${INSTALL_BIN_DIR})
     install(TARGETS drogon_ctl RUNTIME DESTINATION ${INSTALL_BIN_DIR})
-    install(CODE "execute_process( \
-      COMMAND ${CMAKE_COMMAND} -E create_symlink \
-      ./drogon_ctl \
-      ./dg_ctl \
-      WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})")
-    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/dg_ctl"
-            DESTINATION ${INSTALL_BIN_DIR})
+    set(_drogon_dg_ctl_path "${CMAKE_CURRENT_BINARY_DIR}/dg_ctl")
+    if(NOT WIN32 AND NOT CMAKE_VERSION VERSION_LESS 3.14)
+        file(CREATE_LINK "${CMAKE_CURRENT_BINARY_DIR}/drogon_ctl"
+             "${_drogon_dg_ctl_path}" SYMBOLIC
+             RESULT _drogon_dg_ctl_link_result)
+    endif()
+    if(NOT IS_SYMLINK "${_drogon_dg_ctl_path}")
+        file(WRITE "${_drogon_dg_ctl_path}"
+             "#!/bin/sh\nexec \"$(dirname \"$0\")/drogon_ctl\" \"$@\"\n")
+    endif()
+    install(PROGRAMS "${_drogon_dg_ctl_path}" DESTINATION ${INSTALL_BIN_DIR})
+    unset(_drogon_dg_ctl_path)
+    unset(_drogon_dg_ctl_link_result)
     set(ctl_targets _drogon_ctl drogon_ctl)
     set_property(TARGET ${ctl_targets} PROPERTY CXX_STANDARD ${DROGON_CXX_STANDARD})
     set_property(TARGET ${ctl_targets} PROPERTY CXX_STANDARD_REQUIRED ON)
     set_property(TARGET ${ctl_targets} PROPERTY CXX_EXTENSIONS OFF)
+    drogon_apply_strict_warnings(_drogon_ctl)
+    drogon_apply_strict_warnings(drogon_ctl)
 endif (BUILD_CTL)
 
 if(EXISTS ${PROJECT_SOURCE_DIR}/phase3_tests/phase3_tests.cc AND
@@ -1593,33 +1585,33 @@ if(EXISTS ${PROJECT_SOURCE_DIR}/phase3_tests/phase3_tests.cc AND
     set_property(TARGET phase3_tests PROPERTY CXX_STANDARD ${DROGON_CXX_STANDARD})
     set_property(TARGET phase3_tests PROPERTY CXX_STANDARD_REQUIRED ON)
     set_property(TARGET phase3_tests PROPERTY CXX_EXTENSIONS OFF)
-    # Register with CTest so `ctest --output-on-failure` actually runs the
-    # suite (previously the binary existed but was invisible to CTest).
+    drogon_apply_strict_warnings(phase3_tests)
     enable_testing()
     add_test(NAME phase3_tests COMMAND phase3_tests)
     set_tests_properties(phase3_tests PROPERTIES TIMEOUT 600)
 endif()
 
-file(GLOB _phase_b42_test_sources CONFIGURE_DEPENDS
-     ${PROJECT_SOURCE_DIR}/phase3_tests/phase_b42_m*_tests.cc)
-foreach(_phase_b42_test_source IN LISTS _phase_b42_test_sources)
-    get_filename_component(_phase_b42_test_name ${_phase_b42_test_source} NAME_WE)
-    add_executable(${_phase_b42_test_name} ${_phase_b42_test_source})
-    if(_phase_b42_test_name STREQUAL "phase_b42_m2_tests")
-        target_compile_definitions(${_phase_b42_test_name}
-                                   PRIVATE PHASE_B42_M2_STANDALONE_MAIN)
-    endif()
-    target_link_libraries(${_phase_b42_test_name} PRIVATE ${PROJECT_NAME})
-    set_property(TARGET ${_phase_b42_test_name} PROPERTY CXX_STANDARD ${DROGON_CXX_STANDARD})
-    set_property(TARGET ${_phase_b42_test_name} PROPERTY CXX_STANDARD_REQUIRED ON)
-    set_property(TARGET ${_phase_b42_test_name} PROPERTY CXX_EXTENSIONS OFF)
-    enable_testing()
-    add_test(NAME ${_phase_b42_test_name} COMMAND ${_phase_b42_test_name})
-    set_tests_properties(${_phase_b42_test_name} PROPERTIES TIMEOUT 600)
-endforeach()
+if(DROGON_BUILD_GRAPHQL AND DROGON_BUILD_MEDIA AND DROGON_BUILD_MCP)
+    file(GLOB _phase_b42_test_sources CONFIGURE_DEPENDS
+         ${PROJECT_SOURCE_DIR}/phase3_tests/phase_b42_m*_tests.cc)
+    foreach(_phase_b42_test_source IN LISTS _phase_b42_test_sources)
+        get_filename_component(_phase_b42_test_name ${_phase_b42_test_source} NAME_WE)
+        add_executable(${_phase_b42_test_name} ${_phase_b42_test_source})
+        if(_phase_b42_test_name STREQUAL "phase_b42_m2_tests")
+            target_compile_definitions(${_phase_b42_test_name}
+                                       PRIVATE PHASE_B42_M2_STANDALONE_MAIN)
+        endif()
+        target_link_libraries(${_phase_b42_test_name} PRIVATE ${PROJECT_NAME})
+        set_property(TARGET ${_phase_b42_test_name} PROPERTY CXX_STANDARD ${DROGON_CXX_STANDARD})
+        set_property(TARGET ${_phase_b42_test_name} PROPERTY CXX_STANDARD_REQUIRED ON)
+        set_property(TARGET ${_phase_b42_test_name} PROPERTY CXX_EXTENSIONS OFF)
+        drogon_apply_strict_warnings(${_phase_b42_test_name})
+        enable_testing()
+        add_test(NAME ${_phase_b42_test_name} COMMAND ${_phase_b42_test_name})
+        set_tests_properties(${_phase_b42_test_name} PROPERTIES TIMEOUT 600)
+    endforeach()
+endif()
 
-# Ultrantor development batches (ub*): standalone test executables, one
-# per phase_ub*_tests.cc source, registered individually with CTest.
 file(GLOB _phase_ub_test_sources CONFIGURE_DEPENDS
      ${PROJECT_SOURCE_DIR}/phase3_tests/phase_ub*_tests.cc)
 foreach(_phase_ub_test_source IN LISTS _phase_ub_test_sources)
@@ -1629,6 +1621,7 @@ foreach(_phase_ub_test_source IN LISTS _phase_ub_test_sources)
     set_property(TARGET ${_phase_ub_test_name} PROPERTY CXX_STANDARD ${DROGON_CXX_STANDARD})
     set_property(TARGET ${_phase_ub_test_name} PROPERTY CXX_STANDARD_REQUIRED ON)
     set_property(TARGET ${_phase_ub_test_name} PROPERTY CXX_EXTENSIONS OFF)
+    drogon_apply_strict_warnings(${_phase_ub_test_name})
     enable_testing()
     add_test(NAME ${_phase_ub_test_name} COMMAND ${_phase_ub_test_name})
     set_tests_properties(${_phase_ub_test_name} PROPERTIES TIMEOUT 600)

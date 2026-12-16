@@ -1,6 +1,7 @@
 #include "create_model.h"
 #include "extension.h"
 #include "cmd.h"
+#include "name_validation.h"
 #include <drogon/config.h>
 #include <drogon/utils/Utilities.h>
 #include <drogon/HttpViewData.h>
@@ -37,10 +38,8 @@ static std::string toLower(const std::string &str)
 
 static std::string escapeConnString(const std::string &str)
 {
-    bool beQuoted = str.empty() || (str.find(' ') != std::string::npos);
-
     std::string escaped;
-    escaped.reserve(str.size());
+    escaped.reserve(str.size() + 2);
     for (auto ch : str)
     {
         if (ch == '\'')
@@ -50,9 +49,7 @@ static std::string escapeConnString(const std::string &str)
         escaped.push_back(ch);
     }
 
-    if (beQuoted)
-        return "'" + escaped + "'";
-    return escaped;
+    return "'" + escaped + "'";
 }
 
 std::string drogon_ctl::escapeIdentifier(const std::string &identifier,
@@ -1488,6 +1485,8 @@ void create_model::createRestfulAPIController(
         std::regex_replace(restfulApiConfig.get("class_name", "/*").asString(),
                            regex,
                            modelClassName);
+    name_validation::requireValidQualifiedName("create model",
+                                               ctrlClassName);
     std::regex regex1("::");
     std::string ctlName =
         std::regex_replace(ctrlClassName, regex1, std::string("_"));

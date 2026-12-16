@@ -1,6 +1,7 @@
 #include "create_controller.h"
 #include "extension.h"
 #include "cmd.h"
+#include "name_validation.h"
 #include <drogon/DrTemplateBase.h>
 #include <drogon/utils/Utilities.h>
 #include <iostream>
@@ -337,6 +338,8 @@ void create_controller::createController(std::vector<std::string> &httpClasses,
 void create_controller::createController(const std::string &className,
                                          ControllerType type)
 {
+    name_validation::requireValidQualifiedName("create controller",
+                                               className);
     std::regex regex("::");
     std::string ctlName =
         std::regex_replace(className, regex, std::string("_"));
@@ -393,6 +396,8 @@ void create_controller::createController(const std::string &className,
 void create_controller::createARestfulController(const std::string &className,
                                                  const std::string &resource)
 {
+    name_validation::requireValidQualifiedName("create controller",
+                                               className);
     std::regex regex("::");
     std::string ctlName =
         std::regex_replace(className, regex, std::string("_"));

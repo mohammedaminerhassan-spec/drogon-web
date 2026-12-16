@@ -1,5 +1,6 @@
 #include "create_plugin.h"
 #include "extension.h"
+#include "name_validation.h"
 #include <drogon/DrTemplateBase.h>
 #include <drogon/utils/Utilities.h>
 
@@ -69,6 +70,8 @@ void create_plugin::handleCommand(std::vector<std::string> &parameters)
     }
     for (auto className : parameters)
     {
+        name_validation::requireValidQualifiedName("create plugin",
+                                                   className);
         std::regex regex("::");
         std::string fileName =
             std::regex_replace(className, regex, std::string("_"));

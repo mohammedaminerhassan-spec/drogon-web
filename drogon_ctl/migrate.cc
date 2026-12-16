@@ -37,10 +37,8 @@ std::string describeDbError(const drogon::orm::DrogonDbException &e)
 }
 std::string escapeConnString(const std::string &str)
 {
-    const bool beQuoted = str.empty() ||
-                          (str.find(' ') != std::string::npos);
     std::string escaped;
-    escaped.reserve(str.size());
+    escaped.reserve(str.size() + 2);
     for (const auto ch : str)
     {
         if (ch == '\'')
@@ -53,11 +51,55 @@ std::string escapeConnString(const std::string &str)
         }
         escaped.push_back(ch);
     }
-    if (beQuoted)
+    return "'" + escaped + "'";
+}
+
+long long constexpr kMigrateAdvisoryLockKey = 0x44524F474F4E4D47LL;
+const char *const kMigrateMysqlLockName = "drogon_ctl_migrate";
+
+bool acquireMigrationLock(drogon::orm::DbClient &client)
+{
+    switch (client.type())
     {
-        return "'" + escaped + "'";
+        case drogon::orm::ClientType::PostgreSQL:
+            client.execSqlSync(drogon::utils::formattedString(
+                "SELECT pg_advisory_lock(%lld)", kMigrateAdvisoryLockKey));
+            return true;
+        case drogon::orm::ClientType::Mysql:
+        {
+            const auto result = client.execSqlSync(
+                drogon::utils::formattedString("SELECT GET_LOCK('%s', 0)",
+                                               kMigrateMysqlLockName));
+            return !result.empty() && !result[0][0].isNull() &&
+                   result[0][0].as<int>() == 1;
+        }
+        default:
+            return true;
     }
-    return escaped;
+}
+
+void releaseMigrationLock(drogon::orm::DbClient &client) noexcept
+{
+    try
+    {
+        switch (client.type())
+        {
+            case drogon::orm::ClientType::PostgreSQL:
+                client.execSqlSync(drogon::utils::formattedString(
+                    "SELECT pg_advisory_unlock(%lld)",
+                    kMigrateAdvisoryLockKey));
+                break;
+            case drogon::orm::ClientType::Mysql:
+                client.execSqlSync(drogon::utils::formattedString(
+                    "SELECT RELEASE_LOCK('%s')", kMigrateMysqlLockName));
+                break;
+            default:
+                break;
+        }
+    }
+    catch (...)
+    {
+    }
 }
 
 std::string toLowerCopy(std::string text)
@@ -478,7 +520,31 @@ void migrate::handleCommand(std::vector<std::string> &parameters)
     {
         fail(std::string{"config error: "} + e.what());
     }
-    drogon::orm::MigrationRunner runner{std::move(client)};
+
+    bool migrationLockHeld = false;
+    if (subcommand == "up" || subcommand == "down")
+    {
+        try
+        {
+            migrationLockHeld = acquireMigrationLock(*client);
+        }
+        catch (const drogon::orm::DrogonDbException &e)
+        {
+            fail("failed to take the migration lock: " +
+                 describeDbError(e));
+        }
+        catch (const std::exception &e)
+        {
+            fail(std::string{"migration lock error: "} + e.what());
+        }
+        if (!migrationLockHeld)
+        {
+            fail("another drogon_ctl migrate run holds the database "
+                 "migration lock; try again later");
+        }
+    }
+
+    drogon::orm::MigrationRunner runner{client};
 
     try
     {
@@ -535,6 +601,8 @@ void migrate::handleCommand(std::vector<std::string> &parameters)
                 }
                 if (!files.hasUp)
                 {
+                    std::cerr << "warning: skipping " << version
+                              << ": no .up.sql file found" << std::endl;
                     continue;
                 }
                 const auto migration = toMigration(files, true, files.hasDown);
@@ -549,6 +617,10 @@ void migrate::handleCommand(std::vector<std::string> &parameters)
             if (appliedCount == 0)
             {
                 std::cout << "No pending migrations to apply." << std::endl;
+            }
+            if (migrationLockHeld)
+            {
+                releaseMigrationLock(*client);
             }
             return;
         }
@@ -584,6 +656,10 @@ void migrate::handleCommand(std::vector<std::string> &parameters)
                      " failed: " + runner.lastError());
             }
             std::cout << "Rolled back " << version << std::endl;
+        }
+        if (migrationLockHeld)
+        {
+            releaseMigrationLock(*client);
         }
     }
     catch (const drogon::orm::DrogonDbException &e)
