@@ -470,6 +470,38 @@ static void loadApp(const JsonValue &app)
         throw std::runtime_error(
             "Error format of client_max_websocket_message_size");
     }
+    // WebSocket upgrade security (CSWSH hardening): optional Origin
+    // allowlist (empty/unset = no enforcement) and the opt-in
+    // rejection of upgrades without an Origin header.
+    auto wsAllowedOrigins = app["websocket_allowed_origins"];
+    if (!wsAllowedOrigins.isNull())
+    {
+        std::vector<std::string> origins;
+        if (wsAllowedOrigins.isArray())
+        {
+            for (const auto &origin : wsAllowedOrigins)
+            {
+                if (!origin.isString())
+                {
+                    throw std::runtime_error(
+                        "websocket_allowed_origins must be a string array");
+                }
+                origins.push_back(origin.asString());
+            }
+        }
+        else if (wsAllowedOrigins.isString())
+        {
+            origins.push_back(wsAllowedOrigins.asString());
+        }
+        else
+        {
+            throw std::runtime_error(
+                "websocket_allowed_origins must be a string or string array");
+        }
+        drogon::app().setWebSocketAllowedOrigins(std::move(origins));
+    }
+    drogon::app().setRejectMissingWebSocketOrigin(
+        app.get("reject_missing_websocket_origin", false).asBool());
     drogon::app().enableReusePort(app.get("reuse_port", false).asBool());
     drogon::app().setHomePage(app.get("home_page", "index.html").asString());
     drogon::app().setImplicitPageEnable(

@@ -130,15 +130,14 @@ class HttpServer : ultrantor::NonCopyable
     static void handleResponse(
         const HttpResponsePtr &response,
         const std::shared_ptr<CallbackParamPack> &paramPack);
-    // Loop-thread tail for responses completed off the loop (async
-    // handlers, off-loop compression): releases the in-flight slot
-    // and pushes the response through the pipelining queue.
     static void finishResponseOnLoop(
         const std::shared_ptr<CallbackParamPack> &paramPack,
         HttpResponsePtr &&newResp);
-    // Attempts request-body decompression on the shared bounded
-    // executor for large compressed bodies; returns false when the
-    // request is not a candidate (caller then decompresses inline).
+    // Safety net for a response that matched no pipelining slot: the
+    // slot would otherwise never complete and head-of-line block every
+    // later response on the connection. Answers 500 and closes.
+    static void sendPipeliningMismatchError(
+        const ultrantor::TcpConnectionPtr &);
     static bool tryDecompressRequestOffloop(
         const std::shared_ptr<CallbackParamPack> &paramPack);
     static void sendResponse(const ultrantor::TcpConnectionPtr &,

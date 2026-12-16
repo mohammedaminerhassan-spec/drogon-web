@@ -8,10 +8,6 @@
 #include <optional>
 #include <thread>
 #include <limits>
-// Compile the AVX2 body whenever the compiler can emit it via a target
-// attribute (GCC/Clang) or was explicitly told to (MSVC + /arch:AVX2).
-// Runtime CPUID dispatch inside decides whether it actually runs, so a
-// portable build no longer compiles the detector but never uses it.
 #if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
      defined(_M_IX86)) && \
     (defined(__GNUC__) || defined(__clang__) || defined(__AVX2__))
@@ -104,6 +100,29 @@ inline bool isValidUtf8Text(const char *data, size_t len)
         return jsonic::validate_utf8(data, len);
     return utils::isValidUTF8(std::string_view(data, len));
 }
+// RFC 6455 §7.4.1: a close frame's status code must be one of the
+// registered codes. 0-999 (reserved/protocol), 1004-1006, 1015 and
+// unassigned values above 4999 must not appear on the wire; 3000-4999
+// are registered for libraries/frameworks. An invalid code used to be
+// echoed back to the sender verbatim.
+inline bool isValidWebSocketCloseCode(uint16_t code)
+{
+    switch (code)
+    {
+        case 1000:
+        case 1001:
+        case 1002:
+        case 1003:
+        case 1007:
+        case 1008:
+        case 1009:
+        case 1010:
+        case 1011:
+            return true;
+        default:
+            return code >= 3000 && code <= 4999;
+    }
+}
 }
 
 WebSocketMessageParser::~WebSocketMessageParser()
@@ -119,9 +138,6 @@ bool WebSocketMessageParser::decompressMessage(size_t maxOutput)
 {
     if (message_.size() > (std::numeric_limits<uInt>::max)())
         return false;
-    // The reused stream is reset per message. inflateReset is
-    // equivalent to a fresh inflateInit2 with the same window bits,
-    // so the produced bytes are identical to the one-shot path.
     if (!inflateStreamReady_)
     {
         if (inflateInit2(&inflateStream_, -15) != Z_OK)
@@ -206,7 +222,6 @@ bool WebSocketConnectionImpl::compressMessage(const char *data,
     }
     else if (deflateReset(&deflateStream_) != Z_OK)
     {
-        // Reset failed; fall back to a fresh stream once.
         deflateEnd(&deflateStream_);
         deflateStreamReady_ = false;
         if (deflateInit2(&deflateStream_,
@@ -225,10 +240,6 @@ bool WebSocketConnectionImpl::compressMessage(const char *data,
         out.clear();
         return false;
     }
-    // Deflate into the reused scratch (size kept == capacity, so
-    // only capacity growth ever memsets) instead of resizing the
-    // output string to the worst-case bound, which value-initialized
-    // (memset) the whole buffer before every message.
     if (deflateScratch_.capacity() < static_cast<size_t>(bound))
     {
         deflateScratch_.reserve(static_cast<size_t>(bound));
@@ -401,8 +412,6 @@ void WebSocketConnectionImpl::sendWsData(const char *msg,
         const auto maskOpt = nextMask();
         if (!maskOpt)
         {
-            // Entropy failure now sacrifices this connection, never the
-            // whole process (the previous abort() killed the server).
             LOG_ERROR << "WebSocket: closing connection, cannot generate "
                          "masking key";
             forceClose();
@@ -436,12 +445,6 @@ void WebSocketConnectionImpl::sendWsData(const char *msg,
     }
     if (!masked)
     {
-        // Gather header and payload instead of materializing one
-        // contiguous frame string. The slices reference only this
-        // call frame and the caller payload, which outlive sendv():
-        // on the loop thread sendv writes or copies each slice once,
-        // and off the loop thread it copies them into one owned
-        // buffer before returning. Frame atomicity is preserved.
         std::vector<ultrantor::IoSlice> slices;
         slices.reserve(2);
         slices.push_back(ultrantor::IoSlice{prefix, prefixLen});
@@ -455,22 +458,6 @@ void WebSocketConnectionImpl::sendWsData(const char *msg,
     }
     if (!tcpConnectionPtr_->isSSLConnection())
     {
-        // Masked gather: header slice plus the masked payload in the
-        // reused scratch. Lifetime proof against
-        // TcpConnectionImpl::sendv consumption: on the loop thread
-        // each slice is written out or copied into send nodes before
-        // sendv returns, and off the loop thread the slices are
-        // copied into one owned buffer before returning, so the
-        // scratch only needs to stay valid for this call. The mutex
-        // is held across masking and sendv so no other thread can
-        // resize the scratch in between; it is recursive because
-        // the transport high-water callback runs inline during send
-        // (after the slices are copied) and may reenter send().
-        // TLS connections deliberately keep the contiguous frame
-        // below: the TLS branch of sendvInLoop consumes slices one
-        // at a time with that inline callback between them, where a
-        // reentrant send could resize the scratch under the pending
-        // slice. Wire bytes are identical on both paths.
         std::lock_guard<std::recursive_mutex> lock(maskedScratchMutex_);
         maskedScratch_.resize(static_cast<size_t>(payloadLen));
         applyWebSocketMask(maskedScratch_.data(),
@@ -791,6 +778,21 @@ bool WebSocketMessageParser::parse(ultrantor::MsgBuffer *buffer, bool isServer)
 
         if (isControlFrame)
         {
+            if (frameType == WebSocketMessageType::Close &&
+                payload.size() >= 2)
+            {
+                // A one-byte payload was rejected earlier; here the
+                // first two payload bytes are the close status code.
+                const uint16_t closeCode = static_cast<uint16_t>(
+                    ((static_cast<unsigned char>(payload[0])) << 8) |
+                    static_cast<unsigned char>(payload[1]));
+                if (!isValidWebSocketCloseCode(closeCode))
+                {
+                    LOG_ERROR << "Bad frame: invalid WebSocket close code "
+                              << closeCode;
+                    return false;
+                }
+            }
             if (frameType == WebSocketMessageType::Close &&
                 payload.size() > 2 &&
                 !isValidUtf8Text(payload.data() + 2, payload.size() - 2))

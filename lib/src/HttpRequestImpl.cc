@@ -768,6 +768,25 @@ std::string_view HttpRequestImpl::findHeaderView(
         }
         return std::string_view{};
     }
+    // Materialized path: keys are stored lowered, so an already-lower
+    // key (the framework convention — all internal callers pass
+    // lowercase literals) can go straight to the hash lookup instead
+    // of the O(header-count) scan with per-character tolower. Fall
+    // back to the case-insensitive scan for mixed-case inputs.
+    bool alreadyLower = true;
+    for (const unsigned char c : lowerField)
+    {
+        if (internal::asciiToLowerChar(c) != static_cast<char>(c))
+        {
+            alreadyLower = false;
+            break;
+        }
+    }
+    if (alreadyLower)
+    {
+        auto it = headers_.find(lowerField);
+        return it != headers_.end() ? it->second : std::string_view{};
+    }
     for (auto it = headers_.begin(); it != headers_.end(); ++it)
     {
         if (headerNameEqualsLowered(it->first, lowerField))
@@ -799,8 +818,6 @@ void HttpRequestImpl::storeCookieHeader(std::string_view value) const
     }
     if (cookieViewPending_)
     {
-        // A second Cookie header: flush the pending view first so
-        // pairs from both headers end up in the map, in order.
         materializeCookies();
         parseCookieHeader(value);
         return;
@@ -845,6 +862,11 @@ bool HttpRequestImpl::addHeaderViewLine(std::string_view line)
     if (utils::ci_equals(fieldView, "cookie"))
     {
         storeCookieHeader(valueView);
+        // Also store as a regular header view: the Cookie header is a
+        // real request header, and filters/middleware reading it via
+        // getHeader("cookie")/headers()/findHeaderView("cookie") must
+        // see it (previously it vanished into the cookie parser only).
+        storeHeaderView(fieldView, valueView);
         return true;
     }
     const bool isContentLength = utils::ci_equals(fieldView, "content-length");
@@ -1013,6 +1035,10 @@ bool HttpRequestImpl::addHeader(std::string_view line)
     if (field.length() == 6 && field == "cookie")
     {
         storeCookieHeader(value);
+        // Same as the unmaterialized path: the raw Cookie header is
+        // also stored as a regular header (first wins on duplicates,
+        // matching findHeaderView/materializeHeaders semantics).
+        headers_.emplace(std::move(field), std::move(value));
     }
     else if (field == "content-length")
     {
@@ -1130,6 +1156,7 @@ void HttpRequestImpl::swap(HttpRequestImpl &that) noexcept
     swap(path_, that.path_);
     swap(originalPath_, that.originalPath_);
     swap(pathEncode_, that.pathEncode_);
+    swap(absoluteFormAuthority_, that.absoluteFormAuthority_);
     swap(query_, that.query_);
     swap(headers_, that.headers_);
     swap(headerViews_, that.headerViews_);
@@ -1433,8 +1460,6 @@ StreamDecompressStatus HttpRequestImpl::decompressBody()
     auto contentEncoding = findHeaderView("content-encoding");
     if (contentEncoding.empty() || contentEncoding == "identity")
     {
-        // Skip removal when absent: removeHeaderBy() materializes the
-        // header map, which would tax every request on this path.
         if (!contentEncoding.empty())
             removeHeaderBy("content-encoding");
         return StreamDecompressStatus::Ok;
@@ -1653,6 +1678,14 @@ StreamDecompressStatus HttpRequestImpl::decompressBodyGzip() noexcept
     {
         contentHolder = std::move(content_);
         compressed = contentHolder;
+    }
+    // zlib's uInt is 32 bits wide: a body above 4 GiB (only reachable
+    // with an absurd client_max_body_size) would truncate avail_in and
+    // corrupt or stall the inflate loop. Reject it up front instead of
+    // feeding zlib a silently truncated length.
+    if (compressed.size() > (std::numeric_limits<uInt>::max)())
+    {
+        return StreamDecompressStatus::TooLarge;
     }
 
     z_stream strm = {nullptr,

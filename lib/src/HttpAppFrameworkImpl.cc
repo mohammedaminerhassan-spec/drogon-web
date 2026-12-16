@@ -1372,6 +1372,25 @@ bool HttpAppFrameworkImpl::isWebSocketPermessageDeflateEnabled() const
 {
     return webSocketPermessageDeflateEnabled_;
 }
+
+HttpAppFramework &HttpAppFrameworkImpl::setWebSocketAllowedOrigins(
+    std::vector<std::string> origins)
+{
+    webSocketAllowedOrigins_ = std::move(origins);
+    return *this;
+}
+
+HttpAppFramework &HttpAppFrameworkImpl::setRejectMissingWebSocketOrigin(
+    bool reject)
+{
+    rejectMissingWebSocketOrigin_ = reject;
+    return *this;
+}
+
+bool HttpAppFrameworkImpl::isRejectMissingWebSocketOrigin() const
+{
+    return rejectMissingWebSocketOrigin_;
+}
 HttpAppFramework &HttpAppFrameworkImpl::registerNewConnectionAdvice(
     const std::function<bool(const ultrantor::InetAddress &,
                              const ultrantor::InetAddress &)> &advice)

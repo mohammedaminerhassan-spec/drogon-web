@@ -20,11 +20,6 @@ using namespace drogon;
 static constexpr size_t CRLF_LEN = 2;
 static constexpr size_t METHOD_MAX_LEN = 7;
 static constexpr size_t TRUNK_LEN_MAX_LEN = 16;
-// Compile the AVX2 body whenever the compiler can emit it via a
-// target attribute (GCC/Clang) or was explicitly told to (MSVC +
-// /arch:AVX2). Runtime CPUID dispatch inside decides whether it
-// actually runs, so a portable build no longer compiles the
-// detector but never uses it. Mirrors WebSocketConnectionImpl.cc.
 #if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
      defined(_M_IX86)) && \
     (defined(__GNUC__) || defined(__clang__) || defined(__AVX2__))
@@ -208,11 +203,6 @@ enum class LineScanResult
     kBareLf,
 };
 
-// Fused CRLF search + bare-LF validation in a single SWAR pass over
-// [begin + resumeOffset, end). Bytes before resumeOffset were
-// already proven clean by an earlier call for this line. On
-// kNeedMore, nextResume rechecks the final byte so a CRLF split
-// across fragments (buffer ending in '\r') is still found.
 static LineScanResult scanLineForCRLF(const char *begin,
                                       const char *end,
                                       size_t resumeOffset,
@@ -333,6 +323,38 @@ static bool isValidTrailerLine(std::string_view line)
     return true;
 }
 
+// Strips an optional ":port" suffix from a host/authority value
+// (bracket-aware for IPv6 literals) so "host", "host:80" and
+// "[::1]:443" compare on the hostname alone. An explicit port on one
+// side only is tolerated: the hostname is what matters for the
+// host-confusion cross-check.
+static std::string_view stripHostPort(std::string_view host)
+{
+    if (host.empty())
+        return host;
+    if (host.front() == '[')
+    {
+        const auto close = host.find(']');
+        if (close == std::string_view::npos)
+            return host;
+        const auto colon = host.find(':', close);
+        if (colon != std::string_view::npos)
+            return host.substr(0, colon);
+        return host;
+    }
+    const auto colon = host.rfind(':');
+    if (colon != std::string_view::npos)
+        return host.substr(0, colon);
+    return host;
+}
+
+static bool authorityMatchesHost(std::string_view authority,
+                                 std::string_view host)
+{
+    return drogon::utils::ci_equals(stripHostPort(authority),
+                                    stripHostPort(host));
+}
+
 HttpRequestParser::HttpRequestParser(const ultrantor::TcpConnectionPtr &connPtr)
     : status_(HttpRequestParseStatus::kExpectMethod),
       loop_(connPtr->getLoop()),
@@ -350,7 +372,19 @@ bool HttpRequestParser::processRequestLine(const char *begin, const char *end)
         const char *slash = std::find(start, space, '/');
         if (slash != start && slash + 1 < space && *(slash + 1) == '/')
         {
-            slash = std::find(slash + 2, space, '/');
+            // Absolute-form request target ("GET http://host/path").
+            // Capture the authority so the post-header stage can
+            // cross-check it against Host; previously it was silently
+            // discarded, which allowed proxy-chain host-confusion
+            // (the authority pointed at one host while Host/path named
+            // another). The authority is owned by the request.
+            const char *authorityBegin = slash + 2;
+            const char *authorityEnd = std::find(authorityBegin, space, '/');
+            request_->setAbsoluteFormAuthority(
+                std::string_view(authorityBegin,
+                                 static_cast<size_t>(authorityEnd -
+                                                     authorityBegin)));
+            slash = authorityEnd;
         }
         const char *question = std::find(slash, space, '?');
         for (const char *p = slash; p != space; ++p)
@@ -395,10 +429,6 @@ bool HttpRequestParser::processRequestLine(const char *begin, const char *end)
 void HttpRequestParser::recyclePooledRequest(HttpRequestImpl *p)
 {
     assert(loop_->isInLoopThread());
-    // Objects that carried a large body are dropped instead of
-    // retained: even after reset() shrink-to-fit, keeping up to
-    // kMaxPooledRequests such objects per connection pins the
-    // allocator arenas that served them.
     const bool retainable = p->content_.capacity() <= 64 * 1024;
     p->reset();
     if (retainable && requestsPool_.size() < kMaxPooledRequests)
@@ -631,6 +661,24 @@ int HttpRequestParser::parseRequestInternal(MsgBuffer *buf)
                 {
                     return -k400BadRequest;
                 }
+                // Absolute-form cross-check: the retained authority must
+                // agree with the Host header (case-insensitive,
+                // port-tolerant). A mismatch is host-confusion (or a
+                // broken proxy chain): reject instead of routing by path
+                // while ignoring the authority the client addressed.
+                // With no Host header there is nothing to conflict
+                // with (HTTP/1.0 absolute-form), so it is allowed.
+                const std::string &authority =
+                    request_->absoluteFormAuthority();
+                if (!authority.empty())
+                {
+                    const std::string_view host =
+                        request_->findHeaderView("host");
+                    if (!host.empty() && !authorityMatchesHost(authority, host))
+                    {
+                        return -k400BadRequest;
+                    }
+                }
                 auto len = request_->findHeaderView("content-length");
                 auto encode = request_->findHeaderView("transfer-encoding");
                 if (!len.empty() && !encode.empty())
@@ -694,8 +742,6 @@ int HttpRequestParser::parseRequestInternal(MsgBuffer *buf)
                         {
                             return -1;
                         }
-                        // Constant 25-byte interim response: no
-                        // response object or render allocation.
                         static constexpr char k100Http11[] =
                             "HTTP/1.1 100 Continue\r\n\r\n";
                         static constexpr char k100Http10[] =
@@ -880,9 +926,6 @@ int HttpRequestParser::parseRequestInternal(MsgBuffer *buf)
 
                 if (!request_->isStreamMode())
                 {
-                    // View-level mutation only: the public addHeader /
-                    // removeHeaderBy would materialize the header map
-                    // on every chunked request.
                     request_->setContentLengthHeaderView(
                         request_->realContentLength());
                     request_->removeHeaderView("transfer-encoding");
@@ -926,8 +969,6 @@ bool HttpRequestParser::pushResponseToPipeliningAt(uint64_t seq,
             return idx == 0;
         }
     }
-    // Stale/foreign sequence (should not happen): fall back to the
-    // linear scan rather than dropping the response.
     return pushResponseToPipelining(req, std::move(resp));
 }
 bool HttpRequestParser::pushResponseToPipelining(const HttpRequestPtr &req,

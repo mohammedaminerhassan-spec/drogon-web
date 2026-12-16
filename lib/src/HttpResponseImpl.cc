@@ -316,11 +316,6 @@ HttpResponsePtr HttpResponse::newFileResponse(
     }
     pbuf->pubseekoff(offset, std::ifstream::beg);
 
-    // Sendfile only above 200 KiB when enabled: small files are
-    // materialized below so body() returns their content (API
-    // contract); the kernel path avoids pread + copy for large
-    // files on the IO loop. (True fd-based sendfile without the
-    // /proc/self/fd pathname is transport-side work, Agent 1/2.)
     if (HttpAppFrameworkImpl::instance().useSendfile() &&
         length > 200 * 1024)
     {
@@ -432,8 +427,6 @@ static HttpResponsePtr makeFileResponseFromFdKnownSize(
         length = filesize - offset;
     }
     auto resp = std::make_shared<HttpResponseImpl>();
-    // Sendfile only above 200 KiB (see newFileResponse above):
-    // small files are materialized so body() returns content.
     if (HttpAppFrameworkImpl::instance().useSendfile() &&
         length > 200 * 1024)
     {
@@ -1140,7 +1133,11 @@ std::shared_ptr<ultrantor::MsgBuffer> HttpResponseImpl::renderToBuffer()
     LOG_TRACE << "response(no body):"
               << std::string_view{httpString->peek(),
                                   httpString->readableBytes()};
-    if (bodyPtr_)
+    // Same gate as the buffer overload and the iovec path: a 204/1xx
+    // (or any code where a body is not allowed) must not emit body
+    // bytes on the cached/expired>=0 path while the headers claim
+    // none.
+    if (bodyPtr_ && contentLengthIsAllowed())
         httpString->append(bodyPtr_->data(), bodyPtr_->length());
     if (expriedTime_ >= 0)
     {
@@ -1348,6 +1345,7 @@ void HttpResponseImpl::swap(HttpResponseImpl &that) noexcept
     swap(customStatusCode_, that.customStatusCode_);
     swap(statusCode_, that.statusCode_);
     swap(statusMessage_, that.statusMessage_);
+    swap(ownedStatusMessage_, that.ownedStatusMessage_);
     swap(creationDate_, that.creationDate_);
     swap(version_, that.version_);
     swap(closeConnection_, that.closeConnection_);
@@ -1390,6 +1388,9 @@ HttpResponseImpl::HttpResponseImpl(const HttpResponseImpl &other)
       customStatusCode_(other.customStatusCode_),
       statusCode_(other.statusCode_),
       statusMessage_(other.statusMessage_),
+      // Share ownership of a custom status message so the copied
+      // statusMessage_ view stays valid for the copy's lifetime.
+      ownedStatusMessage_(other.ownedStatusMessage_),
       creationDate_(other.creationDate_),
       version_(other.version_),
       closeConnection_(other.closeConnection_),
@@ -1432,6 +1433,7 @@ HttpResponseImpl &HttpResponseImpl::operator=(const HttpResponseImpl &other)
     customStatusCode_ = other.customStatusCode_;
     statusCode_ = other.statusCode_;
     statusMessage_ = other.statusMessage_;
+    ownedStatusMessage_ = other.ownedStatusMessage_;
     creationDate_ = other.creationDate_;
     version_ = other.version_;
     closeConnection_ = other.closeConnection_;
@@ -1523,6 +1525,7 @@ void HttpResponseImpl::clear()
     customStatusCode_ = -1;
     version_ = Version::kHttp11;
     statusMessage_ = std::string_view{};
+    ownedStatusMessage_.reset();
     closeConnection_ = false;
     closeConnectionSetByUser_ = false;
     passThrough_ = false;

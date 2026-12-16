@@ -247,12 +247,6 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
     std::shared_ptr<ultrantor::MsgBuffer> renderHeaderForHeadMethod();
     void renderHeaderForHeadMethod(ultrantor::MsgBuffer &buffer);
     void appendToIovecs(std::vector<ultrantor::IoSlice> &out);
-    // Stack-array variant: writes at most `capacity` slices (header
-    // rendered into iovHeaderBuffer_, then body) and returns the
-    // count. Returns 0 when the response needs the renderToBuffer()
-    // path (expired-cache, stream, or sendfile), leaving the caller
-    // to fall back to rendering. Slices reference members of this
-    // response and are valid only while it stays alive and unmodified.
     size_t appendToIovecs(ultrantor::IoSlice *out, size_t capacity);
     void clear() override;
 
@@ -585,7 +579,20 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
             LOG_ERROR << "Invalid characters in status message, ignored";
             return;
         }
-        statusMessage_ = std::string_view{message, messageLength};
+        if (messageLength != 0)
+        {
+            // Own the message: callers routinely pass temporary
+            // buffers and the response outlives this call, so a plain
+            // view into `message` would dangle by render time.
+            ownedStatusMessage_ =
+                std::make_shared<std::string>(message, messageLength);
+            statusMessage_ = *ownedStatusMessage_;
+        }
+        else
+        {
+            ownedStatusMessage_.reset();
+            statusMessage_ = std::string_view{};
+        }
     }
     void invalidateRenderCache()
     {
@@ -602,6 +609,11 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
     int customStatusCode_{-1};
     HttpStatusCode statusCode_{kUnknown};
     std::string_view statusMessage_;
+    // Owns the custom status message when setCustomStatusCode() was
+    // called with a transient buffer; statusMessage_ views into it.
+    // Null for the common case (statusMessage_ views the static
+    // string returned by statusCodeToString()).
+    std::shared_ptr<std::string> ownedStatusMessage_;
 
     ultrantor::Date creationDate_;
     Version version_{Version::kHttp11};

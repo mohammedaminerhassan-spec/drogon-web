@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -33,8 +34,6 @@ struct CompletedRecord
     std::string fingerprint;
     int status{0};
     std::string contentType;
-    // Shared immutable body: lookup/replay copies become refcount
-    // bumps instead of up-to-maxStoredBodyBytes string copies.
     std::shared_ptr<const std::string> body;
     std::vector<std::pair<std::string, std::string>> headers;
 };
@@ -74,6 +73,19 @@ std::shared_ptr<const IdempotencyFilter::Config> &configSlot()
 {
     static std::shared_ptr<const IdempotencyFilter::Config> slot;
     return slot;
+}
+
+// Fail-closed option, parsed from the plugin config key
+// "fail_closed_unauthenticated" (the Config struct lives in a public
+// header, so this knob is kept as file-static state). When true,
+// requests without an authenticated principal (no JWT subject /
+// tenant attribute) are rejected with 401 instead of being scoped by
+// remote address. Default false: address-scoped unauthenticated
+// callers keep working.
+std::atomic<bool> &failClosedUnauthenticated()
+{
+    static std::atomic<bool> flag{false};
+    return flag;
 }
 
 #if defined(__cpp_impl_coroutine)
@@ -126,13 +138,17 @@ CompletedRecord captureRecord(const HttpResponsePtr &resp,
     return record;
 }
 
-std::string principalScope(const HttpRequestPtr &req)
+std::string principalScope(const HttpRequestPtr &req, bool *hasPrincipal)
 {
     // Scope replay records to the authenticated principal and tenant when
     // earlier filters established them. Without this, one caller's cached
     // response body could be replayed to a different caller that guesses
-    // the same idempotency key.
+    // the same idempotency key. *hasPrincipal (when provided) reports
+    // whether any principal attribute was found; callers use it to fall
+    // back to remote-address scoping (or reject, in fail-closed mode).
     std::string out;
+    if (hasPrincipal != nullptr)
+        *hasPrincipal = false;
     try
     {
         auto attributes = req->attributes();
@@ -146,6 +162,8 @@ std::string principalScope(const HttpRequestPtr &req)
             {
                 out.append(" sub:");
                 out.append(subject);
+                if (hasPrincipal != nullptr)
+                    *hasPrincipal = true;
             }
         }
         if (attributes->find(std::string(kTenantIdAttribute)))
@@ -156,6 +174,8 @@ std::string principalScope(const HttpRequestPtr &req)
             {
                 out.append(" tenant:");
                 out.append(tenant);
+                if (hasPrincipal != nullptr)
+                    *hasPrincipal = true;
             }
         }
     }
@@ -165,13 +185,25 @@ std::string principalScope(const HttpRequestPtr &req)
     return out;
 }
 
-std::string scopedKey(const HttpRequestPtr &req, const std::string &key)
+std::string scopedKey(const HttpRequestPtr &req,
+                      const std::string &key,
+                      bool *hasPrincipal = nullptr)
 {
     const char *method = req->methodString();
     std::string scoped = method != nullptr ? method : "";
     scoped.push_back(' ');
     scoped.append(req->path());
-    scoped.append(principalScope(req));
+    scoped.append(principalScope(req, hasPrincipal));
+    if (hasPrincipal != nullptr && !*hasPrincipal)
+    {
+        // No authenticated principal: isolate the keyspace by the
+        // caller's remote address so one unauthenticated caller cannot
+        // replay another's cached response by guessing the same key.
+        // IP only: the port changes across reconnects and must not
+        // split a client's own records.
+        scoped.append(" ip:");
+        scoped.append(req->getPeerAddr().toIp());
+    }
     scoped.push_back(' ');
     scoped.append(key);
     return scoped;
@@ -218,8 +250,6 @@ LookupResult memoryLookup(MemoryStore &store, const std::string &key)
 {
     std::lock_guard<std::mutex> lock(store.mutex);
     LookupResult found;
-    // withValue copies only the (now shared-body) record metadata
-    // instead of the whole cached body.
     if (store.completed.withValue(
             key,
             [&found](const CompletedRecord &record) {
@@ -387,7 +417,18 @@ Task<HttpResponsePtr> IdempotencyFilter::invoke(
                                 "invalid_idempotency_key",
                                 "Idempotency-Key is too long");
     }
-    const std::string scope = scopedKey(req, key);
+    bool hasPrincipal = false;
+    const std::string scope = scopedKey(req, key, &hasPrincipal);
+    if (!hasPrincipal &&
+        failClosedUnauthenticated().load(std::memory_order_relaxed))
+    {
+        // Fail-closed mode: unauthenticated callers must not share an
+        // (address-scoped) keyspace at all.
+        co_return makeJsonError(k401Unauthorized,
+                                "unauthenticated_idempotency",
+                                "Idempotency-Key requires an authenticated "
+                                "principal");
+    }
     const std::string fingerprint = requestFingerprint(req);
     const std::string redisKey = std::string(kRedisKeyPrefix) + scope;
     auto *loop = ultrantor::EventLoop::getEventLoopOfCurrentThread();
@@ -584,8 +625,6 @@ void IdempotencyFilter::invoke(const HttpRequestPtr &req,
                                MiddlewareCallback &&mcb)
 {
     (void)req;
-    // Never silently pretend to deduplicate: say once, loudly, that this
-    // build cannot honor idempotency at all.
     static std::once_flag warnOnce;
     std::call_once(warnOnce, []() {
         LOG_WARN << "IdempotencyFilter: this build has no coroutine "
@@ -654,6 +693,11 @@ void Idempotency::initAndStart(const JsonValue &config)
     if (auto value = jsonString(cfg, "redis_client"))
         filterConfig.redisClientName = *value;
     IdempotencyFilter::setConfig(std::move(filterConfig));
+    // Fail-closed knob lives outside the Config struct (public header);
+    // see failClosedUnauthenticated() above.
+    failClosedUnauthenticated().store(
+        jsonBool(cfg, "fail_closed_unauthenticated", false),
+        std::memory_order_relaxed);
 }
 
 }

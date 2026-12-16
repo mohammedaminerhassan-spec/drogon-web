@@ -143,11 +143,6 @@ inline long double getHandlerArgumentValue<long double>(std::string &&p)
     return std::stold(p);
 }
 
-// Cursor-path conversion helpers. These replicate the std::stoi-family
-// contract used by the specializations above (leading whitespace is
-// skipped, a trailing suffix is ignored, invalid_argument when no
-// digits are present, out_of_range on overflow) without allocating a
-// std::string or throwing across the common case.
 inline const char *skipBinderSpace(const char *begin, const char *end)
 {
     while (begin < end &&
@@ -246,8 +241,6 @@ inline T parseBinderFloating(std::string_view p)
         if (*valueBegin == '+')
             ++valueBegin;
     }
-    // std::stof also accepts hex floats and inf/nan spellings, which
-    // std::from_chars does not; keep those on the legacy path.
     if (valueBegin >= end ||
         (*valueBegin >= 'a' && *valueBegin <= 'z') ||
         (*valueBegin >= 'A' && *valueBegin <= 'Z'))
@@ -286,8 +279,6 @@ inline T convertPathParameter(std::string_view p)
     }
     else
     {
-        // Single owning copy at final handler-argument conversion
-        // (specialized string path moves this into the argument).
         return getHandlerArgumentValue<T>(std::string(p.data(), p.size()));
     }
 }
@@ -299,10 +290,6 @@ class HttpBinderBase
         std::deque<std::string> &pathArguments,
         const HttpRequestPtr &req,
         std::function<void(const HttpResponsePtr &)> &&callback) = 0;
-    // Cursor-based entry point: implementations consume arguments by
-    // index from the request's routing parameter vector without
-    // copying it into a deque. The default implementation preserves
-    // compatibility for binders that only override handleHttpRequest.
     virtual void handleHttpRequestCursor(
         const std::vector<std::string> &pathArguments,
         const HttpRequestPtr &req,
@@ -312,10 +299,6 @@ class HttpBinderBase
                                                pathArguments.end());
         handleHttpRequest(dequeArguments, req, std::move(callback));
     }
-    // View-based cursor entry point: captures reference storage owned
-    // by the request (path/query strings). The default implementation
-    // materializes owning strings for binders that predate views;
-    // HttpBinder overrides it to convert views directly.
     virtual void handleHttpRequestCursorView(
         const std::vector<std::string_view> &pathArguments,
         const HttpRequestPtr &req,
@@ -366,8 +349,6 @@ class HttpBinder : public HttpBinderBase
         const HttpRequestPtr &req,
         std::function<void(const HttpResponsePtr &)> &&callback) override
     {
-        // Views into the deque elements: conversion inside run()
-        // happens synchronously, before the deque is cleared below.
         std::vector<std::string_view> arguments;
         arguments.reserve(pathArguments.size());
         for (const auto &arg : pathArguments)
@@ -548,43 +529,51 @@ class HttpBinder : public HttpBinderBase
         }
         else if constexpr (sizeof...(Values) == Boundary)
         {
+            // No binder-level exactly-once guard here: delivery is
+            // already exactly-once downstream (CallbackParamPack's
+            // response_.started guard in HttpServer::handleResponse, and
+            // the pending->started guard on the WebSocket path). The old
+            // per-request make_shared<atomic<bool>> plus capturing-lambda
+            // re-wrap cost two heap allocations on every single request.
+            // The fallback copy below preserves the exception-path
+            // behavior for handlers that move the callback out before
+            // throwing; a handler invoking the callback more than once
+            // is absorbed by the downstream guard (logged, second
+            // response dropped).
             if constexpr (!isCoroutine)
             {
-                auto answered = std::make_shared<std::atomic<bool>>(false);
-                auto guardedCallback =
-                    [callback, answered](const HttpResponsePtr &resp) {
-                        if (!answered->exchange(true))
-                            callback(resp);
-                    };
+                std::function<void(const HttpResponsePtr &)>
+                    exceptionFallback = callback;
                 try
                 {
                     if constexpr (isStreamHandler)
                     {
                         callFunction(req,
                                      createRequestStream(req),
-                                     guardedCallback,
+                                     std::move(callback),
                                      std::move(values)...);
                     }
                     else
                     {
                         callFunction(req,
-                                     guardedCallback,
+                                     std::move(callback),
                                      std::move(values)...);
                     }
                 }
                 catch (const std::exception &except)
                 {
-                    if (!answered->exchange(true))
-                        handleException(except, req, std::move(callback));
+                    if (exceptionFallback)
+                        handleException(except, req,
+                                        std::move(exceptionFallback));
                 }
                 catch (...)
                 {
-                    if (!answered->exchange(true))
+                    if (exceptionFallback)
                     {
                         handleException(std::runtime_error(
                                             "Unknown exception in handler"),
                                         req,
-                                        std::move(callback));
+                                        std::move(exceptionFallback));
                     }
                 }
             }
@@ -592,12 +581,9 @@ class HttpBinder : public HttpBinderBase
             else
             {
                 static_assert(!isStreamHandler);
-                auto answered = std::make_shared<std::atomic<bool>>(false);
-                std::function<void(const HttpResponsePtr &)> guardedCallback =
-                    [callback, answered](const HttpResponsePtr &resp) {
-                        if (!answered->exchange(true))
-                            callback(resp);
-                    };
+                // The coroutine's own `callback` parameter is never
+                // moved out by the body below (handlers receive copies),
+                // so the exception paths can use it directly.
                 [this](HttpRequestPtr req,
                        std::function<void(const HttpResponsePtr &)> callback,
                        Values &&...values) -> AsyncTask {
@@ -641,7 +627,7 @@ class HttpBinder : public HttpBinderBase
                                         std::move(callback));
                     }
                     co_return;
-                }(req, std::move(guardedCallback), std::move(values)...);
+                }(req, std::move(callback), std::move(values)...);
             }
 #endif
         }

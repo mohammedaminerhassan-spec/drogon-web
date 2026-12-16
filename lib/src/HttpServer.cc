@@ -59,9 +59,6 @@ static const std::shared_ptr<std::atomic<size_t>> &requestsInFlight()
 static constexpr size_t kDefaultPipeliningLimit = 100;
 static constexpr size_t kHttpHighWaterMarkBytes = 1024 * 1024;
 static constexpr size_t kLargeBodyForStreamingCompress = 64 * 1024;
-// Bodies at or above this size are compressed/decompressed on the
-// shared bounded executor when the work would otherwise run on an IO
-// loop thread; smaller bodies stay inline (executor hop not worth it).
 static constexpr size_t kOffloopCompressMinBytes = 16 * 1024;
 static size_t effectivePipeliningLimit()
 {
@@ -176,11 +173,29 @@ std::atomic<size_t> &rejectedPeersCount()
     static std::atomic<size_t> count{0};
     return count;
 }
+// Bound on the rejected-peer backstop table. Entries only cover the
+// window between accept-time rejection and the connection callback;
+// peers whose connection never reaches onConnection (or whose entry
+// is never consumed on the disconnect path) would otherwise grow the
+// table without limit under a per-IP connection flood. HttpConnectionLimit
+// keeps enforcing the same limits at onConnection regardless, so
+// dropping the table under sustained flood is safe: it repopulates as
+// new rejections arrive and the early-close backstop merely lags.
+static constexpr size_t kMaxRejectedPeers = 1024;
 void markRejectedPeer(const std::string &key)
 {
     std::lock_guard<std::mutex> lock(rejectedPeersMutex());
-    if (rejectedPeers().insert(key).second)
+    auto &peers = rejectedPeers();
+    if (peers.insert(key).second)
+    {
+        if (peers.size() > kMaxRejectedPeers)
+        {
+            peers.clear();
+            rejectedPeersCount().store(0, std::memory_order_relaxed);
+            peers.insert(key);
+        }
         rejectedPeersCount().fetch_add(1, std::memory_order_relaxed);
+    }
 }
 bool isRejectedPeer(const std::string &key)
 {
@@ -605,29 +620,50 @@ struct ThreadLocalPoolAllocator
     ThreadLocalPoolAllocator(const ThreadLocalPoolAllocator<U> &) noexcept
     {
     }
-    static std::vector<void *> &pool()
+    // Objects above this size never enter the pool (bounds the
+    // per-thread pooled footprint regardless of T).
+    static constexpr std::size_t kMaxPooledObjectBytes = 4096;
+    static constexpr std::size_t kMaxPooledObjects = 8;
+    struct PoolSlots
     {
-        thread_local std::vector<void *> p;
-        return p;
+        void *slots[kMaxPooledObjects];
+        uint32_t count{0};
+    };
+    static PoolSlots &pool()
+    {
+        // Trivially-destructible POD storage: no thread-exit
+        // destructor is registered, so a block deallocated after (or
+        // on a foreign thread relative to) the allocating thread's
+        // exit sequence can never touch a destroyed thread_local
+        // (the old std::vector pool made that UB). Blocks freed on a
+        // foreign thread migrate into that thread's pool; each
+        // thread's pool is bounded by the count/size caps above, so
+        // the migration is benign.
+        thread_local PoolSlots slots{};
+        return slots;
     }
     T *allocate(std::size_t n)
     {
         auto &p = pool();
-        if (!p.empty())
+        if (p.count > 0)
         {
-            void *mem = p.back();
-            p.pop_back();
+            void *mem = p.slots[--p.count];
             return static_cast<T *>(mem);
         }
         return static_cast<T *>(::operator new(n * sizeof(T)));
     }
     void deallocate(T *ptr, std::size_t)
     {
-        auto &p = pool();
-        if (p.size() < 8)
-            p.push_back(ptr);
-        else
-            ::operator delete(ptr);
+        if constexpr (sizeof(T) <= kMaxPooledObjectBytes)
+        {
+            auto &p = pool();
+            if (p.count < kMaxPooledObjects)
+            {
+                p.slots[p.count++] = ptr;
+                return;
+            }
+        }
+        ::operator delete(ptr);
     }
     template <typename U>
     struct rebind
@@ -667,14 +703,7 @@ struct CallbackParamPack
     std::shared_ptr<HttpRequestParser> requestParser_;
     bool isHeadMethod_;
     PendingResponse response_;
-    // Set by handleResponse() when the response completes during the
-    // synchronous onRequests dispatch window. Lives in the heap pack
-    // (replacing a raw pointer to a stack bool) so asynchronous
-    // completions can never dereference a returned frame.
     bool respondedSync_{false};
-    // Pipelining slot sequence assigned at push time; stable across
-    // deque pops. hasPipeliningSeq_ is false until the request has
-    // actually been queued.
     uint64_t pipeliningSeq_{0};
     bool hasPipeliningSeq_{false};
 };
@@ -708,16 +737,39 @@ void HttpServer::onRequests(
                     auto request = std::move(pending->request);
                     if (conn->connected())
                     {
-                        auto resp = HttpAppFrameworkImpl::instance()
-                                        .handleSessionForResponse(req, resp0);
+                        HttpResponsePtr resp = resp0;
+                        if (!resp)
+                        {
+                            // A handler answered with null: complete the
+                            // upgrade request with 500 instead of
+                            // dereferencing it below.
+                            LOG_ERROR << "Null response for websocket "
+                                         "upgrade request; answering 500";
+                            resp = HttpResponse::newHttpResponse(
+                                k500InternalServerError, CT_NONE);
+                        }
+                        resp = HttpAppFrameworkImpl::instance()
+                                   .handleSessionForResponse(req, resp);
                         AopAdvice::instance().passPreSendingAdvices(req, resp);
-                        if (resp->statusCode() == k101SwitchingProtocols)
+                        // The upgrade path bypasses sendResponse(): apply
+                        // the same version/close-connection adaptation the
+                        // normal path performs (an HTTP/1.0 client must
+                        // not see an HTTP/1.1 status line, and rejected
+                        // upgrades must actually close the connection).
+                        applyConnectionDecision(req, resp);
+                        const bool switching =
+                            resp->statusCode() == k101SwitchingProtocols;
+                        if (switching)
                         {
                             requestParser->setWebsockConnection(wsConn);
                         }
                         auto httpString =
                             ((HttpResponseImpl *)resp.get())->renderToBuffer();
                         conn->send(httpString);
+                        if (!switching && resp->ifCloseConnection())
+                        {
+                            conn->shutdown();
+                        }
                         COZ_PROGRESS
                     }
                 },
@@ -796,8 +848,6 @@ void HttpServer::onRequests(
             isHeadMethod);
         paramPack->pipeliningSeq_ = pipeliningSeq;
         paramPack->hasPipeliningSeq_ = hasPipeliningSeq;
-        // Kept alive locally so the synchronous-completion flag can
-        // be read after paramPack is moved into the callback below.
         auto packKeepAlive = paramPack;
 
         if (req == requestParser->requestImpl() &&
@@ -809,10 +859,6 @@ void HttpServer::onRequests(
 
         if (tryDecompressRequestOffloop(paramPack))
         {
-            // Decompression continues on a bounded worker; routing
-            // resumes on this loop from the completion callback. The
-            // request is queued into pipelining below (not yet
-            // respondedSync_).
         }
         else
         {
@@ -1117,7 +1163,13 @@ void HttpServer::httpRequestHandling(
     binderRef.handleRequest(
         req,
         [state](const HttpResponsePtr &resp) {
-            if (resp->expiredTime() >= 0 && resp->statusCode() != k404NotFound)
+            // A handler that calls back with a null response must not
+            // crash here: pass it through to the callback (handleResponse
+            // turns it into a synthesized 500 so the request's
+            // pipelining slot completes instead of stalling the
+            // connection).
+            if (resp && resp->expiredTime() >= 0 &&
+                resp->statusCode() != k404NotFound)
             {
                 static_cast<HttpResponseImpl *>(resp.get())->makeHeaderString();
                 auto loop = state->req->getLoop();
@@ -1180,6 +1232,58 @@ void HttpServer::websocketRequestRouting(
         callback(resp);
         return;
     }
+    // RFC 6455: clients must announce Sec-WebSocket-Version: 13. A
+    // missing or wrong version is rejected before any routing happens.
+    const auto wsVersion = req->findHeaderView("sec-websocket-version");
+    if (wsVersion.empty() || !drogon::utils::ci_equals(wsVersion, "13"))
+    {
+        LOG_WARN << "Rejecting websocket upgrade: bad Sec-WebSocket-Version";
+        auto resp = HttpResponse::newHttpResponse(k400BadRequest, CT_NONE);
+        resp->setCloseConnection(true);
+        callback(resp);
+        return;
+    }
+    // CSWSH hardening: browsers always send Origin on upgrade requests.
+    // When present it must match the configured allowlist (an empty
+    // allowlist disables origin enforcement, preserving the legacy
+    // behavior); when absent it is accepted unless
+    // rejectMissingWebSocketOrigin is set, because non-browser clients
+    // typically send no Origin and must keep working.
+    const auto origin = req->findHeaderView("origin");
+    if (origin.empty())
+    {
+        if (HttpAppFrameworkImpl::instance()
+                .isRejectMissingWebSocketOrigin())
+        {
+            LOG_WARN << "Rejecting websocket upgrade: missing Origin";
+            auto resp = HttpResponse::newHttpResponse(k403Forbidden, CT_NONE);
+            resp->setCloseConnection(true);
+            callback(resp);
+            return;
+        }
+    }
+    else
+    {
+        const auto &allowedOrigins =
+            HttpAppFrameworkImpl::instance().getWebSocketAllowedOrigins();
+        bool originAllowed = allowedOrigins.empty();
+        for (const auto &allowed : allowedOrigins)
+        {
+            if (drogon::utils::ci_equals(origin, allowed))
+            {
+                originAllowed = true;
+                break;
+            }
+        }
+        if (!originAllowed)
+        {
+            LOG_WARN << "Rejecting websocket upgrade: Origin not allowed";
+            auto resp = HttpResponse::newHttpResponse(k403Forbidden, CT_NONE);
+            resp->setCloseConnection(true);
+            callback(resp);
+            return;
+        }
+    }
 
     RouteResult result = HttpControllersRouter::instance().routeWs(req);
 
@@ -1232,9 +1336,6 @@ void HttpServer::websocketRequestHandling(
         ->handleNewConnection(request, wsConn);
 }
 
-// Mirrors the gating inside getCompressedResponse() (same encoding
-// priority br > zstd > gzip) without doing any compression work, so
-// handleResponse can decide whether the job is worth offloading.
 static bool compressionOffloopApplicable(const HttpRequestImplPtr &req,
                                          const HttpResponsePtr &response,
                                          bool isHeadMethod)
@@ -1288,6 +1389,26 @@ void HttpServer::finishResponseOnLoop(
         sendResponses(conn, responseBuffer, requestParser->getBuffer());
         responseBuffer.clear();
     }
+    else
+    {
+        sendPipeliningMismatchError(conn);
+    }
+}
+
+void HttpServer::sendPipeliningMismatchError(
+    const TcpConnectionPtr &conn)
+{
+    // A response could not be matched to a pipelining slot (stale or
+    // foreign sequence): the slot would otherwise never complete and
+    // head-of-line block every later response on this keep-alive
+    // connection. Answer with 500 and close: the pipelining state is
+    // corrupted, so keep-alive is no longer safe.
+    LOG_ERROR << "Response matched no pipelining slot; sending 500 and "
+              << "closing the connection";
+    auto resp = HttpResponse::newHttpResponse(k500InternalServerError,
+                                              CT_NONE);
+    resp->setCloseConnection(true);
+    sendResponse(conn, resp, false);
 }
 
 void HttpServer::handleResponse(
@@ -1300,24 +1421,39 @@ void HttpServer::handleResponse(
     auto &loopFlagPtr = paramPack->loopFlag_;
     const bool isHeadMethod = paramPack->isHeadMethod_;
 
-    if (!response)
-        return;
-
     if (paramPack->response_.started.exchange(true, std::memory_order_acq_rel))
     {
         LOG_ERROR << "Sending more than 1 response for request. "
                      "Ignoring later response";
         return;
     }
+    HttpResponsePtr finalResponse = response;
+    if (!finalResponse)
+    {
+        // A handler (or custom error handler) invoked the callback with
+        // a null response. Complete the slot with a synthesized 500
+        // instead of returning early: the request may already be queued
+        // into the pipelining deque, and an unresolved slot head-of-line
+        // blocks every later response on this keep-alive connection
+        // until the idle timeout.
+        LOG_ERROR << "Null response for request " << req->methodString()
+                  << " " << req->path() << "; answering 500";
+        finalResponse =
+            HttpResponse::newHttpResponse(k500InternalServerError, CT_NONE);
+    }
     if (!conn->connected())
     {
         auto pending = std::move(paramPack->response_.request);
+        // Terminal: the connection is gone. Mark the pack so onRequests
+        // does not queue this request into the pipelining deque (its
+        // slot could never complete).
+        paramPack->respondedSync_ = true;
         return;
     }
 
     auto resp =
         HttpAppFrameworkImpl::instance().handleSessionForResponse(req,
-                                                                  response);
+                                                                  finalResponse);
     applyConnectionDecision(req, resp);
     AopAdvice::instance().passPreSendingAdvices(req, resp);
 
@@ -1340,8 +1476,6 @@ void HttpServer::handleResponse(
                                    });
         if (submitted)
             return;
-        // Executor overloaded: serve the response uncompressed
-        // (always correct) instead of compressing on this loop.
     }
     else
     {
@@ -1373,6 +1507,13 @@ void HttpServer::handleResponse(
                 sendResponses(conn, responseBuffer, requestParser->getBuffer());
                 responseBuffer.clear();
             }
+        }
+        else
+        {
+            // The response matched no pipelining slot: completing it
+            // with a 500 + close beats dropping it and stalling the
+            // connection behind a slot that can never resolve.
+            sendPipeliningMismatchError(conn);
         }
     }
     else
@@ -1450,9 +1591,6 @@ static std::size_t chunkingCallback(
     }
     pBuffer[nHeaderSize + nDataSize] = '\r';
     pBuffer[nHeaderSize + nDataSize + 1] = '\n';
-    // Zero-padded hex chunk size, written least-significant digit
-    // first into the reserved header field (width was sized by
-    // neededDigits above). No snprintf format parsing per chunk.
     static constexpr char hexDigits[] = "0123456789abcdef";
     size_t hexValue = nDataSize;
     for (size_t i = nHeaderSize - 2; i-- > 0;)
@@ -1469,11 +1607,6 @@ static std::size_t chunkingCallback(
     return nHeaderSize + nDataSize + 2;
 }
 
-// Attempts the zero-copy gather send (header + body slices) with a
-// stack array instead of a heap vector. Slices are consumed
-// synchronously by sendv(), and they reference the response's own
-// header/body storage, which the caller keeps alive for the call.
-// Returns false when the response needs the renderToBuffer() path.
 static bool trySendResponseSlices(const TcpConnectionPtr &conn,
                                   HttpResponseImpl *respImplPtr)
 {
@@ -1507,7 +1640,19 @@ void HttpServer::sendResponse(const TcpConnectionPtr &conn,
             conn->send(httpString);
         }
         if (!respImplPtr->contentLengthIsAllowed())
+        {
+            // 1xx/204: nothing streams after the head. Still honor the
+            // close-connection decision: the shutdown at the end of this
+            // function would otherwise be skipped, holding the fd until
+            // the idle timeout for a 204/304-style answer to a
+            // Connection: close request.
+            if (response->ifCloseConnection())
+            {
+                conn->shutdown();
+                COZ_PROGRESS
+            }
             return;
+        }
         auto &asyncStreamCallback = respImplPtr->asyncStreamCallback();
         if (asyncStreamCallback)
         {
@@ -1607,7 +1752,24 @@ void HttpServer::sendResponses(
         {
             respImplPtr->renderToBuffer(buffer);
             if (!respImplPtr->contentLengthIsAllowed())
+            {
+                // Same close-connection hazard as sendResponse(): the
+                // ifCloseConnection() check below would be skipped by a
+                // bare continue, leaving the fd open after a
+                // Connection: close answer.
+                if (respImplPtr->ifCloseConnection())
+                {
+                    if (buffer.readableBytes() > 0)
+                    {
+                        conn->send(buffer);
+                        buffer.retrieveAll();
+                        COZ_PROGRESS
+                    }
+                    conn->shutdown();
+                    return;
+                }
                 continue;
+            }
             auto &asyncStreamCallback = respImplPtr->asyncStreamCallback();
             if (asyncStreamCallback)
             {
@@ -1767,8 +1929,6 @@ bool HttpServer::tryDecompressRequestOffloop(
         [paramPack, loop]() mutable {
             const auto status = paramPack->req_->decompressBody();
             loop->queueInLoop([paramPack, status]() mutable {
-                // Completion state lives in the heap pack; there is
-                // no stack pointer to clear after onRequests returns.
                 if (status == StreamDecompressStatus::Ok)
                 {
                     onHttpRequest(
@@ -1868,9 +2028,6 @@ static inline void applyConnectionDecision(const HttpRequestImplPtr &req,
     {
         if (resp.use_count() == 1)
         {
-            // Sole owner: adapt in place instead of deep-copying the
-            // header/cookie maps. Cache-held responses have a second
-            // reference and still take the copy path below.
             implPtr->setExpiredTime(-1);
         }
         else
@@ -2006,18 +2163,24 @@ void HttpServer::onHttp2Request(
     auto wrappedCallback =
         [pending, callback = std::move(callback), req, isHeadMethod](
             const HttpResponsePtr &response) mutable {
-            if (!response)
+            HttpResponsePtr finalResponse = response;
+            if (!finalResponse)
             {
-                return;
+                // Never leave the stream unresolved: a null response
+                // would hang the HTTP/2 stream until client timeout.
+                LOG_ERROR << "Null response for HTTP/2 request; "
+                          << "answering 500";
+                finalResponse = HttpResponse::newHttpResponse(
+                    k500InternalServerError, CT_NONE);
             }
-            const int status = static_cast<int>(response->statusCode());
+            const int status = static_cast<int>(finalResponse->statusCode());
             if (status >= 100 && status < 200)
             {
-                callback(response);
+                callback(finalResponse);
                 return;
             }
             auto resp = HttpAppFrameworkImpl::instance()
-                            .handleSessionForResponse(req, response);
+                            .handleSessionForResponse(req, finalResponse);
             AopAdvice::instance().passPreSendingAdvices(req, resp);
             auto finalResp = getCompressedResponse(req, resp, isHeadMethod);
             callback(finalResp);

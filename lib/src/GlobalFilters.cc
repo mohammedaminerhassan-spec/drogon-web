@@ -8,6 +8,42 @@
 
 using namespace drogon::plugin;
 
+namespace
+{
+// Characters that make an exempt pattern a real regex rather than a
+// plain path. Patterns without any of these match exactly their own
+// literal text under regex_match(), so they can be answered with a
+// plain string comparison instead of running std::regex per request
+// (the SecureSSLRedirector fast-path pattern).
+bool hasRegexMetaChars(std::string_view pattern) noexcept
+{
+    for (const char c : pattern)
+    {
+        switch (c)
+        {
+            case '.':
+            case '^':
+            case '$':
+            case '*':
+            case '+':
+            case '?':
+            case '(':
+            case ')':
+            case '[':
+            case ']':
+            case '{':
+            case '}':
+            case '|':
+            case '\\':
+                return true;
+            default:
+                break;
+        }
+    }
+    return false;
+}
+}
+
 void GlobalFilters::initAndStart(const JsonValue &config)
 {
     if (config.isMember("filters") && config["filters"].isArray())
@@ -26,11 +62,6 @@ void GlobalFilters::initAndStart(const JsonValue &config)
                 }
                 else
                 {
-                    // Fail startup loudly: silently skipping a named
-                    // security filter (for example a typo in
-                    // "JwtAuthFilter") would run the app unprotected.
-                    // Plugin initialization does not catch exceptions,
-                    // so this aborts startup with a clear message.
                     throw std::runtime_error(
                         "GlobalFilters: filter '" + filter.asString() +
                         "' not found; check the filter class name");
@@ -38,6 +69,13 @@ void GlobalFilters::initAndStart(const JsonValue &config)
             }
         }
     }
+    // Plain (meta-char-free) exempt patterns are answered with exact
+    // string comparisons captured by the advice closure below, so the
+    // common configuration never runs std::regex per request. The
+    // compiled alternation keeps every pattern, so semantics are
+    // unchanged: the fast path can only answer earlier, never
+    // differently.
+    std::vector<std::string> plainExempts;
     if (config.isMember("exempt"))
     {
         auto exempt = config["exempt"];
@@ -48,7 +86,10 @@ void GlobalFilters::initAndStart(const JsonValue &config)
             {
                 if (ex.isString())
                 {
-                    regexStr.append("(").append(ex.asString()).append(")|");
+                    const std::string pattern = ex.asString();
+                    if (!hasRegexMetaChars(pattern))
+                        plainExempts.push_back(pattern);
+                    regexStr.append("(").append(pattern).append(")|");
                 }
                 else
                 {
@@ -64,7 +105,10 @@ void GlobalFilters::initAndStart(const JsonValue &config)
         }
         else if (exempt.isString())
         {
-            exemptPegex_ = std::regex(exempt.asString());
+            const std::string pattern = exempt.asString();
+            if (!hasRegexMetaChars(pattern))
+                plainExempts.push_back(pattern);
+            exemptPegex_ = std::regex(pattern);
             regexFlag_ = true;
         }
         else
@@ -74,18 +118,27 @@ void GlobalFilters::initAndStart(const JsonValue &config)
     }
     std::weak_ptr<GlobalFilters> weakPtr = shared_from_this();
     drogon::app().registerPreRoutingAdvice(
-        [weakPtr](const drogon::HttpRequestPtr &req,
-                  drogon::AdviceCallback &&acb,
-                  drogon::AdviceChainCallback &&accb) {
+        [weakPtr, plainExempts](const drogon::HttpRequestPtr &req,
+                                drogon::AdviceCallback &&acb,
+                                drogon::AdviceChainCallback &&accb) {
             auto thisPtr = weakPtr.lock();
             if (!thisPtr)
             {
                 accb();
                 return;
             }
+            const std::string &path = req->path();
+            for (const auto &plain : plainExempts)
+            {
+                if (path == plain)
+                {
+                    accb();
+                    return;
+                }
+            }
             if (thisPtr->regexFlag_)
             {
-                if (std::regex_match(req->path(), thisPtr->exemptPegex_))
+                if (std::regex_match(path, thisPtr->exemptPegex_))
                 {
                     accb();
                     return;

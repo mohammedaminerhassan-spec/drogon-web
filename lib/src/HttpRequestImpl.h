@@ -85,6 +85,7 @@ class HttpRequestImpl : public HttpRequest
         if (originalPath_.capacity() > 65536)
             std::string().swap(originalPath_);
         pathEncode_ = true;
+        absoluteFormAuthority_.clear();
         matchedPathPattern_ = "";
         query_.clear();
         if (query_.capacity() > 65536)
@@ -186,10 +187,6 @@ class HttpRequestImpl : public HttpRequest
 
     const std::vector<std::string> &getRoutingParameters() const override
     {
-        // Lazily materialize the owning storage from the view-based
-        // captures on first public-API access; the binder hot path
-        // consumes routingParameterViews() directly and never pays
-        // for these copies.
         if (routingViewsPending_)
         {
             routingParams_.clear();
@@ -208,9 +205,6 @@ class HttpRequestImpl : public HttpRequest
         routingViewsPending_ = false;
     }
 
-    // Internal view-based capture storage used by the router/binder
-    // hot path. Views reference path_/query values owned by this
-    // request and stay valid until reset()/swap().
     void setRoutingParameterViews(std::vector<std::string_view> &&views)
     {
         routingParamViews_ = std::move(views);
@@ -236,6 +230,22 @@ class HttpRequestImpl : public HttpRequest
     void setPathEncode(bool pathEncode) override
     {
         pathEncode_ = pathEncode;
+    }
+
+    // Absolute-form request target ("GET http://host/path HTTP/1.1"):
+    // retains the authority component so the post-header Host
+    // cross-check can reject host-confusion (authority vs Host
+    // mismatch) instead of silently discarding the authority. Empty
+    // for origin-form targets. Set by the request parser; the value is
+    // owned by this request (the parse buffer does not outlive the
+    // request line).
+    void setAbsoluteFormAuthority(std::string_view authority)
+    {
+        absoluteFormAuthority_.assign(authority.data(), authority.size());
+    }
+    const std::string &absoluteFormAuthority() const
+    {
+        return absoluteFormAuthority_;
     }
 
     const SafeStringMap<std::string> &parameters() const override
@@ -385,16 +395,8 @@ class HttpRequestImpl : public HttpRequest
 
     bool addHeader(std::string_view line);
 
-    // View-based counterpart of addHeader(field, value) for
-    // protocol-ingestion paths (HTTP/2, HTTP/3 pseudo-headers):
-    // stores arena copies and keeps the request on the unmaterialized
-    // view path. Duplicate fields replace the existing value, exactly
-    // like the public addHeader overloads.
     void addHeaderView(std::string_view field, std::string_view value);
 
-    // Parser-internal view mutation for the chunked-transfer finish
-    // path: updates the arena views (or the materialized map when it
-    // is already authoritative) without forcing materialization.
     void setContentLengthHeaderView(size_t length);
     void removeHeaderView(std::string_view lowerField);
 
@@ -435,11 +437,6 @@ class HttpRequestImpl : public HttpRequest
         return defaultVal;
     }
 
-    // Zero-copy header lookup for framework hot paths: searches the
-    // arena-backed views (or the materialized map) without building
-    // the map. Key matching is case-insensitive. Returns an empty
-    // view when the header is absent or present with an empty value,
-    // mirroring getHeaderBy.
     std::string_view findHeaderView(std::string_view lowerField) const;
 
     const std::string &getCookie(const std::string &field) const override
@@ -799,6 +796,10 @@ class HttpRequestImpl : public HttpRequest
     std::string path_;
     std::string originalPath_;
     bool pathEncode_{true};
+    // Authority component of an absolute-form request target, retained
+    // for the Host cross-check (see setAbsoluteFormAuthority). Empty
+    // for origin-form targets.
+    std::string absoluteFormAuthority_;
     std::string_view matchedPathPattern_{""};
     std::string query_;
     struct HeaderView
@@ -807,15 +808,9 @@ class HttpRequestImpl : public HttpRequest
         std::string_view value;
         uint32_t hash{0};
     };
-    // Parsed headers live in arena-backed views (name lowercased at
-    // parse time) until materializeHeaders() builds headers_ from
-    // them. headersMaterialized_ is true once headers_ is authoritative.
     mutable SafeStringMap<std::string> headers_;
     mutable std::vector<HeaderView> headerViews_;
     mutable bool headersMaterialized_{false};
-    // Cookies are parsed lazily from the arena-copied Cookie header
-    // view, mirroring the header-view design: requests that never
-    // read cookies (the common case) pay no map insertions.
     mutable SafeStringMap<std::string> cookies_;
     mutable std::string_view cookieHeaderView_{};
     mutable bool cookieViewPending_{false};

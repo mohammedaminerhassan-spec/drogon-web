@@ -12,88 +12,129 @@ namespace drogon
 {
 namespace middlewares_function
 {
+namespace
+{
+// Shared per-request state for the filter chain: the continuation
+// callback plus its exactly-once flag in ONE allocation (previously
+// the callback shared_ptr plus a make_shared<atomic<bool>> per filter
+// per request). The flag preserves the old guard semantics: a filter
+// that answers (or chains) and then throws must not deliver a second
+// response from the catch path.
+struct FilterChainContext
+{
+    std::atomic<bool> answered{false};
+    std::function<void(const HttpResponsePtr &)> callback;
+};
+
+// Shared per-middleware state: the outer callback plus its
+// exactly-once flag in ONE allocation (previously the callback copy
+// plus a make_shared<atomic<bool>> per middleware per request). The
+// gate keeps the outer callback alive for the exception path (the
+// original is moved into invoke(), so a throwing middleware would
+// otherwise leave nothing callable).
+struct MiddlewareGate
+{
+    std::atomic<bool> answered{false};
+    std::function<void(const HttpResponsePtr &)> outer;
+};
+
+// Exception path of passMiddlewareChains: exactly-once guarded by the
+// gate, then the outer callback is invoked unconditionally (the guard
+// was just flipped here, mirroring the previous failWithException
+// lambda).
+void failMiddlewareWithException(const std::shared_ptr<MiddlewareGate> &gate,
+                                 const HttpRequestImplPtr &req,
+                                 const std::exception &e)
+{
+    if (gate->answered.exchange(true))
+        return;
+    internal::handleException(
+        e,
+        req,
+        [gate](const HttpResponsePtr &resp) {
+            gate->outer(resp);
+        });
+}
+}
+
 static void doFilterChains(
     const std::vector<std::shared_ptr<HttpFilterBase>> &filters,
     size_t index,
     const HttpRequestImplPtr &req,
-    std::shared_ptr<const std::function<void(const HttpResponsePtr &)>>
-        &&callbackPtr)
+    std::shared_ptr<FilterChainContext> &&context)
 {
     if (index < filters.size())
     {
         auto &filter = filters[index];
-        // Exactly-once guard: a filter that answers (or chains) and then
-        // throws must not deliver a second response from the catch path.
-        auto answered = std::make_shared<std::atomic<bool>>(false);
         try
         {
             filter->doFilter(
                 req,
-                [callbackPtr, answered](const HttpResponsePtr &resp) {
-                    if (!answered->exchange(true))
-                        (*callbackPtr)(resp);
+                [context](const HttpResponsePtr &resp) {
+                    if (!context->answered.exchange(true))
+                        context->callback(resp);
                 },
-                [index, req, callbackPtr, &filters, answered]() mutable {
-                    if (answered->exchange(true))
+                [index, req, context, &filters]() mutable {
+                    if (context->answered.exchange(true))
                         return;
                     auto ioLoop = req->getLoop();
-                if (ioLoop && !ioLoop->isInLoopThread())
-                {
-                    // The queued continuation must own the chain:
-                    // copying the vector here allocates only on this
-                    // off-loop hop and keeps it alive until it runs.
-                    auto filtersCopy =
-                        std::make_shared<const std::vector<
-                            std::shared_ptr<HttpFilterBase>>>(filters);
-                    ioLoop->queueInLoop(
-                        [filtersCopy,
-                         index,
-                         req,
-                         callbackPtr = std::move(callbackPtr)]() mutable {
-                            doFilterChains(*filtersCopy,
-                                           index + 1,
-                                           req,
-                                           std::move(callbackPtr));
-                        });
-                }
-                else
-                {
-                    doFilterChains(filters,
-                                   index + 1,
-                                   req,
-                                   std::move(callbackPtr));
-                }
+                    if (ioLoop && !ioLoop->isInLoopThread())
+                    {
+                        // The queued continuation must own the chain:
+                        // copying the vector here allocates only on this
+                        // off-loop hop and keeps it alive until it runs.
+                        auto filtersCopy =
+                            std::make_shared<const std::vector<
+                                std::shared_ptr<HttpFilterBase>>>(filters);
+                        ioLoop->queueInLoop(
+                            [filtersCopy,
+                             index,
+                             req,
+                             context = std::move(context)]() mutable {
+                                doFilterChains(*filtersCopy,
+                                               index + 1,
+                                               req,
+                                               std::move(context));
+                            });
+                    }
+                    else
+                    {
+                        doFilterChains(filters,
+                                       index + 1,
+                                       req,
+                                       std::move(context));
+                    }
                 });
         }
         catch (const std::exception &e)
         {
-            if (!answered->exchange(true))
+            if (!context->answered.exchange(true))
             {
                 internal::handleException(
                     e,
                     req,
-                    [callbackPtr](const HttpResponsePtr &resp) {
-                        (*callbackPtr)(resp);
+                    [context](const HttpResponsePtr &resp) {
+                        context->callback(resp);
                     });
             }
         }
         catch (...)
         {
-            if (!answered->exchange(true))
+            if (!context->answered.exchange(true))
             {
                 internal::handleException(
                     std::runtime_error(
                         "Unknown non-standard exception in filter"),
                     req,
-                    [callbackPtr](const HttpResponsePtr &resp) {
-                        (*callbackPtr)(resp);
+                    [context](const HttpResponsePtr &resp) {
+                        context->callback(resp);
                     });
             }
         }
     }
     else
     {
-        (*callbackPtr)(nullptr);
+        context->callback(nullptr);
     }
 }
 
@@ -101,10 +142,11 @@ void doFilters(const std::vector<std::shared_ptr<HttpFilterBase>> &filters,
                const HttpRequestImplPtr &req,
                std::function<void(const HttpResponsePtr &)> &&callback)
 {
-    auto callbackPtr =
-        std::make_shared<std::decay_t<decltype(callback)>>(std::move(callback));
-    doFilterChains(filters, 0, req, std::move(callbackPtr));
+    auto context = std::make_shared<FilterChainContext>();
+    context->callback = std::move(callback);
+    doFilterChains(filters, 0, req, std::move(context));
 }
+
 static void passMiddlewareChains(
     const std::vector<std::shared_ptr<HttpMiddlewareBase>> &middlewares,
     size_t index,
@@ -116,81 +158,65 @@ static void passMiddlewareChains(
     if (index < middlewares.size())
     {
         auto &middleware = middlewares[index];
-        // Keep a copy of the outer callback for the exception path: the
-        // original is moved into invoke(), so a throwing middleware
-        // would otherwise leave nothing callable. The answered flag
-        // makes the outer callback exactly-once across both paths.
-        auto outerCallbackCopy = outerCallback;
-        auto answered = std::make_shared<std::atomic<bool>>(false);
-        std::function<void(const HttpResponsePtr &)> guardedOuter =
-            [outerCallbackCopy, answered](const HttpResponsePtr &resp) {
-                if (!answered->exchange(true))
-                    outerCallbackCopy(resp);
-            };
-        auto failWithException =
-            [answered, outerCallbackCopy, req](const std::exception &e) {
-                if (answered->exchange(true))
-                    return;
-                internal::handleException(
-                    e,
-                    req,
-                    [outerCopy = outerCallbackCopy](
-                        const HttpResponsePtr &resp) {
-                        outerCopy(resp);
-                    });
-            };
+        auto gate = std::make_shared<MiddlewareGate>();
+        gate->outer = std::move(outerCallback);
         try
         {
             middleware->invoke(
                 req,
-            [index,
-             req,
-             innermostHandler = std::move(innermostHandler),
-             &middlewares](std::function<void(const HttpResponsePtr &)>
-                               &&userPostCb) mutable {
-                auto ioLoop = req->getLoop();
-                if (ioLoop && !ioLoop->isInLoopThread())
-                {
-                    // Own the chain for the queued continuation; the
-                    // copy only happens on this off-loop hop.
-                    auto middlewaresCopy =
-                        std::make_shared<const std::vector<
-                            std::shared_ptr<HttpMiddlewareBase>>>(
-                            middlewares);
-                    ioLoop->queueInLoop(
-                        [middlewaresCopy,
-                         index,
-                         req,
-                         innermostHandler = std::move(innermostHandler),
-                         userPostCb = std::move(userPostCb)]() mutable {
-                            passMiddlewareChains(*middlewaresCopy,
-                                                 index + 1,
-                                                 req,
-                                                 std::move(userPostCb),
-                                                 std::move(innermostHandler)
-
-                            );
-                        });
-                }
-                else
-                {
-                    passMiddlewareChains(middlewares,
-                                         index + 1,
-                                         req,
-                                         std::move(userPostCb),
-                                         std::move(innermostHandler));
-                }
+                [index,
+                 req,
+                 innermostHandler = std::move(innermostHandler),
+                 &middlewares](std::function<void(const HttpResponsePtr &)>
+                                   &&userPostCb) mutable {
+                    auto ioLoop = req->getLoop();
+                    if (ioLoop && !ioLoop->isInLoopThread())
+                    {
+                        // Own the chain for the queued continuation; the
+                        // copy only happens on this off-loop hop.
+                        auto middlewaresCopy =
+                            std::make_shared<const std::vector<
+                                std::shared_ptr<HttpMiddlewareBase>>>(
+                                middlewares);
+                        ioLoop->queueInLoop(
+                            [middlewaresCopy,
+                             index,
+                             req,
+                             innermostHandler = std::move(innermostHandler),
+                             userPostCb = std::move(userPostCb)]() mutable {
+                                passMiddlewareChains(*middlewaresCopy,
+                                                     index + 1,
+                                                     req,
+                                                     std::move(userPostCb),
+                                                     std::move(
+                                                         innermostHandler));
+                            });
+                    }
+                    else
+                    {
+                        passMiddlewareChains(middlewares,
+                                             index + 1,
+                                             req,
+                                             std::move(userPostCb),
+                                             std::move(innermostHandler));
+                    }
                 },
-                std::move(guardedOuter));
+                [gate](const HttpResponsePtr &resp) {
+                    if (!gate->answered.exchange(true))
+                        gate->outer(resp);
+                });
         }
         catch (const std::exception &e)
         {
-            failWithException(e);
+            failMiddlewareWithException(gate, req, e);
         }
         catch (...)
         {
-            failWithException(std::runtime_error(
-                "Unknown non-standard exception in middleware"));
+            failMiddlewareWithException(gate,
+                                        req,
+                                        std::runtime_error(
+                                            "Unknown non-standard exception "
+                                            "in middleware"));
         }
     }
     else

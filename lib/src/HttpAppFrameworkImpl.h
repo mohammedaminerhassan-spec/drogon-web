@@ -719,6 +719,15 @@ class HttpAppFrameworkImpl final : public HttpAppFramework
     HttpAppFramework &setWebSocketPermessageDeflateEnabled(
         bool enabled) override;
     bool isWebSocketPermessageDeflateEnabled() const override;
+    HttpAppFramework &setWebSocketAllowedOrigins(
+        std::vector<std::string> origins) override;
+    const std::vector<std::string> &getWebSocketAllowedOrigins() const override
+    {
+        return webSocketAllowedOrigins_;
+    }
+    HttpAppFramework &setRejectMissingWebSocketOrigin(
+        bool reject) override;
+    bool isRejectMissingWebSocketOrigin() const override;
 
   private:
     void drainRequests();
@@ -826,6 +835,10 @@ class HttpAppFrameworkImpl final : public HttpAppFramework
     size_t http2MaxConcurrentStreams_{100};
     size_t http2MaxRetainedBytes_{0};
     bool webSocketPermessageDeflateEnabled_{false};
+    // CSWSH hardening: empty allowlist = no origin enforcement
+    // (legacy behavior); see setWebSocketAllowedOrigins.
+    std::vector<std::string> webSocketAllowedOrigins_;
+    bool rejectMissingWebSocketOrigin_{false};
 };
 
 }

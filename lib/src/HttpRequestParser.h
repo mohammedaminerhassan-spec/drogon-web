@@ -60,9 +60,6 @@ class HttpRequestParser : public ultrantor::NonCopyable,
     {
         websockConnPtr_ = conn;
     }
-    // Returns a stable sequence number for the new slot; completion
-    // via pushResponseToPipeliningAt(seq, ...) is O(1) (indices into
-    // the deque shift as fronts pop, sequences do not).
     uint64_t pushRequestToPipelining(const HttpRequestPtr &, bool isHeadMethod);
     bool pushResponseToPipelining(const HttpRequestPtr &, HttpResponsePtr);
     bool pushResponseToPipeliningAt(uint64_t seq,
@@ -124,7 +121,14 @@ class HttpRequestParser : public ultrantor::NonCopyable,
     }
 
   private:
-    static constexpr size_t kMaxPooledRequests = 64;
+    // Per-connection pool cap. Each pooled request pins its body
+    // buffer (up to the 64 KiB retain threshold in
+    // recyclePooledRequest) plus its arena blocks (up to the arena's
+    // maxRetainedBytes), so a large cap multiplied by concurrent busy
+    // keep-alive connections pinned several MB each. 8 covers typical
+    // pipelining bursts while keeping the hot-path reuse benefit;
+    // larger bursts simply allocate as before.
+    static constexpr size_t kMaxPooledRequests = 8;
     HttpRequestImplPtr makeRequestForPool(HttpRequestImpl *p);
     void recyclePooledRequest(HttpRequestImpl *p);
     bool processRequestLine(const char *begin, const char *end);
@@ -137,8 +141,6 @@ class HttpRequestParser : public ultrantor::NonCopyable,
     WebSocketConnectionImplPtr websockConnPtr_;
     std::deque<std::pair<HttpRequestPtr, std::pair<HttpResponsePtr, bool>>>
         requestPipelining_;
-    // Sequence of requestPipelining_.front(); incremented on every
-    // pop so slot sequences stay valid across deque size changes.
     uint64_t pipeliningBase_{0};
     size_t requestsCounter_{0};
     std::weak_ptr<ultrantor::TcpConnection> conn_;
@@ -152,11 +154,6 @@ class HttpRequestParser : public ultrantor::NonCopyable,
     size_t remainContentLength_{0};
     size_t headerSectionSize_{0};
     size_t headerCount_{0};
-    // Offset (from the current line start) up to which the fused
-    // CRLF/bare-LF scan has already progressed. Lines that arrive in
-    // fragments resume here instead of rescanning from the line
-    // start on every segment (which was quadratic in fragment
-    // count). Reset to 0 whenever a line is consumed.
     size_t scanResume_{0};
     uint64_t requestGeneration_{0};
     bool requestDeadlineArmed_{false};

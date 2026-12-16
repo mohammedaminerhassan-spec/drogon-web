@@ -110,43 +110,64 @@ void RealIpResolver::initAndStart(const JsonValue &config)
         trustCIDRs_.emplace_back(ipOrCidr.asString());
     }
 
-    drogon::app().registerPreRoutingAdvice([this](const HttpRequestPtr &req) {
-        const auto &headers = req->headers();
-        auto ipHeaderFind = headers.find(fromHeader_);
-        const ultrantor::InetAddress &peerAddr = req->getPeerAddr();
-        if (ipHeaderFind == headers.end() || !matchCidr(peerAddr, trustCIDRs_))
-        {
-            req->attributes()->insert(attributeKey_, peerAddr);
-            return;
-        }
-        const std::string &ipHeader = ipHeaderFind->second;
-        if (!useXForwardedFor_)
-        {
-            ultrantor::InetAddress addr = parseAddress(ipHeader);
-            if (addr.isUnspecified())
+    // The advice must not outlive this plugin object: capture a weak
+    // reference (the GlobalFilters pattern) instead of raw `this`,
+    // which used to dangle if the plugin was destroyed before the
+    // (never-unregistered) advice ran again. When the plugin is gone
+    // there is nothing to resolve; GetRealAddr() falls back to the
+    // peer address in that case.
+    auto selfPtr = std::dynamic_pointer_cast<RealIpResolver>(
+        drogon::app().getSharedPlugin(classTypeName()));
+    if (!selfPtr)
+    {
+        LOG_ERROR << "RealIpResolver: own shared instance not found; "
+                  << "real-IP resolution advice will not be registered";
+        return;
+    }
+    std::weak_ptr<RealIpResolver> weakSelf = selfPtr;
+    drogon::app().registerPreRoutingAdvice(
+        [weakSelf](const HttpRequestPtr &req) {
+            auto self = weakSelf.lock();
+            if (!self)
+                return;
+            const auto &headers = req->headers();
+            auto ipHeaderFind = headers.find(self->fromHeader_);
+            const ultrantor::InetAddress &peerAddr = req->getPeerAddr();
+            if (ipHeaderFind == headers.end() ||
+                !matchCidr(peerAddr, self->trustCIDRs_))
             {
-                req->attributes()->insert(attributeKey_, peerAddr);
+                req->attributes()->insert(self->attributeKey_, peerAddr);
+                return;
             }
-            else
+            const std::string &ipHeader = ipHeaderFind->second;
+            if (!self->useXForwardedFor_)
             {
-                req->attributes()->insert(attributeKey_, addr);
+                ultrantor::InetAddress addr = parseAddress(ipHeader);
+                if (addr.isUnspecified())
+                {
+                    req->attributes()->insert(self->attributeKey_, peerAddr);
+                }
+                else
+                {
+                    req->attributes()->insert(self->attributeKey_, addr);
+                }
+                return;
             }
-            return;
-        }
-        XForwardedForParser parser(ipHeader);
-        std::string ip;
-        while (!(ip = parser.getNext()).empty())
-        {
-            ultrantor::InetAddress addr = parseAddress(ip);
-            if (addr.isUnspecified() || matchCidr(addr, trustCIDRs_))
+            XForwardedForParser parser(ipHeader);
+            std::string ip;
+            while (!(ip = parser.getNext()).empty())
             {
-                continue;
+                ultrantor::InetAddress addr = parseAddress(ip);
+                if (addr.isUnspecified() ||
+                    matchCidr(addr, self->trustCIDRs_))
+                {
+                    continue;
+                }
+                req->attributes()->insert(self->attributeKey_, addr);
+                return;
             }
-            req->attributes()->insert(attributeKey_, addr);
-            return;
-        }
-        req->attributes()->insert(attributeKey_, peerAddr);
-    });
+            req->attributes()->insert(self->attributeKey_, peerAddr);
+        });
 }
 
 void RealIpResolver::shutdown()
@@ -174,18 +195,21 @@ const ultrantor::InetAddress &RealIpResolver::getRealAddr(
     }
     return attributesPtr->get<ultrantor::InetAddress>(attributeKey_);
 }
-static bool comparePrefix(const std::string &addr,
-                          const std::string &network,
-                          uint16_t prefixLen)
+namespace
 {
-    if (addr.size() != network.size())
+bool comparePrefixBytes(const char *addr,
+                        size_t addrLen,
+                        const std::string &network,
+                        uint16_t prefixLen)
+{
+    if (addrLen != network.size())
     {
         return false;
     }
     const auto fullBytes = static_cast<size_t>(prefixLen / 8);
     const auto remainingBits = static_cast<uint8_t>(prefixLen % 8);
     if (fullBytes > 0 &&
-        std::memcmp(addr.data(), network.data(), fullBytes) != 0)
+        std::memcmp(addr, network.data(), fullBytes) != 0)
     {
         return false;
     }
@@ -197,18 +221,43 @@ static bool comparePrefix(const std::string &addr,
     return (static_cast<uint8_t>(addr[fullBytes]) & mask) ==
            (static_cast<uint8_t>(network[fullBytes]) & mask);
 }
+}
 
 bool RealIpResolver::matchCidr(const ultrantor::InetAddress &addr,
                                const CIDRs &trustCIDRs)
 {
-    const std::string ip = addr.toIpNetEndian();
-    if (ip.empty())
+    // Allocation-free address extraction: ipNetEndian()/ip6NetEndian()
+    // expose the binary address in place, while toIpNetEndian() builds
+    // a std::string per request (heap-allocating for IPv6, whose 16
+    // bytes exceed the SSO buffer). The byte layout matches
+    // CIDR::network_ (built with toIpNetEndian() at configuration
+    // time), and the family dispatch mirrors toIpNetEndian() exactly
+    // (empty/unknown family -> no match).
+    const char *addrBytes = nullptr;
+    size_t addrLen = 0;
+    const sa_family_t family = addr.family();
+    if (family == AF_INET)
+    {
+        const uint32_t v4 = addr.ipNetEndian();
+        addrBytes = reinterpret_cast<const char *>(&v4);
+        addrLen = sizeof(v4);
+    }
+    else if (family == AF_INET6)
+    {
+        const auto *v6 = addr.ip6NetEndian();
+        if (v6 == nullptr)
+            return false;
+        addrBytes = reinterpret_cast<const char *>(v6);
+        addrLen = 4 * sizeof(uint32_t);
+    }
+    else
     {
         return false;
     }
     for (const auto &cidr : trustCIDRs)
     {
-        if (comparePrefix(ip, cidr.network_, cidr.prefixLen_))
+        if (comparePrefixBytes(addrBytes, addrLen, cidr.network_,
+                               cidr.prefixLen_))
         {
             return true;
         }

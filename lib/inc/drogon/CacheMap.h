@@ -29,7 +29,10 @@ class CallbackEntry
 
     ~CallbackEntry()
     {
-        cb_();
+        // Guard: an empty registered std::function would throw
+        // std::bad_function_call from a destructor (terminate).
+        if (cb_)
+            cb_();
     }
 
   private:
@@ -155,10 +158,6 @@ class CacheMap
         MapValue() = default;
         T2 value_;
         size_t timeout_{0};
-        // Absolute expiry instant for timed entries. Timed reads slide
-        // this deadline in place instead of inserting a new wheel
-        // entry on every access; the single wheel entry created for
-        // the key validates the deadline when it fires.
         std::chrono::steady_clock::time_point deadline_{};
         std::function<void()> timeoutCallback_;
         WeakCallbackEntryPtr weakEntryPtr_;
@@ -366,9 +365,7 @@ class CacheMap
 
     static std::chrono::steady_clock::time_point makeDeadline(size_t timeout)
     {
-        // Clamp absurd timeouts so the duration conversion stays in
-        // range; realistic timeouts are seconds to days.
-        constexpr double kMaxTimeoutSeconds = 3155760000.0;  // ~100 years
+        constexpr double kMaxTimeoutSeconds = 3155760000.0;
         const double seconds =
             timeout > static_cast<size_t>(kMaxTimeoutSeconds)
                 ? kMaxTimeoutSeconds
@@ -378,10 +375,6 @@ class CacheMap
                    std::chrono::duration<double>(seconds));
     }
 
-    // Called with mtx_ held. Slides the entry deadline in place and
-    // makes sure exactly one wheel entry is pending for the key.
-    // The common case (entry already pending) is a weak_ptr lock
-    // check plus a clock read: no allocation, no wheel insert.
     void refreshTimeoutLocked(MapValue &value, const T1 &key)
     {
         if (noWheels_ || value.timeout_ == 0)
@@ -396,10 +389,6 @@ class CacheMap
         insertEntry(value.timeout_, entryPtr);
     }
 
-    // Runs from the CallbackEntry destructor when its last wheel
-    // bucket reference drops. Erases the entry only if the (possibly
-    // slid) deadline has passed; otherwise re-arms the wheel once
-    // for the remaining time.
     void onWheelEntryFired(const T1 &key)
     {
         bool erased{false};
@@ -410,9 +399,6 @@ class CacheMap
             if (iter == map_.end())
                 return;
             auto &value = iter->second;
-            // If a newer entry was stored while this one was firing,
-            // the newer entry owns expiry. Otherwise the stored weak
-            // refers to this dying entry and lock() fails.
             if (value.timeout_ == 0 || value.weakEntryPtr_.lock())
                 return;
             const auto now = std::chrono::steady_clock::now();
@@ -421,7 +407,6 @@ class CacheMap
                 const auto remaining =
                     std::chrono::duration_cast<std::chrono::seconds>(
                         value.deadline_ - now);
-                // Round up so a sub-second remainder still re-arms.
                 const size_t delay =
                     static_cast<size_t>(remaining.count()) +
                     (value.deadline_ - now >
