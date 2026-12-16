@@ -228,6 +228,10 @@ class PgConnection : public DbConnection,
     std::shared_ptr<PGconn> connectionPtr_;
     ultrantor::Channel channel_;
     bool isPreparingStatement_{false};
+    // Set when the current execution already paid for one transparent
+    // re-PREPARE after SQLSTATE 26000 (prepared statement lost server
+    // side); a second 26000 is surfaced to the user instead of looping.
+    bool retriedMissingStatement_{false};
     size_t preparedStatementsID_{0};
 
     std::string newStmtName()
@@ -366,7 +370,6 @@ class PgConnection : public DbConnection,
         std::weak_ptr<SqlCmd> cmd;
         bool operator<(const BatchDeadlineEntry &other) const
         {
-            // Reverse order: priority_queue top is the earliest deadline.
             if (when != other.when)
             {
                 return when > other.when;

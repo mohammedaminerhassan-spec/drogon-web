@@ -1166,6 +1166,11 @@ void MysqlConnection::execSqlInLoop(
         activeStmtCacheKey_ = preparedSql_;
         stmtCacheParamCount_ = cacheIt->second.paramCount;
         activeStmtMeta_ = cacheIt->second.meta;
+        // True LRU (L4): a hit moves the key to the most-recently-used
+        // end so hot statements are not evicted FIFO.
+        stmtCacheOrder_.splice(stmtCacheOrder_.end(),
+                               stmtCacheOrder_,
+                               cacheIt->second.lruIt);
         onStmtPrepared(0);
     }
     else
@@ -1204,57 +1209,63 @@ void MysqlConnection::cancelCurrentQueryViaKill()
     const std::string passwd = passwd_;
     const std::string dbname = dbname_;
     const unsigned int port = port_.empty() ? 3306 : atol(port_.c_str());
+    // Bounded in-flight token: at most one kill thread runs per
+    // connection; the thread resets the flag when it finishes.
     if (killInFlight_->exchange(true))
     {
         return;
     }
-    if (killThread_.joinable())
-    {
-        killThread_.join();
-    }
     try
     {
-        killThread_ = std::thread(
-            [host, user, passwd, dbname, port, threadId, inFlight = killInFlight_]() {
-                struct FlagReset
+        // Detach instead of joining/assigning a member thread: this runs
+        // on the event loop thread, and joining here would block the loop
+        // for up to the kill connection's connect timeout plus KILL
+        // latency on every deadline (and the destructor join delayed
+        // shutdown the same way). The thread captures only copies (the
+        // connection parameters, the thread id, the shared in-flight
+        // flag) - no connection state - so outliving the connection
+        // object is safe.
+        std::thread([host, user, passwd, dbname, port, threadId,
+                     inFlight = killInFlight_]() {
+            struct FlagReset
+            {
+                std::shared_ptr<std::atomic<bool>> flag;
+                ~FlagReset()
                 {
-                    std::shared_ptr<std::atomic<bool>> flag;
-                    ~FlagReset()
-                    {
-                        flag->store(false);
-                    }
-                } reset{inFlight};
-                MysqlThreadEnv env;
-                (void)env;
-                MYSQL *killConn = mysql_init(nullptr);
-                if (killConn == nullptr)
-                {
-                    return;
+                    flag->store(false);
                 }
-                int connectTimeout = 5;
-                mysql_options(killConn,
-                              MYSQL_OPT_CONNECT_TIMEOUT,
-                              &connectTimeout);
-                MYSQL *connected = mysql_real_connect(
-                    killConn,
-                    host.empty() ? nullptr : host.c_str(),
-                    user.empty() ? nullptr : user.c_str(),
-                    passwd.empty() ? nullptr : passwd.c_str(),
-                    dbname.empty() ? nullptr : dbname.c_str(),
-                    port,
-                    nullptr,
-                    0);
-                if (connected != nullptr)
-                {
-                    char killSql[64];
-                    std::snprintf(killSql,
-                                  sizeof(killSql),
-                                  "KILL QUERY %lu",
-                                  threadId);
-                    mysql_query(killConn, killSql);
-                }
-                mysql_close(killConn);
-            });
+            } reset{inFlight};
+            MysqlThreadEnv env;
+            (void)env;
+            MYSQL *killConn = mysql_init(nullptr);
+            if (killConn == nullptr)
+            {
+                return;
+            }
+            int connectTimeout = 5;
+            mysql_options(killConn,
+                          MYSQL_OPT_CONNECT_TIMEOUT,
+                          &connectTimeout);
+            MYSQL *connected = mysql_real_connect(
+                killConn,
+                host.empty() ? nullptr : host.c_str(),
+                user.empty() ? nullptr : user.c_str(),
+                passwd.empty() ? nullptr : passwd.c_str(),
+                dbname.empty() ? nullptr : dbname.c_str(),
+                port,
+                nullptr,
+                0);
+            if (connected != nullptr)
+            {
+                char killSql[64];
+                std::snprintf(killSql,
+                              sizeof(killSql),
+                              "KILL QUERY %lu",
+                              threadId);
+                mysql_query(killConn, killSql);
+            }
+            mysql_close(killConn);
+        }).detach();
     }
     catch (...)
     {
@@ -1275,9 +1286,28 @@ void MysqlConnection::outputError()
             deadlineCancelled_
                 ? std::make_exception_ptr(
                       TimeoutError("SQL execution deadline exceeded"))
-                : std::make_exception_ptr(
-                      SqlError(mysql_error(mysqlPtr_.get()), sql_, errorNo, 0));
-        exceptionCallback_(exceptPtr);
+                : std::make_exception_ptr(SqlError(
+                      mysql_error(mysqlPtr_.get()),
+                      sql_,
+                      errorNo,
+                      0,
+                      mysql_sqlstate(mysqlPtr_.get())));
+        try
+        {
+            exceptionCallback_(exceptPtr);
+        }
+        catch (const std::exception &e)
+        {
+            // A throwing user callback must not skip the cleanup below,
+            // or the connection stays stuck in the working state (and a
+            // lost connection would never trigger the pool reconnect).
+            LOG_ERROR << "MySQL exception callback threw: " << e.what();
+        }
+        catch (...)
+        {
+            LOG_ERROR
+                << "MySQL exception callback threw an unknown exception";
+        }
         exceptionCallback_ = nullptr;
 
         callback_ = nullptr;
@@ -1285,7 +1315,10 @@ void MysqlConnection::outputError()
         isWorking_ = false;
         if (errorNo != CR_SERVER_GONE_ERROR && errorNo != CR_SERVER_LOST)
         {
-            idleCb_();
+            if (idleCb_)
+            {
+                idleCb_();
+            }
         }
     }
     if (errorNo == CR_SERVER_GONE_ERROR || errorNo == CR_SERVER_LOST)
@@ -1365,13 +1398,30 @@ void MysqlConnection::getResult(MYSQL_RES *res)
         {
             clearDeadlineState();
         }
-        callback_(Result);
+        try
+        {
+            callback_(Result);
+        }
+        catch (const std::exception &e)
+        {
+            // A throwing user callback must not skip the cleanup below,
+            // or the connection stays stuck in the working state and the
+            // pool slot leaks.
+            LOG_ERROR << "MySQL result callback threw: " << e.what();
+        }
+        catch (...)
+        {
+            LOG_ERROR << "MySQL result callback threw an unknown exception";
+        }
         if (!mysql_more_results(mysqlPtr_.get()))
         {
             callback_ = nullptr;
             exceptionCallback_ = nullptr;
             isWorking_ = false;
-            idleCb_();
+            if (idleCb_)
+            {
+                idleCb_();
+            }
         }
         else
         {
@@ -1610,7 +1660,21 @@ void MysqlConnection::finishStmtResult()
     if (isWorking_)
     {
         clearDeadlineState();
-        callback_(result);
+        try
+        {
+            callback_(result);
+        }
+        catch (const std::exception &e)
+        {
+            // A throwing user callback must not skip the cleanup below,
+            // or the connection stays stuck in the working state and the
+            // pool slot leaks.
+            LOG_ERROR << "MySQL result callback threw: " << e.what();
+        }
+        catch (...)
+        {
+            LOG_ERROR << "MySQL result callback threw an unknown exception";
+        }
         callback_ = nullptr;
         exceptionCallback_ = nullptr;
         isWorking_ = false;
@@ -1686,10 +1750,27 @@ void MysqlConnection::failStmtExecution(std::string message)
                 ? std::make_exception_ptr(
                       TimeoutError("SQL execution deadline exceeded"))
                 : std::make_exception_ptr(
-                      SqlError(message, sql_, errorNo, 0));
+                      SqlError(message, sql_, errorNo, 0, sqlState));
         if (exceptionCallback_)
         {
-            exceptionCallback_(exceptPtr);
+            try
+            {
+                exceptionCallback_(exceptPtr);
+            }
+            catch (const std::exception &e)
+            {
+                // A throwing user callback must not skip the cleanup
+                // below, or the connection stays stuck in the working
+                // state (and a lost server would never trigger the pool
+                // reconnect).
+                LOG_ERROR << "MySQL exception callback threw: " << e.what();
+            }
+            catch (...)
+            {
+                LOG_ERROR
+                    << "MySQL exception callback threw an unknown "
+                       "exception";
+            }
         }
         exceptionCallback_ = nullptr;
         callback_ = nullptr;
@@ -1745,10 +1826,11 @@ bool MysqlConnection::insertStmtCache(const std::string &key,
     }
     if (stmtCache_.size() >= kMaxCachedStmts && !stmtCacheOrder_.empty())
     {
-        auto it = stmtCache_.find(
-            std::string_view{stmtCacheOrder_.front().data(),
-                             stmtCacheOrder_.front().size()});
+        // Evict the least recently used statement (front of the list).
+        const std::string victim = stmtCacheOrder_.front();
         stmtCacheOrder_.pop_front();
+        auto it = stmtCache_.find(
+            std::string_view{victim.data(), victim.size()});
         if (it != stmtCache_.end())
         {
             mysql_stmt_close(it->second.stmt);
@@ -1758,7 +1840,10 @@ bool MysqlConnection::insertStmtCache(const std::string &key,
     stmtCacheOrder_.push_back(key);
     const std::string &stored = stmtCacheOrder_.back();
     stmtCache_.emplace(std::string_view{stored.data(), stored.size()},
-                       CachedStmt{stmt, paramCount});
+                       CachedStmt{stmt,
+                                  paramCount,
+                                  nullptr,
+                                  std::prev(stmtCacheOrder_.end())});
     return true;
 }
 
@@ -1769,16 +1854,8 @@ void MysqlConnection::eraseStmtCacheEntry(const std::string &key)
     {
         return;
     }
+    stmtCacheOrder_.erase(it->second.lruIt);
     stmtCache_.erase(it);
-    for (auto dit = stmtCacheOrder_.begin(); dit != stmtCacheOrder_.end();
-         ++dit)
-    {
-        if (*dit == key)
-        {
-            stmtCacheOrder_.erase(dit);
-            break;
-        }
-    }
 }
 
 void MysqlConnection::purgeStmtCacheOnStmtGone()

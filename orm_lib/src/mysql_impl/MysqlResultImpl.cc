@@ -90,5 +90,12 @@ const ColumnMeta &MysqlResultImpl::columnMeta(SizeType column) const
     {
         return dummy;
     }
-    return meta_->columnMetas.at(column);
+    // std::vector::at() would throw std::out_of_range, which is not a
+    // DrogonDbException and escapes the ORM error contract; report a bad
+    // column as RangeError like columnNumber() does.
+    if (column >= meta_->columnMetas.size())
+    {
+        throw RangeError("No column at index " + std::to_string(column));
+    }
+    return meta_->columnMetas[column];
 }

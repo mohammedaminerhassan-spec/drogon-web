@@ -5,6 +5,62 @@
 
 using namespace drogon::orm;
 
+namespace
+{
+
+// Decodes a PostgreSQL bytea value in "escape" output format
+// (bytea_output=escape, the non-default): printable bytes verbatim, \'
+// and \\ as escapes, non-printable bytes as a backslash followed by up
+// to three octal digits. Lenient: a backslash that does not introduce a
+// valid escape is passed through verbatim. Without this, escape-format
+// values (which do not start with the "\x" hex prefix) decoded to an
+// empty string.
+std::string decodeByteaEscaped(std::string_view sv)
+{
+    std::string out;
+    out.reserve(sv.size());
+    for (size_t i = 0; i < sv.size(); ++i)
+    {
+        if (sv[i] != '\\')
+        {
+            out.push_back(sv[i]);
+            continue;
+        }
+        if (i + 1 >= sv.size())
+        {
+            out.push_back('\\');
+            break;
+        }
+        const char next = sv[i + 1];
+        if (next == '\'' || next == '\\')
+        {
+            out.push_back(next);
+            i += 1;
+            continue;
+        }
+        if (next >= '0' && next <= '7')
+        {
+            unsigned value = static_cast<unsigned>(next - '0');
+            size_t digits = 1;
+            while (digits < 3 && i + 1 + digits < sv.size() &&
+                   sv[i + 1 + digits] >= '0' && sv[i + 1 + digits] <= '7')
+            {
+                value = value * 8 +
+                        static_cast<unsigned>(sv[i + 1 + digits] - '0');
+                ++digits;
+            }
+            out.push_back(static_cast<char>(value & 0xFF));
+            i += digits;
+            continue;
+        }
+        // Not a valid escape sequence: keep the backslash verbatim.
+        out.push_back('\\');
+    }
+    return out;
+}
+
+}  // namespace
+
 Field::Field(const Row &row, Row::SizeType columnNum) noexcept
     : row_(Result::SizeType(row.index_)),
       column_((long)columnNum),
@@ -35,9 +91,10 @@ std::string Field::as<std::string>() const
     else
     {
         auto sv = as<std::string_view>();
-        if (sv.length() < 2 || sv[0] != '\\' || sv[1] != 'x')
-            return std::string();
-        return utils::hexToBinaryString(sv.data() + 2, sv.length() - 2);
+        if (sv.length() >= 2 && sv[0] == '\\' && sv[1] == 'x')
+            return utils::hexToBinaryString(sv.data() + 2, sv.length() - 2);
+        // bytea_output=escape: the value is the escaped text itself.
+        return decodeByteaEscaped(sv);
     }
 }
 
@@ -71,9 +128,11 @@ std::vector<char> Field::as<std::vector<char>>() const
     else
     {
         auto sv = as<std::string_view>();
-        if (sv.length() < 2 || sv[0] != '\\' || sv[1] != 'x')
-            return std::vector<char>();
-        return utils::hexToBinaryVector(sv.data() + 2, sv.length() - 2);
+        if (sv.length() >= 2 && sv[0] == '\\' && sv[1] == 'x')
+            return utils::hexToBinaryVector(sv.data() + 2, sv.length() - 2);
+        // bytea_output=escape: the value is the escaped text itself.
+        const std::string decoded = decodeByteaEscaped(sv);
+        return std::vector<char>(decoded.begin(), decoded.end());
     }
 }
 

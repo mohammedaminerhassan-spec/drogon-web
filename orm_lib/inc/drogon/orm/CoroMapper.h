@@ -464,6 +464,11 @@ class CoroMapper : public Mapper<T>
                                      : nullptr;
                         (void)innerDeadlineGuard;
                         auto tmp = Mapper<T>(client);
+                        // Read back from the primary: with replicas
+                        // configured the read-back could otherwise hit a
+                        // lagging replica and return 0 rows
+                        // (UnexpectedRows) or stale state.
+                        DbRouting::ScopedReadFromPrimary primaryGuard;
                         tmp.findByPrimaryKey(
                             newObj.getPrimaryKey(),
                             callback,
@@ -681,12 +686,14 @@ class CoroMapper : public Mapper<T>
         temps.reserve(sizeof...(args));
         (void)std::initializer_list<int>{(
             [&args, &temps] {
-                args = (args < 0) ? (temps.push_back(" - $?,"), -args)
-                                  : (temps.push_back(" + $?,"), args);
+                args = (args < 0)
+                           ? (temps.push_back(" - $?,"),
+                              internal::checkedIncrementMagnitude(args))
+                           : (temps.push_back(" + $?,"), args);
             }(),
             0)...};
 
-        for (int i = 0; i < sizeof...(args); ++i)
+        for (size_t i = 0; i < sizeof...(args); ++i)
         {
             const auto &colName = colNames[i];
             this->assertMetaColumn(colName, false);
@@ -813,21 +820,26 @@ class CoroMapper : public Mapper<T>
             this->clear();
             static_assert(!std::is_same_v<typename T::PrimaryKeyType, void>,
                           "No primary key in the table!");
+            if (!criteria)
+            {
+                // An empty Criteria would produce "DELETE FROM t" with no
+                // WHERE clause: an accidental full-table delete. Require
+                // an explicit condition instead.
+                errCallback(std::make_exception_ptr(UsageError(
+                    "deleteBy() requires a non-empty Criteria; an empty "
+                    "Criteria would delete every row of '" +
+                    std::string(T::tableName) + "'")));
+                return;
+            }
             std::string sql = "delete from ";
             sql += T::tableName;
 
-            if (criteria)
-            {
-                sql += " where ";
-                sql += criteria.criteriaStringRef();
-                sql = this->replaceSqlPlaceHolder(sql, "$?");
-            }
+            sql += " where ";
+            sql += criteria.criteriaStringRef();
+            sql = this->replaceSqlPlaceHolder(sql, "$?");
 
             auto binder = *(this->client_) << std::move(sql);
-            if (criteria)
-            {
-                criteria.outputArgs(binder);
-            }
+            criteria.outputArgs(binder);
             binder >> [callback = std::move(callback)](const Result &r) {
                 callback(r.affectedRows());
             };

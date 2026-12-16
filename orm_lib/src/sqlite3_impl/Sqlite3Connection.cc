@@ -3,6 +3,7 @@
 #include <drogon/orm/Exception.h>
 #include <drogon/utils/Utilities.h>
 #include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -17,7 +18,12 @@ using namespace drogon::orm;
 namespace
 {
 
-}
+// Default busy timeout: SQLite's own default is 0, which turns any lock
+// contention into an instant SQLITE_BUSY. Override (or disable with 0)
+// via the "busy_timeout" connection-string parameter (milliseconds).
+constexpr long kDefaultSqliteBusyTimeoutMs = 5000;
+
+}  // namespace
 
 std::once_flag Sqlite3Connection::once_;
 
@@ -90,6 +96,8 @@ void Sqlite3Connection::init()
     });
     auto connParams = parseConnString(connInfo_);
     std::string filename;
+    long busyTimeoutMs = kDefaultSqliteBusyTimeoutMs;
+    std::string journalMode;
     for (auto const &kv : connParams)
     {
         auto key = kv.first;
@@ -102,8 +110,41 @@ void Sqlite3Connection::init()
         {
             filename = value;
         }
+        else if (key == "busy_timeout")
+        {
+            busyTimeoutMs = strtol(value.c_str(), nullptr, 10);
+            if (busyTimeoutMs < 0)
+            {
+                busyTimeoutMs = 0;
+            }
+        }
+        else if (key == "journal_mode")
+        {
+            // Only alphabetic mode names (wal/delete/truncate/persist/
+            // memory/off) are accepted: the PRAGMA is not parameterizable
+            // and the value ends up in SQL text.
+            bool alphabetic = !value.empty();
+            for (char c : value)
+            {
+                alphabetic = alphabetic &&
+                             ((c >= 'a' && c <= 'z') ||
+                              (c >= 'A' && c <= 'Z'));
+            }
+            if (alphabetic)
+            {
+                journalMode = value;
+            }
+            else
+            {
+                LOG_ERROR << "Ignoring invalid journal_mode value in "
+                             "SQLite connection info";
+            }
+        }
     }
-    loop_->runInLoop([this, filename = std::move(filename)]() {
+    loop_->runInLoop([this,
+                      filename = std::move(filename),
+                      busyTimeoutMs,
+                      journalMode = std::move(journalMode)]() {
         sqlite3 *tmp = nullptr;
         auto ret = sqlite3_open(filename.data(), &tmp);
         connectionPtr_ = std::shared_ptr<sqlite3>(tmp, [](sqlite3 *ptr) {
@@ -118,6 +159,36 @@ void Sqlite3Connection::init()
         else
         {
             sqlite3_extended_result_codes(tmp, true);
+            // Wait (bounded) for a locked database instead of failing
+            // instantly with SQLITE_BUSY.
+            if (busyTimeoutMs > 0)
+            {
+                sqlite3_busy_timeout(
+                    tmp, static_cast<int>(busyTimeoutMs));
+            }
+            // WAL by default (documented, overridable via the
+            // journal_mode connection-string parameter): readers do not
+            // block the writer and the writer does not block readers.
+            // In-memory databases stay in memory mode (the PRAGMA is a
+            // no-op there). A failure here is not fatal: SQLite keeps
+            // its default journal mode.
+            const std::string journalPragma =
+                journalMode.empty()
+                    ? std::string("PRAGMA journal_mode=WAL")
+                    : "PRAGMA journal_mode=" + journalMode;
+            char *journalErrorMessage = nullptr;
+            if (sqlite3_exec(tmp,
+                             journalPragma.c_str(),
+                             nullptr,
+                             nullptr,
+                             &journalErrorMessage) != SQLITE_OK)
+            {
+                LOG_ERROR << "Failed to set SQLite journal mode ("
+                          << journalPragma << "): "
+                          << (journalErrorMessage ? journalErrorMessage
+                                                  : sqlite3_errmsg(tmp));
+                sqlite3_free(journalErrorMessage);
+            }
             for (const auto &query : initializationQueries_)
             {
                 char *errorMessage = nullptr;
@@ -252,7 +323,10 @@ void Sqlite3Connection::execSqlInQueue(
         {
             int ext_ret = sqlite3_extended_errcode(connectionPtr_.get());
             onError(sql, exceptCallback, ext_ret);
-            idleCb_();
+            if (idleCb_)
+            {
+                idleCb_();
+            }
             return;
         }
         if (!std::all_of(remaining, sql.data() + sql.size(), [](char ch) {
@@ -263,7 +337,10 @@ void Sqlite3Connection::execSqlInQueue(
                 "Multiple semicolon separated statements are unsupported",
                 std::string{sql}));
             exceptCallback(exceptPtr);
-            idleCb_();
+            if (idleCb_)
+            {
+                idleCb_();
+            }
             return;
         }
     }
@@ -276,7 +353,10 @@ void Sqlite3Connection::execSqlInQueue(
                      "placeholders",
                      std::string{sql}));
         exceptCallback(exceptPtr);
-        idleCb_();
+        if (idleCb_)
+        {
+            idleCb_();
+        }
         return;
     }
     for (int i = 0; i < (int)parameters.size(); ++i)
@@ -341,7 +421,10 @@ void Sqlite3Connection::execSqlInQueue(
             int eret = sqlite3_extended_errcode(connectionPtr_.get());
             onError(sql, exceptCallback, eret);
             sqlite3_reset(stmt);
-            idleCb_();
+            if (idleCb_)
+            {
+                idleCb_();
+            }
             return;
         }
     }
@@ -431,7 +514,10 @@ void Sqlite3Connection::execSqlInQueue(
         }
         onError(sql, exceptCallback, er);
         sqlite3_reset(stmt);
-        idleCb_();
+        if (idleCb_)
+        {
+            idleCb_();
+        }
         return;
     }
     if (paraNum > 0 && newStmt)
@@ -468,8 +554,25 @@ void Sqlite3Connection::execSqlInQueue(
             }
         }
     }
-    rcb(Result(std::move(resultPtr)));
-    idleCb_();
+    try
+    {
+        rcb(Result(std::move(resultPtr)));
+    }
+    catch (const std::exception &e)
+    {
+        // A throwing user callback must not skip the idle transition
+        // below, or the connection stays stuck in the working state and
+        // the pool slot leaks.
+        LOG_ERROR << "SQLite result callback threw: " << e.what();
+    }
+    catch (...)
+    {
+        LOG_ERROR << "SQLite result callback threw an unknown exception";
+    }
+    if (idleCb_)
+    {
+        idleCb_();
+    }
 }
 
 int Sqlite3Connection::stmtStep(
@@ -501,8 +604,6 @@ int Sqlite3Connection::stmtStep(
                 {
                     char buffer[64];
                     const double value = sqlite3_column_double(stmt, i);
-                    // %.17g round-trips doubles (e.g. 1.123456789);
-                    // %f truncated to 6 decimals and corrupted values.
                     const int len =
                         std::snprintf(buffer, sizeof(buffer), "%.17g", value);
                     if (len < 0 || static_cast<size_t>(len) >= sizeof(buffer))

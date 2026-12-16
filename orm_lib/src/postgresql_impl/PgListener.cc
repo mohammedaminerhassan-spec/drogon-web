@@ -97,7 +97,22 @@ void PgListener::onMessage(const std::string &channel,
     {
         return;
     }
-    for (auto &cb : iter->second)
+    // Iterate over a copy: a callback may call listen()/unlisten() on the
+    // same channel, which erases the map entry or reallocates the callback
+    // vector while we iterate (iterator-invalidation UAF). Delivery uses
+    // the callback set as of message arrival.
+    std::vector<MessageCallback> callbacks;
+    try
+    {
+        callbacks = iter->second;
+    }
+    catch (const std::exception &e)
+    {
+        LOG_ERROR << "Failed to copy listen callbacks for channel "
+                  << channel << ": " << e.what();
+        return;
+    }
+    for (auto &cb : callbacks)
     {
         cb(channel, message);
     }

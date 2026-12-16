@@ -5,7 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <future>
-#include <regex>
+#include <limits>
 #if defined(__cpp_lib_format)
 #include <format>
 #endif
@@ -15,6 +15,17 @@
 
 using namespace drogon::orm;
 using namespace drogon::orm::internal;
+
+namespace
+{
+// Word characters for $N placeholder boundary checks (matches the \b of
+// the regex this replaced).
+bool isPlaceholderWordChar(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+}  // namespace
 
 void SqlBinder::exec()
 {
@@ -356,21 +367,65 @@ SqlBinder &SqlBinder::operator<<(DefaultValue dv)
     (void)dv;
     if (type_ == ClientType::PostgreSQL)
     {
-        std::regex r("\\$" + std::to_string(parametersNumber_ + 1) + "\\b");
         if (!sqlPtr_)
             sqlPtr_ = std::make_shared<std::string>();
-
-        *sqlPtr_ = std::regex_replace(sqlViewPtr_, r, "default");
-        size_t i = parametersNumber_ + 2;
-        while ((sqlPtr_->find("$" + std::to_string(i))) != std::string::npos)
+        // Single pass, gap-tolerant: the $K placeholder for this
+        // DefaultValue (K = the next binder position) becomes the
+        // "default" keyword; every higher-numbered placeholder shifts
+        // down by one because this parameter slot no longer consumes a
+        // SQL placeholder. The previous regex-based version stopped
+        // renumbering at the first gap (SQL with skipped numbers such as
+        // "$1, $10" broke) and rebuilt the regex on every call. The
+        // rewrite goes into a separate string because sqlViewPtr_ may
+        // alias *sqlPtr_.
+        const std::string_view sqlView{sqlViewPtr_, sqlViewLength_};
+        const uint64_t target = parametersNumber_ + 1;
+        const size_t n = sqlView.size();
+        std::string rewritten;
+        rewritten.reserve(n + 16);
+        size_t i = 0;
+        while (i < n)
         {
-            r = "\\$" + std::to_string(i) + "\\b";
-            *sqlPtr_ = std::regex_replace(sqlPtr_->data(),
-                                          r,
-                                          "$" + std::to_string(i - 1),
-                                          std::regex_constants::format_sed);
+            const char c = sqlView[i];
+            if (c == '$' && i + 1 < n && sqlView[i + 1] >= '0' &&
+                sqlView[i + 1] <= '9')
+            {
+                size_t j = i + 1;
+                uint64_t num = 0;
+                while (j < n && sqlView[j] >= '0' && sqlView[j] <= '9')
+                {
+                    if (num < (std::numeric_limits<uint64_t>::max)() / 10)
+                    {
+                        num = num * 10 +
+                              static_cast<uint64_t>(sqlView[j] - '0');
+                    }
+                    ++j;
+                }
+                const bool boundary =
+                    j >= n || !isPlaceholderWordChar(sqlView[j]);
+                if (boundary)
+                {
+                    if (num == target)
+                    {
+                        rewritten += "default";
+                    }
+                    else if (num > target)
+                    {
+                        rewritten.push_back('$');
+                        rewritten += std::to_string(num - 1);
+                    }
+                    else
+                    {
+                        rewritten.append(sqlView.data() + i, j - i);
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+            rewritten.push_back(c);
             ++i;
         }
+        *sqlPtr_ = std::move(rewritten);
         sqlViewPtr_ = sqlPtr_->data();
         sqlViewLength_ = sqlPtr_->length();
     }

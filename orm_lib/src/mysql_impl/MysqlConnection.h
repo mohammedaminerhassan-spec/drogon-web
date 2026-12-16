@@ -11,6 +11,7 @@
 #include <deque>
 #include <functional>
 #include <iostream>
+#include <list>
 #include <memory>
 #include <thread>
 #include <unordered_map>
@@ -34,10 +35,10 @@ class MysqlConnection : public DbConnection,
 
     ~MysqlConnection()
     {
-        if (killThread_.joinable())
-        {
-            killThread_.join();
-        }
+        // The deadline-kill thread (if any) is detached and captures only
+        // copies of the connection parameters plus the shared in-flight
+        // flag; there is nothing to join here, and joining on the event
+        // loop thread would stall it for up to the kill connect timeout.
         if (stmtPtr_ && !stmtFromCache_)
         {
             mysql_stmt_close(stmtPtr_);
@@ -171,7 +172,11 @@ class MysqlConnection : public DbConnection,
     void startQuery();
     void startStoreResult(bool queueInLoop);
     int waitStatus_;
-    unsigned int reconnect_{1};
+    // Client-side auto-reconnect is deliberately disabled: a transparent
+    // reconnect silently loses session state (open transactions, temp
+    // tables, session variables) and masks failures that the framework's
+    // own closeCallback-driven reconnect handles safely.
+    unsigned int reconnect_{0};
     enum class ExecStatus
     {
         None = 0,
@@ -234,7 +239,9 @@ class MysqlConnection : public DbConnection,
     }
 
     void cancelCurrentQueryViaKill();
-    std::thread killThread_;
+    // Bounded in-flight token for the detached kill thread: at most one
+    // KILL QUERY thread may run per connection at a time; the thread
+    // resets the flag when it finishes.
     std::shared_ptr<std::atomic<bool>> killInFlight_{
         std::make_shared<std::atomic<bool>>(false)};
     void outputError();
@@ -254,6 +261,10 @@ class MysqlConnection : public DbConnection,
         MYSQL_STMT *stmt{nullptr};
         unsigned long paramCount{0};
         std::shared_ptr<const MysqlResultImpl::PreparedMeta> meta;
+        // Position in stmtCacheOrder_ (front = least recently used);
+        // list iterators stay valid across pushes/erases elsewhere.
+        // Always assigned on cache insert; never read while unset.
+        std::list<std::string>::iterator lruIt{};
     };
     static constexpr size_t kMaxCachedStmts = 64;
     bool insertStmtCache(const std::string &key,
@@ -263,7 +274,10 @@ class MysqlConnection : public DbConnection,
     void purgeStmtCacheOnStmtGone();
     void closeAllCachedStmts();
     static bool isStmtGoneError(unsigned int errorNo);
-    std::deque<std::string> stmtCacheOrder_;
+    // True LRU order (L4): hits move the key to the back, eviction pops
+    // the front. A std::deque cannot back this because hits would need
+    // stable iterators into the order container.
+    std::list<std::string> stmtCacheOrder_;
     std::unordered_map<std::string_view, CachedStmt> stmtCache_;
     std::vector<size_t> placeholderPositions_;
     size_t quotedQuestionMarks_{0};

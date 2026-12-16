@@ -67,6 +67,22 @@ class OdbcConnection : public DbConnection,
 
     void disconnect() override;
 
+    // Transaction-control classification of a whole SQL statement. Only
+    // the exact statements "begin", "begin transaction" and "begin work"
+    // (case-insensitive, optional trailing semicolon) are intercepted as
+    // transaction control; anything else that merely starts with "begin"
+    // (e.g. an Oracle PL/SQL anonymous block "BEGIN my_proc; END;") is
+    // regular SQL and must reach the driver. Public for unit testing.
+    enum class TransactionControl
+    {
+        None,
+        Begin,
+        Commit,
+        Rollback
+    };
+    static TransactionControl classifyTransactionControl(
+        std::string_view sql);
+
   private:
     struct EnvHolder
     {
@@ -99,6 +115,11 @@ class OdbcConnection : public DbConnection,
     std::exception_ptr makeError(SQLSMALLINT handleType,
                                  SQLHANDLE handle,
                                  std::string_view sql) const;
+    // Connection-class failures (SQLSTATE 08xxx, e.g. 08003 "connection
+    // does not exist") mean the connection is dead for good: mark it Bad
+    // and fire the close callback so the pool reconnects instead of
+    // failing every subsequent query forever.
+    void noteConnectionLoss(SQLSMALLINT handleType, SQLHANDLE handle);
     void notifyIdle()
     {
         if (idleCb_)

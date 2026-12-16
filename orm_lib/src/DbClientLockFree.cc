@@ -66,11 +66,65 @@ DbClientLockFree::~DbClientLockFree() noexcept
 
 void DbClientLockFree::closeAll()
 {
+    // Drain the queued work before tearing connections down: otherwise
+    // callbacks for queued commands and transaction waiters are silently
+    // dropped and their coroutine/promise waiters hang forever at
+    // shutdown. Invoking these callbacks also claims any pending
+    // per-command/per-transaction timeout flag (first-claim-wins), so no
+    // callback runs twice.
+    std::deque<std::shared_ptr<SqlCmd>> commands;
+    commands.swap(sqlCmdBuffer_);
+    queuedCmdBytes_ = 0;
+    std::deque<TransCallbackEntry> transactions;
+    transactions.swap(transCallbacks_);
     for (auto &conn : connections_)
     {
         conn->disconnect();
     }
     connections_.clear();
+    const auto error = std::make_exception_ptr(BrokenConnection());
+    for (const auto &command : commands)
+    {
+        if (command->exceptionCallback_)
+        {
+            try
+            {
+                command->exceptionCallback_(error);
+            }
+            catch (const std::exception &e)
+            {
+                LOG_ERROR << "Queued command callback threw during "
+                             "closeAll: "
+                          << e.what();
+            }
+            catch (...)
+            {
+                LOG_ERROR << "Queued command callback threw an unknown "
+                             "exception during closeAll";
+            }
+        }
+    }
+    for (const auto &transaction : transactions)
+    {
+        if (transaction.first && *transaction.first)
+        {
+            try
+            {
+                (*transaction.first)(nullptr);
+            }
+            catch (const std::exception &e)
+            {
+                LOG_ERROR << "Transaction waiter callback threw during "
+                             "closeAll: "
+                          << e.what();
+            }
+            catch (...)
+            {
+                LOG_ERROR << "Transaction waiter callback threw an unknown "
+                             "exception during closeAll";
+            }
+        }
+    }
 }
 
 void DbClientLockFree::execSql(
@@ -134,14 +188,23 @@ void DbClientLockFree::execSql(
                     std::move(parameters),
                     std::move(length),
                     std::move(format),
-                    [rcb = std::move(rcb), this](const Result &r) {
-                        if (sqlCmdBuffer_.empty())
+                    [rcb = std::move(rcb),
+                     weakThis = weak_from_this()](const Result &r) {
+                        auto thisPtr = weakThis.lock();
+                        if (!thisPtr)
+                        {
+                            // Client destroyed; drop the result instead of
+                            // touching freed members (queued work has been
+                            // resolved by closeAll()).
+                            return;
+                        }
+                        if (thisPtr->sqlCmdBuffer_.empty())
                         {
                             rcb(r);
                         }
                         else
                         {
-                            loop_->queueInLoop(
+                            thisPtr->loop_->queueInLoop(
                                 [rcb = std::move(rcb), r]() { rcb(r); });
                         }
                     },
@@ -164,14 +227,23 @@ void DbClientLockFree::execSql(
                         std::move(parameters),
                         std::move(length),
                         std::move(format),
-                        [rcb = std::move(rcb), this](const Result &r) {
-                            if (sqlCmdBuffer_.empty())
+                        [rcb = std::move(rcb),
+                         weakThis = weak_from_this()](const Result &r) {
+                            auto thisPtr = weakThis.lock();
+                            if (!thisPtr)
+                            {
+                                // Client destroyed; drop the result instead
+                                // of touching freed members (queued work
+                                // has been resolved by closeAll()).
+                                return;
+                            }
+                            if (thisPtr->sqlCmdBuffer_.empty())
                             {
                                 rcb(r);
                             }
                             else
                             {
-                                loop_->queueInLoop(
+                                thisPtr->loop_->queueInLoop(
                                     [rcb = std::move(rcb), r]() { rcb(r); });
                             }
                         },
@@ -220,14 +292,23 @@ void DbClientLockFree::execSql(
         std::move(parameters),
         std::move(length),
         std::move(format),
-        [rcb = std::move(rcb), this](const Result &r) {
-            if (sqlCmdBuffer_.empty())
+        [rcb = std::move(rcb), weakThis = weak_from_this()](const Result &r) {
+            auto thisPtr = weakThis.lock();
+            if (!thisPtr)
+            {
+                // Client destroyed; drop the result instead of touching
+                // freed members (queued work has been resolved by
+                // closeAll()).
+                return;
+            }
+            if (thisPtr->sqlCmdBuffer_.empty())
             {
                 rcb(r);
             }
             else
             {
-                loop_->queueInLoop([rcb = std::move(rcb), r]() { rcb(r); });
+                thisPtr->loop_->queueInLoop(
+                    [rcb = std::move(rcb), r]() { rcb(r); });
             }
         },
         std::move(exceptCallback));
@@ -328,20 +409,25 @@ void DbClientLockFree::newTransactionAsyncImpl(
     {
         auto newCallbackPtr = std::make_shared<std::weak_ptr<
             std::function<void(const std::shared_ptr<Transaction> &)>>>();
+        // Capture weakly: the timer is not cancelled on client
+        // destruction, and a raw `this` capture would touch transCallbacks_
+        // after the client is gone (UAF). Mirrors DbClientImpl.
+        std::weak_ptr<DbClientLockFree> weakThis = weak_from_this();
         auto timeoutFlagPtr = std::make_shared<TaskTimeoutFlag>(
             loop_,
             *waitTimeout,
-            [callbackPtr, this, newCallbackPtr]() {
+            [callbackPtr, weakThis, newCallbackPtr]() {
                 auto cbPtr = (*newCallbackPtr).lock();
-                if (cbPtr)
+                auto thisPtr = weakThis.lock();
+                if (cbPtr && thisPtr)
                 {
-                    for (auto iter = transCallbacks_.begin();
-                         iter != transCallbacks_.end();
+                    for (auto iter = thisPtr->transCallbacks_.begin();
+                         iter != thisPtr->transCallbacks_.end();
                          ++iter)
                     {
                         if (cbPtr == iter->first)
                         {
-                            transCallbacks_.erase(iter);
+                            thisPtr->transCallbacks_.erase(iter);
                             break;
                         }
                     }
@@ -620,6 +706,22 @@ void DbClientLockFree::execSqlWithTimeout(
     std::chrono::duration<double> timeoutDuration,
     Deadline deadline)
 {
+    // When the timeout comes from the client-level setTimeout() rather
+    // than an explicit Deadline, synthesize a deadline so the backend's
+    // cancel machinery (PQcancel / mariadb_cancel / ODBC QUERY_TIMEOUT /
+    // SQLite progress handler) is armed. Without it the user is told
+    // "timeout" while the query keeps running server-side and the
+    // connection stays busy until natural completion.
+    if (deadline.isNone())
+    {
+        auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(
+            timeoutDuration);
+        if (millis.count() <= 0)
+        {
+            millis = std::chrono::milliseconds{1};
+        }
+        deadline = Deadline::after(millis);
+    }
     auto commandPtr = std::make_shared<std::weak_ptr<SqlCmd>>();
     auto ecpPtr =
         std::make_shared<std::function<void(const std::exception_ptr &)>>(
@@ -677,15 +779,24 @@ void DbClientLockFree::execSqlWithTimeout(
                     std::move(length),
                     std::move(format),
                     [resultCallback = std::move(resultCallback),
-                     this](const Result &r) {
-                        if (sqlCmdBuffer_.empty())
+                     weakThis = weak_from_this()](const Result &r) {
+                        auto thisPtr = weakThis.lock();
+                        if (!thisPtr)
+                        {
+                            // Client destroyed; drop the result instead of
+                            // touching freed members (queued work has been
+                            // resolved by closeAll()).
+                            return;
+                        }
+                        if (thisPtr->sqlCmdBuffer_.empty())
                         {
                             resultCallback(r);
                         }
                         else
                         {
-                            loop_->queueInLoop(
-                                [resultCallback = std::move(resultCallback),
+                            thisPtr->loop_->queueInLoop(
+                                [resultCallback =
+                                     std::move(resultCallback),
                                  r]() { resultCallback(r); });
                         }
                     },
@@ -711,15 +822,24 @@ void DbClientLockFree::execSqlWithTimeout(
                         std::move(length),
                         std::move(format),
                         [resultCallback = std::move(resultCallback),
-                         this](const Result &r) {
-                            if (sqlCmdBuffer_.empty())
+                         weakThis = weak_from_this()](const Result &r) {
+                            auto thisPtr = weakThis.lock();
+                            if (!thisPtr)
+                            {
+                                // Client destroyed; drop the result instead
+                                // of touching freed members (queued work
+                                // has been resolved by closeAll()).
+                                return;
+                            }
+                            if (thisPtr->sqlCmdBuffer_.empty())
                             {
                                 resultCallback(r);
                             }
                             else
                             {
-                                loop_->queueInLoop(
-                                    [resultCallback = std::move(resultCallback),
+                                thisPtr->loop_->queueInLoop(
+                                    [resultCallback =
+                                         std::move(resultCallback),
                                      r]() { resultCallback(r); });
                             }
                         },
@@ -771,15 +891,25 @@ void DbClientLockFree::execSqlWithTimeout(
         std::move(parameters),
         std::move(length),
         std::move(format),
-        [resultCallback = std::move(resultCallback), this](const Result &r) {
-            if (sqlCmdBuffer_.empty())
+        [resultCallback = std::move(resultCallback),
+         weakThis = weak_from_this()](const Result &r) {
+            auto thisPtr = weakThis.lock();
+            if (!thisPtr)
+            {
+                // Client destroyed; drop the result instead of touching
+                // freed members (queued work has been resolved by
+                // closeAll()).
+                return;
+            }
+            if (thisPtr->sqlCmdBuffer_.empty())
             {
                 resultCallback(r);
             }
             else
             {
-                loop_->queueInLoop([resultCallback = std::move(resultCallback),
-                                    r]() { resultCallback(r); });
+                thisPtr->loop_->queueInLoop(
+                    [resultCallback = std::move(resultCallback),
+                     r]() { resultCallback(r); });
             }
         },
         std::move(exceptionCallback));

@@ -38,6 +38,19 @@ SqlError::SqlError(const std::string &whatarg,
 {
 }
 
+SqlError::SqlError(const std::string &whatarg,
+                   const std::string &Q,
+                   const int errcode,
+                   const int extendedErrcode,
+                   const char sqlstate[])
+    : Failure(whatarg),
+      query_(Q),
+      sqlState_(sqlstate ? sqlstate : ""),
+      errcode_(errcode),
+      extendedErrcode_(extendedErrcode)
+{
+}
+
 SqlError::~SqlError() noexcept
 {
 }

@@ -67,6 +67,47 @@ class OdbcResultImpl : public ResultImpl
         cells_.push_back(
             Cell{offset, static_cast<uint32_t>(storedLen), false});
     }
+    // Streaming cell construction: SQLGetData chunks are appended straight
+    // into the arena (one allocation per cell payload instead of building
+    // an intermediate std::string and copying it in). beginCell() records
+    // the cell slot, appendCellChunk() accumulates payload bytes, and
+    // endCell() NUL-terminates the value. reserveRowCells() keeps the cell
+    // vector growth-free for a full row.
+    void reserveRowCells(size_t count)
+    {
+        cells_.reserve(cells_.size() + count);
+    }
+    void beginCell()
+    {
+        cells_.push_back(Cell{arena_.size(), 0, true});
+    }
+    void appendCellChunk(const char *data, size_t len)
+    {
+        if (len > 0 && data != nullptr)
+        {
+            arena_.append(data, len);
+            Cell &cell = cells_.back();
+            const uint64_t accumulated =
+                static_cast<uint64_t>(cell.length) + len;
+            const uint64_t maxLen =
+                (std::numeric_limits<uint32_t>::max)();
+            cell.length = static_cast<uint32_t>(
+                accumulated > maxLen ? maxLen : accumulated);
+        }
+    }
+    void endCell(bool isNull)
+    {
+        if (isNull)
+        {
+            return;
+        }
+        cells_.back().isNull = false;
+        arena_.push_back('\0');
+    }
+    void discardCell()
+    {
+        cells_.pop_back();
+    }
     const Cell &cellAt(SizeType row, RowSizeType column) const
     {
         return cells_[row * columnCount_ + column];

@@ -229,6 +229,7 @@ void PgConnection::execSqlInLoop(
         return;
     }
     armDeadlineCancelTimer(deadline);
+    retriedMissingStatement_ = false;
     sql_ = std::move(sql);
     callback_ = std::move(rcb);
     isWorking_ = true;
@@ -236,6 +237,13 @@ void PgConnection::execSqlInLoop(
     if (paraNum == 0)
     {
         isPreparingStatement_ = false;
+        // No prepared statement involved: clear the saved-execution state
+        // so a stale parametersNumber_ can never trigger the
+        // lost-prepared-statement retry path.
+        parametersNumber_ = 0;
+        parameters_.clear();
+        lengths_.clear();
+        formats_.clear();
         if (PQsendQueryParams(connectionPtr_.get(),
                               sql_.data(),
                               0,
@@ -253,7 +261,10 @@ void PgConnection::execSqlInLoop(
                 isPreparingStatement_ = false;
                 handleFatalError();
                 callback_ = nullptr;
-                idleCb_();
+                if (idleCb_)
+                {
+                    idleCb_();
+                }
             }
             return;
         }
@@ -266,12 +277,19 @@ void PgConnection::execSqlInLoop(
         {
             isPreparingStatement_ = false;
             touchPreparedStatement(iter->second);
+            // Keep the arguments so a lost-prepared-statement error
+            // (SQLSTATE 26000) can be retried transparently after a
+            // re-PREPARE (see handleRead()).
+            parametersNumber_ = static_cast<int>(paraNum);
+            parameters_ = std::move(parameters);
+            lengths_ = std::move(length);
+            formats_ = std::move(format);
             if (PQsendQueryPrepared(connectionPtr_.get(),
                                     iter->second.name.c_str(),
-                                    static_cast<int>(paraNum),
-                                    parameters.data(),
-                                    length.data(),
-                                    format.data(),
+                                    parametersNumber_,
+                                    parameters_.data(),
+                                    lengths_.data(),
+                                    formats_.data(),
                                     0) == 0)
             {
                 LOG_ERROR << "send query error: "
@@ -282,7 +300,10 @@ void PgConnection::execSqlInLoop(
                     isPreparingStatement_ = false;
                     handleFatalError();
                     callback_ = nullptr;
-                    idleCb_();
+                    if (idleCb_)
+                    {
+                        idleCb_();
+                    }
                 }
                 return;
             }
@@ -304,7 +325,10 @@ void PgConnection::execSqlInLoop(
                     isWorking_ = false;
                     handleFatalError();
                     callback_ = nullptr;
-                    idleCb_();
+                    if (idleCb_)
+                    {
+                        idleCb_();
+                    }
                 }
                 return;
             }
@@ -358,12 +382,41 @@ void PgConnection::handleRead()
             if (isWorking_)
             {
                 if (!isPreparingStatement_ &&
-                    detail::pgResultIsMissingPreparedStatement(res.get()))
+                    detail::pgResultIsMissingPreparedStatement(res.get()) &&
+                    !retriedMissingStatement_ && parametersNumber_ > 0)
                 {
+                    // The server lost our prepared statement (session
+                    // reset, pgbouncer, ...). Evict the stale cache entry,
+                    // re-PREPARE once and re-execute transparently before
+                    // surfacing an error to the user; otherwise the first
+                    // query after each reset always fails.
                     evictPreparedStatement(sql_);
+                    retriedMissingStatement_ = true;
+                    isPreparingStatement_ = true;
+                    statementName_ = newStmtName();
+                    if (PQsendPrepare(connectionPtr_.get(),
+                                      statementName_.c_str(),
+                                      sql_.data(),
+                                      parametersNumber_,
+                                      nullptr) == 0)
+                    {
+                        LOG_ERROR << "send prepare error: "
+                                  << PQerrorMessage(connectionPtr_.get());
+                        isWorking_ = false;
+                        isPreparingStatement_ = false;
+                        handleFatalError(res.get());
+                        callback_ = nullptr;
+                    }
+                    else
+                    {
+                        flush();
+                    }
                 }
-                handleFatalError(res.get());
-                callback_ = nullptr;
+                else
+                {
+                    handleFatalError(res.get());
+                    callback_ = nullptr;
+                }
             }
         }
         else
@@ -373,7 +426,23 @@ void PgConnection::handleRead()
                 if (!isPreparingStatement_)
                 {
                     auto r = makeResult(std::move(res));
-                    callback_(r);
+                    try
+                    {
+                        callback_(r);
+                    }
+                    catch (const std::exception &e)
+                    {
+                        // A throwing user callback must not skip the
+                        // cleanup below, or the connection stays stuck in
+                        // the working state and the pool slot leaks.
+                        LOG_ERROR << "PG result callback threw: " << e.what();
+                    }
+                    catch (...)
+                    {
+                        LOG_ERROR
+                            << "PG result callback threw an unknown "
+                               "exception";
+                    }
                     clearDeadlineState();
                     callback_ = nullptr;
                     exceptionCallback_ = nullptr;
@@ -394,7 +463,10 @@ void PgConnection::handleRead()
             {
                 isWorking_ = false;
                 isPreparingStatement_ = false;
-                idleCb_();
+                if (idleCb_)
+                {
+                    idleCb_();
+                }
             }
         }
         else if (!pendingDealloc_.empty())
@@ -404,14 +476,20 @@ void PgConnection::handleRead()
                 pendingDealloc_.clear();
                 isWorking_ = false;
                 isPreparingStatement_ = false;
-                idleCb_();
+                if (idleCb_)
+                {
+                    idleCb_();
+                }
             }
         }
         else
         {
             isWorking_ = false;
             isPreparingStatement_ = false;
-            idleCb_();
+            if (idleCb_)
+            {
+                idleCb_();
+            }
         }
     }
     std::shared_ptr<PGnotify> notify;
@@ -419,7 +497,13 @@ void PgConnection::handleRead()
         (notify = std::shared_ptr<PGnotify>(PQnotifies(connectionPtr_.get()),
                                             [](PGnotify *p) { PQfreemem(p); })))
     {
-        messageCallback_({notify->relname}, {notify->extra});
+        // Plain ORM connections never install a message callback (only
+        // PgListener does); an unguarded call would throw
+        // std::bad_function_call on LISTEN+NOTIFY traffic.
+        if (messageCallback_)
+        {
+            messageCallback_({notify->relname}, {notify->extra});
+        }
     }
 }
 
@@ -470,7 +554,10 @@ void PgConnection::doAfterPreparing()
             isWorking_ = false;
             handleFatalError();
             callback_ = nullptr;
-            idleCb_();
+            if (idleCb_)
+            {
+                idleCb_();
+            }
         }
         return;
     }

@@ -36,6 +36,13 @@ class TransformBuilder : public BaseBuilder<T, SelectAll, Single>
     }
     inline TransformBuilder &range(std::uint64_t from, std::uint64_t to)
     {
+        if (to < from)
+        {
+            // to - from + 1 would underflow to ~SIZE_MAX and emit a
+            // nonsensical LIMIT; reject the inverted range instead.
+            throw UsageError(
+                "TransformBuilder::range(): 'to' must be >= 'from'");
+        }
         this->offset_ = from;
         this->limit_ = to - from + 1;
         return *this;

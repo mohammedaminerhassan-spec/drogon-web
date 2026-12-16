@@ -165,12 +165,66 @@ void DbClientImpl::closeAll()
     decltype(connections_) connections;
     decltype(readyConnections_) readyConnections;
     decltype(busyConnections_) busyConnections;
+    std::deque<std::shared_ptr<SqlCmd>> commands;
+    std::deque<TransCallbackEntry> transactions;
     {
         std::lock_guard<std::mutex> lock(connectionsMutex_);
         closed_ = true;
         connections.swap(connections_);
         readyConnections.swap(readyConnections_);
         busyConnections.swap(busyConnections_);
+        // Drain the queued work as well: otherwise callbacks for queued
+        // commands and transaction waiters are silently dropped and their
+        // coroutine/promise waiters hang forever at shutdown. Invoking
+        // these callbacks also claims any pending per-command/per-
+        // transaction timeout flag (first-claim-wins), so no callback
+        // runs twice.
+        commands.swap(sqlCmdBuffer_);
+        queuedCmdBytes_ = 0;
+        transactions.swap(transCallbacks_);
+    }
+    const auto error = std::make_exception_ptr(BrokenConnection());
+    for (const auto &command : commands)
+    {
+        if (command->exceptionCallback_)
+        {
+            try
+            {
+                command->exceptionCallback_(error);
+            }
+            catch (const std::exception &e)
+            {
+                LOG_ERROR << "Queued command callback threw during "
+                             "closeAll: "
+                          << e.what();
+            }
+            catch (...)
+            {
+                LOG_ERROR << "Queued command callback threw an unknown "
+                             "exception during closeAll";
+            }
+        }
+    }
+    for (const auto &transaction : transactions)
+    {
+        if (transaction.first && *transaction.first)
+        {
+            try
+            {
+                (*transaction.first)(nullptr);
+            }
+            catch (const std::exception &e)
+            {
+                LOG_ERROR << "Transaction waiter callback threw during "
+                             "closeAll: "
+                          << e.what();
+            }
+            catch (...)
+            {
+                LOG_ERROR << "Transaction waiter callback threw an unknown "
+                             "exception during closeAll";
+            }
+        }
     }
     for (auto const &conn : connections)
     {
@@ -193,9 +247,6 @@ void DbClientImpl::execSql(
     assert(paraNum == format.size());
     assert(rcb);
     {
-        // Fast path when no timing sink is installed: skip both clock
-        // reads and the wrapper callbacks. hasSink() is added by the
-        // SqlTimingHook owner; detect it so this compiles either way.
         bool timingEnabled = true;
         auto &timingRegistry = drogon::plugin::sqlTimingHook();
         (void)timingRegistry;
@@ -776,6 +827,22 @@ void DbClientImpl::execSqlWithTimeout(
 {
     DbConnectionPtr conn;
     assert(timeoutDuration.count() > 0.0);
+    // When the timeout comes from the client-level setTimeout() rather
+    // than an explicit Deadline, synthesize a deadline so the backend's
+    // cancel machinery (PQcancel / mariadb_cancel / ODBC QUERY_TIMEOUT /
+    // SQLite progress handler) is armed. Without it the user is told
+    // "timeout" while the query keeps running server-side and the
+    // connection stays busy until natural completion.
+    if (deadline.isNone())
+    {
+        auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(
+            timeoutDuration);
+        if (millis.count() <= 0)
+        {
+            millis = std::chrono::milliseconds{1};
+        }
+        deadline = Deadline::after(millis);
+    }
     auto cmd = std::make_shared<std::weak_ptr<SqlCmd>>();
     bool busy = false;
     bool unavailable = false;

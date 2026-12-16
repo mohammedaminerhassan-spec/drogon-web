@@ -55,15 +55,10 @@ std::string lowerCopy(std::string_view text)
     return ret;
 }
 
-enum class TransKind
-{
-    None,
-    Begin,
-    Commit,
-    Rollback
-};
+}
 
-TransKind classifyTransactionControl(std::string_view sql)
+OdbcConnection::TransactionControl
+OdbcConnection::classifyTransactionControl(std::string_view sql)
 {
     auto text = trimView(sql);
     if (!text.empty() && text.back() == ';')
@@ -72,11 +67,11 @@ TransKind classifyTransactionControl(std::string_view sql)
     }
     if (text.size() == 6 && lowerCopy(text) == "commit")
     {
-        return TransKind::Commit;
+        return TransactionControl::Commit;
     }
     if (text.size() == 8 && lowerCopy(text) == "rollback")
     {
-        return TransKind::Rollback;
+        return TransactionControl::Rollback;
     }
     if (text.size() >= 5)
     {
@@ -85,11 +80,25 @@ TransKind classifyTransactionControl(std::string_view sql)
             (text.size() == 5 || text[5] == ' ' || text[5] == '\t' ||
              text[5] == '\r' || text[5] == '\n'))
         {
-            return TransKind::Begin;
+            // Only the exact transaction-start statements are intercepted.
+            // Anything else starting with "begin" (e.g. an Oracle PL/SQL
+            // anonymous block "BEGIN my_proc; END;") must be executed as
+            // regular SQL, otherwise it is silently swallowed and the
+            // connection is left with AUTOCOMMIT off.
+            const auto rest = trimView(text.substr(5));
+            if (rest.empty() ||
+                (rest.size() == 11 && lowerCopy(rest) == "transaction") ||
+                (rest.size() == 4 && lowerCopy(rest) == "work"))
+            {
+                return TransactionControl::Begin;
+            }
         }
     }
-    return TransKind::None;
+    return TransactionControl::None;
 }
+
+namespace
+{
 
 bool odbcOk(SQLRETURN ret)
 {
@@ -364,6 +373,22 @@ std::exception_ptr OdbcConnection::makeError(SQLSMALLINT handleType,
         SqlError(fullMessage, queryString, state.c_str()));
 }
 
+void OdbcConnection::noteConnectionLoss(SQLSMALLINT handleType,
+                                        SQLHANDLE handle)
+{
+    const auto diag = readDiag(handleType, handle);
+    if (!hasSqlStateClass(diag.state, "08") ||
+        status_ != ConnectStatus::Ok)
+    {
+        return;
+    }
+    LOG_ERROR << "ODBC connection lost (SQLSTATE " << diag.state
+              << "): " << diag.message;
+    status_ = ConnectStatus::Bad;
+    auto thisPtr = shared_from_this();
+    closeCallback_(thisPtr);
+}
+
 OdbcConnection::OdbcConnection(ultrantor::EventLoop *loop,
                                const std::string &connInfo,
                                ClientType type)
@@ -520,14 +545,14 @@ bool OdbcConnection::handleTransactionControl(
     const std::function<void(const std::exception_ptr &)> &exceptCallback)
 {
     const auto kind = classifyTransactionControl(sql);
-    if (kind == TransKind::None || !dbcHolder_ ||
+    if (kind == TransactionControl::None || !dbcHolder_ ||
         dbcHolder_->dbc == SQL_NULL_HANDLE)
     {
         return false;
     }
     SQLHDBC dbc = dbcHolder_->dbc;
     SQLRETURN ret = SQL_SUCCESS;
-    if (kind == TransKind::Begin)
+    if (kind == TransactionControl::Begin)
     {
         ret = SQLSetConnectAttr(dbc,
                                 SQL_ATTR_AUTOCOMMIT,
@@ -537,22 +562,23 @@ bool OdbcConnection::handleTransactionControl(
     }
     else
     {
-        const auto completion = kind == TransKind::Commit ? SQL_COMMIT
-                                                          : SQL_ROLLBACK;
+        const auto completion =
+            kind == TransactionControl::Commit ? SQL_COMMIT : SQL_ROLLBACK;
         ret = SQLEndTran(SQL_HANDLE_DBC, dbc, completion);
-        if (odbcOk(ret))
+        // Restore AUTOCOMMIT unconditionally, even when the end-of-
+        // transaction call failed: otherwise the connection returns to
+        // the pool with autocommit OFF and later queries silently
+        // accumulate in an open transaction.
+        auto restore = SQLSetConnectAttr(
+            dbc,
+            SQL_ATTR_AUTOCOMMIT,
+            reinterpret_cast<SQLPOINTER>(
+                static_cast<uintptr_t>(SQL_AUTOCOMMIT_ON)),
+            SQL_IS_INTEGER);
+        if (!odbcOk(restore))
         {
-            auto restore = SQLSetConnectAttr(
-                dbc,
-                SQL_ATTR_AUTOCOMMIT,
-                reinterpret_cast<SQLPOINTER>(
-                    static_cast<uintptr_t>(SQL_AUTOCOMMIT_ON)),
-                SQL_IS_INTEGER);
-            if (!odbcOk(restore))
-            {
-                LOG_ERROR << "ODBC failed to restore autocommit after "
-                             "transaction end";
-            }
+            LOG_ERROR << "ODBC failed to restore autocommit after "
+                         "transaction end";
         }
     }
     if (!odbcOk(ret))
@@ -726,6 +752,17 @@ void OdbcConnection::execSqlInQueue(
                            SQL_IS_INTEGER);
         }
     }
+    else
+    {
+        // Cached statements keep whatever SQL_ATTR_QUERY_TIMEOUT a
+        // previous deadline-bearing execution left on them; reset to 0
+        // (driver default, no timeout) so a deadline-less execution of
+        // the same SQL is not silently cancelled at a stale timeout.
+        SQLSetStmtAttr(stmt,
+                       SQL_ATTR_QUERY_TIMEOUT,
+                       reinterpret_cast<SQLPOINTER>(static_cast<uintptr_t>(0)),
+                       SQL_IS_INTEGER);
+    }
 
     std::vector<SQLLEN> indicators(paraNum, 0);
     for (size_t i = 0; i < paraNum; ++i)
@@ -881,6 +918,7 @@ void OdbcConnection::execSqlInQueue(
     }
     if (!odbcOk(execRet))
     {
+        noteConnectionLoss(SQL_HANDLE_STMT, stmt);
         if (hasDeadline && drogon::internal::deadlineExpired(deadline))
         {
             exceptCallback(std::make_exception_ptr(TimeoutError(
@@ -908,85 +946,98 @@ void OdbcConnection::execSqlInQueue(
     }
     else
     {
-    SQLNumResultCols(stmt, &columnCount);
-    if (columnCount < 0)
-    {
-        columnCount = 0;
-    }
-    resultPtr->setColumnCount(static_cast<size_t>(columnCount));
-    auto builtMeta = std::make_shared<OdbcResultImpl::PreparedMeta>();
-    builtMeta->columnNames.reserve(static_cast<size_t>(columnCount));
-    builtMeta->columnNamesMap.reserve(
-        static_cast<size_t>(columnCount) * 2);
-    builtMeta->columnMetas.reserve(static_cast<size_t>(columnCount));
-    for (SQLSMALLINT col = 1; col <= columnCount; ++col)
-    {
-        SQLCHAR nameBuf[512] = {};
-        SQLSMALLINT nameLen = 0;
-        SQLSMALLINT dataType = SQL_UNKNOWN_TYPE;
-        SQLULEN colSize = 0;
-        SQLSMALLINT decDigits = 0;
-        SQLSMALLINT nullable = SQL_NULLABLE_UNKNOWN;
-        SQLDescribeCol(stmt,
-                       static_cast<SQLUSMALLINT>(col),
-                       nameBuf,
-                       static_cast<SQLSMALLINT>(sizeof(nameBuf)),
-                       &nameLen,
-                       &dataType,
-                       &colSize,
-                       &decDigits,
-                       &nullable);
-        auto name = lowerCopy(
-            std::string_view{reinterpret_cast<const char *>(nameBuf)});
-        LOG_TRACE << "column name:" << name;
-        builtMeta->columnNames.push_back(name);
-        builtMeta->columnNamesMap.insert(
-            {name, static_cast<size_t>(col - 1)});
+        if (!odbcOk(SQLNumResultCols(stmt, &columnCount)))
+        {
+            noteConnectionLoss(SQL_HANDLE_STMT, stmt);
+            exceptCallback(makeError(SQL_HANDLE_STMT, stmt, sql));
+            finish();
+            return;
+        }
+        if (columnCount < 0)
+        {
+            columnCount = 0;
+        }
+        resultPtr->setColumnCount(static_cast<size_t>(columnCount));
+        auto builtMeta = std::make_shared<OdbcResultImpl::PreparedMeta>();
+        builtMeta->columnNames.reserve(static_cast<size_t>(columnCount));
+        builtMeta->columnNamesMap.reserve(
+            static_cast<size_t>(columnCount) * 2);
+        builtMeta->columnMetas.reserve(static_cast<size_t>(columnCount));
+        for (SQLSMALLINT col = 1; col <= columnCount; ++col)
+        {
+            SQLCHAR nameBuf[512] = {};
+            SQLSMALLINT nameLen = 0;
+            SQLSMALLINT dataType = SQL_UNKNOWN_TYPE;
+            SQLULEN colSize = 0;
+            SQLSMALLINT decDigits = 0;
+            SQLSMALLINT nullable = SQL_NULLABLE_UNKNOWN;
+            if (!odbcOk(SQLDescribeCol(stmt,
+                                       static_cast<SQLUSMALLINT>(col),
+                                       nameBuf,
+                                       static_cast<SQLSMALLINT>(
+                                           sizeof(nameBuf)),
+                                       &nameLen,
+                                       &dataType,
+                                       &colSize,
+                                       &decDigits,
+                                       &nullable)))
+            {
+                noteConnectionLoss(SQL_HANDLE_STMT, stmt);
+                exceptCallback(makeError(SQL_HANDLE_STMT, stmt, sql));
+                finish();
+                return;
+            }
+            auto name = lowerCopy(
+                std::string_view{reinterpret_cast<const char *>(nameBuf)});
+            LOG_TRACE << "column name:" << name;
+            builtMeta->columnNames.push_back(name);
+            builtMeta->columnNamesMap.insert(
+                {name, static_cast<size_t>(col - 1)});
 
-        ColumnMeta meta;
-        const char *nativeName = "UNKNOWN";
-        meta.type = odbcTypeToSqlType(dataType, &nativeName);
-        meta.nativeType = nativeName;
-        meta.nullable = nullable != SQL_NO_NULLS;
-        if (meta.type == SqlType::String || meta.type == SqlType::Binary)
-        {
-            if (colSize > 0)
+            ColumnMeta meta;
+            const char *nativeName = "UNKNOWN";
+            meta.type = odbcTypeToSqlType(dataType, &nativeName);
+            meta.nativeType = nativeName;
+            meta.nullable = nullable != SQL_NO_NULLS;
+            if (meta.type == SqlType::String ||
+                meta.type == SqlType::Binary)
             {
-                meta.length = static_cast<int64_t>(colSize);
+                if (colSize > 0)
+                {
+                    meta.length = static_cast<int64_t>(colSize);
+                }
+            }
+            if (meta.type == SqlType::Decimal)
+            {
+                if (colSize > 0)
+                {
+                    meta.precision = static_cast<int>(colSize);
+                }
+                meta.scale = static_cast<int>(decDigits);
+            }
+            SQLLEN unsignedValue = 0;
+            if (odbcOk(SQLColAttribute(stmt,
+                                       static_cast<SQLUSMALLINT>(col),
+                                       SQL_DESC_UNSIGNED,
+                                       nullptr,
+                                       0,
+                                       nullptr,
+                                       &unsignedValue)))
+            {
+                meta.unsigned_ = unsignedValue != 0;
+            }
+            builtMeta->columnMetas.push_back(std::move(meta));
+        }
+        activeMeta = builtMeta;
+        resultPtr->meta_ = activeMeta;
+        if (fromStmtCache)
+        {
+            auto entryIt = stmtCache_.find(sql);
+            if (entryIt != stmtCache_.end())
+            {
+                entryIt->second.meta = activeMeta;
             }
         }
-        if (meta.type == SqlType::Decimal)
-        {
-            if (colSize > 0)
-            {
-                meta.precision = static_cast<int>(colSize);
-            }
-            meta.scale = static_cast<int>(decDigits);
-        }
-        SQLLEN unsignedValue = 0;
-        if (odbcOk(SQLColAttribute(
-                stmt,
-                static_cast<SQLUSMALLINT>(col),
-                SQL_DESC_UNSIGNED,
-                nullptr,
-                0,
-                nullptr,
-                &unsignedValue)))
-        {
-            meta.unsigned_ = unsignedValue != 0;
-        }
-        builtMeta->columnMetas.push_back(std::move(meta));
-    }
-    activeMeta = builtMeta;
-    resultPtr->meta_ = activeMeta;
-    if (fromStmtCache)
-    {
-        auto entryIt = stmtCache_.find(sql);
-        if (entryIt != stmtCache_.end())
-        {
-            entryIt->second.meta = activeMeta;
-        }
-    }
     }
 
     char fetchBuf[8192];
@@ -1006,6 +1057,7 @@ void OdbcConnection::execSqlInQueue(
         }
         if (!odbcOk(fetchRet))
         {
+            noteConnectionLoss(SQL_HANDLE_STMT, stmt);
             if (hasDeadline && drogon::internal::deadlineExpired(deadline))
             {
                 exceptCallback(std::make_exception_ptr(TimeoutError(
@@ -1018,9 +1070,10 @@ void OdbcConnection::execSqlInQueue(
             finish();
             return;
         }
+        resultPtr->reserveRowCells(static_cast<size_t>(columnCount));
         for (SQLSMALLINT col = 1; col <= columnCount; ++col)
         {
-            std::string value;
+            bool cellStarted = false;
             bool isNull = false;
             bool cellOk = true;
             while (true)
@@ -1066,7 +1119,14 @@ void OdbcConnection::execSqlInQueue(
                 }
                 if (chunk > 0)
                 {
-                    value.append(fetchBuf, chunk);
+                    if (!cellStarted)
+                    {
+                        resultPtr->beginCell();
+                        cellStarted = true;
+                    }
+                    // Append straight into the result arena instead of
+                    // building an intermediate std::string per cell.
+                    resultPtr->appendCellChunk(fetchBuf, chunk);
                 }
                 if (dataRet == SQL_SUCCESS)
                 {
@@ -1089,11 +1149,24 @@ void OdbcConnection::execSqlInQueue(
             }
             if (isNull)
             {
+                // A NULL indicator only arrives on the first SQLGetData
+                // call, so a started cell should be impossible here; drop
+                // it defensively to keep the cell count exact.
+                if (cellStarted)
+                {
+                    resultPtr->discardCell();
+                }
                 resultPtr->appendNullCell();
+            }
+            else if (!cellStarted)
+            {
+                // Zero-length non-null value (empty string/blob).
+                resultPtr->beginCell();
+                resultPtr->endCell(false);
             }
             else
             {
-                resultPtr->appendCell(value.data(), value.size());
+                resultPtr->endCell(false);
             }
         }
     }

@@ -22,11 +22,22 @@ Result makeResult(std::shared_ptr<PGresult> &&r = nullptr)
     return Result(std::make_shared<PostgreSQLResultImpl>(std::move(r)));
 }
 
+bool isSqlWordChar(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+
 bool checkSql(const std::string_view &sql_)
 {
     if (sql_.length() > 1024)
         return true;
+    // Write/maintenance statements that must not be pipelined without a
+    // sync point (autoBatch read-your-write correctness). Matched as
+    // whole words only: identifiers like "updated_at" or "truncate_log"
+    // in a read statement must not count as writes.
     static const char *const keywords[] = {"update",
+                                           "insert",
                                            "into",
                                            "delete",
                                            "drop",
@@ -34,7 +45,11 @@ bool checkSql(const std::string_view &sql_)
                                            "lock",
                                            "create",
                                            "call",
-                                           "alter"};
+                                           "alter",
+                                           "copy",
+                                           "merge",
+                                           "do",
+                                           "refresh"};
     for (const char *keyword : keywords)
     {
         const size_t len = std::char_traits<char>::length(keyword);
@@ -51,7 +66,15 @@ bool checkSql(const std::string_view &sql_)
             {
                 ++j;
             }
-            if (j == len)
+            if (j != len)
+            {
+                continue;
+            }
+            const bool boundaryBefore =
+                i == 0 || !isSqlWordChar(sql_[i - 1]);
+            const bool boundaryAfter =
+                i + len == sql_.size() || !isSqlWordChar(sql_[i + len]);
+            if (boundaryBefore && boundaryAfter)
             {
                 return true;
             }
@@ -266,10 +289,13 @@ void PgConnection::execSqlInLoop(
     {
         exceptCallback(std::make_exception_ptr(Failure(
             "Too many queries in buffer (queued bytes limit exceeded)")));
+        // Only release the connection when nothing is outstanding: a
+        // pipeline sync (or other result) may still be in flight, and
+        // idling here would double-release the connection into the pool
+        // when that result arrives and idles it again.
         if (batchSqlCommands_.empty() &&
-            batchCommandsForWaitingResults_.empty())
+            batchCommandsForWaitingResults_.empty() && !isWorking_)
         {
-            isWorking_ = false;
             if (idleCb_)
             {
                 idleCb_();
@@ -309,18 +335,6 @@ int PgConnection::sendBatchEnd()
     return 1;
 }
 
-// Pipeline cancel is connection-granular: PQcancel aborts the statement
-// the backend is currently executing, which is the front of
-// batchCommandsForWaitingResults_ (results arrive in FIFO order) or the
-// preparing front of batchSqlCommands_. Only that command receives a
-// PGRES_FATAL_ERROR with SQLSTATE 57014; every later pipelined command
-// receives PGRES_PIPELINE_ABORTED and keeps the existing abort Failure
-// semantics in handleFatalError. TimeoutError is therefore mapped only
-// when deadlineCancelled_ is set and the result state is 57014, never on
-// pipeline-abort results. The timer is armed for the earliest deadline
-// among queued and waiting commands, so a queued command expiring can
-// cancel the currently executing earlier command; that attribution is
-// inherent to connection-granular cancel in pipeline mode.
 void PgConnection::noteBatchDeadline(const std::shared_ptr<SqlCmd> &cmd)
 {
     if (!cmd || cmd->isMaintenance_ || cmd->deadline_.isNone())
@@ -635,7 +649,13 @@ void PgConnection::handleRead()
                  std::shared_ptr<PGnotify>(PQnotifies(connectionPtr_.get()),
                                            [](PGnotify *p) { PQfreemem(p); })))
         {
-            messageCallback_({notify->relname}, {notify->extra});
+            // Plain ORM connections never install a message callback (only
+            // PgListener does); an unguarded call would throw
+            // std::bad_function_call on LISTEN+NOTIFY traffic.
+            if (messageCallback_)
+            {
+                messageCallback_({notify->relname}, {notify->extra});
+            }
         }
         res = std::shared_ptr<PGresult>(PQgetResult(connectionPtr_.get()),
                                         [](PGresult *p) { PQclear(p); });
@@ -688,7 +708,10 @@ void PgConnection::handleRead()
                 isWorking_ = false;
                 batchQueuedBytes_ = 0;
                 clearDeadlineState();
-                idleCb_();
+                if (idleCb_)
+                {
+                    idleCb_();
+                }
                 return;
             }
             continue;
@@ -800,32 +823,15 @@ void PgConnection::handleFatalError(bool clearAll,
     }
     else
     {
-        if (!batchSqlCommands_.empty() &&
-            !batchSqlCommands_.front()->preparingStatement_.empty())
-        {
-            if (batchSqlCommands_.front()->exceptionCallback_)
-            {
-                auto command = batchSqlCommands_.front();
-                auto commandError =
-                    (deadlineCancelled_ && result != nullptr &&
-                     detail::pgResultIsQueryCanceled(result))
-                        ? std::make_exception_ptr(TimeoutError(
-                              "SQL execution deadline exceeded"))
-                        : (result && !isAbortPipeline
-                               ? detail::makePgError(result, command->sql_)
-                               : exceptPtr);
-                command->exceptionCallback_(commandError);
-            }
-            subBatchQueuedBytes(*batchSqlCommands_.front());
-            batchSqlCommands_.front()->completed_ = true;
-            batchSqlCommands_.pop_front();
-            if (deadlineCancelled_)
-            {
-                clearDeadlineState();
-            }
-            refreshBatchDeadlineTimer();
-        }
-        else if (!batchCommandsForWaitingResults_.empty())
+        // Prefer the waiting-results front: results arrive in FIFO order,
+        // so the first error result belongs to the oldest command whose
+        // execution was sent. The preparing front (PREPARE sent, execution
+        // not yet sent) is always newer than every waiting command;
+        // delivering an error there would hand it to the wrong command,
+        // and the waiting command could later receive a bogus SUCCESS (the
+        // PREPARE result) via handleRead. Only use the preparing front
+        // when the waiting list is empty.
+        if (!batchCommandsForWaitingResults_.empty())
         {
             auto &cmd = batchCommandsForWaitingResults_.front();
             if (cmd->exceptionCallback_)
@@ -848,6 +854,31 @@ void PgConnection::handleFatalError(bool clearAll,
             subBatchQueuedBytes(*cmd);
             cmd->completed_ = true;
             batchCommandsForWaitingResults_.pop_front();
+            if (deadlineCancelled_)
+            {
+                clearDeadlineState();
+            }
+            refreshBatchDeadlineTimer();
+        }
+        else if (!batchSqlCommands_.empty() &&
+                 !batchSqlCommands_.front()->preparingStatement_.empty())
+        {
+            if (batchSqlCommands_.front()->exceptionCallback_)
+            {
+                auto command = batchSqlCommands_.front();
+                auto commandError =
+                    (deadlineCancelled_ && result != nullptr &&
+                     detail::pgResultIsQueryCanceled(result))
+                        ? std::make_exception_ptr(TimeoutError(
+                              "SQL execution deadline exceeded"))
+                        : (result && !isAbortPipeline
+                               ? detail::makePgError(result, command->sql_)
+                               : exceptPtr);
+                command->exceptionCallback_(commandError);
+            }
+            subBatchQueuedBytes(*batchSqlCommands_.front());
+            batchSqlCommands_.front()->completed_ = true;
+            batchSqlCommands_.pop_front();
             if (deadlineCancelled_)
             {
                 clearDeadlineState();

@@ -4,6 +4,7 @@
 #include <drogon/orm/DbClient.h>
 #include <drogon/orm/DbRouting.h>
 #include <drogon/utils/Utilities.h>
+#include <limits>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -70,6 +71,25 @@ struct has_sqlForDeletingByPrimaryKey
   public:
     static constexpr bool value = std::is_same_v<decltype(test<T>(0)), yes>;
 };
+
+// Mapper::increment() (and CoroMapper::increment()) negate negative
+// arguments to build "col = col - $?" SQL. Negating the most negative
+// signed value is undefined behavior (its magnitude is not representable
+// in the type); reject it explicitly instead of wrapping.
+template <typename T>
+inline T checkedIncrementMagnitude(T value)
+{
+    if constexpr (std::is_signed_v<T>)
+    {
+        if (value == static_cast<T>((std::numeric_limits<T>::min)()))
+        {
+            throw UsageError(
+                "increment argument is the most negative value of its "
+                "type; its magnitude is not representable");
+        }
+    }
+    return static_cast<T>(-value);
+}
 }
 template <typename T>
 class Mapper
@@ -1278,6 +1298,10 @@ inline void Mapper<T>::insert(const T &obj,
             if (needSelection)
             {
                 auto tmp = Mapper<T>(client);
+                // Read back from the primary: with replicas configured the
+                // read-back could otherwise hit a lagging replica and
+                // return 0 rows (UnexpectedRows) or stale state.
+                DbRouting::ScopedReadFromPrimary primaryGuard;
                 tmp.findByPrimaryKey(newObj.getPrimaryKey(), rcb, ecb);
             }
             else
@@ -1321,6 +1345,10 @@ inline std::future<T> Mapper<T>::insertFuture(const T &obj) noexcept
             if (needSelection)
             {
                 auto tmp = Mapper<T>(client);
+                // Read back from the primary: with replicas configured the
+                // read-back could otherwise hit a lagging replica and
+                // return 0 rows (UnexpectedRows) or stale state.
+                DbRouting::ScopedReadFromPrimary primaryGuard;
                 tmp.findByPrimaryKey(
                     newObj.getPrimaryKey(),
                     [prom](T selObj) { prom->set_value(selObj); },
@@ -1612,12 +1640,14 @@ inline size_t Mapper<T>::increment(const std::vector<std::string> &colNames,
     temps.reserve(sizeof...(args));
     (void)std::initializer_list<int>{(
         [&args, &temps] {
-            args = (args < 0) ? (temps.push_back(" - $?,"), -args)
-                              : (temps.push_back(" + $?,"), args);
+            args = (args < 0)
+                       ? (temps.push_back(" - $?,"),
+                          internal::checkedIncrementMagnitude(args))
+                       : (temps.push_back(" + $?,"), args);
         }(),
         0)...};
 
-    for (int i = 0; i < sizeof...(args); ++i)
+    for (size_t i = 0; i < sizeof...(args); ++i)
     {
         const auto &colName = colNames[i];
         assertMetaColumn(colName, false);
@@ -1678,14 +1708,24 @@ inline void Mapper<T>::increment(const std::vector<std::string> &colNames,
 
     std::vector<const char *> temps;
     temps.reserve(sizeof...(args));
-    (void)std::initializer_list<int>{(
-        [&args, &temps] {
-            args = args < 0 ? (temps.push_back(" - $?,"), -args)
-                            : (temps.push_back(" + $?,"), args);
-        }(),
-        0)...};
+    try
+    {
+        (void)std::initializer_list<int>{(
+            [&args, &temps] {
+                args = args < 0
+                           ? (temps.push_back(" - $?,"),
+                              internal::checkedIncrementMagnitude(args))
+                           : (temps.push_back(" + $?,"), args);
+            }(),
+            0)...};
+    }
+    catch (const UsageError &e)
+    {
+        ecb(e);
+        return;
+    }
 
-    for (int i = 0; i < sizeof...(args); ++i)
+    for (size_t i = 0; i < sizeof...(args); ++i)
     {
         const auto &colName = colNames[i];
         sql += colName;
@@ -1741,14 +1781,26 @@ inline std::future<size_t> Mapper<T>::incrementFuture(
 
     std::vector<const char *> temps;
     temps.reserve(sizeof...(args));
-    (void)std::initializer_list<int>{(
-        [&args, &temps] {
-            args = args < 0 ? (temps.push_back(" - $?,"), -args)
-                            : (temps.push_back(" + $?,"), args);
-        }(),
-        0)...};
+    try
+    {
+        (void)std::initializer_list<int>{(
+            [&args, &temps] {
+                args = args < 0
+                           ? (temps.push_back(" - $?,"),
+                              internal::checkedIncrementMagnitude(args))
+                           : (temps.push_back(" + $?,"), args);
+            }(),
+            0)...};
+    }
+    catch (const UsageError &e)
+    {
+        std::shared_ptr<std::promise<size_t>> prom =
+            std::make_shared<std::promise<size_t>>();
+        prom->set_exception(std::make_exception_ptr(e));
+        return prom->get_future();
+    }
 
-    for (int i = 0; i < sizeof...(args); ++i)
+    for (size_t i = 0; i < sizeof...(args); ++i)
     {
         const auto &colName = colNames[i];
         sql += colName;
@@ -1855,23 +1907,27 @@ inline size_t Mapper<T>::deleteBy(const Criteria &criteria) noexcept(false)
     clear();
     static_assert(!std::is_same_v<typename T::PrimaryKeyType, void>,
                   "No primary key in the table!");
+    if (!criteria)
+    {
+        // An empty Criteria would produce "DELETE FROM t" with no WHERE
+        // clause: an accidental full-table delete. Require an explicit
+        // condition instead.
+        throw UsageError(
+            "deleteBy() requires a non-empty Criteria; an empty Criteria "
+            "would delete every row of '" +
+            T::tableName + "'");
+    }
     std::string sql = "delete from ";
     sql += T::tableName;
 
-    if (criteria)
-    {
-        sql += " where ";
-        sql += criteria.criteriaStringRef();
-        sql = replaceSqlPlaceHolder(sql, "$?");
-    }
+    sql += " where ";
+    sql += criteria.criteriaStringRef();
+    sql = replaceSqlPlaceHolder(sql, "$?");
 
     Result r(nullptr);
     {
         auto binder = *client_ << std::move(sql);
-        if (criteria)
-        {
-            criteria.outputArgs(binder);
-        }
+        criteria.outputArgs(binder);
         binder << Mode::Blocking;
         binder >> [&r](const Result &result) { r = result; };
         binder.exec();
@@ -1887,21 +1943,23 @@ inline void Mapper<T>::deleteBy(const Criteria &criteria,
     clear();
     static_assert(!std::is_same_v<typename T::PrimaryKeyType, void>,
                   "No primary key in the table!");
+    if (!criteria)
+    {
+        ecb(UsageError(
+            "deleteBy() requires a non-empty Criteria; an empty Criteria "
+            "would delete every row of '" +
+            std::string(T::tableName) + "'"));
+        return;
+    }
     std::string sql = "delete from ";
     sql += T::tableName;
 
-    if (criteria)
-    {
-        sql += " where ";
-        sql += criteria.criteriaStringRef();
-        sql = replaceSqlPlaceHolder(sql, "$?");
-    }
+    sql += " where ";
+    sql += criteria.criteriaStringRef();
+    sql = replaceSqlPlaceHolder(sql, "$?");
 
     auto binder = *client_ << std::move(sql);
-    if (criteria)
-    {
-        criteria.outputArgs(binder);
-    }
+    criteria.outputArgs(binder);
     binder >> [rcb](const Result &r) { rcb(r.affectedRows()); };
     binder >> ecb;
 }
@@ -1913,19 +1971,23 @@ inline std::future<size_t> Mapper<T>::deleteFutureBy(
     clear();
     static_assert(!std::is_same_v<typename T::PrimaryKeyType, void>,
                   "No primary key in the table!");
+    if (!criteria)
+    {
+        std::shared_ptr<std::promise<size_t>> prom =
+            std::make_shared<std::promise<size_t>>();
+        prom->set_exception(std::make_exception_ptr(UsageError(
+            "deleteBy() requires a non-empty Criteria; an empty Criteria "
+            "would delete every row of '" +
+            std::string(T::tableName) + "'")));
+        return prom->get_future();
+    }
     std::string sql = "delete from ";
     sql += T::tableName;
-    if (criteria)
-    {
-        sql += " where ";
-        sql += criteria.criteriaStringRef();
-        sql = replaceSqlPlaceHolder(sql, "$?");
-    }
+    sql += " where ";
+    sql += criteria.criteriaStringRef();
+    sql = replaceSqlPlaceHolder(sql, "$?");
     auto binder = *client_ << std::move(sql);
-    if (criteria)
-    {
-        criteria.outputArgs(binder);
-    }
+    criteria.outputArgs(binder);
 
     std::shared_ptr<std::promise<size_t>> prom =
         std::make_shared<std::promise<size_t>>();

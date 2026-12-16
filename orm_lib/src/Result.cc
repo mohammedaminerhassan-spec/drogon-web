@@ -104,9 +104,14 @@ ConstReverseResultIterator ConstReverseResultIterator::operator--(int)
     return old;
 }
 
+// A Result can be default/null (Result(nullptr) is used as a sentinel by
+// the ORM layer); dereferencing resultPtr_ unguarded would segfault, so
+// every accessor below treats a null result as an empty one, consistent
+// with valueView()'s existing check.
+
 Result::SizeType Result::size() const noexcept
 {
-    return resultPtr_->size();
+    return resultPtr_ ? resultPtr_->size() : 0;
 }
 
 void Result::swap(Result &other) noexcept
@@ -116,33 +121,37 @@ void Result::swap(Result &other) noexcept
 
 Result::RowSizeType Result::columns() const noexcept
 {
-    return resultPtr_->columns();
+    return resultPtr_ ? resultPtr_->columns() : 0;
 }
 
 const char *Result::columnName(Result::RowSizeType number) const
 {
-    return resultPtr_->columnName(number);
+    return resultPtr_ ? resultPtr_->columnName(number) : nullptr;
 }
 
 Result::SizeType Result::affectedRows() const noexcept
 {
-    return resultPtr_->affectedRows();
+    return resultPtr_ ? resultPtr_->affectedRows() : 0;
 }
 
 Result::RowSizeType Result::columnNumber(const char colName[]) const
 {
+    if (!resultPtr_)
+    {
+        throw RangeError(std::string("no column named ") + colName);
+    }
     return resultPtr_->columnNumber(colName);
 }
 
 const char *Result::getValue(Result::SizeType row,
                              Result::RowSizeType column) const
 {
-    return resultPtr_->getValue(row, column);
+    return resultPtr_ ? resultPtr_->getValue(row, column) : nullptr;
 }
 
 bool Result::isNull(Result::SizeType row, Result::RowSizeType column) const
 {
-    return resultPtr_->isNull(row, column);
+    return resultPtr_ ? resultPtr_->isNull(row, column) : true;
 }
 
 std::string_view Result::valueView(SizeType row, RowSizeType column) const
@@ -162,52 +171,80 @@ std::string_view Result::valueView(SizeType row, RowSizeType column) const
 Result::FieldSizeType Result::getLength(Result::SizeType row,
                                         Result::RowSizeType column) const
 {
-    return resultPtr_->getLength(row, column);
+    return resultPtr_ ? resultPtr_->getLength(row, column) : 0;
 }
 
 unsigned long long Result::insertId() const noexcept
 {
-    return resultPtr_->insertId();
+    return resultPtr_ ? resultPtr_->insertId() : 0;
 }
 
 SqlType Result::getSqlType(SizeType column) const
 {
+    if (!resultPtr_)
+    {
+        throw RangeError("No column metadata in a null Result");
+    }
     return resultPtr_->columnMeta(column).type;
 }
 
 const std::string &Result::getNativeTypeName(SizeType column) const
 {
+    if (!resultPtr_)
+    {
+        throw RangeError("No column metadata in a null Result");
+    }
     return resultPtr_->columnMeta(column).nativeType;
 }
 
 int Result::getColumnLength(SizeType column) const
 {
+    if (!resultPtr_)
+    {
+        throw RangeError("No column metadata in a null Result");
+    }
     return resultPtr_->columnMeta(column).length.value_or(0);
 }
 
 int Result::getPrecision(SizeType column) const
 {
+    if (!resultPtr_)
+    {
+        throw RangeError("No column metadata in a null Result");
+    }
     return resultPtr_->columnMeta(column).precision.value_or(0);
 }
 
 int Result::getScale(SizeType column) const
 {
+    if (!resultPtr_)
+    {
+        throw RangeError("No column metadata in a null Result");
+    }
     return resultPtr_->columnMeta(column).scale.value_or(0);
 }
 
 bool Result::isNullable(SizeType column) const
 {
+    if (!resultPtr_)
+    {
+        throw RangeError("No column metadata in a null Result");
+    }
     return resultPtr_->columnMeta(column).nullable;
 }
 
 bool Result::isUnsigned(SizeType column) const
 {
+    if (!resultPtr_)
+    {
+        throw RangeError("No column metadata in a null Result");
+    }
     return resultPtr_->columnMeta(column).unsigned_;
 }
 
 int Result::oid(RowSizeType column) const noexcept
 {
-    return resultPtr_->oid(column);
+    return resultPtr_ ? resultPtr_->oid(column) : 0;
 }
 
 Result &Result::operator=(const Result &r) noexcept
