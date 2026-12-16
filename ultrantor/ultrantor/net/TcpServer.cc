@@ -62,9 +62,20 @@ TcpServer::~TcpServer()
             if (ioLoop->isInLoopThread())
                 ioLoop->releaseAfterEventHandling(acceptor);
             else
-                ioLoop->queueInLoop([a = std::move(acceptor)]() {
-                    a->disableAccepting();
+            {
+                // queueInLoop stores the callable in std::function,
+                // which requires a copy-constructible target: a lambda
+                // capturing the unique_ptr directly does not compile.
+                // Wrap it in a shared_ptr so the closure is copyable;
+                // the acceptor still dies on the loop thread when the
+                // closure runs and releases its last reference.
+                auto holder = std::make_shared<std::unique_ptr<Acceptor>>(
+                    std::move(acceptor));
+                ioLoop->queueInLoop([holder]() {
+                    if (*holder)
+                        (*holder)->disableAccepting();
                 });
+            }
         }
         ioAcceptors_.clear();
     }
@@ -78,8 +89,12 @@ TcpServer::~TcpServer()
         // application-contract violation; this minimizes the window.)
         if (acceptorPtr_)
         {
-            loop_->queueInLoop([a = std::move(acceptorPtr_)]() {
-                a->disableAccepting();
+            // shared_ptr holder: see the ioAcceptors_ loop above.
+            auto holder = std::make_shared<std::unique_ptr<Acceptor>>(
+                std::move(acceptorPtr_));
+            loop_->queueInLoop([holder]() {
+                if (*holder)
+                    (*holder)->disableAccepting();
             });
         }
         for (size_t i = 0; i < ioAcceptors_.size(); ++i)
@@ -89,8 +104,11 @@ TcpServer::~TcpServer()
                 continue;
             EventLoop *ioLoop =
                 i < ioLoops_.size() ? ioLoops_[i] : loop_;
-            ioLoop->queueInLoop([a = std::move(acceptor)]() {
-                a->disableAccepting();
+            auto holder = std::make_shared<std::unique_ptr<Acceptor>>(
+                std::move(acceptor));
+            ioLoop->queueInLoop([holder]() {
+                if (*holder)
+                    (*holder)->disableAccepting();
             });
         }
         ioAcceptors_.clear();
