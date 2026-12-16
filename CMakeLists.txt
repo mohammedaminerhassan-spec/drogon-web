@@ -115,7 +115,9 @@ if(USE_SPDLOG)
   endif(spdlog_FOUND)
 endif(USE_SPDLOG)
 
-if (NOT ${CMAKE_PLATFORM_NAME} STREQUAL "Windows" AND CMAKE_CXX_COMPILER_ID MATCHES GNU)
+# CMAKE_PLATFORM_NAME is not a real CMake variable (it expanded empty and
+# made the guard always-true, applying -Werror on Windows/MinGW too).
+if (NOT WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES GNU)
     target_compile_options(${PROJECT_NAME} PRIVATE -Wall -Wextra -Werror)
 endif ()
 
