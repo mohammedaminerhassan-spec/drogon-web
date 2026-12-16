@@ -12,9 +12,9 @@ namespace ultrantor
 class ULTRANTOR_EXPORT SerialTaskQueue : public TaskQueue
 {
   public:
-    virtual void runTaskInQueue(const std::function<void()> &task);
-    virtual void runTaskInQueue(std::function<void()> &&task);
-    virtual std::string getName() const
+    void runTaskInQueue(const std::function<void()> &task) override;
+    void runTaskInQueue(std::function<void()> &&task) override;
+    std::string getName() const override
     {
         return queueName_;
     };

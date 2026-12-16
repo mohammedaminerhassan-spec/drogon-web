@@ -312,9 +312,9 @@ class DROGON_EXPORT RedisClient
                           std::move(resultCallback),
                           std::move(exceptionCallback));
     }
-    virtual void setPendingLimits(size_t maxPendingCommands,
-                                  size_t maxQueuedBytes,
-                                  size_t maxCommandBytes)
+    virtual void setPendingLimits(size_t /*maxPendingCommands*/,
+                                  size_t /*maxQueuedBytes*/,
+                                  size_t /*maxCommandBytes*/)
     {
     }
     virtual std::shared_ptr<RedisSubscriber> newSubscriber() noexcept = 0;
