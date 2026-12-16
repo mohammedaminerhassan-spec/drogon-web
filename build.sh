@@ -8,10 +8,6 @@ fi
 build_drogon() {
     local mode="${1:-0}"
 
-    if [ -f .gitmodules ]; then
-        git submodule update --init
-    fi
-
     rm -f lib/inc/drogon/config.h
     local current_dir="${PWD}"
     local build_dir="./build"

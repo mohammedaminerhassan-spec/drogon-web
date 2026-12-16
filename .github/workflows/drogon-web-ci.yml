@@ -48,9 +48,6 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-          token: ${{ secrets.SUBMODULE_TOKEN || github.token }}
       - name: Install dependencies
         shell: bash
         run: |
@@ -81,9 +78,6 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-          token: ${{ secrets.SUBMODULE_TOKEN || github.token }}
       - name: Install dependencies
         shell: bash
         run: |
@@ -124,9 +118,6 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-          token: ${{ secrets.SUBMODULE_TOKEN || github.token }}
       - name: Install dependencies
         shell: bash
         run: |
@@ -180,9 +171,6 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-          token: ${{ secrets.SUBMODULE_TOKEN || github.token }}
       - name: Install dependencies
         shell: bash
         run: |
@@ -254,9 +242,6 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-          token: ${{ secrets.SUBMODULE_TOKEN || github.token }}
       - name: Install dependencies
         shell: bash
         run: |
@@ -348,9 +333,6 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-          token: ${{ secrets.SUBMODULE_TOKEN || github.token }}
       - name: Install dependencies
         shell: bash
         run: |
