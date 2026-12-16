@@ -175,10 +175,23 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
+          # Two documented GCC-15 libstdc++ false positives, both scoped
+          # to THIS job only (the Release/io_uring/fuzz jobs build with
+          # full -Werror and no suppressions):
+          # -Wno-array-bounds: shared_ptr_base.h hits a TU that uses no
+          #   shared_ptr directly (pre-existing, see docs).
+          # -Wno-maybe-uninitialized: ASan instrumentation changes
+          #   inlining; GCC 15 then cannot prove variant-storage
+          #   initialization across libstdc++ headers (stl_tree.h /
+          #   stl_vector.h / basic_string.h / std_function.h) for
+          #   drogon::JsonValue. JsonValue itself initializes storage_
+          #   in every constructor and guards every std::get with
+          #   storage_.index(); the non-ASan GCC jobs compile the same
+          #   code with zero such warnings.
           cmake -S . -B build -GNinja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_STANDARD=20 \
-            -DCMAKE_CXX_FLAGS=-Wno-array-bounds \
+            -DCMAKE_CXX_FLAGS="-Wno-array-bounds -Wno-maybe-uninitialized" \
             -DDROGON_SANITIZE_ASAN=ON \
             -DDROGON_SANITIZE_UBSAN=ON 2>&1 | tee configure.log
       - name: Build
@@ -681,9 +694,13 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
+          # -Wno-maybe-uninitialized: same documented GCC-15 + ASan
+          # inlining false positive as the sanitizer-tests job (see the
+          # rationale comment there); scoped to this ASan job only.
           cmake -S . -B build -GNinja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_STANDARD=20 \
+            -DCMAKE_CXX_FLAGS=-Wno-maybe-uninitialized \
             -DDROGON_BUILD_BENCHMARKS=ON \
             -DDROGON_SANITIZE_ASAN=ON 2>&1 | tee configure.log
       - name: Build drogon_bench (ASan)

@@ -477,7 +477,9 @@ HttpAppFramework &HttpAppFrameworkImpl::setLogPath(
     const std::string &logfileBaseName,
     size_t logfileSize,
     size_t maxFiles,
-    bool useSpdlog)
+    // Only consumed under DROGON_SPDLOG_SUPPORT (CI builds without
+    // spdlog); maybe_unused keeps the name live for that configuration.
+    [[maybe_unused]] bool useSpdlog)
 {
 #ifdef DROGON_SPDLOG_SUPPORT
     logWithSpdlog_ = ultrantor::Logger::hasSpdLogSupport() && useSpdlog;
