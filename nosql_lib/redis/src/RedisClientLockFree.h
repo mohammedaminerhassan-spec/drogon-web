@@ -64,6 +64,11 @@ class RedisClientLockFree final
         timeout_ = timeout;
     }
 
+    double commandTimeoutSeconds() const noexcept override
+    {
+        return timeout_;
+    }
+
     void closeAll() override;
 
   private:
@@ -92,9 +97,15 @@ class RedisClientLockFree final
         RedisConnection::kDefaultMaxCommandBytes};
     double timeout_{-1.0};
 
-    RedisConnectionPtr newConnection();
+    // `attempts` carries the per-connection-generation consecutive-failure
+    // count used by the reconnect backoff (RedisReconnectBackoff.h): it is
+    // bumped on every disconnect, reset on a successful connect, and handed
+    // to the next generation. nullptr starts a fresh generation at 0.
+    RedisConnectionPtr newConnection(
+        std::shared_ptr<std::atomic<int>> attempts = nullptr);
     RedisConnectionPtr newSubscribeConnection(
-        const std::shared_ptr<RedisSubscriberImpl> &);
+        const std::shared_ptr<RedisSubscriberImpl> &,
+        std::shared_ptr<std::atomic<int>> attempts = nullptr);
     std::shared_ptr<RedisTransaction> makeTransaction(
         const RedisConnectionPtr &connPtr);
     bool reserveConnection(const RedisConnectionPtr &connPtr);

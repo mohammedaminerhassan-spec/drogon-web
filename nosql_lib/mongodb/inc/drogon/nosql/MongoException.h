@@ -19,7 +19,10 @@ enum class MongoErrorCode
     kCursorError,
     kConversionError,
     kInternalError,
-    kOverloaded
+    kOverloaded,
+    // Appended last so existing enumerators keep their values: a find
+    // result set exceeded the accumulated-size cap (kMaxFindResultBytes).
+    kTooLarge
 };
 class MongoException final : public std::exception
 {

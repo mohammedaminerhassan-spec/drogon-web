@@ -68,9 +68,13 @@ struct ElasticsearchOptions
     std::map<std::string, std::string> headers;
     double timeout{30.0};
     size_t maxResponseBytes{64 * 1024 * 1024};
+    // Maximum REQUEST body size (bulk/bulkRaw ndjson). 0 (the default)
+    // keeps the previous behavior of bounding the request with
+    // maxResponseBytes (request/response caps were conflated); set it to
+    // enforce an independent request cap (e.g. a large bulk body with a
+    // small response cap, or vice versa).
+    size_t maxRequestBytes{0};
     size_t poolSize{8};
-    // Per-client in-flight operation bound; 0 = only the shared bounded
-    // executor queue bounds this client (the B4-2 behavior).
     size_t maxInFlight{0};
     bool validateCert{true};
     ultrantor::EventLoop *loop{nullptr};

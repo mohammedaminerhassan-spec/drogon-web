@@ -428,12 +428,20 @@ size_t walkFormat(const char *format, va_list ap, Handler &handler)
     return argc;
 }
 
-// Iterative reply-size guard. A reply tree that exceeds these bounds is
-// reported to the caller as kTooLarge instead of being handed to user code
-// (which copies strings and recurses over arrays). hiredis allocates the
-// reply itself before this check runs; the guard bounds everything the
-// client does with the reply afterwards.
-bool replyWithinLimits(const redisReply *reply)
+}
+
+namespace
+{
+// Traversal frame for RedisConnection::replyWithinLimits (file scope so
+// the thread-local reusable stack below can name it).
+struct ReplyFrame
+{
+    const redisReply *node;
+    size_t nextChild{0};
+};
+} // namespace
+
+bool RedisConnection::replyWithinLimits(const redisReply *reply)
 {
     constexpr size_t kMaxReplyBytes = 512 * 1024 * 1024;
     constexpr size_t kMaxReplyElements = 4000000;
@@ -442,15 +450,6 @@ bool replyWithinLimits(const redisReply *reply)
     {
         return true;
     }
-    // Index-based traversal: the explicit stack holds at most one frame
-    // per depth level (the path from the root to the current node), never
-    // all siblings of a wide array. Depth is therefore bounded by
-    // kMaxReplyDepth entries regardless of reply width.
-    struct Frame
-    {
-        const redisReply *node;
-        size_t nextChild{0};
-    };
     size_t totalBytes = 0;
     size_t totalNodes = 0;
     auto countReplyNode = [&](const redisReply *node) {
@@ -494,12 +493,50 @@ bool replyWithinLimits(const redisReply *reply)
     {
         return false;
     }
-    std::vector<Frame> stack;
-    stack.reserve(kMaxReplyDepth + 1);
-    stack.push_back(Frame{reply, 0});
+    // Scalar fast path: a non-aggregate reply has no children to walk, so
+    // countReplyNode() above already applied every bound (bytes/nodes).
+    // Skipping the traversal stack entirely removes a ~2 KiB heap
+    // allocation + walk per scalar reply (the common SET/GET case, ~20k/s
+    // at benchmark rates).
+    bool isAggregate = false;
+    switch (reply->type)
+    {
+        case REDIS_REPLY_ARRAY:
+#if defined(REDIS_REPLY_MAP)
+        case REDIS_REPLY_MAP:
+#endif
+#if defined(REDIS_REPLY_SET)
+        case REDIS_REPLY_SET:
+#endif
+#if defined(REDIS_REPLY_PUSH)
+        case REDIS_REPLY_PUSH:
+#endif
+            isAggregate = true;
+            break;
+        default:
+            break;
+    }
+    if (!isAggregate)
+    {
+        return true;
+    }
+    // Index-based traversal: the explicit stack holds at most one frame
+    // per depth level (the path from the root to the current node), never
+    // all siblings of a wide array. Depth is therefore bounded by
+    // kMaxReplyDepth entries regardless of reply width. The stack is a
+    // thread-local reusable buffer (this function is not re-entrant: no
+    // recursion, no callbacks), so aggregate replies avoid per-reply
+    // allocation too.
+    thread_local std::vector<ReplyFrame> stack;
+    stack.clear();
+    if (stack.capacity() < kMaxReplyDepth + 1)
+    {
+        stack.reserve(kMaxReplyDepth + 1);
+    }
+    stack.push_back(ReplyFrame{reply, 0});
     while (!stack.empty())
     {
-        Frame &frame = stack.back();
+        ReplyFrame &frame = stack.back();
         const redisReply *node = frame.node;
         bool isArray = false;
         switch (node->type)
@@ -535,11 +572,10 @@ bool replyWithinLimits(const redisReply *reply)
         }
         if (child)
         {
-            stack.push_back(Frame{child, 0});
+            stack.push_back(ReplyFrame{child, 0});
         }
     }
     return true;
-}
 }
 
 void RedisConnection::formatCommandInto(std::string &out,
@@ -696,16 +732,6 @@ void RedisConnection::connectWithResolvedIp(const std::string &ip)
 
     redisContext_ = ::redisAsyncConnect(ip.c_str(), serverAddr_.toPort());
     status_ = ConnectStatus::kConnecting;
-    // Bound hiredis reply allocation as early as the public reader struct
-    // allows: maxelements is capped at 100000 elements per reply (well
-    // above legitimate replies, far below the previous 4M element
-    // allocation allowance). maxelements exists in every hiredis >= 1.0 (verified against
-    // the v1.2.0/v1.3.0 headers shipped by CI distros). There is no
-    // redisReaderSetMaxBulkLen-style API in hiredis (checked v1.2.0, v1.3.0
-    // and master public headers), so a single oversize bulk can still grow
-    // the reader buffer before the post-parse reply guard in handleResult
-    // rejects it; that residual is documented, not hidden. maxdepth only
-    // exists in hiredis >= 1.5.0.
     if (redisContext_ && redisContext_->c.reader)
     {
         redisContext_->c.reader->maxelements = 100000;
@@ -716,14 +742,6 @@ void RedisConnection::connectWithResolvedIp(const std::string &ip)
     }
     if (!redisContext_ || redisContext_->err)
     {
-        // redisAsyncConnect() returns NULL on allocation failure and a
-        // context with err set on immediate connect failure. In BOTH
-        // cases hiredis never fires its disconnect callback (REDIS_
-        // CONNECTED was never set), so hiredis never frees the context:
-        // free it here explicitly (redisAsyncFree is documented to free
-        // even while connecting) and clear the pointer BEFORE any user
-        // callback can drop the last reference, so the destructor can
-        // never redisAsyncDisconnect() a dead or dangling context.
         if (redisContext_)
         {
             LOG_ERROR << "Error: " << redisContext_->errstr;
@@ -750,9 +768,6 @@ void RedisConnection::connectWithResolvedIp(const std::string &ip)
     redisContext_->ev.data = this;
 
     channel_ = std::make_unique<ultrantor::Channel>(loop_, redisContext_->c.fd);
-    // Keep this connection alive for the whole Channel event batch:
-    // callbacks can drop the last external reference (disconnect path),
-    // and handleEventSafely reads Channel/owner state after callbacks.
     channel_->tie(shared_from_this());
     channel_->setReadCallback([this]() { handleRedisRead(); });
     channel_->setWriteCallback([this]() { handleRedisWrite(); });
@@ -766,15 +781,6 @@ void RedisConnection::connectWithResolvedIp(const std::string &ip)
                           << ":" << thisPtr->serverAddr_.toPort() << "! "
                           << context->errstr;
                 thisPtr->handleDisconnect();
-                // Async connect failure: hiredis never fires the
-                // disconnect callback (REDIS_CONNECTED was never set)
-                // and never frees the context. Free it explicitly here,
-                // before any user callback can drop the last reference;
-                // the destructor then sees a cleared pointer. (After a
-                // SUCCESSFUL connect, hiredis owns the free once its
-                // disconnect callback fires — handleDisconnect() sets
-                // status_=kEnd there, so this path only runs for
-                // never-connected contexts.)
                 if (thisPtr->redisContext_)
                 {
                     redisAsyncFree(thisPtr->redisContext_);
@@ -1138,10 +1144,6 @@ void RedisConnection::handleResult(redisReply *result)
                                                 : 0;
     auto &commandCallback = entry.resultCallback;
     auto &exceptionCallback = entry.exceptionCallback;
-    // Both callbacks are optional (every other invocation site in this
-    // file null-checks them) and neither may throw through the hiredis C
-    // callback into the event loop. A throwing result callback is
-    // converted into a failure delivery when an exception callback exists.
     auto invokeException = [&exceptionCallback](RedisException error) {
         if (!exceptionCallback)
         {
@@ -1171,17 +1173,17 @@ void RedisConnection::handleResult(redisReply *result)
         }
         catch (const std::exception &e)
         {
+            // The result was ALREADY delivered (the callback ran, then
+            // threw partway). Converting the throw into an exception
+            // delivery here would hand the user BOTH a result and an
+            // exception for one command, violating the exactly-once
+            // contract. Log instead and keep the result delivery (matches
+            // the batch-path policy in RedisConnection.h invokeActions).
             LOG_ERROR << "Redis result callback threw: " << e.what();
-            invokeException(RedisException(
-                RedisErrorCode::kInternalError,
-                std::string("redis result callback threw: ") + e.what()));
         }
         catch (...)
         {
             LOG_ERROR << "Redis result callback threw unknown exception";
-            invokeException(RedisException(
-                RedisErrorCode::kInternalError,
-                "redis result callback threw unknown exception"));
         }
     };
     bool withinLimits = true;
@@ -1255,6 +1257,19 @@ void RedisConnection::disconnect()
     });
 }
 
+// SUBSCRIBE/UNSUBSCRIBE deliberately bypass the pendingCallbacks_ queue and
+// its queuedBytes_/maxPendingCommands accounting: subscribe connections run
+// ONLY subscribe-family commands (RedisClientImpl::newSubscribeConnection /
+// RedisClientLockFree are dedicated to a single RedisSubscriberImpl), their
+// replies are routed by private-data pointer to handleSubscribeResult()
+// instead of the FIFO pendingCallbacks_ queue, and subscription MODE changes
+// the connection's reply stream (push messages), so mixing them into the
+// command-accounting queue would mis-pair replies. Consequence (documented,
+// bounded): a subscriber that never unsubscribes keeps its SubscribeContext
+// in subContexts_ until disconnect — one context per distinct channel/pattern
+// the USER subscribed to (not server-driven growth), freed on disconnect /
+// unsubscribe. sendSubscribeInLoop additionally drops contexts whose
+// subscriber is gone (subCtx->alive()).
 void RedisConnection::sendSubscribe(
     const std::shared_ptr<SubscribeContext> &subCtx)
 {
@@ -1400,8 +1415,6 @@ void RedisConnection::handleSubscribeResult(redisReply *result,
                                 result->element[1 + isPattern]->len);
             std::string message(result->element[2 + isPattern]->str,
                                 result->element[2 + isPattern]->len);
-            // onMessage restores its callback list then rethrows a throwing
-            // user callback; never let that unwind through hiredis.
             try
             {
                 subCtx->onMessage(channel, message);
@@ -1430,8 +1443,6 @@ void RedisConnection::handleSubscribeResult(redisReply *result,
         else if (strcasecmp(type, "unsubscribe") == 0)
         {
             subCtx->onUnsubscribe(channel, number);
-            // Mark the context unsubscribed for dedup purposes (F18) in
-            // addition to dropping it from this connection's map.
             subCtx->markUnsubscribed();
             subContexts_.erase(subCtx->contextId());
         }

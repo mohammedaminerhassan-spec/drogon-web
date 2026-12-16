@@ -1,5 +1,6 @@
 #include "RedisConnection.h"
 #include "RedisClientImpl.h"
+#include "RedisReconnectBackoff.h"
 #include "RedisSubscriberImpl.h"
 #include "RedisTransactionImpl.h"
 #include "../../lib/src/TaskTimeoutFlag.h"
@@ -73,49 +74,71 @@ void RedisClientImpl::init()
     }
 }
 
-RedisConnectionPtr RedisClientImpl::newConnection(ultrantor::EventLoop *loop)
+RedisConnectionPtr RedisClientImpl::newConnection(
+    ultrantor::EventLoop *loop,
+    std::shared_ptr<std::atomic<int>> attempts)
 {
+    if (!attempts)
+    {
+        attempts = std::make_shared<std::atomic<int>>(0);
+    }
     auto conn = std::make_shared<RedisConnection>(
         serverAddr_, hostname_, username_, password_, db_, loop);
     conn->setLimits(limitPending_.load(),
                     limitBufferedBytes_.load(),
                     limitCommandBytes_.load());
     std::weak_ptr<RedisClientImpl> thisWeakPtr = shared_from_this();
-    conn->setConnectCallback([thisWeakPtr](RedisConnectionPtr &&conn) {
-        auto thisPtr = thisWeakPtr.lock();
-        if (thisPtr)
-        {
+    conn->setConnectCallback(
+        [thisWeakPtr, attempts](RedisConnectionPtr &&conn) {
+            auto thisPtr = thisWeakPtr.lock();
+            if (thisPtr)
             {
-                std::lock_guard<std::mutex> lock(thisPtr->connectionsMutex_);
-                thisPtr->readyConnections_.push_back(conn);
-            }
-            thisPtr->handleNextTask(conn);
-        }
-    });
-    conn->setDisconnectCallback([thisWeakPtr](RedisConnectionPtr &&conn) {
-        auto thisPtr = thisWeakPtr.lock();
-        if (thisPtr)
-        {
-            std::lock_guard<std::mutex> lock(thisPtr->connectionsMutex_);
-            thisPtr->connections_.erase(conn);
-            for (auto iter = thisPtr->readyConnections_.begin();
-                 iter != thisPtr->readyConnections_.end();
-                 ++iter)
-            {
-                if (*iter == conn)
+                // A successful connect ends the reconnect streak: reset the
+                // backoff for this connection generation.
+                attempts->store(0, std::memory_order_relaxed);
                 {
-                    thisPtr->readyConnections_.erase(iter);
-                    break;
+                    std::lock_guard<std::mutex> lock(thisPtr->connectionsMutex_);
+                    thisPtr->readyConnections_.push_back(conn);
                 }
+                thisPtr->handleNextTask(conn);
             }
-            auto loop = ultrantor::EventLoop::getEventLoopOfCurrentThread();
-            assert(loop);
-            loop->runAfter(2.0, [thisPtr, loop, conn]() {
+        });
+    conn->setDisconnectCallback(
+        [thisWeakPtr, attempts](RedisConnectionPtr &&conn) {
+            auto thisPtr = thisWeakPtr.lock();
+            if (thisPtr)
+            {
                 std::lock_guard<std::mutex> lock(thisPtr->connectionsMutex_);
-                thisPtr->connections_.insert(thisPtr->newConnection(loop));
-            });
-        }
-    });
+                thisPtr->connections_.erase(conn);
+                for (auto iter = thisPtr->readyConnections_.begin();
+                     iter != thisPtr->readyConnections_.end();
+                     ++iter)
+                {
+                    if (*iter == conn)
+                    {
+                        thisPtr->readyConnections_.erase(iter);
+                        break;
+                    }
+                }
+                auto loop = ultrantor::EventLoop::getEventLoopOfCurrentThread();
+                assert(loop);
+                // Exponential backoff with jitter (bounded), instead of the
+                // previous fixed 2.0s: many connections against a down
+                // server used to retry in lockstep forever.
+                const int attempt =
+                    attempts->fetch_add(1, std::memory_order_relaxed);
+                const double delaySeconds =
+                    nextReconnectBackoffSeconds(attempt);
+                loop->runAfter(
+                    delaySeconds,
+                    [thisPtr, loop, conn, attempts]() {
+                        std::lock_guard<std::mutex> lock(
+                            thisPtr->connectionsMutex_);
+                        thisPtr->connections_.insert(
+                            thisPtr->newConnection(loop, attempts));
+                    });
+            }
+        });
     conn->setIdleCallback([thisWeakPtr](const RedisConnectionPtr &connPtr) {
         auto thisPtr = thisWeakPtr.lock();
         if (thisPtr)
@@ -129,8 +152,13 @@ RedisConnectionPtr RedisClientImpl::newConnection(ultrantor::EventLoop *loop)
 
 RedisConnectionPtr RedisClientImpl::newSubscribeConnection(
     ultrantor::EventLoop *loop,
-    const std::shared_ptr<RedisSubscriberImpl> &subscriber)
+    const std::shared_ptr<RedisSubscriberImpl> &subscriber,
+    std::shared_ptr<std::atomic<int>> attempts)
 {
+    if (!attempts)
+    {
+        attempts = std::make_shared<std::atomic<int>>(0);
+    }
     auto conn = std::make_shared<RedisConnection>(
         serverAddr_, hostname_, username_, password_, db_, loop);
     conn->setLimits(limitPending_.load(),
@@ -138,42 +166,55 @@ RedisConnectionPtr RedisClientImpl::newSubscribeConnection(
                     limitCommandBytes_.load());
     std::weak_ptr<RedisClientImpl> weakThis = shared_from_this();
     std::weak_ptr<RedisSubscriberImpl> weakSub(subscriber);
-    conn->setConnectCallback([weakThis, weakSub](RedisConnectionPtr &&conn) {
-        auto thisPtr = weakThis.lock();
-        if (!thisPtr)
-            return;
-        auto subPtr = weakSub.lock();
+    conn->setConnectCallback(
+        [weakThis, weakSub, attempts](RedisConnectionPtr &&conn) {
+            auto thisPtr = weakThis.lock();
+            if (!thisPtr)
+                return;
+            auto subPtr = weakSub.lock();
+            // A successful connect ends the reconnect streak: reset the
+            // backoff for this connection generation.
+            attempts->store(0, std::memory_order_relaxed);
 
-        std::lock_guard<std::mutex> lock(thisPtr->connectionsMutex_);
-        if (subPtr)
-        {
-            subPtr->setConnection(conn);
-            subPtr->subscribeAll();
-        }
-        else
-        {
-            thisPtr->connections_.erase(conn);
-        }
-    });
-    conn->setDisconnectCallback([weakThis, weakSub](RedisConnectionPtr &&conn) {
-        auto thisPtr = weakThis.lock();
-        if (!thisPtr)
-            return;
-        std::lock_guard<std::mutex> lock(thisPtr->connectionsMutex_);
-        thisPtr->connections_.erase(conn);
-        auto subPtr = weakSub.lock();
-        if (!subPtr)
-            return;
-        subPtr->clearConnection();
-
-        auto loop = ultrantor::EventLoop::getEventLoopOfCurrentThread();
-        assert(loop);
-        loop->runAfter(2.0, [thisPtr, loop, subPtr]() {
             std::lock_guard<std::mutex> lock(thisPtr->connectionsMutex_);
-            thisPtr->connections_.insert(
-                thisPtr->newSubscribeConnection(loop, subPtr));
+            if (subPtr)
+            {
+                subPtr->setConnection(conn);
+                subPtr->subscribeAll();
+            }
+            else
+            {
+                thisPtr->connections_.erase(conn);
+            }
         });
-    });
+    conn->setDisconnectCallback(
+        [weakThis, weakSub, attempts](RedisConnectionPtr &&conn) {
+            auto thisPtr = weakThis.lock();
+            if (!thisPtr)
+                return;
+            std::lock_guard<std::mutex> lock(thisPtr->connectionsMutex_);
+            thisPtr->connections_.erase(conn);
+            auto subPtr = weakSub.lock();
+            if (!subPtr)
+                return;
+            subPtr->clearConnection();
+
+            auto loop = ultrantor::EventLoop::getEventLoopOfCurrentThread();
+            assert(loop);
+            // Exponential backoff with jitter (bounded); see newConnection.
+            const int attempt =
+                attempts->fetch_add(1, std::memory_order_relaxed);
+            const double delaySeconds = nextReconnectBackoffSeconds(attempt);
+            loop->runAfter(
+                delaySeconds,
+                [thisPtr, loop, subPtr, attempts]() {
+                    std::lock_guard<std::mutex> lock(
+                        thisPtr->connectionsMutex_);
+                    thisPtr->connections_.insert(
+                        thisPtr->newSubscribeConnection(loop, subPtr,
+                                                        attempts));
+                });
+        });
     conn->setIdleCallback([weakThis, weakSub](const RedisConnectionPtr &) {
         auto thisPtr = weakThis.lock();
         if (!thisPtr)
@@ -766,13 +807,28 @@ struct BatchFailAll
         }
     }
 };
-} // namespace
+}
 
 void RedisClient::execCommandsBatch(
     const std::vector<std::vector<std::string>> &commands,
     RedisBatchResultCallback &&resultCallback,
     RedisBatchExceptionCallback &&exceptionCallback)
 {
+    // Sequential fallback (external subclasses; the built-in Impl/LockFree/
+    // Transaction clients override with pipelined versions).
+    //
+    // LIFETIME CONTRACT (documented limitation): the chain below captures
+    // raw `this`. The per-index callbacks run asynchronously, so destroying
+    // the client between steps (e.g. dropping the last shared_ptr while a
+    // reply is in flight) would call execCommandAsync on a dangling client.
+    // Callers of this fallback MUST keep the client alive until every batch
+    // callback has fired. A weak_ptr-based fix is NOT viable here: giving
+    // RedisClient an enable_shared_from_this<RedisClient> base makes every
+    // built-in subclass (which already derives from
+    // enable_shared_from_this<Concrete>) ambiguous on shared_from_this()
+    // AND leaves both weak_ptrs uninitialized under libstdc++ (verified:
+    // make_shared throws bad_weak_ptr when two enable_shared_from_this
+    // bases exist at different depths), so the base class cannot own one.
     struct SeqState
     {
         std::vector<std::vector<std::string>> commands;

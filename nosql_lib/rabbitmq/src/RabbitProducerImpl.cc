@@ -35,6 +35,19 @@ RabbitProducerImpl::RabbitProducerImpl(const RabbitProducerConfig &config)
             RabbitErrorCode::kInvalidArgument,
             "rabbitmq producer confirm/shutdown timeouts must be >= 0");
     }
+    if (config.mandatory && !config.publisherConfirms)
+    {
+        // basic.return carries no sequence number, so an unroutable return
+        // cannot be attributed to a specific publish; without confirms the
+        // result callback already fired (returned=false) when the publish
+        // was written, before any return can arrive. Unroutable messages
+        // therefore report success (returned=false) in this mode.
+        LOG_WARN << "rabbitmq producer: mandatory=true without "
+                    "publisherConfirms: basic.return cannot be attributed "
+                    "to a specific publish and unroutable messages report "
+                    "success (returned=false); enable publisherConfirms "
+                    "for accurate mandatory-publish results";
+    }
     RabbitConnection conn = openConnection(config.connection);
     openChannel(conn.get(), kPublishChannel);
     if (config.publisherConfirms)
@@ -197,9 +210,6 @@ void RabbitProducerImpl::publish(const std::string &exchange,
         }
         else
         {
-            // While reconnecting the job simply waits in the queue (still
-            // bounded by maxInFlight) and is written after the connection
-            // is re-established.
             inFlight_.fetch_add(1, std::memory_order_relaxed);
             queuedBytes_.fetch_add(static_cast<int64_t>(job->body.size()),
                                    std::memory_order_relaxed);
@@ -231,9 +241,6 @@ bool RabbitProducerImpl::ioTick()
     }
     if (reconnecting_.load(std::memory_order_relaxed))
     {
-        // Connection was lost during this tick and reconnect is scheduled;
-        // the IO thread must stay alive. Subsequent ticks (including
-        // close-during-outage) are owned by reconnectTick().
         return true;
     }
     bool closeRequested = false;
@@ -245,6 +252,32 @@ bool RabbitProducerImpl::ioTick()
     }
     if (alive && queueEmpty && pending_.empty() && !closeRequested)
     {
+        // Publish-only mode (confirms and mandatory both off):
+        // pollConfirmFrame() never reads in this mode, and librabbitmq
+        // exchanges AMQP heartbeat frames only from inside its frame-wait
+        // path — so without this the broker silently kills the idle
+        // connection after 2x heartbeatSeconds. A zero-timeout frame wait
+        // per tick sends our heartbeat when due, consumes the broker's,
+        // and surfaces broker-side closes without adding publish latency
+        // (it never blocks; new jobs still wake the cv below). Busy
+        // publishers keep the connection alive through publish traffic;
+        // a dead broker is then caught by amqp_basic_publish's own
+        // heartbeat check on the next write.
+        if (!config_.publisherConfirms && !config_.mandatory)
+        {
+            const bool idleAlive = pollIdleHeartbeat();
+            if (!idleAlive)
+            {
+                // markConnectionLost() already ran: either reconnecting_
+                // is set (stay alive; the next tick reconnects) or dead_
+                // is set (terminal: let ioTick exit).
+                if (!reconnecting_.load(std::memory_order_relaxed))
+                {
+                    return false;
+                }
+                return true;
+            }
+        }
         std::unique_lock<std::mutex> lock(queueMutex_);
         queueCv_.wait_for(
             lock,
@@ -302,10 +335,6 @@ bool RabbitProducerImpl::drainJobQueue()
     {
         if (!writeJob(jobs[i]))
         {
-            // writeJob already failed its own job. Jobs that were never
-            // attempted stay queued (front, in order) for after reconnect;
-            // resending them cannot duplicate anything because they were
-            // never written to the wire.
             std::lock_guard<std::mutex> lock(queueMutex_);
             for (size_t k = jobs.size(); k > i + 1; --k)
             {
@@ -496,6 +525,76 @@ bool RabbitProducerImpl::pollConfirmFrame()
     {
     }
     return alive;
+}
+
+bool RabbitProducerImpl::pollIdleHeartbeat()
+{
+    if (!conn_)
+    {
+        return true;
+    }
+    if (config_.connection.heartbeatSeconds <= 0)
+    {
+        // Heartbeats disabled: nothing to maintain. Broker-side closes in
+        // this mode are still caught on the next publish (existing
+        // behavior); do not poll (a zero-heartbeat connection would also
+        // make rabbitmq-c emit a heartbeat frame per frame-wait).
+        return true;
+    }
+    // Zero-timeout frame wait: wait_frame_inner sends our heartbeat when
+    // next_send_heartbeat is due, consumes HEARTBEAT frames internally,
+    // and returns immediately otherwise (AMQP_STATUS_TIMEOUT). A dead
+    // broker surfaces as AMQP_STATUS_HEARTBEAT_TIMEOUT (nothing received
+    // for 2x heartbeatSeconds; rabbitmq-c force-closes the socket) or
+    // AMQP_STATUS_CONNECTION_CLOSED (EOF).
+    struct timeval zeroTv;
+    zeroTv.tv_sec = 0;
+    zeroTv.tv_usec = 0;
+    amqp_frame_t frame{};
+    const int status =
+        amqp_simple_wait_frame_noblock(conn_.get(), &frame, &zeroTv);
+    if (status == AMQP_STATUS_TIMEOUT)
+    {
+        return true;
+    }
+    if (status != AMQP_STATUS_OK)
+    {
+        auto error =
+            makeRabbitExceptionFromStatus(status, "idle heartbeat poll");
+        amqp_rpc_reply_t reply = amqp_get_rpc_reply(conn_.get());
+        if (reply.reply_type != AMQP_RESPONSE_NORMAL)
+        {
+            error = makeRabbitExceptionFromReply(reply, "idle heartbeat poll");
+        }
+        LOG_ERROR << error.what();
+        markConnectionLost();
+        failAllPending(error);
+        return false;
+    }
+    if (frame.frame_type == AMQP_FRAME_METHOD &&
+        (frame.payload.method.id == AMQP_CHANNEL_CLOSE_METHOD ||
+         frame.payload.method.id == AMQP_CONNECTION_CLOSE_METHOD))
+    {
+        const bool isChannel =
+            frame.payload.method.id == AMQP_CHANNEL_CLOSE_METHOD;
+        const auto *decoded =
+            static_cast<const amqp_channel_close_t *>(
+                frame.payload.method.decoded);
+        auto error = makeRabbitExceptionFromReplyCode(
+            decoded->reply_code,
+            bytesToString(decoded->reply_text),
+            isChannel ? "broker closed channel"
+                      : "broker closed connection");
+        LOG_ERROR << error.what();
+        markConnectionLost();
+        failAllPending(error);
+        return false;
+    }
+    // Any other frame on a silent publish channel is unexpected but
+    // harmless (basic.return cannot arrive with mandatory off; ack/nack
+    // cannot arrive with confirms off). Heartbeat frames never reach here
+    // (consumed inside the wait).
+    return true;
 }
 
 void RabbitProducerImpl::handleAckFrame(const amqp_basic_ack_t *ack)
@@ -744,23 +843,16 @@ namespace
 {
 constexpr int64_t kReconnectInitialBackoffMs = 100;
 constexpr int64_t kReconnectMaxBackoffMs = 30000;
-} // namespace
+}
 
 void RabbitProducerImpl::markConnectionLost()
 {
     if (!config_.autoReconnect)
     {
-        // Terminal mode: mirror the pre-reconnect behavior. The IO thread
-        // exits on the current tick's alive==false return; publish()
-        // rejects via dead_ from now on.
         dead_.store(true, std::memory_order_relaxed);
         queueCv_.notify_all();
         return;
     }
-    // IO thread only. Written-but-unconfirmed jobs have already been failed
-    // by the caller (failAllPending); never-written queued jobs are kept
-    // for after reconnect. The dead connection state is destroyed here so
-    // no code path can touch it again.
     conn_.reset();
     reconnecting_.store(true, std::memory_order_relaxed);
     nextRetryAt_ = std::chrono::steady_clock::now() +

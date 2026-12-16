@@ -52,6 +52,11 @@ class RedisTransactionImpl final
         timeout_ = timeout;
     }
 
+    double commandTimeoutSeconds() const noexcept override
+    {
+        return timeout_;
+    }
+
     void doBegin();
     ~RedisTransactionImpl() override;
 
@@ -60,8 +65,6 @@ class RedisTransactionImpl final
                             const RedisException &err);
     void sendDiscard();
     std::atomic<bool> isExecutedOrCancelled_{false};
-    // Failure of the initial MULTI, propagated to the first user command
-    // instead of being swallowed by an empty callback in doBegin().
     mutable std::mutex beginErrorMutex_;
     std::optional<RedisException> beginError_;
     RedisConnectionPtr connPtr_;

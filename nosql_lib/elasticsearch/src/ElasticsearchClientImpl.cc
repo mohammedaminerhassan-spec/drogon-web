@@ -17,9 +17,6 @@ namespace nosql
 namespace
 {
 constexpr size_t kMaxErrorExcerpt = 512;
-// Payload byte estimate for BoundedExecutor byte admission. Estimate
-// only: ~64 bytes per JsonValue node plus string/key bytes, explicit
-// stack (no recursion), saturated above the executor limit.
 size_t estimateJsonPayloadBytes(const JsonValue &value)
 {
     constexpr size_t kSaturation = 256 * 1024 * 1024;
@@ -556,10 +553,18 @@ ElasticsearchResult ElasticsearchClientImpl::doBulkRaw(
     {
         throw invalidArgument("bulkRaw body must not be empty");
     }
-    if (options_.maxResponseBytes > 0 &&
-        ndjsonBody.size() > options_.maxResponseBytes)
+    // Request body cap: maxRequestBytes when set, otherwise maxResponseBytes
+    // (the previous conflated behavior, kept as the default so existing
+    // configurations are unchanged).
+    const size_t requestCap = options_.maxRequestBytes > 0
+                                  ? options_.maxRequestBytes
+                                  : options_.maxResponseBytes;
+    if (requestCap > 0 && ndjsonBody.size() > requestCap)
     {
-        throw invalidArgument("bulk body exceeds maxResponseBytes cap");
+        throw invalidArgument(
+            options_.maxRequestBytes > 0
+                ? "bulk body exceeds maxRequestBytes cap"
+                : "bulk body exceeds maxResponseBytes cap");
     }
     if (ndjsonBody.back() != '\n')
     {

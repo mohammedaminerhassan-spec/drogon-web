@@ -44,22 +44,21 @@ class RedisSentinelClient
         std::string sentinelUsername;
         double discoveryTimeoutSeconds;
         double commandTimeoutSeconds;
-        // Periodic master re-discovery period in seconds; <= 0 disables
-        // the background refresher (failover-shaped command errors and
-        // on-demand refresh still trigger discovery).
         double rediscoveryPeriodSeconds;
-        // Pending/queued/command-size caps forwarded to master and
-        // sentinel clients. Defaults are the sane per-connection defaults
-        // (10000 pending, 16 MiB queued, 64 MiB per command; mirrored in
-        // RedisConnection). Explicitly setting 0 selects the library hard
-        // cap, larger values are clamped down to it (see
-        // RedisClient::setPendingLimits).
+        // Caps forwarded to master/sentinel clients (per-connection
+        // defaults; see RedisClient::setPendingLimits). 0 selects the
+        // library hard cap for that limit; larger values clamp down.
         size_t maxPendingCommands{10000};
         size_t maxQueuedBytes{16 * 1024 * 1024};
         size_t maxCommandBytes{64 * 1024 * 1024};
-        // Subscribe to sentinel +switch-master notifications and trigger
-        // re-discovery on failover (subscriber auto-reconnects inside the
-        // sentinel client). Started only via newSentinelClient().
+        // Byte budget for the sentinel-level pending queue (commands queued
+        // while master discovery is in flight / down). The count bound alone
+        // retained up to kMaxPendingCommands * maxCommandBytes (each queued
+        // command may be up to maxCommandBytes) — terabytes in the worst
+        // case. 0 disables the byte budget (count bound only); the first
+        // command is always accepted so a single oversized command is not
+        // rejected before the queue has anything in it.
+        size_t maxPendingBytes{64 * 1024 * 1024};
         bool enableSwitchMasterWatch{true};
     };
     using RefreshCallback =
@@ -370,10 +369,6 @@ class RedisSentinelClient
         }
     }
 
-    // Sequential batch through the routed master exec path: per-index
-    // callbacks fire in submission order and the first error fails every
-    // later index with that error. Elements containing spaces split into
-    // multiple arguments (formatRedisCommandLiteral limitation).
     void execCommandsBatch(
         const std::vector<std::vector<std::string>> &commands,
         RedisBatchResultCallback &&resultCallback,
@@ -445,16 +440,6 @@ class RedisSentinelClient
     }
 
   private:
-    // Stored argument type for asynchronous command state. String-like
-    // arguments are always stored as owning std::string copies (with
-    // length, so embedded NULs survive storage) because the state can be
-    // queued pending during sentinel discovery or resent after failover
-    // rediscovery, possibly after the caller's original argument storage
-    // may have died. The format walk on the master still treats
-    // std::string arguments as %s (see redisCoroVararg), so a NUL byte
-    // truncates at format time for %s formats; that residual limitation
-    // is inherent to the variadic %s API and is unchanged. Arithmetic and
-    // other types store decayed. (Mirrors RedisClusterClient.)
     template <typename T>
     using StoredRedisArg_t = std::conditional_t<
         std::is_same_v<std::decay_t<T>, std::string_view> ||
@@ -483,7 +468,6 @@ class RedisSentinelClient
             }
             else
             {
-                // const char * / char * (incl. decayed char arrays).
                 return arg ? std::string{arg} : std::string{};
             }
         }
@@ -503,6 +487,37 @@ class RedisSentinelClient
         RedisExceptionCallback exceptionCallback;
         Deadline deadline;
         bool refreshKicked{false};
+
+        // Rough serialized size used for the pending-queue byte budget:
+        // format text + one byte per string argument (NUL-terminated worst
+        // case) + sizeof() per arithmetic argument, plus a small per-command
+        // framing allowance. Estimate only — the authoritative per-command
+        // cap is still enforced at send time. (Mirrors RedisClusterClient.)
+        size_t estimatedBytes() const
+        {
+            size_t total = format.size() + 16;
+            sumArgBytes(total, std::make_index_sequence<sizeof...(Args)>{});
+            return total;
+        }
+
+      private:
+        template <size_t... I>
+        void sumArgBytes(size_t &total, std::index_sequence<I...>) const
+        {
+            (addArgBytes(total, std::get<I>(args)), ...);
+        }
+        template <typename T>
+        static void addArgBytes(size_t &total, const T &arg)
+        {
+            if constexpr (std::is_same_v<std::decay_t<T>, std::string>)
+            {
+                total += arg.size() + 1;
+            }
+            else
+            {
+                total += sizeof(std::decay_t<T>);
+            }
+        }
     };
 
     struct PendingItem
@@ -521,6 +536,9 @@ class RedisSentinelClient
 
     std::mutex stateMutex_;
     std::vector<PendingItem> pending_;
+    // Estimated bytes held by pending_ (see Options::maxPendingBytes);
+    // guarded by stateMutex_ together with pending_.
+    size_t pendingBytes_{0};
     std::vector<RefreshCallback> refreshWaiters_;
     bool discoveryInFlight_{false};
     std::string discoveryLastError_;
@@ -633,16 +651,25 @@ class RedisSentinelClient
                 state->exceptionCallback(error);
             }
         };
+        const size_t estimated = state->estimatedBytes();
         bool kick = false;
         bool rejected = false;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
-            if (pending_.size() >= kMaxPendingCommands)
+            // Count bound PLUS a byte budget (see Options::maxPendingBytes):
+            // a queued command can be up to maxCommandBytes, so a count-only
+            // bound retained up to kMaxPendingCommands * maxCommandBytes
+            // while discovery was down. The first command is always accepted;
+            // the budget bounds the total.
+            if (pending_.size() >= kMaxPendingCommands ||
+                (options_.maxPendingBytes > 0 && !pending_.empty() &&
+                 pendingBytes_ + estimated > options_.maxPendingBytes))
             {
                 rejected = true;
             }
             else
             {
+                pendingBytes_ += estimated;
                 pending_.push_back(std::move(item));
                 if (!discoveryInFlight_)
                 {
@@ -708,9 +735,6 @@ class RedisSentinelClient
             what != nullptr && isReadonlyError(std::string_view{what});
         if (!state->refreshKicked && readonly)
         {
-            // READONLY means the demoted master definitely did not apply
-            // the command, so retrying once against the rediscovered
-            // master is safe (no duplicate-application risk).
             state->refreshKicked = true;
             refreshAsync([state, error](bool ok, const std::string &) {
                 if (ok)
@@ -1069,10 +1093,6 @@ class RedisSentinelClient
                                  ip);
             return false;
         }
-        // Reuse the existing client when discovery reports the master we
-        // already use. Periodic rediscovery (30s default) would otherwise
-        // tear down a healthy master client every cycle and break every
-        // command in flight on it. Only an actual address change swaps.
         {
             const std::string candidate = ip + ":" + std::to_string(port);
             RedisClientPtr existing;
@@ -1131,6 +1151,8 @@ class RedisSentinelClient
             discoveryInFlight_ = false;
             waiters.swap(refreshWaiters_);
             pending.swap(pending_);
+            // pending_ was swapped out; the byte accounting travels with it.
+            pendingBytes_ = 0;
         }
         for (auto &waiter : waiters)
         {

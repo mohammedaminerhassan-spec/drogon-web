@@ -5,6 +5,7 @@
 #include <drogon/grpc/GrpcException.h>
 #include <drogon/grpc/GrpcResult.h>
 #include <google/protobuf/message_lite.h>
+#include <ultrantor/net/EventLoop.h>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -195,6 +196,11 @@ struct GrpcClientOptions
     GrpcChannelOptions channel;
     size_t completionQueueCount{2};
     size_t channelCount{1};
+    // Default per-call deadline. 0 (the default) means NO deadline: calls
+    // never time out on their own, and the synchronous APIs (callUnarySync
+    // etc.) then block until the server replies — which is refused on
+    // event-loop threads (see guardSyncCallOnLoopThread). Set a nonzero
+    // default for defense in depth.
     std::chrono::milliseconds defaultCallTimeout{0};
     int64_t maxRequestBytes{-1};
     int64_t maxResponseBytes{-1};
@@ -341,14 +347,6 @@ class GrpcClientStreamHandleT
         return inner_->writeBytes(std::move(requestBytes));
     }
 
-    // Surfaces a rejected raw write exactly once and cancels the call.
-    // enqueueWrite() returns false when the pending-write backlog is
-    // full or the stream is already terminal; ignoring that false used
-    // to truncate the stream silently while the caller still waited
-    // for a reply. Overload must never be silent (porting invariant:
-    // a rejected submit is surfaced, never dropped). errorDelivered_,
-    // when set, is shared with the wrapped user exception callback, so
-    // the local error and a later remote exception stay exactly-once.
     void failWriteAndCancel(GrpcErrorCode code, const std::string &detail)
     {
         bool deliver = true;
@@ -756,9 +754,6 @@ class DROGON_EXPORT GrpcClient
         {
             if (!handle->writeBytes(std::move(payload)))
             {
-                // Never silently drop on overload or a terminal stream:
-                // surface the failure exactly once and cancel instead of
-                // letting the server see a truncated request.
                 handle->failWriteAndCancel(
                     GrpcErrorCode::kResourceExhausted,
                     "client-stream write rejected (pending-write backlog "
@@ -855,6 +850,7 @@ class DROGON_EXPORT GrpcClient
         const GrpcCallOptions &options = {},
         size_t maxMessages = 0)
     {
+        guardSyncCallOnLoopThread(method, options);
         auto collected = std::make_shared<std::vector<Resp>>();
         auto mutex = std::make_shared<std::mutex>();
         auto handleSlot = std::make_shared<GrpcCallHandlePtr>();
@@ -932,6 +928,7 @@ class DROGON_EXPORT GrpcClient
                               const std::vector<Req> &requests,
                               const GrpcCallOptions &options = {})
     {
+        guardSyncCallOnLoopThread(method, options);
         std::promise<Resp> prom;
         auto future = prom.get_future();
         auto handle = callClientStream<Req, Resp>(
@@ -1033,12 +1030,39 @@ class DROGON_EXPORT GrpcClient
         deliverExceptionAsync(std::move(error), std::move(callback));
     }
 
+    // Synchronous calls block the calling thread on a future until the
+    // server replies. On a drogon event-loop thread that stalls the whole
+    // loop, and without an effective deadline (call timeout, Deadline, or
+    // the client's defaultCallTimeout) it can stall it FOREVER if the
+    // server never answers. Mirror the RedisClientImpl::newTransaction()
+    // guard: refuse unbounded sync calls on loop threads; bounded ones are
+    // allowed. GrpcClientImpl overrides this to also honor
+    // GrpcClientOptions::defaultCallTimeout.
+    virtual void guardSyncCallOnLoopThread(const std::string &method,
+                                           const GrpcCallOptions &options)
+        const
+    {
+        if (ultrantor::EventLoop::getEventLoopOfCurrentThread() == nullptr ||
+            options.effectiveDeadline().has_value())
+        {
+            return;
+        }
+        throw GrpcException(
+            GrpcErrorCode::kInvalidArgument,
+            method + ": synchronous gRPC call on an event-loop thread "
+            "without a timeout or deadline would block the loop "
+            "indefinitely; set GrpcCallOptions timeout/deadline, "
+            "GrpcClientOptions::defaultCallTimeout, or use the "
+            "asynchronous API");
+    }
+
   private:
     template <typename Req, typename Resp>
     Resp syncUnaryCall(const std::string &method,
                        const Req &request,
                        const GrpcCallOptions &options)
     {
+        guardSyncCallOnLoopThread(method, options);
         std::promise<Resp> prom;
         auto future = prom.get_future();
         callUnary<Req, Resp>(

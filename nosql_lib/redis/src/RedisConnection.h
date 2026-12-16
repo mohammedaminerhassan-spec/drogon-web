@@ -38,22 +38,11 @@ class RedisConnection : public ultrantor::NonCopyable,
                         public std::enable_shared_from_this<RedisConnection>
 {
   public:
-    // Hard caps (memory-safety backstops, not flow-control tuning). A single
-    // formatted command may reach the Redis default proto-max-bulk-len;
-    // queued bytes per connection and commands buffered while no connection
-    // is ready are bounded so a stalled server cannot grow client memory
-    // without bound. Excess work is rejected through the exception callback
-    // (kQueueFull / kTooLarge), never dropped silently.
     static constexpr size_t kMaxFormattedCommandBytes = 512 * 1024 * 1024;
     static constexpr size_t kMaxPendingCommands = 100000;
     static constexpr size_t kMaxQueuedBytes = 1024 * 1024 * 1024;
     static constexpr size_t kMaxBufferedTasks = 100000;
     static constexpr size_t kMaxBufferedBytes = 1024 * 1024 * 1024;
-    // Sane initial defaults (behavior change, Phase-1): connections start
-    // with these flow-control limits instead of the hard ceilings above.
-    // setLimits()/setPendingLimits() may lower them further, or raise them
-    // back up to (never above) the hard caps; passing 0 there still selects
-    // the hard cap as an explicit opt-out.
     static constexpr size_t kDefaultMaxPendingCommands = 10000;
     static constexpr size_t kDefaultMaxQueuedBytes = 16 * 1024 * 1024;
     static constexpr size_t kDefaultMaxCommandBytes = 64 * 1024 * 1024;
@@ -92,21 +81,24 @@ class RedisConnection : public ultrantor::NonCopyable,
     static std::string getFormattedCommand(const std::string &command,
                                            va_list ap) noexcept(false);
 
-    // Format one command from its argv array (binary-safe). Throws
-    // RedisException(kTooLarge) when the result would exceed the hard
-    // formatted-command cap.
     static std::string formatArgvCommand(
         const std::vector<std::string> &argv);
 
-    // Effective limit: 0 selects the hard cap, any other value is clamped
-    // down to the hard cap (options may only lower the caps).
     static size_t clampLimit(size_t value, size_t hardCap) noexcept
     {
         return value == 0 ? hardCap : (value < hardCap ? value : hardCap);
     }
 
-    // Apply pending/queued/command-size limits (see clampLimit). Safe to
-    // call from any thread; the limits are atomics read on the loop thread.
+    // Iterative reply-size guard (bounds: 512 MiB reply bytes, 4M elements,
+    // depth 128). A reply tree exceeding them is reported to the caller as
+    // kTooLarge instead of being handed to user code (which copies strings
+    // and recurses over arrays). hiredis allocates the reply itself before
+    // this check runs; the guard bounds everything the client does with the
+    // reply afterwards. Scalar (non-aggregate) replies take a fast path
+    // with no traversal stack. Public so the bounds — including the fast
+    // path — are unit-testable.
+    static bool replyWithinLimits(const redisReply *reply);
+
     void setLimits(size_t maxPendingCommands,
                    size_t maxQueuedBytes,
                    size_t maxCommandBytes)
@@ -319,13 +311,6 @@ using RedisConnectionPtr = std::shared_ptr<RedisConnection>;
 
 namespace detail
 {
-// Shared completion state for execCommandsBatch pipelining on ONE
-// connection (per-connection FIFO reply order is guaranteed by hiredis).
-// Results are delivered per index as replies arrive; the first error
-// (transport reply error, cap rejection, or a preset oversize/empty
-// command) fails every later index with that same error without invoking
-// its result callback, matching sequential execution semantics. Commands
-// after a preset-error index are never sent by the caller.
 struct RedisBatchState
 {
     RedisBatchResultCallback resultCallback;
@@ -394,8 +379,6 @@ struct RedisBatchState
         invokeActions(actions, RedisBatchResultCallback{}, exceptionCb);
     }
 
-    // Deliver a preset error (and failures for all later indices) once the
-    // sent prefix has completed. Call after sending when nothing was sent.
     void deliverPreset()
     {
         std::vector<BatchAction> actions;
@@ -428,10 +411,6 @@ struct RedisBatchState
     {
         for (const auto &action : actions)
         {
-            // Swallow user-callback exceptions here: this runs inside the
-            // RedisConnection result callback, and converting a throwing
-            // batch result callback into a batch error would deliver the
-            // same index twice. Log and continue with the next action.
             try
             {
                 if (action.isError)
@@ -504,6 +483,6 @@ inline void sendRedisBatchOnConnection(
             });
     }
 }
-} // namespace detail
+}
 }
 }

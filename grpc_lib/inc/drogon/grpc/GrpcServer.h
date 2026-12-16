@@ -61,14 +61,23 @@ class DROGON_EXPORT GrpcServer
     GrpcServer &operator=(const GrpcServer &) = delete;
     GrpcServer(GrpcServer &&) = delete;
     GrpcServer &operator=(GrpcServer &&) = delete;
+    // Default graceful-shutdown window for shutdown() and ~GrpcServer:
+    // in-flight RPCs get this long to finish; grpc++ then force-cancels
+    // what is left. The previous default (milliseconds::max()) blocked
+    // until EVERY RPC finished, so ~GrpcServer could hang forever on a
+    // stuck stream. Pass std::chrono::milliseconds::max() (or any large
+    // value) to restore the wait-forever behavior. Residual: grpc++ cannot
+    // force-kill a sync-API handler that is already running (it would
+    // leave server state corrupt), so such a handler can still delay
+    // shutdown past the deadline.
+    static constexpr std::chrono::milliseconds kDefaultShutdownGrace{5000};
+
     bool addService(::grpc::Service *service);
     bool setCredentials(
         std::shared_ptr<::grpc::ServerCredentials> credentials);
     bool setMaxThreads(int maxThreads);
     bool start();
-    void shutdown(
-        std::chrono::milliseconds grace =
-            std::chrono::milliseconds::max());
+    void shutdown(std::chrono::milliseconds grace = kDefaultShutdownGrace);
 
     bool isRunning() const noexcept
     {

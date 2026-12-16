@@ -32,7 +32,41 @@ void ensureMongocInit()
 constexpr size_t kMaxBsonJsonBytes = 16 * 1024 * 1024;
 constexpr size_t kMaxJsonDepth = 200;
 constexpr size_t kMaxJsonNodes = 1000000;
-constexpr int32_t kPoolPopTimeoutMs = 5000;
+// Pool-pop wait bound. This wait runs ON a shared BoundedExecutor worker:
+// keeping it at 5s let a handful of MongoDB operations against an
+// exhausted pool stall every other NoSQL client (they share the
+// process-wide worker pool) into kOverloaded. 2s still covers transient
+// pool exhaustion; the per-client in-flight cap in launch() bounds how
+// many workers a single client can occupy at once.
+constexpr int32_t kPoolPopTimeoutMs = 2000;
+// Accumulated-size cap for doFind(): a find with maxDocs==0 used to
+// accumulate the ENTIRE result set into a std::vector<JsonValue> with no
+// byte bound (only the 100000-document kHardMaxDocs count bound applied),
+// so one large collection could retain hundreds of MiB on a worker. The
+// estimate is the same node/string estimator used for executor byte
+// admission; exceeding the cap fails the operation with kTooLarge instead
+// of growing without bound. Callers that need more should pass an explicit
+// maxDocs and paginate with skip.
+constexpr size_t kMaxFindResultBytes = 64 * 1024 * 1024;
+// Internal soft in-flight cap applied when the user did not call
+// setMaxInFlight(): bounds how many shared-executor workers ONE MongoDB
+// client can occupy with pool-pop/operation waits, so a slow or down
+// MongoDB server cannot starve the other NoSQL clients sharing the
+// process-wide pool. Clamped to [2, 16]; setMaxInFlight() overrides.
+size_t internalDefaultInFlightCap()
+{
+    const size_t workers = sharedBoundedExecutor().workerCount();
+    size_t cap = workers / 2;
+    if (cap < 2)
+    {
+        cap = 2;
+    }
+    if (cap > 16)
+    {
+        cap = 16;
+    }
+    return cap;
+}
 void invokeCallbackSafely(const std::function<void()> &fn, const char *what)
 {
     try
@@ -182,11 +216,6 @@ void validateJsonLimits(const JsonValue &value,
         }
     }
 }
-// Payload byte estimate for BoundedExecutor byte admission (Phase-1).
-// Estimate only: ~64 bytes per node plus string/key bytes, computed with
-// an explicit stack (no recursion-depth risk on caller-built trees) and
-// saturated just above the executor byte limit so oversized payloads are
-// rejected at admission instead of occupying the shared queue.
 size_t estimateJsonPayloadBytes(const JsonValue &value)
 {
     constexpr size_t kSaturation = 256 * 1024 * 1024;
@@ -846,10 +875,6 @@ JsonValue bsonExtendedJsonFallback(const bson_iter_t *iter)
     return parsed["v"];
 }
 
-// Format a non-negative epoch-millisecond value as relaxed extended JSON
-// does: YYYY-MM-DDTHH:MM:SS.mmmZ (proleptic Gregorian civil conversion).
-// Only called for the relaxed date range [0, 253402300799999], so all
-// intermediate values are non-negative.
 void formatRelaxedDateMs(int64_t ms, char *buf, size_t bufSize)
 {
     const int64_t days = ms / 86400000LL;
@@ -860,7 +885,6 @@ void formatRelaxedDateMs(int64_t ms, char *buf, size_t bufSize)
     rem %= 60000LL;
     const int second = static_cast<int>(rem / 1000LL);
     const int millis = static_cast<int>(rem % 1000LL);
-    // civil_from_days (Howard Hinnant), shifted to 1970-01-01 epoch.
     const int64_t z = days + 719468;
     const int64_t era = z / 146097;
     const unsigned doe = static_cast<unsigned>(z - era * 146097);
@@ -965,8 +989,6 @@ JsonValue bsonValueFromIter(const bson_iter_t *iter,
         }
         case BSON_TYPE_DATE_TIME:
         {
-            // Relaxed format: ISO string inside [1970, 9999], otherwise
-            // {"$date":{"$numberLong":"<ms>"}}.
             constexpr int64_t kMaxRelaxedDateMs = 253402300799999LL;
             const int64_t ms = bson_iter_date_time(iter);
             JsonValue wrapper(JsonValue::Type::Object);
@@ -996,8 +1018,6 @@ JsonValue bsonValueFromIter(const bson_iter_t *iter,
             {
                 const uint8_t *encData = data;
                 uint32_t encLen = len;
-                // Relaxed extended JSON excludes the inner length prefix
-                // of old-binary (subtype 2) payloads from the base64.
                 if (subtype == BSON_SUBTYPE_BINARY_OLD && len > 4)
                 {
                     encData = data + 4;
@@ -1095,8 +1115,6 @@ JsonValue bsonValueFromIter(const bson_iter_t *iter,
             return JsonValue(text ? std::string(text, len) : std::string{});
         }
         default:
-            // Remaining types (DBPointer, CodeWithScope, and anything
-            // future) keep the exact relaxed-extended-JSON fallback.
             return bsonExtendedJsonFallback(iter);
     }
 }
@@ -1228,9 +1246,6 @@ class ClientGuard
     {
         auto deadline = std::chrono::steady_clock::now() +
                         std::chrono::milliseconds(kPoolPopTimeoutMs);
-        // Exponential backoff 5ms -> 50ms cap with jitter while try_pop
-        // fails: ~10x fewer wakeups than the previous fixed 5ms poll over
-        // the same 5s bound, and waiters desynchronize from each other.
         thread_local std::mt19937_64 rng(
             static_cast<uint64_t>(
                 std::chrono::steady_clock::now().time_since_epoch().count()) ^
@@ -1435,9 +1450,15 @@ void MongoClientImpl::launch(MongoResultCallback &&resultCallback,
                              Operation operation,
                              size_t payloadBytes)
 {
-    const size_t limit = maxInFlight_.load();
-    const bool counted = limit > 0;
-    if (counted && inFlightOps_.fetch_add(1) >= limit)
+    const size_t configured = maxInFlight_.load();
+    // When the user did not set maxInFlight, an internal soft cap applies
+    // (internalDefaultInFlightCap): operations are ALWAYS counted now so
+    // one MongoDB client cannot occupy every shared-executor worker with
+    // pool-pop/operation waits and starve the other NoSQL clients sharing
+    // the process-wide pool. setMaxInFlight() overrides the cap.
+    const size_t limit =
+        configured > 0 ? configured : internalDefaultInFlightCap();
+    if (inFlightOps_.fetch_add(1) >= limit)
     {
         inFlightOps_.fetch_sub(1);
         if (exceptionCallback)
@@ -1446,7 +1467,12 @@ void MongoClientImpl::launch(MongoResultCallback &&resultCallback,
                 [&]() {
                     exceptionCallback(MongoException(
                         MongoErrorCode::kOverloaded,
-                        "MongoDB operation rejected: maxInFlight reached"));
+                        configured > 0
+                            ? "MongoDB operation rejected: maxInFlight "
+                              "reached"
+                            : "MongoDB operation rejected: internal "
+                              "in-flight cap reached (call "
+                              "setMaxInFlight() to raise it)"));
                 },
                 "exception");
         }
@@ -1456,7 +1482,6 @@ void MongoClientImpl::launch(MongoResultCallback &&resultCallback,
     auto onRejected = exceptionCallback;
     const bool submitted = sharedBoundedExecutor().trySubmit(
         [self,
-         counted,
          resultCallback = std::move(resultCallback),
          exceptionCallback = std::move(exceptionCallback),
          operation = std::move(operation)]() mutable {
@@ -1468,18 +1493,12 @@ void MongoClientImpl::launch(MongoResultCallback &&resultCallback,
             catch (...)
             {
             }
-            if (counted)
-            {
-                self->inFlightOps_.fetch_sub(1);
-            }
+            self->inFlightOps_.fetch_sub(1);
         },
         payloadBytes);
     if (!submitted)
     {
-        if (counted)
-        {
-            inFlightOps_.fetch_sub(1);
-        }
+        inFlightOps_.fetch_sub(1);
         if (onRejected)
         {
             invokeCallbackSafely(
@@ -1802,11 +1821,26 @@ MongoResult MongoClientImpl::doFind(mongoc_client_t *client,
     {
         documents.reserve((std::min)(maxDocs, size_t{4096}));
     }
+    // Accumulated-byte bound: maxDocs==0 means "no count limit", which
+    // used to mean the whole matching set was accumulated into memory.
+    // The estimate is per-document (the same estimator the executor byte
+    // admission uses); exceeding kMaxFindResultBytes fails the operation
+    // with kTooLarge instead of growing without bound.
+    size_t accumulatedBytes = 0;
     const bson_t *doc = nullptr;
     bool capped = false;
     while (mongoc_cursor_next(cursor.get(), &doc))
     {
-        documents.push_back(bsonToJson(doc));
+        JsonValue converted = bsonToJson(doc);
+        accumulatedBytes += estimateJsonPayloadBytes(converted);
+        if (accumulatedBytes > kMaxFindResultBytes)
+        {
+            throw MongoException(
+                MongoErrorCode::kTooLarge,
+                "find result exceeds the 64 MiB accumulated-size cap; "
+                "pass an explicit maxDocs and paginate with skip");
+        }
+        documents.push_back(std::move(converted));
         if (maxDocs > 0 && documents.size() >= maxDocs)
         {
             capped = true;

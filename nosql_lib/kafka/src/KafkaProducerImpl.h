@@ -4,6 +4,9 @@
 #include <drogon/nosql/KafkaProducer.h>
 #include <ultrantor/utils/NonCopyable.h>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <iterator>
 #include <list>
 #include <map>
@@ -44,8 +47,6 @@ class KafkaProducerImpl final
         KafkaExceptionCallback exceptionCallback;
     };
 
-    // Handle pins the topic against cache eviction (which needs the
-    // unique lock) for as long as the caller is inside producev.
     struct TopicHandle
     {
         rd_kafka_topic_t *topic{nullptr};
@@ -53,16 +54,30 @@ class KafkaProducerImpl final
     };
     static constexpr size_t kMaxCachedTopics = 1024;
     TopicHandle topicFor(const std::string &topic);
-    // Returns true when an event was handled.
     bool pollOnce(int timeoutMs);
     void handleEvent(rd_kafka_event_t *event);
     void handleDelivery(const rd_kafka_message_t *message);
 
+    // flushAsync() must not occupy a shared BoundedExecutor worker: a flush
+    // can block for up to flushTimeoutMs and would starve every other NoSQL
+    // client that shares the process-wide pool (Mongo/ES/Meili/Milvus/
+    // Qdrant/ClickHouse) into kOverloaded. Instead each producer owns one
+    // dedicated flush worker that services flush requests off a queue; the
+    // shared executor is no longer involved. The worker blocks on a
+    // condition variable while idle and is woken by flushAsync() or by
+    // shutdown. Requests are serviced in arrival order; a request whose
+    // deadline passes while it waits behind an earlier flush reports the
+    // current unflushed count instead of waiting forever.
+    struct FlushRequest
+    {
+        std::chrono::steady_clock::time_point deadline;
+        KafkaFlushCallback callback;
+    };
+    void flushWorkerLoop();
+    void ensureFlushWorker();
+
     kafka_internal::RdKafkaPtr rk_;
     rd_kafka_queue_t *queue_{nullptr};
-    // Bounded topic cache: topicOrder_ front is least-recently-used.
-    // Eviction destroys the librdkafka topic object, but only while no
-    // messages are in flight.
     std::map<std::string,
              std::pair<rd_kafka_topic_t *,
                        std::list<std::string>::iterator>>
@@ -78,6 +93,18 @@ class KafkaProducerImpl final
     int flushTimeoutMs_{5000};
     size_t maxInFlight_{0};
     std::atomic<int64_t> inFlight_{0};
+
+    // Dedicated flush worker state (see flushWorkerLoop). flushStopFlag_ is
+    // shared so the worker can be signaled without touching member state
+    // after the last reference may be gone (the destructor moves the thread
+    // handle out under flushMutex_ before joining).
+    std::mutex flushMutex_;
+    std::condition_variable flushCv_;
+    std::deque<FlushRequest> flushQueue_;
+    std::thread flushThread_;
+    bool flushThreadStarted_{false};
+    std::shared_ptr<std::atomic<bool>> flushStopFlag_{
+        std::make_shared<std::atomic<bool>>(false)};
 };
 }
 }

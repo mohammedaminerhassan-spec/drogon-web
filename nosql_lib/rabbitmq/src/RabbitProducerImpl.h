@@ -83,6 +83,16 @@ class RabbitProducerImpl final
     bool drainJobQueue();
     bool writeJob(const PublishJobPtr &job);
     bool pollConfirmFrame();
+    // Idle-connection heartbeat maintenance for the publish-only mode
+    // (publisherConfirms and mandatory both off): librabbitmq exchanges
+    // AMQP heartbeat frames only from inside its frame-wait path, so a
+    // connection that never reads is silently killed by the broker after
+    // 2x heartbeatSeconds. Drives a zero-timeout frame wait each IO tick:
+    // sends our heartbeat when due, consumes the broker's, and surfaces
+    // broker-side channel/connection closes without waiting for the next
+    // publish. Returns false only on connection loss (markConnectionLost()
+    // already ran); AMQP_STATUS_HEARTBEAT_TIMEOUT is treated as loss.
+    bool pollIdleHeartbeat();
     void handleAckFrame(const amqp_basic_ack_t *ack);
     void handleNackFrame(const amqp_basic_nack_t *nack);
     void handleReturnFrame(const amqp_basic_return_t *ret);
@@ -113,8 +123,6 @@ class RabbitProducerImpl final
 
     RabbitProducerConfig config_;
     rabbit_internal::RabbitConnection conn_;
-    // Cached admin connection for declare operations, guarded by
-    // adminMutex_ (never touched by the IO thread). Invalidated on error.
     std::mutex adminMutex_;
     rabbit_internal::RabbitConnection adminConn_;
     std::mutex queueMutex_;
@@ -123,7 +131,6 @@ class RabbitProducerImpl final
     bool closeRequested_{false};
     std::atomic<bool> dead_{false};
     std::atomic<bool> reconnecting_{false};
-    // Reconnect scheduling state, touched only by the IO thread.
     std::chrono::steady_clock::time_point nextRetryAt_{};
     int64_t reconnectBackoffMs_{100};
     std::atomic<int64_t> inFlight_{0};

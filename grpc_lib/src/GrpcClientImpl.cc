@@ -388,9 +388,6 @@ bool isValidGrpcTarget(const std::string &target) noexcept
 
 static bool isTraceparentKey(const std::string &key)
 {
-    // gRPC metadata keys are case-insensitive (lowercased on the wire);
-    // a user-supplied "TraceParent" must still count, or we would
-    // inject a duplicate traceparent header next to it.
     static constexpr char kTarget[] = "traceparent";
     const char *p = key.c_str();
     for (const char *t = kTarget; *t != '\0'; ++p, ++t)
@@ -597,19 +594,81 @@ void enqueueGrpcDelivery(const std::shared_ptr<GrpcDeliveryCore> &core,
             core->queue.push_back(std::move(work));
         }
     }
-    if (stopped)
+    if (!stopped)
     {
+        core->cv.notify_one();
+        return;
+    }
+    // Late delivery after shutdown: the delivery thread is gone. Spawn a
+    // detached thread only while the budget lasts; beyond it, run the work
+    // INLINE on the calling thread — typically a gRPC poll thread finishing
+    // a cancelled call. That is safe: the deliver* helpers swallow callback
+    // exceptions, and a hot loop during shutdown no longer spawns unbounded
+    // threads.
+    constexpr size_t kMaxDetachedShutdownDeliveries = 64;
+    if (core->detachedInFlight.fetch_add(1, std::memory_order_relaxed) <
+        kMaxDetachedShutdownDeliveries)
+    {
+        std::thread spawned;
         try
         {
-            std::thread(std::move(work)).detach();
+            spawned = std::thread([core, work = std::move(work)]() {
+                struct DetachedGuard
+                {
+                    std::atomic<size_t> *counter;
+                    ~DetachedGuard()
+                    {
+                        counter->fetch_sub(1, std::memory_order_relaxed);
+                    }
+                } guard{&core->detachedInFlight};
+                try
+                {
+                    work();
+                }
+                catch (const std::exception &e)
+                {
+                    LOG_ERROR << "gRPC: exception escaped late shutdown "
+                                 "delivery: "
+                              << e.what();
+                }
+                catch (...)
+                {
+                    LOG_ERROR << "gRPC: unknown exception escaped late "
+                                 "shutdown delivery";
+                }
+            });
         }
         catch (...)
         {
-            LOG_ERROR << "gRPC: failed to deliver callback during shutdown";
+            core->detachedInFlight.fetch_sub(1, std::memory_order_relaxed);
         }
+        if (spawned.joinable())
+        {
+            spawned.detach();
+            return;
+        }
+        // Spawn failed: `work` was moved into the failed thread's lambda
+        // and is gone (same loss the previous unconditional-spawn code had
+        // on thread-creation failure). Surface it once.
+        LOG_ERROR << "gRPC: failed to deliver callback during shutdown";
         return;
     }
-    core->cv.notify_one();
+    core->detachedInFlight.fetch_sub(1, std::memory_order_relaxed);
+    // Budget exhausted: inline fallback (work is intact on this path).
+    try
+    {
+        work();
+    }
+    catch (const std::exception &e)
+    {
+        LOG_ERROR << "gRPC: exception escaped late shutdown delivery: "
+                  << e.what();
+    }
+    catch (...)
+    {
+        LOG_ERROR << "gRPC: unknown exception escaped late shutdown "
+                     "delivery";
+    }
 }
 
 void deliverGrpcBytesResult(const std::shared_ptr<GrpcDeliveryCore> &core,
@@ -679,10 +738,6 @@ GrpcUnaryCallState::GrpcUnaryCallState(
 bool GrpcUnaryCallState::start(std::string requestBytes)
 {
     requestBytes_ = std::move(requestBytes);
-    // Static slice over requestBytes_ (owned by this state until
-    // the call finishes): grpc::Slice::FromStaticBuffer does not
-    // exist in older grpc++ headers; the STATIC_SLICE tag
-    // constructor is the portable spelling.
     ::grpc::Slice requestSlice(requestBytes_.data(),
                                requestBytes_.size(),
                                ::grpc::Slice::STATIC_SLICE);
@@ -1854,6 +1909,23 @@ void GrpcClientImpl::deliverExceptionAsync(GrpcException &&error,
         internal::deliverGrpcException(callback, error);
     };
     internal::enqueueGrpcDelivery(deliveryCore_, std::move(work));
+}
+
+void GrpcClientImpl::guardSyncCallOnLoopThread(
+    const std::string &method,
+    const GrpcCallOptions &options) const
+{
+    // A configured defaultCallTimeout bounds the call (makeGrpcClientContext
+    // applies it when the per-call options carry no deadline), so sync
+    // calls are allowed on loop threads in that case.
+    if (ultrantor::EventLoop::getEventLoopOfCurrentThread() == nullptr ||
+        options.effectiveDeadline().has_value() ||
+        options_.defaultCallTimeout.count() > 0)
+    {
+        return;
+    }
+    // Fall through to the base guard (throws on loop threads).
+    GrpcClient::guardSyncCallOnLoopThread(method, options);
 }
 
 void GrpcClientImpl::registerCall(

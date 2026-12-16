@@ -5,7 +5,9 @@
 #include <drogon/nosql/RedisResult.h>
 #include <drogon/nosql/RedisException.h>
 #include <drogon/nosql/RedisSubscriber.h>
+#include <chrono>
 #include <string>
+#include <ultrantor/net/EventLoop.h>
 #include <ultrantor/net/InetAddress.h>
 #include <ultrantor/utils/Logger.h>
 #include <memory>
@@ -73,12 +75,6 @@ struct [[nodiscard]] RedisTransactionAwaiter
 
 class RedisTransaction;
 
-// Convert a coroutine/sync template argument for forwarding into the
-// variadic execCommandAsync format call: std::string and std::string_view
-// objects must not pass through varargs (non-trivial types are UB there
-// and clang rejects them); their character pointers are passed instead.
-// The pointed-to storage is owned by the captured arguments and outlives
-// the synchronous format+dispatch inside execCommandAsync.
 template <typename T>
 auto redisCoroVararg(T &&arg) -> decltype(auto)
 {
@@ -96,13 +92,6 @@ auto redisCoroVararg(T &&arg) -> decltype(auto)
     }
 }
 
-// Escape an argv command into drogon's format mini-language with no varargs
-// (each '%' doubled, elements joined by single spaces). Used by the
-// sequential execCommandsBatch fallbacks. Limitation inherited from the
-// format language: elements containing spaces split into multiple command
-// arguments and elements containing NUL are truncated at the NUL; the
-// pipelined overrides in RedisClientImpl/RedisClientLockFree and
-// RedisTransactionImpl do not have these limitations.
 inline std::string formatRedisCommandLiteral(
     const std::vector<std::string> &argv)
 {
@@ -131,6 +120,13 @@ inline std::string formatRedisCommandLiteral(
 class DROGON_EXPORT RedisClient
 {
   public:
+    // Default bound (seconds) for the blocking wait inside execCommandSync()
+    // when neither setTimeout() nor a Deadline bounds the command. The wait
+    // used to be unbounded; a late reply after the bound is discarded (the
+    // command itself is NOT cancelled). An active Deadline extends the bound
+    // to cover it.
+    static constexpr double kDefaultSyncWaitSeconds = 30.0;
+
     static std::shared_ptr<RedisClient> newRedisClient(
         const ultrantor::InetAddress &serverAddress,
         size_t numberOfConnections = 1,
@@ -196,43 +192,97 @@ class DROGON_EXPORT RedisClient
         Args &&...args)
     {
         using Ret = std::invoke_result_t<F, const RedisResult &>;
-        std::promise<Ret> prom;
+        const auto activeDeadline = drogon::internal::currentQueryDeadline();
+        const bool hasDeadline =
+            !activeDeadline.isNone() && !activeDeadline.expired();
+        // Loop-thread guard (mirrors RedisClientImpl::newTransaction()):
+        // blocking on the reply from an event-loop thread can deadlock the
+        // loop that would deliver it, and without any timeout or deadline
+        // the block is unbounded. Refuse that combination; bounded sync
+        // calls (setTimeout() configured or an active Deadline) remain
+        // allowed.
+        if (ultrantor::EventLoop::getEventLoopOfCurrentThread() != nullptr &&
+            commandTimeoutSeconds() <= 0.0 && !hasDeadline)
+        {
+            throw RedisException(
+                RedisErrorCode::kTimeout,
+                "execCommandSync(): blocking wait is not allowed on an "
+                "event-loop thread without a configured timeout (setTimeout) "
+                "or deadline; use the asynchronous API instead");
+        }
+        // Heap promise + heap processFunc: with the bounded wait below the
+        // command callbacks may fire AFTER this function returns (late
+        // reply), so they must not touch stack state. A late reply is
+        // discarded (future_error is swallowed); the command itself is not
+        // cancelled.
+        auto prom = std::make_shared<std::promise<Ret>>();
+        auto future = prom->get_future();
+        auto funcPtr = std::make_shared<std::remove_reference_t<F>>(
+            std::forward<F>(processFunc));
         execCommandAsync(
-            [&processFunc, &prom](const RedisResult &result) {
+            [funcPtr, prom](const RedisResult &result) {
                 try
                 {
-                    prom.set_value(processFunc(result));
+                    prom->set_value((*funcPtr)(result));
                 }
                 catch (...)
                 {
-                    prom.set_exception(std::current_exception());
+                    try
+                    {
+                        prom->set_exception(std::current_exception());
+                    }
+                    catch (const std::future_error &)
+                    {
+                    }
                 }
             },
-            [&prom](const RedisException &err) {
-                prom.set_exception(std::make_exception_ptr(err));
+            [prom](const RedisException &err) {
+                try
+                {
+                    prom->set_exception(std::make_exception_ptr(err));
+                }
+                catch (const std::future_error &)
+                {
+                }
             },
             command,
             redisCoroVararg(std::forward<Args>(args))...);
 
-        return prom.get_future().get();
+        // Bounded wait (was unbounded): kDefaultSyncWaitSeconds unless an
+        // active Deadline gives more room (the command's own deadline
+        // timeout normally fires first for built-in clients).
+        double boundSeconds = kDefaultSyncWaitSeconds;
+        if (hasDeadline)
+        {
+            const double remainingSeconds =
+                std::chrono::duration<double>(activeDeadline.remaining())
+                    .count();
+            if (remainingSeconds + 1.0 > boundSeconds)
+            {
+                boundSeconds = remainingSeconds + 1.0;
+            }
+        }
+        if (future.wait_for(std::chrono::duration<double>(boundSeconds)) ==
+            std::future_status::timeout)
+        {
+            throw RedisException(
+                RedisErrorCode::kTimeout,
+                "execCommandSync(): timed out waiting for the reply; the "
+                "command was NOT cancelled and a late reply is discarded");
+        }
+        return future.get();
     }
     // Execute a batch of commands (argv per command, binary-safe).
     // Semantics: commands are submitted in order; resultCallback fires
     // per index (in order) as each reply arrives; the first reported
     // error fails that index via exceptionCallback and every later index
     // with the same error. An empty command list invokes no callbacks.
-    // Execution-after-error differs by path (Phase-1 doc fix): the
-    // pipelined RedisClientImpl/RedisClientLockFree paths send the whole
-    // batch onto one connection before replies arrive, so commands after
-    // a *runtime* Redis error reply MAY already have executed on the
-    // server even though their indices report the error; only preset
-    // errors detected before sending (empty/oversize command, queue-full
-    // admission) guarantee later commands never execute. The sequential
-    // default implementation (custom subclasses, RedisTransaction
-    // fallback paths) chains execCommandAsync one reply at a time and
-    // does guarantee later commands are not executed after the first
-    // error; it uses formatRedisCommandLiteral(), inheriting its
-    // documented limitations (spaces split, NUL truncation).
+    //
+    // LIFETIME CONTRACT: the default sequential fallback (used by external
+    // subclasses; the built-in Impl/LockFree/Transaction clients override
+    // with pipelined single-connection versions) chains execCommandAsync
+    // per index and captures raw `this`. Keep the client alive until every
+    // batch callback has fired — destroying it mid-batch dangles the chain.
     virtual void execCommandsBatch(
         const std::vector<std::vector<std::string>> &commands,
         RedisBatchResultCallback &&resultCallback,
@@ -262,10 +312,6 @@ class DROGON_EXPORT RedisClient
                           std::move(resultCallback),
                           std::move(exceptionCallback));
     }
-    // Lower (never raise) the pending/queued/command-size caps below the
-    // library hard caps. A value of 0 selects the hard cap for that limit.
-    // The default implementation ignores the request; the built-in clients
-    // apply it to existing and future connections.
     virtual void setPendingLimits(size_t maxPendingCommands,
                                   size_t maxQueuedBytes,
                                   size_t maxCommandBytes)
@@ -278,6 +324,13 @@ class DROGON_EXPORT RedisClient
         const std::function<void(const std::shared_ptr<RedisTransaction> &)>
             &callback) = 0;
     virtual void setTimeout(double timeout) = 0;
+    // Configured per-command timeout in seconds (what setTimeout() set);
+    // <= 0 means no timeout. The synchronous-call loop-thread guard uses
+    // it; subclasses that track a timeout should override this.
+    virtual double commandTimeoutSeconds() const noexcept
+    {
+        return -1.0;
+    }
 
     virtual ~RedisClient() = default;
     virtual void closeAll() = 0;

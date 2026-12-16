@@ -189,8 +189,6 @@ void KafkaConsumerImpl::start(KafkaMessageCallback &&callback)
                         }
                         hadMessage = self->pollOnce(0);
                     }
-                    // One batched loop wakeup per burst (pollOnce also
-                    // flushes immediately when the batch fills).
                     if (self)
                     {
                         self->flushLoopBatch();
@@ -291,16 +289,25 @@ void KafkaConsumerImpl::handleRebalance(
             tps.push_back(KafkaTopicPartition{tp.topic, tp.partition});
         }
     }
-    if (event != KafkaRebalanceEvent::kAssigned)
     {
+        // Bump the assignment epoch under mutex_ together with the
+        // watermark erase so loop-delivered batches tagged with an older
+        // epoch skip watermark recording atomically with the erase: a
+        // recordHandled() racing an erase would re-insert a watermark for
+        // a revoked partition (stale commits / NOT_OWNER later). Bumping
+        // on every event (including kAssigned) also fences batches that
+        // were polled under a previous assignment cycle.
         std::lock_guard<std::mutex> lock(mutex_);
-        for (const auto &tp : tps)
+        assignmentEpoch_.fetch_add(1, std::memory_order_relaxed);
+        if (event != KafkaRebalanceEvent::kAssigned)
         {
-            offsets_.eraseTopicPartition(tp.topic, tp.partition);
+            for (const auto &tp : tps)
+            {
+                offsets_.eraseTopicPartition(tp.topic, tp.partition);
+            }
         }
     }
     {
-        // Cache the current assignment for backpressure pause/resume.
         std::lock_guard<std::mutex> lock(assignedMutex_);
         if (event == KafkaRebalanceEvent::kAssigned)
         {
@@ -443,11 +450,16 @@ bool KafkaConsumerImpl::pollOnce(int timeoutMs)
     {
         // Accumulate into the poll-thread batch; flushLoopBatch submits
         // one loop task per burst. The message carries its own
-        // topic/partition/offset for watermark recording on the loop.
+        // topic/partition/offset for watermark recording on the loop, plus
+        // the assignment epoch it was polled under (see EpochTaggedMessage:
+        // a rebalance between polling and delivery fences the watermark
+        // recording for revoked partitions).
         bool flushNow = false;
         {
             std::lock_guard<std::mutex> lock(loopBatchMutex_);
-            loopBatch_.push_back(std::move(out));
+            loopBatch_.push_back(EpochTaggedMessage{
+                assignmentEpoch_.load(std::memory_order_relaxed),
+                std::move(out)});
             flushNow = loopBatch_.size() >= kLoopBatchSize;
         }
         if (flushNow)
@@ -522,9 +534,6 @@ void KafkaConsumerImpl::applyAssignmentPause(bool pause)
     {
         return;
     }
-    // Note: auto-resume resumes the whole assignment; a manual pause() of
-    // an individual partition during a backpressure episode may therefore
-    // be lifted when the backlog drains.
     const auto err = pause ? rd_kafka_pause_partitions(rk_.get(), list.get())
                            : rd_kafka_resume_partitions(rk_.get(), list.get());
     if (err != RD_KAFKA_RESP_ERR_NO_ERROR)
@@ -570,7 +579,7 @@ void KafkaConsumerImpl::flushLoopBatch()
     {
         return;
     }
-    std::vector<KafkaMessage> batch;
+    std::vector<EpochTaggedMessage> batch;
     {
         std::lock_guard<std::mutex> lock(loopBatchMutex_);
         if (loopBatch_.empty())
@@ -595,8 +604,9 @@ void KafkaConsumerImpl::flushLoopBatch()
                         callback = std::move(callback),
                         batch = std::move(batch),
                         batchSize]() mutable {
-        for (auto &msg : batch)
+        for (auto &entry : batch)
         {
+            const KafkaMessage &msg = entry.message;
             bool handled = false;
             try
             {
@@ -616,10 +626,25 @@ void KafkaConsumerImpl::flushLoopBatch()
             {
                 if (auto self = weakSelf.lock())
                 {
+                    // Fence watermark recording on the assignment epoch:
+                    // if a rebalance happened between polling this message
+                    // and delivering it, the partition may have been
+                    // revoked, and recording would re-insert a watermark
+                    // for a partition we no longer own (stale commits /
+                    // NOT_OWNER on a later commit()). The epoch is read
+                    // under mutex_ so the check is atomic with the erase
+                    // handleRebalance() performs. Delivery still happens
+                    // regardless (at-least-once); only the watermark is
+                    // skipped, which errs toward redelivery.
                     std::lock_guard<std::mutex> lock(self->mutex_);
-                    self->offsets_.recordHandled(msg.topic,
-                                                 msg.partition,
-                                                 msg.offset);
+                    if (entry.epoch ==
+                        self->assignmentEpoch_.load(
+                            std::memory_order_relaxed))
+                    {
+                        self->offsets_.recordHandled(msg.topic,
+                                                     msg.partition,
+                                                     msg.offset);
+                    }
                 }
             }
         }
@@ -765,9 +790,6 @@ void KafkaConsumerImpl::seek(const std::string &topic,
                                  KafkaErrorCode::kSeekError);
     }
     {
-        // The pre-seek watermark no longer describes this partition's
-        // stream position; drop it so a later commit cannot resurrect
-        // offsets from before the seek.
         std::lock_guard<std::mutex> lock(mutex_);
         offsets_.eraseTopicPartition(topic, partition);
     }
