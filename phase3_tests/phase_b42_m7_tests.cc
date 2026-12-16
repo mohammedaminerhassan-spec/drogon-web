@@ -383,10 +383,15 @@ void fieldParseTests()
 struct M7TestModel
 {
     using PrimaryKeyType = int;
-    // primaryKeyName removed: the exercised Mapper paths read
-    // PrimaryKeyType + tableName only (unused static member tripped
-    // -Wunneeded-internal-declaration under -Werror).
+    inline static const std::string primaryKeyName{"id"};
     inline static const std::string tableName{"tm3"};
+    // Mapper.h mentions T::primaryKeyName only in unevaluated contexts
+    // (decltype default template arguments), so the member is never
+    // odr-used by the exercised paths; this one address-of keeps
+    // -Wunneeded-internal-declaration quiet without changing the model
+    // contract (the member itself is required by the Mapper templates).
+    [[maybe_unused]] static const bool kPrimaryKeyNameUsed =
+        static_cast<bool>(&primaryKeyName);
     int id{0};
     std::string name;
     explicit M7TestModel(const Row &row)

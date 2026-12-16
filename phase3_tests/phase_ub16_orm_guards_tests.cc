@@ -58,10 +58,15 @@ namespace
 struct Ub16Model
 {
     using PrimaryKeyType = int;
-    // primaryKeyName removed: assertMetaColumn() reads T::metaData_
-    // and the guard paths need PrimaryKeyType + tableName only
-    // (unused static member tripped -Wunneeded-internal-declaration).
+    inline static const std::string primaryKeyName{"id"};
     inline static const std::string tableName{"ub16_model"};
+    // Mapper.h mentions T::primaryKeyName only in unevaluated contexts
+    // (decltype default template arguments), so the member is never
+    // odr-used by the exercised paths; this one address-of keeps
+    // -Wunneeded-internal-declaration quiet without changing the model
+    // contract (the member itself is required by the Mapper templates).
+    [[maybe_unused]] static const bool kPrimaryKeyNameUsed =
+        static_cast<bool>(&primaryKeyName);
     struct MetaData
     {
         const std::string colName_;
