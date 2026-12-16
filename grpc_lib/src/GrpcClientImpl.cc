@@ -386,6 +386,32 @@ bool isValidGrpcTarget(const std::string &target) noexcept
     return true;
 }
 
+static bool isTraceparentKey(const std::string &key)
+{
+    // gRPC metadata keys are case-insensitive (lowercased on the wire);
+    // a user-supplied "TraceParent" must still count, or we would
+    // inject a duplicate traceparent header next to it.
+    static constexpr char kTarget[] = "traceparent";
+    const char *p = key.c_str();
+    for (const char *t = kTarget; *t != '\0'; ++p, ++t)
+    {
+        if (*p == '\0')
+        {
+            return false;
+        }
+        char c = *p;
+        if (c >= 'A' && c <= 'Z')
+        {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+        if (c != *t)
+        {
+            return false;
+        }
+    }
+    return *p == '\0';
+}
+
 std::unique_ptr<::grpc::ClientContext> makeGrpcClientContext(
     const GrpcCallOptions &options, std::chrono::milliseconds defaultTimeout)
 {
@@ -406,8 +432,11 @@ std::unique_ptr<::grpc::ClientContext> makeGrpcClientContext(
     bool hasTraceparent = false;
     for (const auto &entry : options.metadata)
     {
-        if (entry.first == "traceparent")
+        if (isTraceparentKey(entry.first))
+        {
             hasTraceparent = true;
+            break;
+        }
     }
     if (!hasTraceparent)
     {

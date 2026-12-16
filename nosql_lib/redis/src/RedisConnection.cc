@@ -714,10 +714,27 @@ void RedisConnection::connectWithResolvedIp(const std::string &ip)
         redisContext_->c.reader->maxdepth = 128;
 #endif
     }
-    if (redisContext_->err)
+    if (!redisContext_ || redisContext_->err)
     {
-        LOG_ERROR << "Error: " << redisContext_->errstr;
-
+        // redisAsyncConnect() returns NULL on allocation failure and a
+        // context with err set on immediate connect failure. In BOTH
+        // cases hiredis never fires its disconnect callback (REDIS_
+        // CONNECTED was never set), so hiredis never frees the context:
+        // free it here explicitly (redisAsyncFree is documented to free
+        // even while connecting) and clear the pointer BEFORE any user
+        // callback can drop the last reference, so the destructor can
+        // never redisAsyncDisconnect() a dead or dangling context.
+        if (redisContext_)
+        {
+            LOG_ERROR << "Error: " << redisContext_->errstr;
+            handleDisconnect();
+            redisAsyncFree(redisContext_);
+            redisContext_ = nullptr;
+        }
+        else
+        {
+            LOG_ERROR << "redisAsyncConnect returned NULL (out of memory?)";
+        }
         if (disconnectCallback_)
         {
             disconnectCallback_(shared_from_this());
@@ -749,6 +766,20 @@ void RedisConnection::connectWithResolvedIp(const std::string &ip)
                           << ":" << thisPtr->serverAddr_.toPort() << "! "
                           << context->errstr;
                 thisPtr->handleDisconnect();
+                // Async connect failure: hiredis never fires the
+                // disconnect callback (REDIS_CONNECTED was never set)
+                // and never frees the context. Free it explicitly here,
+                // before any user callback can drop the last reference;
+                // the destructor then sees a cleared pointer. (After a
+                // SUCCESSFUL connect, hiredis owns the free once its
+                // disconnect callback fires — handleDisconnect() sets
+                // status_=kEnd there, so this path only runs for
+                // never-connected contexts.)
+                if (thisPtr->redisContext_)
+                {
+                    redisAsyncFree(thisPtr->redisContext_);
+                    thisPtr->redisContext_ = nullptr;
+                }
                 if (thisPtr->disconnectCallback_)
                 {
                     thisPtr->disconnectCallback_(thisPtr->shared_from_this());

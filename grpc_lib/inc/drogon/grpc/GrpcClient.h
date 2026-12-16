@@ -341,6 +341,32 @@ class GrpcClientStreamHandleT
         return inner_->writeBytes(std::move(requestBytes));
     }
 
+    // Surfaces a rejected raw write exactly once and cancels the call.
+    // enqueueWrite() returns false when the pending-write backlog is
+    // full or the stream is already terminal; ignoring that false used
+    // to truncate the stream silently while the caller still waited
+    // for a reply. Overload must never be silent (porting invariant:
+    // a rejected submit is surfaced, never dropped). errorDelivered_,
+    // when set, is shared with the wrapped user exception callback, so
+    // the local error and a later remote exception stay exactly-once.
+    void failWriteAndCancel(GrpcErrorCode code, const std::string &detail)
+    {
+        bool deliver = true;
+        if (errorDelivered_)
+        {
+            deliver = !errorDelivered_->exchange(true);
+        }
+        if (deliver && localErrorCallback_)
+        {
+            localErrorCallback_(
+                internal::makeGrpcLocalException(code, method_, detail));
+        }
+        if (inner_)
+        {
+            inner_->cancel();
+        }
+    }
+
     void writesDone()
     {
         if (inner_)
@@ -728,7 +754,18 @@ class DROGON_EXPORT GrpcClient
         }
         for (auto &payload : payloads)
         {
-            handle->writeBytes(std::move(payload));
+            if (!handle->writeBytes(std::move(payload)))
+            {
+                // Never silently drop on overload or a terminal stream:
+                // surface the failure exactly once and cancel instead of
+                // letting the server see a truncated request.
+                handle->failWriteAndCancel(
+                    GrpcErrorCode::kResourceExhausted,
+                    "client-stream write rejected (pending-write backlog "
+                    "full, size limit, or stream terminal); call cancelled "
+                    "instead of truncating silently");
+                return {};
+            }
         }
         handle->writesDone();
         return handle;
