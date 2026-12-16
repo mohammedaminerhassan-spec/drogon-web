@@ -151,15 +151,15 @@ target_include_directories(
     PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib/inc>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/lib/inc>
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/orm_lib/inc>
-    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Nosql_lib/redis/inc>
-    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Nosql_lib/mongodb/inc>
-    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Nosql_lib/clickhouse/inc>
-    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Nosql_lib/kafka/inc>
-    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Nosql_lib/rabbitmq/inc>
-    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Nosql_lib/elasticsearch/inc>
-    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Nosql_lib/meilisearch/inc>
-    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Nosql_lib/qdrant/inc>
-    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Nosql_lib/milvus/inc>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/nosql_lib/redis/inc>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/nosql_lib/mongodb/inc>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/nosql_lib/clickhouse/inc>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/nosql_lib/kafka/inc>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/nosql_lib/rabbitmq/inc>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/nosql_lib/elasticsearch/inc>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/nosql_lib/meilisearch/inc>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/nosql_lib/qdrant/inc>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/nosql_lib/milvus/inc>
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/grpc_lib/inc>
     $<BUILD_INTERFACE:${PROJECT_BINARY_DIR}>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/exports>
@@ -1030,17 +1030,17 @@ set(private_headers
     lib/src/SharedLibManager.h)
 if(DROGON_BUILD_HTTP_NOSQL)
     set(DROGON_SOURCES ${DROGON_SOURCES}
-        Nosql_lib/clickhouse/src/ClickHouseClientImpl.cc
-        Nosql_lib/elasticsearch/src/ElasticsearchClientImpl.cc
-        Nosql_lib/meilisearch/src/MeilisearchClientImpl.cc
-        Nosql_lib/qdrant/src/QdrantClientImpl.cc
-        Nosql_lib/milvus/src/MilvusClientImpl.cc)
+        nosql_lib/clickhouse/src/ClickHouseClientImpl.cc
+        nosql_lib/elasticsearch/src/ElasticsearchClientImpl.cc
+        nosql_lib/meilisearch/src/MeilisearchClientImpl.cc
+        nosql_lib/qdrant/src/QdrantClientImpl.cc
+        nosql_lib/milvus/src/MilvusClientImpl.cc)
     set(private_headers ${private_headers}
-        Nosql_lib/clickhouse/src/ClickHouseClientImpl.h
-        Nosql_lib/elasticsearch/src/ElasticsearchClientImpl.h
-        Nosql_lib/meilisearch/src/MeilisearchClientImpl.h
-        Nosql_lib/qdrant/src/QdrantClientImpl.h
-        Nosql_lib/milvus/src/MilvusClientImpl.h)
+        nosql_lib/clickhouse/src/ClickHouseClientImpl.h
+        nosql_lib/elasticsearch/src/ElasticsearchClientImpl.h
+        nosql_lib/meilisearch/src/MeilisearchClientImpl.h
+        nosql_lib/qdrant/src/QdrantClientImpl.h
+        nosql_lib/milvus/src/MilvusClientImpl.h)
 endif()
 if(DROGON_BUILD_MCP)
     set(DROGON_SOURCES ${DROGON_SOURCES}
@@ -1259,22 +1259,22 @@ if (BUILD_REDIS)
         target_link_libraries(${PROJECT_NAME} PRIVATE Hiredis_lib)
         set(DROGON_SOURCES
             ${DROGON_SOURCES}
-            Nosql_lib/redis/src/RedisClientImpl.cc
-            Nosql_lib/redis/src/RedisClientLockFree.cc
-            Nosql_lib/redis/src/RedisClientManager.cc
-            Nosql_lib/redis/src/RedisConnection.cc
-            Nosql_lib/redis/src/RedisResult.cc
-            Nosql_lib/redis/src/RedisTransactionImpl.cc
-            Nosql_lib/redis/src/SubscribeContext.cc
-            Nosql_lib/redis/src/RedisSubscriberImpl.cc)
+            nosql_lib/redis/src/RedisClientImpl.cc
+            nosql_lib/redis/src/RedisClientLockFree.cc
+            nosql_lib/redis/src/RedisClientManager.cc
+            nosql_lib/redis/src/RedisConnection.cc
+            nosql_lib/redis/src/RedisResult.cc
+            nosql_lib/redis/src/RedisTransactionImpl.cc
+            nosql_lib/redis/src/SubscribeContext.cc
+            nosql_lib/redis/src/RedisSubscriberImpl.cc)
         set(private_headers
             ${private_headers}
-            Nosql_lib/redis/src/RedisClientImpl.h
-            Nosql_lib/redis/src/RedisClientLockFree.h
-            Nosql_lib/redis/src/RedisConnection.h
-            Nosql_lib/redis/src/RedisTransactionImpl.h
-            Nosql_lib/redis/src/SubscribeContext.h
-            Nosql_lib/redis/src/RedisSubscriberImpl.h)
+            nosql_lib/redis/src/RedisClientImpl.h
+            nosql_lib/redis/src/RedisClientLockFree.h
+            nosql_lib/redis/src/RedisConnection.h
+            nosql_lib/redis/src/RedisTransactionImpl.h
+            nosql_lib/redis/src/SubscribeContext.h
+            nosql_lib/redis/src/RedisSubscriberImpl.h)
 
     endif (Hiredis_FOUND)
 endif (BUILD_REDIS)
@@ -1290,14 +1290,14 @@ if (BUILD_MONGO)
         target_link_libraries(${PROJECT_NAME} PRIVATE PkgConfig::MONGOC)
         set(DROGON_SOURCES
             ${DROGON_SOURCES}
-            Nosql_lib/mongodb/src/MongoClientImpl.cc)
+            nosql_lib/mongodb/src/MongoClientImpl.cc)
         set(private_headers
             ${private_headers}
-            Nosql_lib/mongodb/src/MongoClientImpl.h)
+            nosql_lib/mongodb/src/MongoClientImpl.h)
     else ()
         set(DROGON_SOURCES
             ${DROGON_SOURCES}
-            Nosql_lib/mongodb/src/MongoClientSkipped.cc)
+            nosql_lib/mongodb/src/MongoClientSkipped.cc)
     endif ()
 endif (BUILD_MONGO)
 
@@ -1312,17 +1312,17 @@ if (BUILD_KAFKA)
         target_link_libraries(${PROJECT_NAME} PRIVATE PkgConfig::RDKAFKA)
         set(DROGON_SOURCES
             ${DROGON_SOURCES}
-            Nosql_lib/kafka/src/KafkaProducerImpl.cc
-            Nosql_lib/kafka/src/KafkaConsumerImpl.cc)
+            nosql_lib/kafka/src/KafkaProducerImpl.cc
+            nosql_lib/kafka/src/KafkaConsumerImpl.cc)
         set(private_headers
             ${private_headers}
-            Nosql_lib/kafka/src/KafkaProducerImpl.h
-            Nosql_lib/kafka/src/KafkaConsumerImpl.h
-            Nosql_lib/kafka/src/KafkaImplCommon.h)
+            nosql_lib/kafka/src/KafkaProducerImpl.h
+            nosql_lib/kafka/src/KafkaConsumerImpl.h
+            nosql_lib/kafka/src/KafkaImplCommon.h)
     else ()
         set(DROGON_SOURCES
             ${DROGON_SOURCES}
-            Nosql_lib/kafka/src/KafkaSkipped.cc)
+            nosql_lib/kafka/src/KafkaSkipped.cc)
     endif ()
 endif (BUILD_KAFKA)
 
@@ -1337,17 +1337,17 @@ if (BUILD_RABBITMQ)
         target_link_libraries(${PROJECT_NAME} PRIVATE PkgConfig::RABBITMQ)
         set(DROGON_SOURCES
             ${DROGON_SOURCES}
-            Nosql_lib/rabbitmq/src/RabbitProducerImpl.cc
-            Nosql_lib/rabbitmq/src/RabbitConsumerImpl.cc)
+            nosql_lib/rabbitmq/src/RabbitProducerImpl.cc
+            nosql_lib/rabbitmq/src/RabbitConsumerImpl.cc)
         set(private_headers
             ${private_headers}
-            Nosql_lib/rabbitmq/src/RabbitProducerImpl.h
-            Nosql_lib/rabbitmq/src/RabbitConsumerImpl.h
-            Nosql_lib/rabbitmq/src/RabbitImplCommon.h)
+            nosql_lib/rabbitmq/src/RabbitProducerImpl.h
+            nosql_lib/rabbitmq/src/RabbitConsumerImpl.h
+            nosql_lib/rabbitmq/src/RabbitImplCommon.h)
     else ()
         set(DROGON_SOURCES
             ${DROGON_SOURCES}
-            Nosql_lib/rabbitmq/src/RabbitSkipped.cc)
+            nosql_lib/rabbitmq/src/RabbitSkipped.cc)
     endif ()
 endif (BUILD_RABBITMQ)
 
@@ -1853,38 +1853,38 @@ set(ORM_HEADERS
 install(FILES ${ORM_HEADERS} DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/orm)
 
 set(NOSQL_HEADERS
-    Nosql_lib/redis/inc/drogon/nosql/RedisClient.h
-    Nosql_lib/redis/inc/drogon/nosql/RedisResult.h
-    Nosql_lib/redis/inc/drogon/nosql/RedisSubscriber.h
-    Nosql_lib/redis/inc/drogon/nosql/RedisException.h
-    Nosql_lib/redis/inc/drogon/nosql/RedisClusterClient.h
-    Nosql_lib/redis/inc/drogon/nosql/RedisSentinelClient.h
-    Nosql_lib/mongodb/inc/drogon/nosql/MongoClient.h
-    Nosql_lib/mongodb/inc/drogon/nosql/MongoResult.h
-    Nosql_lib/mongodb/inc/drogon/nosql/MongoException.h
-    Nosql_lib/kafka/inc/drogon/nosql/KafkaProducer.h
-    Nosql_lib/kafka/inc/drogon/nosql/KafkaConsumer.h
-    Nosql_lib/kafka/inc/drogon/nosql/KafkaResult.h
-    Nosql_lib/kafka/inc/drogon/nosql/KafkaException.h
-    Nosql_lib/rabbitmq/inc/drogon/nosql/RabbitProducer.h
-    Nosql_lib/rabbitmq/inc/drogon/nosql/RabbitConsumer.h
-    Nosql_lib/rabbitmq/inc/drogon/nosql/RabbitResult.h
-    Nosql_lib/rabbitmq/inc/drogon/nosql/RabbitException.h
-    Nosql_lib/clickhouse/inc/drogon/nosql/ClickHouseClient.h
-    Nosql_lib/clickhouse/inc/drogon/nosql/ClickHouseResult.h
-    Nosql_lib/clickhouse/inc/drogon/nosql/ClickHouseException.h
-    Nosql_lib/elasticsearch/inc/drogon/nosql/ElasticsearchClient.h
-    Nosql_lib/elasticsearch/inc/drogon/nosql/ElasticsearchResult.h
-    Nosql_lib/elasticsearch/inc/drogon/nosql/ElasticsearchException.h
-    Nosql_lib/meilisearch/inc/drogon/nosql/MeilisearchClient.h
-    Nosql_lib/meilisearch/inc/drogon/nosql/MeilisearchResult.h
-    Nosql_lib/meilisearch/inc/drogon/nosql/MeilisearchException.h
-    Nosql_lib/qdrant/inc/drogon/nosql/QdrantClient.h
-    Nosql_lib/qdrant/inc/drogon/nosql/QdrantResult.h
-    Nosql_lib/qdrant/inc/drogon/nosql/QdrantException.h
-    Nosql_lib/milvus/inc/drogon/nosql/MilvusClient.h
-    Nosql_lib/milvus/inc/drogon/nosql/MilvusResult.h
-    Nosql_lib/milvus/inc/drogon/nosql/MilvusException.h)
+    nosql_lib/redis/inc/drogon/nosql/RedisClient.h
+    nosql_lib/redis/inc/drogon/nosql/RedisResult.h
+    nosql_lib/redis/inc/drogon/nosql/RedisSubscriber.h
+    nosql_lib/redis/inc/drogon/nosql/RedisException.h
+    nosql_lib/redis/inc/drogon/nosql/RedisClusterClient.h
+    nosql_lib/redis/inc/drogon/nosql/RedisSentinelClient.h
+    nosql_lib/mongodb/inc/drogon/nosql/MongoClient.h
+    nosql_lib/mongodb/inc/drogon/nosql/MongoResult.h
+    nosql_lib/mongodb/inc/drogon/nosql/MongoException.h
+    nosql_lib/kafka/inc/drogon/nosql/KafkaProducer.h
+    nosql_lib/kafka/inc/drogon/nosql/KafkaConsumer.h
+    nosql_lib/kafka/inc/drogon/nosql/KafkaResult.h
+    nosql_lib/kafka/inc/drogon/nosql/KafkaException.h
+    nosql_lib/rabbitmq/inc/drogon/nosql/RabbitProducer.h
+    nosql_lib/rabbitmq/inc/drogon/nosql/RabbitConsumer.h
+    nosql_lib/rabbitmq/inc/drogon/nosql/RabbitResult.h
+    nosql_lib/rabbitmq/inc/drogon/nosql/RabbitException.h
+    nosql_lib/clickhouse/inc/drogon/nosql/ClickHouseClient.h
+    nosql_lib/clickhouse/inc/drogon/nosql/ClickHouseResult.h
+    nosql_lib/clickhouse/inc/drogon/nosql/ClickHouseException.h
+    nosql_lib/elasticsearch/inc/drogon/nosql/ElasticsearchClient.h
+    nosql_lib/elasticsearch/inc/drogon/nosql/ElasticsearchResult.h
+    nosql_lib/elasticsearch/inc/drogon/nosql/ElasticsearchException.h
+    nosql_lib/meilisearch/inc/drogon/nosql/MeilisearchClient.h
+    nosql_lib/meilisearch/inc/drogon/nosql/MeilisearchResult.h
+    nosql_lib/meilisearch/inc/drogon/nosql/MeilisearchException.h
+    nosql_lib/qdrant/inc/drogon/nosql/QdrantClient.h
+    nosql_lib/qdrant/inc/drogon/nosql/QdrantResult.h
+    nosql_lib/qdrant/inc/drogon/nosql/QdrantException.h
+    nosql_lib/milvus/inc/drogon/nosql/MilvusClient.h
+    nosql_lib/milvus/inc/drogon/nosql/MilvusResult.h
+    nosql_lib/milvus/inc/drogon/nosql/MilvusException.h)
 install(FILES ${NOSQL_HEADERS} DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/nosql)
 
 set(DROGON_UTIL_HEADERS

@@ -24,7 +24,7 @@ jobs:
         build_type: [Debug, Release]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install simdjson (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libsimdjson-dev libsqlite3-dev libpq-dev libssl-dev
@@ -54,7 +54,7 @@ jobs:
           --health-timeout 5s
           --health-retries 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install native dependencies
         run: sudo apt-get update && sudo apt-get install -y libsimdjson-dev libsqlite3-dev libpq-dev libssl-dev
       - name: Configure
@@ -71,7 +71,7 @@ jobs:
     name: HTTP benchmark build and smoke
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Configure benchmark
         run: >-
           cmake -S experimental/drogonx -B build/drogonx-bench
@@ -89,7 +89,7 @@ jobs:
     name: Clang libFuzzer smoke
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Clang and sanitizer runtime
         run: sudo apt-get update && sudo apt-get install -y clang libclang-rt-dev
       - name: Configure fuzzers
@@ -113,7 +113,7 @@ jobs:
     name: Install and external find_package consumer
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install optional package dependencies
         run: sudo apt-get update && sudo apt-get install -y libsimdjson-dev libsqlite3-dev libpq-dev libssl-dev
       - name: Configure DrogonX package
@@ -139,7 +139,7 @@ jobs:
     name: Linux ASan + UBSan
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install simdjson
         run: sudo apt-get update && sudo apt-get install -y libsimdjson-dev libsqlite3-dev libpq-dev libssl-dev
       - name: Configure

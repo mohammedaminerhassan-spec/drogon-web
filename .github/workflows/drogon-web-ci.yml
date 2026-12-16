@@ -5,7 +5,7 @@ on:
     paths:
       - "lib/**"
       - "orm_lib/**"
-      - "Nosql_lib/**"
+      - "nosql_lib/**"
       - "ultrantor/**"
       - "grpc_lib/**"
       - "phase3_tests/**"
@@ -21,7 +21,7 @@ on:
     paths:
       - "lib/**"
       - "orm_lib/**"
-      - "Nosql_lib/**"
+      - "nosql_lib/**"
       - "ultrantor/**"
       - "grpc_lib/**"
       - "phase3_tests/**"
@@ -43,7 +43,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install dependencies
         shell: bash
         run: |
@@ -58,25 +58,49 @@ jobs:
       - name: Configure (Clang++ Release - Drogon + ultrantor + tests + bench)
         shell: bash
         run: |
+          set -o pipefail
           cmake -S . -B build -GNinja \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_STANDARD=20 \
-            -DDROGON_BUILD_BENCHMARKS=ON
+            -DDROGON_BUILD_BENCHMARKS=ON 2>&1 | tee configure.log
       - name: Build
         shell: bash
-        run: cmake --build build --parallel
+        run: |
+          set -o pipefail
+          cmake --build build --parallel 2>&1 | tee build.log
       - name: Test (Full framework + security tests)
         shell: bash
-        run: ctest --test-dir build --output-on-failure
+        run: |
+          set -o pipefail
+          ctest --test-dir build --output-on-failure 2>&1 | tee ctest.log
+      - name: Surface diagnostics (on failure)
+        if: failure()
+        shell: bash
+        run: |
+          for log in configure.log build.log ctest.log; do
+            [ -f "$log" ] || continue
+            grep -E "error:" "$log" | head -25 | sed 's/^/::error::/' || true
+            grep -E "warning:" "$log" | head -25 | sed 's/^/::warning::/' || true
+            {
+              echo "### $log - error/warning lines (first 40)"
+              echo '```'
+              grep -E "(error|warning):" "$log" | head -40 || true
+              echo '```'
+              echo "### $log - last 80 lines"
+              echo '```'
+              tail -80 "$log" || true
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
 
   iouring-build-test:
     name: io_uring poller build and tests (permanent)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install dependencies
         shell: bash
         run: |
@@ -102,17 +126,40 @@ jobs:
           grep -q "io_uring poller enabled" configure-iouring.log
       - name: Build
         shell: bash
-        run: cmake --build build --parallel
+        run: |
+          set -o pipefail
+          cmake --build build --parallel 2>&1 | tee build.log
       - name: Test
         shell: bash
-        run: ctest --test-dir build -R 'phase3_tests|phase_b42|phase_ub' --output-on-failure
+        run: |
+          set -o pipefail
+          ctest --test-dir build -R 'phase3_tests|phase_b42|phase_ub' --output-on-failure 2>&1 | tee ctest.log
+      - name: Surface diagnostics (on failure)
+        if: failure()
+        shell: bash
+        run: |
+          for log in configure-iouring.log build.log ctest.log; do
+            [ -f "$log" ] || continue
+            grep -E "error:" "$log" | head -25 | sed 's/^/::error::/' || true
+            grep -E "warning:" "$log" | head -25 | sed 's/^/::warning::/' || true
+            {
+              echo "### $log - error/warning lines (first 40)"
+              echo '```'
+              grep -E "(error|warning):" "$log" | head -40 || true
+              echo '```'
+              echo "### $log - last 80 lines"
+              echo '```'
+              tail -80 "$log" || true
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
 
   sanitizer-tests:
     name: ASan/UBSan build and tests (permanent)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install dependencies
         shell: bash
         run: |
@@ -127,28 +174,52 @@ jobs:
       - name: Configure ASan/UBSan
         shell: bash
         run: |
+          set -o pipefail
           cmake -S . -B build -GNinja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_STANDARD=20 \
             -DCMAKE_CXX_FLAGS=-Wno-array-bounds \
             -DDROGON_SANITIZE_ASAN=ON \
-            -DDROGON_SANITIZE_UBSAN=ON
+            -DDROGON_SANITIZE_UBSAN=ON 2>&1 | tee configure.log
       - name: Build
         shell: bash
-        run: cmake --build build --parallel
+        run: |
+          set -o pipefail
+          cmake --build build --parallel 2>&1 | tee build.log
       - name: Test (ASan/UBSan)
         shell: bash
         env:
           ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=0
-        run: ctest --test-dir build --output-on-failure
+        run: |
+          set -o pipefail
+          ctest --test-dir build --output-on-failure 2>&1 | tee ctest.log
+      - name: Surface diagnostics (on failure)
+        if: failure()
+        shell: bash
+        run: |
+          for log in configure.log build.log ctest.log; do
+            [ -f "$log" ] || continue
+            grep -E "error:" "$log" | head -25 | sed 's/^/::error::/' || true
+            grep -E "warning:" "$log" | head -25 | sed 's/^/::warning::/' || true
+            {
+              echo "### $log - error/warning lines (first 40)"
+              echo '```'
+              grep -E "(error|warning):" "$log" | head -40 || true
+              echo '```'
+              echo "### $log - last 80 lines"
+              echo '```'
+              tail -80 "$log" || true
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
 
   fuzz-smoke:
     name: libFuzzer smoke (permanent)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install dependencies
         shell: bash
         run: |
@@ -163,30 +234,54 @@ jobs:
       - name: Configure fuzz drivers (Clang + ASan)
         shell: bash
         run: |
+          set -o pipefail
           cmake -S . -B build -GNinja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_STANDARD=20 \
             -DCMAKE_CXX_COMPILER=clang++ \
             -DDROGON_BUILD_FUZZ=ON \
-            -DDROGON_SANITIZE_ASAN=ON
+            -DDROGON_SANITIZE_ASAN=ON 2>&1 | tee configure.log
       - name: Build fuzz targets
         shell: bash
-        run: cmake --build build --parallel --target fuzz_json_parse fuzz_http_request_parse
+        run: |
+          set -o pipefail
+          cmake --build build --parallel --target fuzz_json_parse fuzz_http_request_parse 2>&1 | tee build.log
       - name: Run fuzz smoke (30s per target)
         shell: bash
         env:
           ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
         run: |
           set -euo pipefail
-          ./build/benchmarks/fuzz/fuzz_json_parse \
-            benchmarks/fuzz/corpus/json \
-            -max_total_time=30 -timeout=10
-          ./build/benchmarks/fuzz/fuzz_http_request_parse \
-            benchmarks/fuzz/corpus/http \
-            -max_total_time=30 -timeout=10
+          {
+            ./build/benchmarks/fuzz/fuzz_json_parse \
+              benchmarks/fuzz/corpus/json \
+              -max_total_time=30 -timeout=10
+            ./build/benchmarks/fuzz/fuzz_http_request_parse \
+              benchmarks/fuzz/corpus/http \
+              -max_total_time=30 -timeout=10
+          } 2>&1 | tee fuzz.log
+      - name: Surface diagnostics (on failure)
+        if: failure()
+        shell: bash
+        run: |
+          for log in configure.log build.log fuzz.log; do
+            [ -f "$log" ] || continue
+            grep -E "error:" "$log" | head -25 | sed 's/^/::error::/' || true
+            grep -E "warning:" "$log" | head -25 | sed 's/^/::warning::/' || true
+            {
+              echo "### $log - error/warning lines (first 40)"
+              echo '```'
+              grep -E "(error|warning):" "$log" | head -40 || true
+              echo '```'
+              echo "### $log - last 80 lines"
+              echo '```'
+              tail -80 "$log" || true
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
       - name: Upload fuzz corpus and crash inputs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fuzz-crashes
           path: |
@@ -201,7 +296,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install dependencies
         shell: bash
         run: |
@@ -216,15 +311,18 @@ jobs:
       - name: Configure
         shell: bash
         run: |
+          set -o pipefail
           cmake -S . -B build -GNinja \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_STANDARD=20 \
-            -DDROGON_BUILD_BENCHMARKS=ON
+            -DDROGON_BUILD_BENCHMARKS=ON 2>&1 | tee configure.log
       - name: Build drogon_bench
         shell: bash
-        run: cmake --build build --parallel --target drogon_bench
+        run: |
+          set -o pipefail
+          cmake --build build --parallel --target drogon_bench 2>&1 | tee build.log
       - name: Start Redis
         shell: bash
         run: redis-server --daemonize yes --save '' --appendonly no
@@ -260,8 +358,27 @@ jobs:
           kill "$server_pid" 2>/dev/null || true
           wait "$server_pid" 2>/dev/null || true
           trap - EXIT
+      - name: Surface diagnostics (on failure)
+        if: failure()
+        shell: bash
+        run: |
+          for log in configure.log build.log; do
+            [ -f "$log" ] || continue
+            grep -E "error:" "$log" | head -25 | sed 's/^/::error::/' || true
+            grep -E "warning:" "$log" | head -25 | sed 's/^/::warning::/' || true
+            {
+              echo "### $log - error/warning lines (first 40)"
+              echo '```'
+              grep -E "(error|warning):" "$log" | head -40 || true
+              echo '```'
+              echo "### $log - last 80 lines"
+              echo '```'
+              tail -80 "$log" || true
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
       - name: Upload drogon_bench binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: drogon_bench-linux-x64
           path: build/benchmarks/drogon_bench
@@ -274,7 +391,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install dependencies
         shell: bash
         run: |
@@ -289,15 +406,18 @@ jobs:
       - name: Configure
         shell: bash
         run: |
+          set -o pipefail
           cmake -S . -B build -GNinja \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_STANDARD=20 \
-            -DDROGON_BUILD_BENCHMARKS=ON
+            -DDROGON_BUILD_BENCHMARKS=ON 2>&1 | tee configure.log
       - name: Build drogon_bench
         shell: bash
-        run: cmake --build build --parallel --target drogon_bench
+        run: |
+          set -o pipefail
+          cmake --build build --parallel --target drogon_bench 2>&1 | tee build.log
       - name: Start Redis
         shell: bash
         run: redis-server --daemonize yes --save '' --appendonly no
@@ -305,6 +425,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          {
           echo "runner: $(nproc) cores"
           free -m | head -2 || true
           ./build/benchmarks/drogon_bench server --port=18080 --threads=4 &
@@ -360,6 +481,47 @@ jobs:
           kill "$server_pid" 2>/dev/null || true
           wait "$server_pid" 2>/dev/null || true
           trap - EXIT
+          } 2>&1 | tee bench_full.log
+      - name: Summarize benchmark results
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## drogon_bench FULL results (run #${GITHUB_RUN_NUMBER}, $(git rev-parse --short HEAD))"
+            echo ""
+            if [ -f bench_full.log ]; then
+              grep -E "^runner:|^kernel:" bench_full.log || true
+              grep -E "VmRSS|VmHWM|utime_ticks" bench_full.log || true
+              echo ""
+              awk -f benchmarks/ci_bench_summary.awk bench_full.log
+              echo ""
+              echo "### Raw key=value output"
+              echo '```'
+              grep -E "^(http|websocket|db|redis)\." bench_full.log || true
+              echo '```'
+            else
+              echo "_bench_full.log missing - the run failed before producing output_"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Surface diagnostics (on failure)
+        if: failure()
+        shell: bash
+        run: |
+          for log in configure.log build.log bench_full.log; do
+            [ -f "$log" ] || continue
+            grep -E "error:" "$log" | head -25 | sed 's/^/::error::/' || true
+            grep -E "warning:" "$log" | head -25 | sed 's/^/::warning::/' || true
+            {
+              echo "### $log - error/warning lines (first 40)"
+              echo '```'
+              grep -E "(error|warning):" "$log" | head -40 || true
+              echo '```'
+              echo "### $log - last 80 lines"
+              echo '```'
+              tail -80 "$log" || true
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
 
   perf-profile:
     name: CPU profile + CPU-split baseline (marker-gated)
@@ -367,7 +529,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install dependencies
         shell: bash
         run: |
@@ -486,7 +648,7 @@ jobs:
           trap - EXIT
       - name: Upload profile artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: perf-profile-${{ github.run_number }}
           path: |
@@ -503,7 +665,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install dependencies
         shell: bash
         run: |
@@ -518,14 +680,17 @@ jobs:
       - name: Configure ASan bench
         shell: bash
         run: |
+          set -o pipefail
           cmake -S . -B build -GNinja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_STANDARD=20 \
             -DDROGON_BUILD_BENCHMARKS=ON \
-            -DDROGON_SANITIZE_ASAN=ON
+            -DDROGON_SANITIZE_ASAN=ON 2>&1 | tee configure.log
       - name: Build drogon_bench (ASan)
         shell: bash
-        run: cmake --build build --parallel --target drogon_bench
+        run: |
+          set -o pipefail
+          cmake --build build --parallel --target drogon_bench 2>&1 | tee build.log
       - name: Run upload bench under ASan
         shell: bash
         env:
@@ -554,3 +719,22 @@ jobs:
           kill "$server_pid" 2>/dev/null || true
           wait "$server_pid" 2>/dev/null || true
           trap - EXIT
+      - name: Surface diagnostics (on failure)
+        if: failure()
+        shell: bash
+        run: |
+          for log in configure.log build.log; do
+            [ -f "$log" ] || continue
+            grep -E "error:" "$log" | head -25 | sed 's/^/::error::/' || true
+            grep -E "warning:" "$log" | head -25 | sed 's/^/::warning::/' || true
+            {
+              echo "### $log - error/warning lines (first 40)"
+              echo '```'
+              grep -E "(error|warning):" "$log" | head -40 || true
+              echo '```'
+              echo "### $log - last 80 lines"
+              echo '```'
+              tail -80 "$log" || true
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
