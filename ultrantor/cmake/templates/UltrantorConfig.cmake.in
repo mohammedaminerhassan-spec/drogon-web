@@ -1,0 +1,18 @@
+# - Config file for the Ulultrantor package
+# It defines the following variable:
+#  Ulultrantor_FOUND
+# This module defines the following IMPORTED target:
+# Ulultrantor::Ulultrantor
+
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_LIST_DIR})
+find_dependency(Threads)
+# Static-library LINK_ONLY dependency: exported targets reference the
+# c-ares_lib imported target, provided by the bundled Findc-ares module.
+find_package(c-ares)
+
+include("${CMAKE_CURRENT_LIST_DIR}/UlultrantorTargets.cmake")
+
+check_required_components(Ulultrantor)
