@@ -613,6 +613,7 @@ set(ultrantor_public_utils_headers
     ${ULTRANTOR_DIR}/ultrantor/utils/NonCopyable.h
     ${ULTRANTOR_DIR}/ultrantor/utils/ObjectPool.h
     ${ULTRANTOR_DIR}/ultrantor/utils/SerialTaskQueue.h
+    ${ULTRANTOR_DIR}/ultrantor/utils/SlabAllocator.h
     ${ULTRANTOR_DIR}/ultrantor/utils/TaskQueue.h
     ${ULTRANTOR_DIR}/ultrantor/utils/TimingWheel.h
     ${ULTRANTOR_DIR}/ultrantor/utils/Utilities.h
@@ -1581,7 +1582,7 @@ if(EXISTS ${PROJECT_SOURCE_DIR}/phase3_tests/phase3_tests.cc AND
     file(GLOB _phase3_test_sources CONFIGURE_DEPENDS
          ${PROJECT_SOURCE_DIR}/phase3_tests/*.cc)
     foreach(_phase3_test_source IN LISTS _phase3_test_sources)
-        if(_phase3_test_source MATCHES "phase_b42_m[^/]*_tests\\.cc$")
+        if(_phase3_test_source MATCHES "phase_(b42_m|ub)[^/]*_tests\\.cc$")
             list(REMOVE_ITEM _phase3_test_sources ${_phase3_test_source})
         endif()
     endforeach()
@@ -1613,6 +1614,22 @@ foreach(_phase_b42_test_source IN LISTS _phase_b42_test_sources)
     enable_testing()
     add_test(NAME ${_phase_b42_test_name} COMMAND ${_phase_b42_test_name})
     set_tests_properties(${_phase_b42_test_name} PROPERTIES TIMEOUT 600)
+endforeach()
+
+# Ultrantor development batches (ub*): standalone test executables, one
+# per phase_ub*_tests.cc source, registered individually with CTest.
+file(GLOB _phase_ub_test_sources CONFIGURE_DEPENDS
+     ${PROJECT_SOURCE_DIR}/phase3_tests/phase_ub*_tests.cc)
+foreach(_phase_ub_test_source IN LISTS _phase_ub_test_sources)
+    get_filename_component(_phase_ub_test_name ${_phase_ub_test_source} NAME_WE)
+    add_executable(${_phase_ub_test_name} ${_phase_ub_test_source})
+    target_link_libraries(${_phase_ub_test_name} PRIVATE ${PROJECT_NAME})
+    set_property(TARGET ${_phase_ub_test_name} PROPERTY CXX_STANDARD ${DROGON_CXX_STANDARD})
+    set_property(TARGET ${_phase_ub_test_name} PROPERTY CXX_STANDARD_REQUIRED ON)
+    set_property(TARGET ${_phase_ub_test_name} PROPERTY CXX_EXTENSIONS OFF)
+    enable_testing()
+    add_test(NAME ${_phase_ub_test_name} COMMAND ${_phase_ub_test_name})
+    set_tests_properties(${_phase_ub_test_name} PROPERTIES TIMEOUT 600)
 endforeach()
 
 if(DROGON_BUILD_BENCHMARKS AND

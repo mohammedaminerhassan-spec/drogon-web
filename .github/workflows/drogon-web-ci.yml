@@ -326,6 +326,131 @@ jobs:
           wait "$server_pid" 2>/dev/null || true
           trap - EXIT
 
+  perf-profile:
+    name: CPU profile + CPU-split baseline (marker-gated)
+    # Evidence base for ultrantor/drogon performance work: runs the same
+    # /json workloads as FULL, samples the server's utime/stime/RSS at 1 Hz
+    # (portable awk, no perf dependency), and best-effort records a perf
+    # profile when the runner exposes a PMU. Artifacts answer "where does
+    # the time actually go" (syscall-bound vs compute-bound) before any
+    # optimization is attempted. Shared-runner caveat applies: numbers are
+    # indicative, like the FULL benchmark.
+    if: github.event_name == 'push' && startsWith(github.event.head_commit.message, '[perf-profile]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        shell: bash
+        run: |
+          sudo apt-get update -yqq
+          sudo apt-get install -yqq --no-install-recommends \
+            ninja-build cmake g++ curl \
+            uuid-dev zlib1g-dev libc-ares-dev libssl-dev \
+            libpq-dev libmariadb-dev libsqlite3-dev libhiredis-dev \
+            libargon2-dev libmongoc-dev libnghttp2-dev \
+            libgrpc++-dev libprotobuf-dev librdkafka-dev librabbitmq-dev \
+            libbrotli-dev libzstd-dev
+          # Best effort only: virtualized runners often lack a usable PMU.
+          # The job still produces the /proc CPU-split timeline without perf.
+          sudo apt-get install -yqq linux-tools-common linux-tools-generic || true
+      - name: Configure
+        shell: bash
+        run: |
+          # RelWithDebInfo keeps the same -O2 codegen as Release and adds
+          # symbols so perf report can resolve frames.
+          cmake -S . -B build -GNinja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_STANDARD=20 \
+            -DDROGON_BUILD_BENCHMARKS=ON
+      - name: Build drogon_bench
+        shell: bash
+        run: cmake --build build --parallel --target drogon_bench
+      - name: Run profiled workload
+        shell: bash
+        run: |
+          set -uo pipefail
+          echo "runner: $(nproc) cores; RelWithDebInfo build (same -O2 + symbols)"
+          ./build/benchmarks/drogon_bench server --port=18080 --threads=4 \
+            > server.log 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          for i in $(seq 1 50); do
+            if curl -fsS http://127.0.0.1:18080/ >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.2
+          done
+          curl -fsS http://127.0.0.1:18080/ >/dev/null
+          curl -fsS http://127.0.0.1:18080/json >/dev/null
+          # 1 Hz /proc sampler: CPU split (utime/stime ticks) + RSS timeline.
+          (
+            while kill -0 "$server_pid" 2>/dev/null; do
+              ts=$(date +%s)
+              utime=$(awk '{print $14}' "/proc/$server_pid/stat" 2>/dev/null)
+              stime=$(awk '{print $15}' "/proc/$server_pid/stat" 2>/dev/null)
+              rss=$(awk '/^VmRSS:/{print $2}' "/proc/$server_pid/status" 2>/dev/null)
+              echo "$ts utime=$utime stime=$stime rss_kb=$rss"
+              sleep 1
+            done
+          ) > cpu_timeline.txt 2>/dev/null &
+          sampler_pid=$!
+          B=./build/benchmarks/drogon_bench
+          PERF_BIN=""
+          for c in perf /usr/lib/linux-tools-*/perf; do
+            if command -v "$c" >/dev/null 2>&1; then
+              PERF_BIN="$c"
+              break
+            fi
+          done
+          echo "perf binary: ${PERF_BIN:-<unavailable>}"
+          echo "=== HTTP GET /json concurrency=50 ==="
+          "$B" client --host=127.0.0.1 --port=18080 --path=/json \
+            --requests=200000 --concurrency=50 --timeout=60
+          if [ -n "$PERF_BIN" ]; then
+            "$PERF_BIN" record -F 99 -g -p "$server_pid" -o perf.data \
+              -- sleep 12 >/dev/null 2>&1 &
+            perf_rec_pid=$!
+            echo "=== HTTP GET /json concurrency=200 (under perf) ==="
+            "$B" client --host=127.0.0.1 --port=18080 --path=/json \
+              --requests=200000 --concurrency=200 --timeout=60
+            wait "$perf_rec_pid" 2>/dev/null || true
+            if [ -s perf.data ]; then
+              "$PERF_BIN" report --stdio -i perf.data \
+                --percent-limit 0.5 > perf_report.txt 2>&1 || true
+            else
+              echo "perf data empty (PMU likely unavailable on this runner)" \
+                > perf_report.txt
+            fi
+          else
+            echo "=== HTTP GET /json concurrency=200 ==="
+            "$B" client --host=127.0.0.1 --port=18080 --path=/json \
+              --requests=200000 --concurrency=200 --timeout=60
+          fi
+          echo "=== HTTP GET /json concurrency=1000 ==="
+          "$B" client --host=127.0.0.1 --port=18080 --path=/json \
+            --requests=200000 --concurrency=1000 --timeout=120
+          kill "$sampler_pid" 2>/dev/null || true
+          echo "=== server process memory/cpu after load ==="
+          grep -E "VmRSS|VmHWM" "/proc/$server_pid/status" || true
+          awk '{print "server.utime_ticks=" $14 " stime_ticks=" $15}' \
+            "/proc/$server_pid/stat" || true
+          kill "$server_pid" 2>/dev/null || true
+          wait "$server_pid" 2>/dev/null || true
+          trap - EXIT
+      - name: Upload profile artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-profile-${{ github.run_number }}
+          path: |
+            cpu_timeline.txt
+            perf_report.txt
+            perf.data
+            server.log
+          if-no-files-found: warn
+          retention-days: 30
+
   bench-asan:
     name: drogon_bench ASan upload diagnosis (marker-gated)
     if: github.event_name == 'push' && startsWith(github.event.head_commit.message, '[full-benchmark]')
