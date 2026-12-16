@@ -419,7 +419,13 @@ std::set<std::string> splitStringToSet(const std::string &str,
     return ret;
 }
 
-inline std::string createUuidString(const char *str, size_t len, bool lowercase)
+inline std::string createUuidString(const char *str,
+                                    // len is consumed by the assert below
+                                    // (a contract check); with NDEBUG the
+                                    // assert compiles out, so the parameter
+                                    // must be marked maybe_unused.
+                                    [[maybe_unused]] size_t len,
+                                    bool lowercase)
 {
     assert(len == 16);
     std::string uuid(36, '\0');

@@ -95,7 +95,11 @@ struct convert<JsonValue>
 }
 
 #endif
-JsonValue YamlConfigAdapter::getJson(const std::string &content) const
+JsonValue YamlConfigAdapter::getJson(
+    // content is consumed by YAML::Load below, but only when
+    // yaml-cpp is present (HAS_YAML_CPP); CI builds without it, so
+    // the parameter must be marked maybe_unused.
+    [[maybe_unused]] const std::string &content) const
     noexcept(false)
 {
 #if HAS_YAML_CPP

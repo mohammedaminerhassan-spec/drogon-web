@@ -69,7 +69,10 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          cmake --build build --parallel 2>&1 | tee build.log
+          # -k 0: keep compiling every independent TU after the first
+          # failure so one run surfaces ALL compile errors codebase-wide
+          # (instead of one ninja-stopped batch per push).
+          cmake --build build --parallel -- -k 0 2>&1 | tee build.log
       - name: Test (Full framework + security tests)
         shell: bash
         run: |
@@ -128,7 +131,10 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          cmake --build build --parallel 2>&1 | tee build.log
+          # -k 0: keep compiling every independent TU after the first
+          # failure so one run surfaces ALL compile errors codebase-wide
+          # (instead of one ninja-stopped batch per push).
+          cmake --build build --parallel -- -k 0 2>&1 | tee build.log
       - name: Test
         shell: bash
         run: |
@@ -198,7 +204,10 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          cmake --build build --parallel 2>&1 | tee build.log
+          # -k 0: keep compiling every independent TU after the first
+          # failure so one run surfaces ALL compile errors codebase-wide
+          # (instead of one ninja-stopped batch per push).
+          cmake --build build --parallel -- -k 0 2>&1 | tee build.log
       - name: Test (ASan/UBSan)
         shell: bash
         env:
@@ -258,7 +267,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          cmake --build build --parallel --target fuzz_json_parse fuzz_http_request_parse 2>&1 | tee build.log
+          cmake --build build --parallel --target fuzz_json_parse fuzz_http_request_parse -- -k 0 2>&1 | tee build.log
       - name: Run fuzz smoke (30s per target)
         shell: bash
         env:
@@ -335,7 +344,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          cmake --build build --parallel --target drogon_bench 2>&1 | tee build.log
+          cmake --build build --parallel --target drogon_bench -- -k 0 2>&1 | tee build.log
       - name: Start Redis
         shell: bash
         run: redis-server --daemonize yes --save '' --appendonly no
@@ -430,7 +439,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          cmake --build build --parallel --target drogon_bench 2>&1 | tee build.log
+          cmake --build build --parallel --target drogon_bench -- -k 0 2>&1 | tee build.log
       - name: Start Redis
         shell: bash
         run: redis-server --daemonize yes --save '' --appendonly no
@@ -707,7 +716,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          cmake --build build --parallel --target drogon_bench 2>&1 | tee build.log
+          cmake --build build --parallel --target drogon_bench -- -k 0 2>&1 | tee build.log
       - name: Run upload bench under ASan
         shell: bash
         env:
