@@ -15,7 +15,7 @@
   <a href="https://www.postgresql.org/"><img src="https://img.shields.io/badge/PostgreSQL-336791?style=flat-square&logo=postgresql&logoColor=white" alt="PostgreSQL" /></a>
   <a href="https://www.mysql.com/"><img src="https://img.shields.io/badge/MySQL-MariaDB-4479A1?style=flat-square&logo=mysql&logoColor=white" alt="MySQL / MariaDB" /></a>
   <a href="https://www.sqlite.org/"><img src="https://img.shields.io/badge/SQLite-003B57?style=flat-square&logo=sqlite&logoColor=white" alt="SQLite" /></a>
-  <a href="https://redis.io/"><img src="https://img.shields.io/badge/Redis-RESP3-DC382D?style=flat-square&logo=redis&logoColor=white" alt="Redis" /></a>
+  <a href="https://redis.io/"><img src="https://img.shields.io/badge/Redis-RESP2-DC382D?style=flat-square&logo=redis&logoColor=white" alt="Redis" /></a>
   <a href="https://www.mongodb.com/"><img src="https://img.shields.io/badge/MongoDB-47A248?style=flat-square&logo=mongodb&logoColor=white" alt="MongoDB" /></a>
   <a href="https://clickhouse.com/"><img src="https://img.shields.io/badge/ClickHouse-FFCC01?style=flat-square&logo=clickhouse&logoColor=black" alt="ClickHouse" /></a>
   <a href="https://kafka.apache.org/"><img src="https://img.shields.io/badge/Kafka-231F20?style=flat-square&logo=apachekafka&logoColor=white" alt="Kafka" /></a>
@@ -87,7 +87,7 @@ Whether you are building **infinite-scroll social feeds (Reels / Shorts)**, **li
 ├─────────────────────────┤  ├──────────────────────────┤  ├─────────────────────────┤
 │ • JWT / OIDC / SAML 2.0 │  │ • ORM (PG/MySQL/SQLite)  │  │ • LLM Gateway & SSE     │
 │ • WebAuthn / Passkeys   │  │ • Oracle & MSSQL (ODBC)  │  │ • MCP Client & Server   │
-│ • ABAC / RBAC / API Key │  │ • Redis Cluster / RESP3  │  │ • LL-HLS / DASH / SRT   │
+│ • ABAC / RBAC / API Key │  │ • Redis Cluster / RESP2  │  │ • LL-HLS / DASH / SRT   │
 │ • mTLS / SSRF Guard     │  │ • Kafka / RabbitMQ       │  │ • S3 / GCS / Azure Blob │
 │ • Multi-Tenancy         │  │ • ES / Meili / Qdrant    │  │ • Wasmtime Sandbox      │
 └─────────────────────────┘  └──────────────────────────┘  └─────────────────────────┘
@@ -120,7 +120,7 @@ Whether you are building **infinite-scroll social feeds (Reels / Shorts)**, **li
 | **PostgreSQL** (`orm_lib`) | Async `libpq` batch/pipeline mode, statement caching, zero-copy `valueView()`, and deadline cancellation via `PQcancel`. |
 | **MariaDB / MySQL** (`orm_lib`) | Async connection pooling, prepared statements, pre-dispatch deadline checks (LGPL `libmariadb` recommended). |
 | **SQLite3** (`orm_lib`) | Bounded statement cache (256 entries), zero-copy `valueView()`, and real-time cancellation via `sqlite3_progress_handler`. |
-| **Redis** (`nosql_lib`) | Lock-free client manager, **RESP3** support, Pub/Sub, transactions, zero-copy `asStringView()`, and deadline enforcement. |
+| **Redis** (`nosql_lib`) | Lock-free client manager, Pub/Sub, transactions, zero-copy `asStringView()`, and deadline enforcement (RESP2 protocol; reply-size guards are RESP3-ready). |
 | **MongoDB** (`nosql_lib`) | Async document client (`libmongoc-1.0`) integrated with `drogon::JsonValue`. |
 | **ClickHouse** (`nosql_lib`) | High-throughput analytical query client for real-time telemetry and event pipelines. |
 | **Apache Kafka** (`nosql_lib`) | Async `KafkaProducer` and `KafkaConsumer` (`librdkafka`) with deadline wrappers. |
@@ -200,7 +200,7 @@ Whether you are building **infinite-scroll social feeds (Reels / Shorts)**, **li
 
 | # | Module | Capabilities | Header |
 | :---: | :--- | :--- | :--- |
-| 28 | **Redis** | Async client, transactions, Pub/Sub, RESP3 | `#include <drogon/nosql/RedisClient.h>` |
+| 28 | **Redis** | Async client, transactions, Pub/Sub | `#include <drogon/nosql/RedisClient.h>` |
 | 29 | **Redis Cluster** | Slot-routed client with `MOVED`/`ASK` handling | `#include <drogon/nosql/RedisClusterClient.h>` |
 | 30 | **Redis Sentinel** | Master discovery and failover refresh | `#include <drogon/nosql/RedisSentinelClient.h>` |
 | 31 | **MongoDB** | Async document client with direct BSON conversion | `#include <drogon/nosql/MongoClient.h>` |
