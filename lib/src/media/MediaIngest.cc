@@ -2,11 +2,14 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
+#include <cmath>
 #include <cstring>
 
 #if defined(__linux__)
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -87,9 +90,6 @@ bool TsOverUdpSource::feedDatagram(std::string_view data, uint64_t ptsUs)
                 continue;
             }
         }
-        // Copy from `base` (skipping any per-packet prefix) and only
-        // packetSize-packetPrefix bytes: appending the whole slot
-        // used to embed the 4-byte M2TS prefix in the TS payload.
         payload.append(data.data() + base, packetSize - packetPrefix);
         payloadPackets_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -472,9 +472,25 @@ ProcessResult PosixSpawnProcessRunner::run(
         ::close(stdinPipe[1]);
     std::size_t stdinOffset = 0;
 
+    const bool hasTimeout =
+        std::isfinite(timeoutSeconds_) && timeoutSeconds_ > 0.0;
+    const auto deadline =
+        hasTimeout
+            ? std::chrono::steady_clock::now() +
+                  std::chrono::duration_cast<
+                      std::chrono::steady_clock::duration>(
+                      std::chrono::duration<double>(timeoutSeconds_))
+            : std::chrono::steady_clock::time_point::max();
+    bool timedOut = false;
+
     char buffer[8192];
     while (stdinOpen || stdoutOpen || stderrOpen)
     {
+        if (hasTimeout && std::chrono::steady_clock::now() >= deadline)
+        {
+            timedOut = true;
+            break;
+        }
         struct pollfd fds[3];
         nfds_t count = 0;
         int stdinIndex = -1;
@@ -599,6 +615,15 @@ ProcessResult PosixSpawnProcessRunner::run(
     if (stderrOpen)
         ::close(stderrPipe[0]);
 
+    if (timedOut)
+    {
+        ::kill(pid, SIGKILL);
+        result.timedOut = true;
+        result.error = "process exceeded timeout of " +
+                       std::to_string(timeoutSeconds_) +
+                       "s and was killed (SIGKILL)";
+    }
+
     int status = 0;
     pid_t waited;
     do
@@ -607,7 +632,9 @@ ProcessResult PosixSpawnProcessRunner::run(
     } while (waited < 0 && errno == EINTR);
     if (waited < 0)
     {
-        result.error = std::string{"waitpid failed: "} + errnoText(errno);
+        if (result.error.empty())
+            result.error =
+                std::string{"waitpid failed: "} + errnoText(errno);
         return result;
     }
     if (WIFEXITED(status))

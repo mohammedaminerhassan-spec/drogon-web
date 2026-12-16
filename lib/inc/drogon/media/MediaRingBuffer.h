@@ -19,6 +19,7 @@ class MediaRingBuffer
   public:
     struct alignas(64) Slot
     {
+        std::atomic<uint64_t> writing{0};
         std::atomic<uint64_t> sequence{0};
         std::atomic<std::shared_ptr<const T>> frame;
     };
@@ -60,9 +61,11 @@ class MediaRingBuffer
             writeSequence_.fetch_add(1, std::memory_order_acq_rel) + 1;
         Slot &slot = *slots_[sequence &
                              static_cast<uint64_t>(mask_)];
+        slot.writing.fetch_add(1, std::memory_order_acq_rel);
         slot.frame.store(std::make_shared<const T>(std::move(value)),
-                         std::memory_order_release);
+                         std::memory_order_relaxed);
         slot.sequence.store(sequence, std::memory_order_release);
+        slot.writing.fetch_add(1, std::memory_order_release);
         return sequence;
     }
     std::shared_ptr<const T> read(Cursor &cursor,
@@ -82,20 +85,12 @@ class MediaRingBuffer
             }
             const Slot &slot = *slots_[current &
                                        static_cast<uint64_t>(mask_)];
-            if (slot.sequence.load(std::memory_order_acquire) != current)
-            {
-                ++cursor.dropped;
-                cursor.nextSequence = current + 1;
+            std::shared_ptr<const T> frame;
+            const SlotReadOutcome outcome =
+                readSlot(slot, current, frame);
+            if (outcome == SlotReadOutcome::Retry)
                 continue;
-            }
-            auto frame = slot.frame.load(std::memory_order_acquire);
-            if (!frame)
-            {
-                ++cursor.dropped;
-                cursor.nextSequence = current + 1;
-                continue;
-            }
-            if (slot.sequence.load(std::memory_order_acquire) != current)
+            if (outcome == SlotReadOutcome::Unavailable)
             {
                 ++cursor.dropped;
                 cursor.nextSequence = current + 1;
@@ -104,7 +99,7 @@ class MediaRingBuffer
             cursor.nextSequence = current + 1;
             if (sequenceOut != nullptr)
                 *sequenceOut = current;
-            return frame;
+            return std::move(frame);
         }
         return nullptr;
     }
@@ -115,12 +110,9 @@ class MediaRingBuffer
             return nullptr;
         const Slot &slot =
             *slots_[sequence & static_cast<uint64_t>(mask_)];
-        if (slot.sequence.load(std::memory_order_acquire) != sequence)
-            return nullptr;
-        auto frame = slot.frame.load(std::memory_order_acquire);
-        if (!frame)
-            return nullptr;
-        if (slot.sequence.load(std::memory_order_acquire) != sequence)
+        std::shared_ptr<const T> frame;
+        if (readSlot(slot, sequence, frame) !=
+            SlotReadOutcome::Available)
             return nullptr;
         return frame;
     }
@@ -130,6 +122,39 @@ class MediaRingBuffer
     }
 
   private:
+    enum class SlotReadOutcome
+    {
+        Available,
+        Unavailable,
+        Retry
+    };
+
+    SlotReadOutcome readSlot(const Slot &slot,
+                             uint64_t wanted,
+                             std::shared_ptr<const T> &frame) const
+    {
+        for (int attempt = 0; attempt < 4; ++attempt)
+        {
+            const uint64_t begin =
+                slot.writing.load(std::memory_order_acquire);
+            if ((begin & 1u) != 0)
+                continue;
+            const uint64_t seq =
+                slot.sequence.load(std::memory_order_acquire);
+            auto loaded = slot.frame.load(std::memory_order_acquire);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint64_t end =
+                slot.writing.load(std::memory_order_relaxed);
+            if (begin != end)
+                continue;
+            if (seq != wanted || !loaded)
+                return SlotReadOutcome::Unavailable;
+            frame = std::move(loaded);
+            return SlotReadOutcome::Available;
+        }
+        return SlotReadOutcome::Retry;
+    }
+
     static std::size_t roundUpPow2(std::size_t value)
     {
         std::size_t result = 16;

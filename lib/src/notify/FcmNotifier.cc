@@ -202,24 +202,29 @@ void FcmNotifier::ensureToken(
     if (!startFetch)
         return;
 
-    auto completeAll = [this](const std::string &token,
+    // Keep the notifier alive for the whole async token exchange by
+    // capturing a shared_ptr instead of a raw `this` (which would
+    // dangle if the provider is destroyed while the request is in
+    // flight).
+    auto self = shared_from_this();
+    auto completeAll = [self](const std::string &token,
                               int64_t expiresAt) {
         std::vector<std::function<void(const std::string &)>> waiters;
         {
-            std::lock_guard<std::mutex> lock(tokenMutex_);
+            std::lock_guard<std::mutex> lock(self->tokenMutex_);
             if (!token.empty())
             {
-                accessToken_ = token;
-                accessTokenExpiresAt_ = expiresAt;
+                self->accessToken_ = token;
+                self->accessTokenExpiresAt_ = expiresAt;
             }
             else
             {
-                accessToken_.clear();
-                accessTokenExpiresAt_ = 0;
+                self->accessToken_.clear();
+                self->accessTokenExpiresAt_ = 0;
             }
-            tokenFetchInFlight_ = false;
-            waiters = std::move(tokenWaiters_);
-            tokenWaiters_.clear();
+            self->tokenFetchInFlight_ = false;
+            waiters = std::move(self->tokenWaiters_);
+            self->tokenWaiters_.clear();
         }
         for (auto &waiter : waiters)
             waiter(token);
@@ -252,8 +257,8 @@ void FcmNotifier::ensureToken(
     request->setBody(std::move(bodyText));
     tokenClient_->sendRequest(
         request,
-        [this, completeAll](ReqResult result,
-                            const HttpResponsePtr &resp) mutable {
+        [completeAll](ReqResult result,
+                      const HttpResponsePtr &resp) mutable {
             std::string token;
             int64_t expiresAt = 0;
             if (result == ReqResult::Ok && resp &&
@@ -306,7 +311,11 @@ void FcmNotifier::send(const NotificationMessage &message,
         return;
     }
 
-    ensureToken([this, body = std::move(body), callback = std::move(callback)](
+    // Capture a shared_ptr (not `this`) so the notifier stays alive
+    // across the async token exchange + send; a raw `this` would dangle
+    // if the provider is destroyed mid-flight.
+    auto self = shared_from_this();
+    ensureToken([self, body = std::move(body), callback = std::move(callback)](
                     const std::string &accessToken) mutable {
         NotificationCallback done = std::move(callback);
         if (accessToken.empty())
@@ -316,7 +325,7 @@ void FcmNotifier::send(const NotificationMessage &message,
             finish(done, result);
             return;
         }
-        std::string apiPath = "/v1/projects/" + config_.projectId +
+        std::string apiPath = "/v1/projects/" + self->config_.projectId +
                               "/messages:send";
         auto request = HttpRequest::newHttpRequest();
         request->setMethod(Post);
@@ -324,7 +333,7 @@ void FcmNotifier::send(const NotificationMessage &message,
         request->setContentTypeString("application/json");
         request->addHeader("authorization", "Bearer " + accessToken);
         request->setBody(body.toJsonString());
-        client_->sendRequest(
+        self->client_->sendRequest(
             request,
             [done](ReqResult reqResult,
                    const HttpResponsePtr &resp) mutable {
@@ -339,7 +348,7 @@ void FcmNotifier::send(const NotificationMessage &message,
                                    std::to_string(result.statusCode);
                 finish(done, result);
             },
-            config_.timeoutSeconds);
+            self->config_.timeoutSeconds);
     });
 }
 

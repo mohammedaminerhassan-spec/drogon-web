@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <limits>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 
@@ -1903,7 +1904,6 @@ void GraphQLSchema::addField(std::string_view typeName,
     {
         if (existing.name == field.name)
         {
-            // Index entry (name -> this slot) is unchanged.
             existing = std::move(field);
             return;
         }
@@ -2052,8 +2052,6 @@ class Executor
                 }
                 else
                 {
-                    // Borrow the caller's JsonValue without owning
-                    // it: aliasing shared_ptr with a no-op deleter.
                     variables_[def.name] =
                         std::shared_ptr<const JsonValue>(
                             &value, [](const JsonValue *) {});
@@ -2349,6 +2347,23 @@ class Executor
     {
         for (Iterator it = begin; it != end; ++it)
         {
+            // Bound the flattened field count *during* expansion. The
+            // executed-fields budget is only applied later, while the
+            // result object is built; without this cap a small query
+            // whose fragments expand repeatedly could materialize an
+            // unbounded flatFields vector first (quadratic memory
+            // amplification from a maxQueryBytes-sized input). Once the
+            // cap is reached, stop expanding and report the budget
+            // error once (same message/flag the execution phase uses).
+            if (outFields.size() >= params_.options.maxExecutedFields)
+            {
+                if (!budgetReported_)
+                {
+                    budgetReported_ = true;
+                    addError("Maximum executed fields exceeded");
+                }
+                return;
+            }
             const SelectionNode *node = nodePointer(*it);
             bool hidden = false;
             directiveCondition(node->directives, &hidden);
@@ -2448,33 +2463,33 @@ class Executor
             std::vector<const SelectionNode *> subSelections;
         };
         std::vector<MergedField> merged;
+        // responseName -> index into `merged`. The previous linear scan
+        // per field made merging O(n^2) in the (already capped) flat
+        // field count (up to ~1e8 comparisons at the default budget);
+        // a hash map makes it O(n). Indices (not pointers) are stored
+        // so merged's reallocation on push_back cannot invalidate them.
+        std::unordered_map<std::string_view, std::size_t> mergedIndex;
+        mergedIndex.reserve(flatFields.size());
         for (const SelectionNode *field : flatFields)
         {
             const std::string_view responseName =
                 field->alias.empty() ? field->name : field->alias;
-            MergedField *existing = nullptr;
-            for (MergedField &candidate : merged)
+            auto found = mergedIndex.find(responseName);
+            if (found != mergedIndex.end())
             {
-                if (candidate.responseName == responseName)
-                {
-                    existing = &candidate;
-                    break;
-                }
-            }
-            if (existing != nullptr)
-            {
-                if (existing->fieldName != field->name)
+                MergedField &existing = merged[found->second];
+                if (existing.fieldName != field->name)
                 {
                     addError("Conflicting fields " +
                              quotedName(responseName) +
                              " with different field names " +
-                             quotedName(existing->fieldName) + " and " +
+                             quotedName(existing.fieldName) + " and " +
                              quotedName(field->name));
                     continue;
                 }
                 for (const SelectionNode &sub : field->selectionSet)
                 {
-                    existing->subSelections.push_back(&sub);
+                    existing.subSelections.push_back(&sub);
                 }
                 continue;
             }
@@ -2486,6 +2501,7 @@ class Executor
             {
                 entry.subSelections.push_back(&sub);
             }
+            mergedIndex.emplace(responseName, merged.size());
             merged.push_back(std::move(entry));
         }
 
@@ -2786,10 +2802,6 @@ class Executor
              const FragmentDefinition *,
              std::less<>>
         fragments_;
-    // Provided values alias the caller's JsonValue (no-op deleter;
-    // params outlive the executor). Wrapped/default values are
-    // owned via shared_ptr. Substitution copies only at the point
-    // a value is materialized into the result tree.
     std::map<std::string_view,
              std::shared_ptr<const JsonValue>,
              std::less<>>

@@ -165,8 +165,6 @@ std::string formatSeconds(double value)
     return std::to_string(static_cast<long long>(value)) + "s";
 }
 
-// Watch retry delay: exponential backoff base with +-25% jitter so
-// many watches against a recovering backend do not retry in phase.
 double jitteredBackoffSeconds(double baseSeconds)
 {
     if (!(baseSeconds > 0.0) || !std::isfinite(baseSeconds))
@@ -183,6 +181,25 @@ double nextBackoffSeconds(double currentSeconds)
     if (!(currentSeconds > 0.0))
         return 1.0;
     return (std::min)(currentSeconds * 2.0, 30.0);
+}
+
+HttpRequestPtr snapshotRequest(const WatchSnapshot &snapshot,
+                               HttpMethod method,
+                               const std::string &path,
+                               const std::string &tokenHeader)
+{
+    auto request = HttpRequest::newHttpRequest();
+    request->setMethod(method);
+    request->setPath(snapshot.pathPrefix + path);
+    if (!snapshot.token.empty())
+        request->addHeader(tokenHeader, snapshot.token);
+    return request;
+}
+
+bool snapshotDestroyed(const WatchSnapshotPtr &snapshot)
+{
+    return !snapshot ||
+           snapshot->destroyed.load(std::memory_order_acquire);
 }
 
 }
@@ -210,6 +227,21 @@ ConsulClient::ConsulClient(ConsulConfig config, HttpClientPtr client)
         parseEndpoint(config_.endpoint, clientHost_, pathPrefix_);
     if (!client_ && endpointValid_)
         client_ = HttpClient::newHttpClient(clientHost_);
+    auto snapshot = std::make_shared<WatchSnapshot>();
+    snapshot->endpointValid = endpointValid_;
+    snapshot->pathPrefix = pathPrefix_;
+    snapshot->token = config_.token;
+    snapshot->datacenter = config_.datacenter;
+    snapshot->timeoutSeconds = config_.timeoutSeconds;
+    snapshot->maxWatchWaitSeconds = config_.maxWatchWaitSeconds;
+    snapshot->client = client_;
+    watchSnapshot_ = std::move(snapshot);
+}
+
+ConsulClient::~ConsulClient()
+{
+    if (watchSnapshot_)
+        watchSnapshot_->destroyed.store(true, std::memory_order_release);
 }
 
 HttpRequestPtr ConsulClient::makeRequest(HttpMethod method,
@@ -382,12 +414,18 @@ WatchHandlePtr ConsulClient::watchServices(
 {
     auto handle = std::make_shared<WatchHandle>();
     handle->active_.store(true, std::memory_order_release);
-    watchStep(serviceName, passingOnly, 0, handle,
-              std::move(onChange), 0.0);
+    watchStep(watchSnapshot_,
+              serviceName,
+              passingOnly,
+              0,
+              handle,
+              std::move(onChange),
+              0.0);
     return handle;
 }
 
 void ConsulClient::watchStep(
+    const WatchSnapshotPtr &snapshot,
     const std::string &serviceName,
     bool passingOnly,
     uint64_t index,
@@ -397,9 +435,10 @@ void ConsulClient::watchStep(
                              uint64_t)> &onChange,
     double backoffSeconds)
 {
-    if (!handle || handle->cancelled())
+    if (snapshotDestroyed(snapshot) || !handle || handle->cancelled())
         return;
-    if (!endpointValid_ || !client_ || serviceName.empty())
+    if (!snapshot->endpointValid || !snapshot->client ||
+        serviceName.empty())
     {
         if (onChange)
         {
@@ -425,27 +464,30 @@ void ConsulClient::watchStep(
     if (!query.empty())
         path.push_back('?');
     path.append(query);
-    if (index > 0 || config_.maxWatchWaitSeconds > 0)
+    if (index > 0 || snapshot->maxWatchWaitSeconds > 0)
     {
         if (path.find('?') == std::string::npos)
             path.push_back('?');
         else
             path.push_back('&');
         path.append("wait=");
-        path.append(formatSeconds(config_.maxWatchWaitSeconds));
+        path.append(formatSeconds(snapshot->maxWatchWaitSeconds));
     }
-    auto request = makeRequest(Get, path);
-    const double waitSeconds = config_.maxWatchWaitSeconds;
+    auto request = snapshotRequest(*snapshot, Get, path, "x-consul-token");
+    if (!snapshot->datacenter.empty())
+        request->setQueryParameter("dc", snapshot->datacenter);
+    const double waitSeconds = snapshot->maxWatchWaitSeconds;
     const double timeout =
-        waitSeconds > 0 ? waitSeconds + 5.0 : config_.timeoutSeconds;
+        waitSeconds > 0 ? waitSeconds + 5.0 : snapshot->timeoutSeconds;
     std::weak_ptr<WatchHandle> weakHandle = handle;
-    client_->sendRequest(
+    snapshot->client->sendRequest(
         request,
-        [this, serviceName, passingOnly, handle, weakHandle, onChange,
+        [snapshot, serviceName, passingOnly, handle, weakHandle, onChange,
          backoffSeconds](ReqResult reqResult,
                          const HttpResponsePtr &resp) mutable {
             auto live = weakHandle.lock();
-            if (!live || live->cancelled())
+            if (!live || live->cancelled() ||
+                snapshotDestroyed(snapshot))
                 return;
             DiscoveryResult result = resultFromResponse(reqResult, resp);
             std::vector<ServiceInstance> instances;
@@ -465,9 +507,15 @@ void ConsulClient::watchStep(
             }
             if (onChange)
                 onChange(result, instances, nextIndex);
+            if (snapshotDestroyed(snapshot))
+            {
+                live->active_.store(false, std::memory_order_release);
+                return;
+            }
             if (!live->cancelled() && result.ok)
             {
-                watchStep(serviceName,
+                watchStep(snapshot,
+                          serviceName,
                           passingOnly,
                           nextIndex,
                           live,
@@ -477,10 +525,9 @@ void ConsulClient::watchStep(
             }
             if (live->cancelled())
                 return;
-            // Transient failure: retry with jittered exponential
-            // backoff instead of deactivating the watch permanently.
             const double nextBackoff = nextBackoffSeconds(backoffSeconds);
-            auto *loop = client_ ? client_->getLoop() : nullptr;
+            auto *loop = snapshot->client ? snapshot->client->getLoop()
+                                          : nullptr;
             if (!loop)
             {
                 live->active_.store(false, std::memory_order_release);
@@ -488,11 +535,13 @@ void ConsulClient::watchStep(
             }
             loop->runAfter(
                 jitteredBackoffSeconds(nextBackoff),
-                [this, serviceName, passingOnly, live, nextIndex, onChange,
-                 nextBackoff]() mutable {
-                    if (!live || live->cancelled())
+                [snapshot, serviceName, passingOnly, live, nextIndex,
+                 onChange, nextBackoff]() mutable {
+                    if (snapshotDestroyed(snapshot) ||
+                        !live || live->cancelled())
                         return;
-                    watchStep(serviceName,
+                    watchStep(snapshot,
+                              serviceName,
                               passingOnly,
                               nextIndex,
                               live,
@@ -510,9 +559,34 @@ EtcdClient::EtcdClient(EtcdConfig config, HttpClientPtr client)
         parseEndpoint(config_.endpoint, clientHost_, pathPrefix_);
     if (!client_ && endpointValid_)
         client_ = HttpClient::newHttpClient(clientHost_);
+    auto snapshot = std::make_shared<WatchSnapshot>();
+    snapshot->endpointValid = endpointValid_;
+    snapshot->pathPrefix = pathPrefix_;
+    snapshot->token = config_.token;
+    snapshot->timeoutSeconds = config_.timeoutSeconds;
+    snapshot->watchPollSeconds = config_.watchPollSeconds;
+    snapshot->watchPollIntervalSeconds = config_.watchPollIntervalSeconds;
+    snapshot->client = client_;
+    watchSnapshot_ = std::move(snapshot);
+}
+
+EtcdClient::~EtcdClient()
+{
+    if (watchSnapshot_)
+        watchSnapshot_->destroyed.store(true, std::memory_order_release);
 }
 
 void EtcdClient::postJson(
+    const std::string &path,
+    const JsonValue &body,
+    const std::function<void(const DiscoveryResult &, const JsonValue &)>
+        &done)
+{
+    postJsonSnapshot(watchSnapshot_, path, body, done);
+}
+
+void EtcdClient::postJsonSnapshot(
+    const WatchSnapshotPtr &snapshot,
     const std::string &path,
     const JsonValue &body,
     const std::function<void(const DiscoveryResult &, const JsonValue &)>
@@ -522,7 +596,8 @@ void EtcdClient::postJson(
         if (done)
             done(std::move(result), std::move(parsed));
     };
-    if (!endpointValid_ || !client_)
+    if (snapshotDestroyed(snapshot) || !snapshot->endpointValid ||
+        !snapshot->client)
     {
         DiscoveryResult result;
         result.error = "invalid etcd endpoint";
@@ -531,12 +606,12 @@ void EtcdClient::postJson(
     }
     auto request = HttpRequest::newHttpRequest();
     request->setMethod(Post);
-    request->setPath(pathPrefix_ + path);
+    request->setPath(snapshot->pathPrefix + path);
     request->setContentTypeString("application/json");
-    if (!config_.token.empty())
-        request->addHeader("authorization", "Bearer " + config_.token);
+    if (!snapshot->token.empty())
+        request->addHeader("authorization", "Bearer " + snapshot->token);
     request->setBody(body.toJsonString());
-    client_->sendRequest(
+    snapshot->client->sendRequest(
         request,
         [finish](ReqResult reqResult, const HttpResponsePtr &resp) mutable {
             DiscoveryResult result = resultFromResponse(reqResult, resp);
@@ -548,7 +623,7 @@ void EtcdClient::postJson(
             }
             finish(std::move(result), std::move(parsed));
         },
-        config_.timeoutSeconds);
+        snapshot->timeoutSeconds);
 }
 
 void EtcdClient::put(const std::string &key,
@@ -647,7 +722,8 @@ WatchHandlePtr EtcdClient::watchKey(
         std::chrono::steady_clock::now() +
         std::chrono::duration_cast<std::chrono::steady_clock::duration>(
             std::chrono::duration<double>(config_.watchPollSeconds));
-    watchStep(key,
+    watchStep(watchSnapshot_,
+              key,
               handle,
               -1,
               deadline,
@@ -657,6 +733,7 @@ WatchHandlePtr EtcdClient::watchKey(
 }
 
 void EtcdClient::watchStep(
+    const WatchSnapshotPtr &snapshot,
     const std::string &key,
     const WatchHandlePtr &handle,
     int64_t knownRevision,
@@ -666,18 +743,26 @@ void EtcdClient::watchStep(
                              int64_t)> &onChange,
     double backoffSeconds)
 {
-    if (!handle || handle->cancelled())
+    if (snapshotDestroyed(snapshot) || !handle || handle->cancelled())
         return;
     JsonValue body(JsonValue::Type::Object);
     body["key"] = utils::base64Encode(std::string_view(key));
-    postJson(
+    postJsonSnapshot(
+        snapshot,
         "/v3/kv/get",
         body,
-        [this, key, handle, knownRevision, deadline, onChange,
+        [snapshot, key, handle, knownRevision, deadline, onChange,
          backoffSeconds](const DiscoveryResult &result,
                          const JsonValue &parsed) mutable {
-            if (!handle || handle->cancelled())
+            if (!handle)
                 return;
+            if (snapshotDestroyed(snapshot) || handle->cancelled())
+            {
+                if (snapshotDestroyed(snapshot))
+                    handle->active_.store(false,
+                                          std::memory_order_release);
+                return;
+            }
             const bool first = knownRevision < 0;
             std::string value;
             int64_t revision = knownRevision;
@@ -698,14 +783,18 @@ void EtcdClient::watchStep(
             {
                 if (onChange)
                     onChange(result, {}, revision);
-                if (handle->cancelled())
+                if (snapshotDestroyed(snapshot) || handle->cancelled())
+                {
+                    if (snapshotDestroyed(snapshot))
+                        handle->active_.store(false,
+                                              std::memory_order_release);
                     return;
-                // Transient failure: retry with jittered backoff and
-                // a reset revision (re-notify current value on
-                // recovery) instead of terminating the watch.
+                }
                 const double nextBackoff =
                     nextBackoffSeconds(backoffSeconds);
-                auto *loop = client_ ? client_->getLoop() : nullptr;
+                auto *loop = snapshot->client
+                                 ? snapshot->client->getLoop()
+                                 : nullptr;
                 if (!loop)
                 {
                     handle->active_.store(false,
@@ -714,9 +803,13 @@ void EtcdClient::watchStep(
                 }
                 loop->runAfter(
                     jitteredBackoffSeconds(nextBackoff),
-                    [this, key, handle, deadline, onChange,
+                    [snapshot, key, handle, deadline, onChange,
                      nextBackoff]() mutable {
-                        watchStep(key,
+                        if (snapshotDestroyed(snapshot) ||
+                            !handle || handle->cancelled())
+                            return;
+                        watchStep(snapshot,
+                                  key,
                                   handle,
                                   -1,
                                   deadline,
@@ -733,18 +826,19 @@ void EtcdClient::watchStep(
                 ok.ok = true;
                 onChange(ok, value, revision);
             }
-            if (handle->cancelled())
+            if (snapshotDestroyed(snapshot) || handle->cancelled())
+            {
+                if (snapshotDestroyed(snapshot))
+                    handle->active_.store(false,
+                                          std::memory_order_release);
                 return;
-            // deadline is a const-ref parameter; re-arm into a
-            // mutable local that the next step captures instead.
+            }
             auto effectiveDeadline = deadline;
             if (std::chrono::steady_clock::now() >= deadline)
             {
-                // Re-arm a fresh watch window and keep polling
-                // instead of terminating the watch at the bound.
                 const double windowSeconds =
-                    config_.watchPollSeconds > 0.0
-                        ? config_.watchPollSeconds
+                    snapshot->watchPollSeconds > 0.0
+                        ? snapshot->watchPollSeconds
                         : 30.0;
                 effectiveDeadline =
                     std::chrono::steady_clock::now() +
@@ -754,7 +848,8 @@ void EtcdClient::watchStep(
             }
             const int64_t nextKnown =
                 changed ? revision : knownRevision;
-            auto *loop = client_ ? client_->getLoop() : nullptr;
+            auto *loop = snapshot->client ? snapshot->client->getLoop()
+                                          : nullptr;
             if (!loop)
             {
                 DiscoveryResult failed;
@@ -764,13 +859,18 @@ void EtcdClient::watchStep(
                 handle->active_.store(false, std::memory_order_release);
                 return;
             }
-            double interval = config_.watchPollIntervalSeconds;
+            double interval = snapshot->watchPollIntervalSeconds;
             if (!(interval > 0.0))
                 interval = 1.0;
             loop->runAfter(interval,
-                           [this, key, handle, nextKnown, effectiveDeadline,
+                           [snapshot, key, handle, nextKnown,
+                            effectiveDeadline,
                             onChange]() mutable {
-                               watchStep(key,
+                               if (snapshotDestroyed(snapshot) ||
+                                   !handle || handle->cancelled())
+                                   return;
+                               watchStep(snapshot,
+                                         key,
                                          handle,
                                          nextKnown,
                                          effectiveDeadline,
@@ -828,8 +928,6 @@ ServiceRegistryCache::getSnapshot(const std::string &service,
         std::chrono::steady_clock::now() >= it->second.expiresAt;
     if (expired && !includeStale)
     {
-        // Evict expired entries on access so the cache cannot grow
-        // monotonically with one-off service names.
         entries_.erase(it);
         return nullptr;
     }

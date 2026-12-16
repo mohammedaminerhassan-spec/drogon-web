@@ -87,6 +87,24 @@ std::string validateMessage(const MailMessage &message,
             return "invalid extra header";
         }
     }
+    // Bound the total message size before it is dot-stuffed into the
+    // transmit buffer (which otherwise doubles memory for a large body
+    // in a single allocation). The estimate covers headers + body plus
+    // framing slack; dot-stuffing adds at most one byte per body line,
+    // so this is a sound gate on the wire size.
+    if (config.maxMessageBytes > 0)
+    {
+        std::size_t estimated = message.from.size() +
+                                message.subject.size() +
+                                message.contentType.size() +
+                                message.body.size() + 64;
+        for (const auto &addr : message.to)
+            estimated += addr.size() + 3;
+        for (const auto &header : message.extraHeaders)
+            estimated += header.first.size() + header.second.size() + 4;
+        if (estimated > config.maxMessageBytes)
+            return "message exceeds maxMessageBytes";
+    }
     return {};
 }
 
@@ -124,9 +142,6 @@ struct Session : std::enable_shared_from_this<Session>
     std::string rxBuffer;
     size_t rxPos{0};
     std::string replyText;
-    // Multi-line reply state, hoisted to members so a reply split
-    // across TCP packets keeps its earlier lines: cleared only when
-    // the final reply line arrives.
     bool replyOpen{false};
     int replyCode{0};
     std::string txBuffer;
@@ -546,9 +561,6 @@ void Session::parseExtensions(std::string_view reply)
 
 void Session::afterEhlo()
 {
-    // FAIL-CLOSED: never send AUTH credentials over a plaintext
-    // connection. STARTTLS upgrade is not implemented (useTls is
-    // implicit TLS from connect), so credentials require useTls.
     if (!config.username.empty() && !config.useTls)
     {
         if (hasStartTls)

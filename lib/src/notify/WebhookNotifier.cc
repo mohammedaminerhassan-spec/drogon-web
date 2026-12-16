@@ -8,8 +8,11 @@
 #include <chrono>
 #include <ctime>
 #include <exception>
+#include <functional>
 #include <memory>
+#include <random>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 #if defined(__has_include)
@@ -78,9 +81,6 @@ int64_t nowUnixSeconds()
     return static_cast<int64_t>(std::time(nullptr));
 }
 
-// HMAC-SHA256 hex over (part1 || part2) without materializing the
-// concatenation: incremental EVP_MAC_update per part when OpenSSL 3
-// EVP_MAC is available, one-shot fallback otherwise.
 std::string hmacSha256HexOverViews(const std::string &secret,
                                    std::string_view part1,
                                    std::string_view part2)
@@ -168,7 +168,6 @@ WebhookNotifier::WebhookNotifier(WebhookConfig config, HttpClientPtr client)
         config_.maxAttempts = 1;
     if (!client_)
     {
-        // Create the pooled client once here, never per send.
         std::string clientHost;
         std::string path;
         if (parseEndpoint(config_.endpoint, clientHost, path))
@@ -213,8 +212,6 @@ void WebhookNotifier::send(const NotificationMessage &message,
     state->config = config_;
     state->timestamp = nowUnixSeconds();
     state->body = buildBody(message, state->timestamp);
-    // Signature depends only on (timestamp, body): compute once per
-    // send, reuse across retries (was recomputed per attempt).
     if (!config_.secret.empty())
         state->signature =
             signatureFor(config_.secret, state->timestamp, state->body);
@@ -281,6 +278,20 @@ void WebhookNotifier::send(const NotificationMessage &message,
                     double backoff = state->config.initialBackoffSeconds;
                     for (size_t i = 1; i < state->attempt; ++i)
                         backoff *= 2.0;
+                    // Jitter +/-25% so many webhooks failing at once do
+                    // not retry in lockstep (a thundering herd on the
+                    // recovering endpoint). thread_local RNG keeps the
+                    // per-thread stream independent.
+                    {
+                        thread_local std::mt19937_64 rng(
+                            std::random_device{}() ^
+                            (std::hash<std::thread::id>{}(
+                                 std::this_thread::get_id())
+                             << 32));
+                        std::uniform_real_distribution<double> jitter(
+                            0.75, 1.25);
+                        backoff *= jitter(rng);
+                    }
                     if (backoff > state->config.maxBackoffSeconds)
                         backoff = state->config.maxBackoffSeconds;
                     if (backoff < 0.0)

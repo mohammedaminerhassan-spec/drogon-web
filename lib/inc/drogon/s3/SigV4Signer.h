@@ -39,6 +39,10 @@ struct SigV4Request
     std::string amzDate;
     std::string dateStamp;
     std::string authorization;
+    // Output: when sign() returns false after having started signing,
+    // this carries the reason (e.g. an exception message) so callers can
+    // log/propagate it instead of seeing a bare false. Cleared on entry.
+    std::string error;
 };
 class DROGON_EXPORT SigV4Signer
 {
@@ -200,6 +204,7 @@ class DROGON_EXPORT SigV4Signer
     bool sign(SigV4Request &request) const
     {
         request.authorization.clear();
+        request.error.clear();
         if (credentials_.accessKeyId.empty() ||
             credentials_.secretAccessKey.empty() ||
             credentials_.region.empty() || request.method.empty() ||
@@ -245,22 +250,27 @@ class DROGON_EXPORT SigV4Signer
             request.authorization = std::move(authorization);
             return true;
         }
-        catch (const std::exception &)
+        catch (const std::exception &e)
         {
             request.authorization.clear();
+            // Propagate the reason instead of returning a bare false so
+            // callers can log/observe why signing failed.
+            request.error = e.what() != nullptr ? e.what()
+                                                : "SigV4 signing failed";
             return false;
         }
     }
 
   private:
-    // Single-entry signing-key cache: the derived key depends only
-    // on (secret, dateStamp, region, service), so it is reused
-    // until the UTC date (or region/service) changes, replacing
-    // per-request 4xHMAC derivation. Heap state so that copies of a
-    // signer share the cache and the signer stays copyable.
     struct SigningKeyCache
     {
         std::mutex mutex;
+        // SHA256 of the secret access key. The cache is shared across
+        // signer *copies* (it is a shared_ptr), so a copy with a
+        // different credential but the same date/region/service must
+        // not hit a stale entry; the fingerprint keys the entry to the
+        // exact credential. Only the hash is stored, never the secret.
+        std::string credentialFingerprint;
         std::string dateStamp;
         std::string region;
         std::string service;
@@ -276,8 +286,14 @@ class DROGON_EXPORT SigV4Signer
     {
         if (keyCache_)
         {
+            // Fingerprint the credential (outside the lock) so a signer
+            // copy with a different secret cannot reuse this cache's
+            // derived key for the same date/region/service.
+            const std::string fingerprint =
+                sha256Hex(credentials_.secretAccessKey);
             std::lock_guard<std::mutex> lock(keyCache_->mutex);
             if (keyCache_->valid &&
+                keyCache_->credentialFingerprint == fingerprint &&
                 keyCache_->dateStamp == dateStamp &&
                 keyCache_->region == region &&
                 keyCache_->service == service)
@@ -286,6 +302,7 @@ class DROGON_EXPORT SigV4Signer
             }
             std::string derived = deriveSigningKey(
                 credentials_.secretAccessKey, dateStamp, region, service);
+            keyCache_->credentialFingerprint = fingerprint;
             keyCache_->dateStamp = dateStamp;
             keyCache_->region = region;
             keyCache_->service = service;

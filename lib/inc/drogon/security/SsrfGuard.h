@@ -25,21 +25,19 @@ struct SsrfPolicy
     bool blockMulticastReserved{true};
     bool blockCgnat{false};
     std::vector<std::string> allowHosts;
+    // Per-host opt-in to trusting DNS rebinding for an allowlisted
+    // *hostname*. By default an allowlisted hostname still cannot
+    // resolve to cloud-metadata or link-local addresses (a hard floor
+    // against DNS zone takeover / rebinding, e.g. to 169.254.169.254).
+    // A hostname listed here is exempt from that floor and may resolve
+    // to any address. Only add a host here if you control its DNS and
+    // intentionally need it to reach those ranges.
+    std::vector<std::string> allowHostsTrustRebinding;
 };
 
 class DROGON_EXPORT SsrfGuard
 {
   public:
-    // Baseline policy applied by HttpClient when the application has not
-    // configured one. FAIL-CLOSED DEFAULT (Phase-1 behavior change):
-    // this returns the strict SsrfPolicy{} defaults, blocking private,
-    // loopback, link-local, cloud-metadata, unspecified and
-    // multicast/reserved destinations. The previous tiered behavior
-    // (allow loopback/private, block only metadata/link-local/
-    // unspecified/multicast) now requires explicitly constructing an
-    // SsrfPolicy with blockPrivate/blockLoopback set to false and
-    // passing it to the client. Call HttpClient::disableSsrfGuard()
-    // only to turn protection off entirely.
     static SsrfPolicy tieredDefaultPolicy();
 
     static bool isBlocked(const ultrantor::InetAddress &address,

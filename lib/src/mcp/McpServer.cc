@@ -271,6 +271,19 @@ std::optional<JsonValue> McpServer::handleJsonRpc(const JsonValue &request)
         {
             return makeError(id, -32602, "tool not found: " + name);
         }
+        // SYNC-ON-LOOP: the tool handler runs inline here, on the event
+        // loop thread that is serving handleHttpRequest. A slow or
+        // blocking handler stalls that loop and every other connection
+        // multiplexed on it. Handlers must be fast / non-blocking, or
+        // offload heavy work to their own thread or queue.
+        //
+        // SIZE LIMITS: this layer does not impose its own bound on the
+        // request body or the `arguments` object. The body size is
+        // bounded only by the HTTP transport (the framework's max
+        // request-body / Content-Length limit enforced before
+        // getJsonObject() parses it). Deployments needing a tighter,
+        // MCP-specific cap should enforce it at the transport or
+        // validate `arguments` inside the handler.
         try
         {
             return makeResult(id, wrapToolValue(handler(arguments)));

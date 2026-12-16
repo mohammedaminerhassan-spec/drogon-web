@@ -21,12 +21,39 @@ namespace security
 namespace
 {
 
+// Canonical block-reason strings. The allowlist rebinding floor in
+// allowListBypasses() matches on these, so they are named here to keep
+// the producer (v4/v6BlockReason) and the consumer in sync.
+constexpr const char kMetadataReason[] = "cloud metadata address";
+constexpr const char kLinkLocalReason[] = "link-local address";
+
+// True when the hostname explicitly opted in to trusting DNS
+// rebinding (see SsrfPolicy::allowHostsTrustRebinding). Such hosts are
+// allowed to resolve to any address, including metadata/link-local.
+bool trustsRebinding(std::string_view configuredHost,
+                     const SsrfPolicy &policy)
+{
+    if (configuredHost.empty())
+        return false;
+    for (const auto &allowed : policy.allowHostsTrustRebinding)
+    {
+        if (allowed == configuredHost)
+            return true;
+    }
+    return false;
+}
+
 bool isAllowListed(std::string_view configuredHost,
                    const SsrfPolicy &policy)
 {
     if (configuredHost.empty())
         return false;
     for (const auto &allowed : policy.allowHosts)
+    {
+        if (allowed == configuredHost)
+            return true;
+    }
+    for (const auto &allowed : policy.allowHostsTrustRebinding)
     {
         if (allowed == configuredHost)
             return true;
@@ -89,7 +116,7 @@ const char *v4BlockReason(const std::array<std::uint8_t, 4> &b,
     const auto b1 = b[1];
     if (b0 == 169 && b1 == 254 && b[2] == 169 && b[3] == 254 &&
         policy.blockMetadata)
-        return "cloud metadata address";
+        return kMetadataReason;
     if (b0 == 127 && policy.blockLoopback)
         return "loopback address";
     if (b0 == 10 && policy.blockPrivate)
@@ -99,11 +126,18 @@ const char *v4BlockReason(const std::array<std::uint8_t, 4> &b,
     if (b0 == 192 && b1 == 168 && policy.blockPrivate)
         return "private address";
     if (b0 == 169 && b1 == 254 && policy.blockLinkLocal)
-        return "link-local address";
+        return kLinkLocalReason;
     if (b0 == 100 && b1 >= 64 && b1 <= 127 && policy.blockCgnat)
         return "CGNAT shared address space";
     if (b0 == 0 && policy.blockUnspecified)
         return "unspecified address";
+    // 192.88.99.0/24 is the deprecated 6to4 relay anycast prefix;
+    // reaching it hands traffic to a translation relay that can pivot
+    // toward otherwise-unreachable networks, so treat it as
+    // reserved/special-use.
+    if (b0 == 192 && b1 == 88 && b[2] == 99 &&
+        policy.blockMulticastReserved)
+        return "6to4 relay anycast address";
     if (b0 >= 224 && policy.blockMulticastReserved)
         return "multicast/reserved address";
     return "";
@@ -128,6 +162,27 @@ const char *v6BlockReason(const std::array<std::uint8_t, 16> &b,
     {
         return v4BlockReason({b[12], b[13], b[14], b[15]}, policy);
     }
+    // Translation prefixes embed an IPv4 address that a gateway
+    // resolves on our behalf. Without decoding them, an attacker can
+    // reach a blocked v4 destination (cloud metadata, loopback,
+    // private) through an IPv6 literal that falls through to "allow"
+    // below:
+    //   - NAT64 well-known prefix 64:ff9b::/96 embeds the v4 address
+    //     in the low 32 bits (64:ff9b::a9fe:a9fe -> 169.254.169.254).
+    //   - 6to4 / Teredo 2002::/16 embeds the v4 address in bytes 2..5
+    //     (2002:7f00:0001:: -> 127.0.0.1).
+    // Decode and apply the v4 rules so the embedded destination is
+    // judged exactly like a direct v4 address.
+    if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b &&
+        b[4] == 0x00 && b[5] == 0x00 && b[6] == 0x00 && b[7] == 0x00 &&
+        b[8] == 0x00 && b[9] == 0x00 && b[10] == 0x00 && b[11] == 0x00)
+    {
+        return v4BlockReason({b[12], b[13], b[14], b[15]}, policy);
+    }
+    if (b[0] == 0x20 && b[1] == 0x02)
+    {
+        return v4BlockReason({b[2], b[3], b[4], b[5]}, policy);
+    }
     bool loopback = b[15] == 1;
     bool unspecified = true;
     for (int i = 0; i < 15; ++i)
@@ -146,7 +201,7 @@ const char *v6BlockReason(const std::array<std::uint8_t, 16> &b,
     if ((b[0] & 0xfe) == 0xfc && policy.blockPrivate)
         return "unique-local (private) address";
     if (b[0] == 0xfe && (b[1] & 0xc0) == 0x80 && policy.blockLinkLocal)
-        return "link-local address";
+        return kLinkLocalReason;
     if (b[0] == 0xff && policy.blockMulticastReserved)
         return "multicast address";
     return "";
@@ -180,14 +235,6 @@ bool isHexToken(std::string_view token)
     return true;
 }
 
-// Resolver libraries (inet_aton/getaddrinfo) also accept encoded IPv4 forms
-// that parseV4 rejects: a single decimal integer (2130706433), short forms
-// (127.1), octal parts (0177.0.0.1) and hex parts (0x7f000001). A literal
-// made only of numeric or 0x-hex labels can never be a public hostname (a
-// TLD is never all-numeric), so treating it as a blocked address is safe:
-// ordinary hostnames still return no reason here and are judged after DNS
-// resolution on their resolved addresses. The phase4 ssrfTests cover
-// both shapes.
 bool looksLikeEncodedIp(std::string_view ip)
 {
     if (ip.empty())
@@ -208,29 +255,6 @@ bool looksLikeEncodedIp(std::string_view ip)
     }
 }
 
-bool allowListBypasses(std::string_view ipToCheck,
-                       std::string_view configuredHost,
-                       const SsrfPolicy &policy)
-{
-    if (!isAllowListed(configuredHost, policy))
-        return false;
-    // A hostname entry bypasses any resolved address (legacy semantics:
-    // the operator explicitly trusted that name). An IP-literal entry
-    // bypasses only that exact address, so an allowlisted literal cannot
-    // be used to reach a different private address.
-    if (auto hostV4 = parseV4(configuredHost))
-    {
-        auto ipV4 = parseV4(ipToCheck);
-        return ipV4 && *ipV4 == *hostV4;
-    }
-    if (auto hostV6 = parseV6(configuredHost))
-    {
-        auto ipV6 = parseV6(ipToCheck);
-        return ipV6 && *ipV6 == *hostV6;
-    }
-    return true;
-}
-
 const char *reasonForIpString(std::string_view ip, const SsrfPolicy &policy)
 {
     if (auto v4 = parseV4(ip))
@@ -242,17 +266,43 @@ const char *reasonForIpString(std::string_view ip, const SsrfPolicy &policy)
     return "";
 }
 
+bool allowListBypasses(std::string_view ipToCheck,
+                       std::string_view configuredHost,
+                       const SsrfPolicy &policy)
+{
+    if (!isAllowListed(configuredHost, policy))
+        return false;
+    if (auto hostV4 = parseV4(configuredHost))
+    {
+        auto ipV4 = parseV4(ipToCheck);
+        return ipV4 && *ipV4 == *hostV4;
+    }
+    if (auto hostV6 = parseV6(configuredHost))
+    {
+        auto ipV6 = parseV6(ipToCheck);
+        return ipV6 && *ipV6 == *hostV6;
+    }
+    // configuredHost is an allowlisted *hostname* (not an IP literal).
+    // A hostname entry cannot pin resolutions, so DNS zone takeover or
+    // rebinding could point it at a dangerous address. Trust the
+    // hostname for ordinary destinations, but keep a hard floor:
+    // cloud-metadata and link-local resolutions are still blocked.
+    // Operators that genuinely need an allowlisted name to resolve to
+    // those ranges (e.g. a known internal metadata proxy) can opt that
+    // specific host in via SsrfPolicy::allowHostsTrustRebinding.
+    if (trustsRebinding(configuredHost, policy))
+        return true;
+    const char *reason = reasonForIpString(ipToCheck, policy);
+    const std::string_view reasonView(reason);
+    if (reasonView == kMetadataReason || reasonView == kLinkLocalReason)
+        return false;
+    return true;
+}
+
 }
 
 SsrfPolicy SsrfGuard::tieredDefaultPolicy()
 {
-    // Fail-closed baseline (Phase-1): identical to the strict
-    // SsrfPolicy{} defaults, so private and loopback destinations are
-    // blocked unless the application explicitly constructs a
-    // permissive policy. The historical tiered behavior (allow
-    // loopback/private, block only metadata/link-local/unspecified/
-    // multicast) is still available by explicitly building an
-    // SsrfPolicy with blockPrivate/blockLoopback set to false.
     return SsrfPolicy{};
 }
 

@@ -64,9 +64,6 @@ std::optional<std::string_view> bearerToken(std::string_view header)
     return token;
 }
 
-// Reads only the unverified header alg, to decide whether the
-// expensive asymmetric verification should be offloaded. Failure
-// maps to the inline path, which produces the authoritative error.
 std::optional<security::JwtAlgorithm> peekJwtAlgorithm(
     std::string_view token) noexcept
 {
@@ -93,11 +90,6 @@ std::optional<security::JwtAlgorithm> peekJwtAlgorithm(
     }
 }
 
-// Process-wide worker queue for asymmetric JWT verification,
-// intentionally leaked: filter instances are framework-owned and
-// may come and go, while queued verifications must never outlive a
-// queue they were submitted to. Threads are reclaimed by the OS at
-// process exit (same pattern as the NoSQL BoundedExecutor).
 ultrantor::ConcurrentTaskQueue &jwtVerifyQueue()
 {
     static ultrantor::ConcurrentTaskQueue *queue = []() {
@@ -116,11 +108,20 @@ ultrantor::ConcurrentTaskQueue &jwtVerifyQueue()
     return *queue;
 }
 
-// Shared tail of doFilter: runs on the request loop thread in both
-// the inline and offloaded paths (resumed via queueInLoop after
-// off-loop verification), so response creation, request attribute
-// insertion, logging, and chain continuation keep their original
-// thread affinity.
+// Hard cap on concurrently in-flight (queued or running) asymmetric
+// (RS256/ES256/...) verifications. Each queued task pins a token and
+// request shared_ptr, so an unbounded queue lets a flood of
+// well-formed-but-unverifiable RS256 tokens exhaust memory and stall
+// the worker threads. Past the cap the filter sheds load with 503
+// instead of queueing. HS256 verifies inline and is not counted.
+constexpr std::size_t kMaxInFlightJwtVerify = 4096;
+
+std::atomic<std::size_t> &jwtVerifyInFlight()
+{
+    static std::atomic<std::size_t> count{0};
+    return count;
+}
+
 void finishVerified(const HttpRequestPtr &req,
                     security::JwtVerifyResult &&verified,
                     FilterCallback &fcb,
@@ -273,10 +274,6 @@ std::optional<security::JwtKey> keyFromConfigObject(const JsonValue &object)
 
 security::JwtKeyResolver resolverForEntries(std::vector<KeyEntry> entries)
 {
-    // The captured entries are wiped when the last reference dies,
-    // which is after every in-flight filter call holding this
-    // resolver has finished. Wiping in place at reload time instead
-    // would race with concurrent verifications reading the entries.
     std::shared_ptr<std::vector<KeyEntry>> owned(
         new std::vector<KeyEntry>(std::move(entries)),
         [](std::vector<KeyEntry> *ownedEntries) {
@@ -374,15 +371,21 @@ void JwtAuthFilter::doFilter(const HttpRequestPtr &req,
     }
     for (const std::string &prefix : cfg->exemptPathPrefixes)
     {
+        // An empty prefix matches every path and would silently
+        // disable JWT auth for the whole server. Ignore it here as
+        // well as at config load, so a hand-built Config cannot turn
+        // the filter into a no-op by accident.
+        if (prefix.empty())
+            continue;
         const std::string &path = req->path();
         if (path.size() < prefix.size() ||
             path.compare(0, prefix.size(), prefix) != 0)
         {
             continue;
         }
-        const bool boundary =
-            path.size() == prefix.size() || prefix.empty() ||
-            prefix.back() == '/' || path[prefix.size()] == '/';
+        const bool boundary = path.size() == prefix.size() ||
+                              prefix.back() == '/' ||
+                              path[prefix.size()] == '/';
         if (boundary)
         {
             fccb();
@@ -395,19 +398,6 @@ void JwtAuthFilter::doFilter(const HttpRequestPtr &req,
         fcb(makeTextResponse(k401Unauthorized, "Unauthorized"));
         return;
     }
-    // Asymmetric verification (public-key crypto) runs off the IO
-    // loop on the shared jwt-verify queue; HS256 (one HMAC) and any
-    // token whose alg cannot be peeked or is not allowed stay
-    // inline. The continuation callbacks are movable std::function
-    // values (HttpFilterBase::invoke wraps them in shared state);
-    // they are moved into the task and invoked only from
-    // finishVerified on this loop thread via queueInLoop. The
-    // request and configuration snapshot are held by shared_ptr in
-    // the captures, so nothing here depends on filter-instance
-    // lifetime. Off-loop verification uses only thread-safe inputs:
-    // an immutable config snapshot, a copied token string, and
-    // decodeAndVerify over local values (shared EVP_PKEY objects
-    // are only read, as in the pre-existing global EVP cache).
     const auto peekedAlg = peekJwtAlgorithm(*token);
     ultrantor::EventLoop *loop =
         ultrantor::EventLoop::getEventLoopOfCurrentThread();
@@ -423,12 +413,35 @@ void JwtAuthFilter::doFilter(const HttpRequestPtr &req,
         finishVerified(req, std::move(verified), fcb, fccb);
         return;
     }
+    // Shed load instead of growing the verify queue without bound:
+    // claim an in-flight slot atomically; past the cap, reject with
+    // 503 (the slot is never leaked because we only claim before
+    // queueing and release it from within the task).
+    const std::size_t claimed =
+        jwtVerifyInFlight().fetch_add(1, std::memory_order_relaxed) + 1;
+    if (claimed > kMaxInFlightJwtVerify)
+    {
+        jwtVerifyInFlight().fetch_sub(1, std::memory_order_relaxed);
+        fcb(makeTextResponse(k503ServiceUnavailable,
+                             "Service Unavailable"));
+        return;
+    }
     auto fcbPtr = std::make_shared<FilterCallback>(std::move(fcb));
     auto fccbPtr =
         std::make_shared<FilterChainCallback>(std::move(fccb));
     const std::string tokenText(*token);
     jwtVerifyQueue().runTaskInQueue(
         [loop, req, cfg, tokenText, fcbPtr, fccbPtr]() mutable {
+            // Release the in-flight slot when this task finishes, even
+            // if verification throws, so the cap stays accurate.
+            struct InFlightRelease
+            {
+                ~InFlightRelease()
+                {
+                    jwtVerifyInFlight().fetch_sub(1,
+                                                  std::memory_order_relaxed);
+                }
+            } inFlightRelease;
             security::JwtVerifyResult verified =
                 security::decodeAndVerify(tokenText, cfg->keyResolver,
                                           cfg->expected);
@@ -484,8 +497,20 @@ void JwtAuth::initAndStart(const JsonValue &config)
     {
         for (const JsonValue &value : cfg["exempt_path_prefixes"])
         {
-            if (value.isString())
-                filterConfig.exemptPathPrefixes.push_back(value.asString());
+            if (!value.isString())
+                continue;
+            const std::string prefix = value.asString();
+            if (prefix.empty())
+            {
+                // Fail closed: an empty prefix matches every path and
+                // would silently disable JWT auth server-wide. Drop it
+                // and warn rather than honouring a footgun.
+                LOG_WARN << "JwtAuth plugin: ignoring empty "
+                            "exempt_path_prefixes entry (an empty "
+                            "prefix would exempt every path)";
+                continue;
+            }
+            filterConfig.exemptPathPrefixes.push_back(prefix);
         }
     }
     std::vector<KeyEntry> entries;
@@ -535,10 +560,6 @@ void JwtAuth::initAndStart(const JsonValue &config)
     }
     filterConfig.keyResolver = resolverForEntries(std::move(entries));
     JwtAuthFilter::setConfig(std::move(filterConfig));
-    // Reload boundary: drop parsed key material from the previous
-    // configuration so revoked keys are released promptly. New
-    // material is content-addressed in the cache and could not hit
-    // a stale entry even without this clear.
     security::clearJwtEvpKeyCache();
     LOG_TRACE << "JwtAuth plugin configured";
 }

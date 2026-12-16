@@ -70,6 +70,20 @@ class JobStore
     virtual Task<void> deadLetter(const std::string &id,
                                   const std::string &type,
                                   const Job &job) = 0;
+    // Extend the visibility lease on an in-flight job so a handler that
+    // runs longer than the visibility timeout is not re-claimed (and
+    // executed twice) by the store's reap logic. Non-pure with a no-op
+    // default so existing JobStore implementations keep compiling; the
+    // worker calls this periodically while a handler runs.
+    virtual Task<void> renew(const std::string &id,
+                             const std::string &type,
+                             std::chrono::seconds ttl);
+    // The store's visibility-lease duration. The worker renews at half
+    // this interval so a live handler keeps its lease. Defaults to 60s.
+    virtual std::chrono::seconds visibilityTimeout() const
+    {
+        return std::chrono::seconds(60);
+    }
 };
 class DROGON_EXPORT MemoryJobStore : public JobStore
 {
@@ -88,6 +102,10 @@ class DROGON_EXPORT MemoryJobStore : public JobStore
     Task<void> deadLetter(const std::string &id,
                           const std::string &type,
                           const Job &job) override;
+    Task<void> renew(const std::string &id,
+                     const std::string &type,
+                     std::chrono::seconds ttl) override;
+    std::chrono::seconds visibilityTimeout() const override;
     std::vector<Job> deadLetters() const;
     size_t readyCount() const;
     size_t inflightCount() const;
@@ -115,6 +133,13 @@ class DROGON_EXPORT RedisJobStore : public JobStore
     Task<void> deadLetter(const std::string &id,
                           const std::string &type,
                           const Job &job) override;
+    Task<void> renew(const std::string &id,
+                     const std::string &type,
+                     std::chrono::seconds ttl) override;
+    std::chrono::seconds visibilityTimeout() const override
+    {
+        return visibilityTimeout_;
+    }
 
   private:
     struct TypeKeys
@@ -169,9 +194,6 @@ class DROGON_EXPORT JobQueue
     uint64_t deadLetteredCount() const;
 
   private:
-    // All mutable queue state lives in Impl. Worker coroutines hold a
-    // shared_ptr<Impl> for their whole lifetime, so destroying the
-    // JobQueue owner can never leave a worker touching freed state.
     struct Impl;
     std::shared_ptr<Impl> impl_;
 };

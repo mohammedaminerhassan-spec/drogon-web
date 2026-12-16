@@ -35,6 +35,13 @@ struct SmtpConfig
     std::string clientName{"drogon-smtp"};
     std::chrono::milliseconds timeout{30000};
     size_t maxReplySize{64 * 1024};
+    // Upper bound on the total message size (headers + body) accepted by
+    // sendMail. The body is dot-stuffed into the transmit buffer, which
+    // can otherwise double memory for a large body in a single
+    // allocation; messages above this cap are rejected up front. 0
+    // disables the check (unbounded). Default 25 MiB, a common SMTP
+    // limit; raise it for large attachments or set 0 to opt out.
+    size_t maxMessageBytes{25 * 1024 * 1024};
 };
 
 struct MailMessage

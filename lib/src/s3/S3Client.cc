@@ -227,11 +227,11 @@ void S3Client::setSsrfPolicy(const security::SsrfPolicy &policy)
     if (defaultClient_)
         defaultClient_->setSsrfPolicy(policy);
     std::lock_guard<std::mutex> lock(clientsMutex_);
-    for (auto &[bucket, client] : bucketClients_)
+    for (auto &[bucket, entry] : bucketClients_)
     {
         (void)bucket;
-        if (client)
-            client->setSsrfPolicy(policy);
+        if (entry.client)
+            entry.client->setSsrfPolicy(policy);
     }
 }
 
@@ -286,13 +286,35 @@ HttpClientPtr S3Client::clientForBucket(const std::string &bucket)
     std::lock_guard<std::mutex> lock(clientsMutex_);
     const auto it = bucketClients_.find(bucket);
     if (it != bucketClients_.end())
-        return it->second;
+    {
+        it->second.lastUsed = ++bucketClientClock_;
+        return it->second.client;
+    }
+    // Bound the cache: bucket names can be attacker/tenant controlled
+    // and each entry pins an HttpClient. Evict least-recently-used
+    // entries past the cap. Eviction only drops the cache's reference;
+    // an in-flight request holds its own shared_ptr, so a client in
+    // use is never torn out from under a request.
+    const size_t cap =
+        config_.maxBucketClients > 0 ? config_.maxBucketClients : 64;
+    while (bucketClients_.size() >= cap)
+    {
+        auto lru = bucketClients_.begin();
+        for (auto cur = bucketClients_.begin();
+             cur != bucketClients_.end(); ++cur)
+        {
+            if (cur->second.lastUsed < lru->second.lastUsed)
+                lru = cur;
+        }
+        bucketClients_.erase(lru);
+    }
     const std::string hostString = scheme_ + "://" + bucket + "." + host_ +
                                    portSuffix_;
     auto client = HttpClient::newHttpClient(hostString);
     if (config_.ssrfGuardEnabled)
         client->setSsrfPolicy(config_.ssrfPolicy);
-    bucketClients_.emplace(bucket, client);
+    bucketClients_.emplace(bucket,
+                           BucketClientEntry{client, ++bucketClientClock_});
     return client;
 }
 
@@ -325,6 +347,14 @@ HttpRequestPtr S3Client::buildSignedRequest(
     if (hasControlChars(contentType))
     {
         errorOut = "content type contains control characters";
+        return nullptr;
+    }
+    // Mirror the Gcs / Azure clients: bound a single buffered request
+    // body so a large put cannot blow up memory during signing/send.
+    if ((method == Put || method == Post) &&
+        body.size() > config_.maxBufferedBytes)
+    {
+        errorOut = "body exceeds the buffered size cap";
         return nullptr;
     }
     clientOut = clientForBucket(bucket);

@@ -262,6 +262,7 @@ struct ProcessResult
     int termSignal{0};
     bool stdoutTruncated{false};
     bool stderrTruncated{false};
+    bool timedOut{false};
     std::string stdOut;
     std::string stdErr;
     std::string error;
@@ -280,9 +281,29 @@ class IProcessRunner
 class PosixSpawnProcessRunner : public IProcessRunner
 {
   public:
+    static constexpr double kDefaultTimeoutSeconds = 3600.0;
+
+    explicit PosixSpawnProcessRunner(
+        double timeoutSeconds = kDefaultTimeoutSeconds)
+        : timeoutSeconds_(timeoutSeconds)
+    {
+    }
+
+    void setTimeoutSeconds(double timeoutSeconds)
+    {
+        timeoutSeconds_ = timeoutSeconds;
+    }
+    double timeoutSeconds() const
+    {
+        return timeoutSeconds_;
+    }
+
     ProcessResult run(const std::vector<std::string> &argv,
                       const std::string &stdinData,
                       std::size_t maxCaptureBytes) override;
+
+  private:
+    double timeoutSeconds_;
 };
 DROGON_EXPORT std::shared_ptr<IProcessRunner> makeProcessRunner();
 

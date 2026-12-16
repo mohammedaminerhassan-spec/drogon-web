@@ -22,8 +22,10 @@ namespace
 constexpr std::array<double, DevTools::kBucketCount> kBucketBounds = {
     1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 1000.0, 0.0};
 constexpr const char *kStartKey = "drogon.devtools.start_ns";
+constexpr const char *kInFlightKey = "drogon.devtools.inflight";
 constexpr size_t kMaxStatementBytes = 512;
 constexpr size_t kMaxSqlRingSize = 4096;
+constexpr size_t kMaxObservedRoutes = 1024;
 
 std::string readConfigString(const JsonValue &config,
                              const char *key,
@@ -281,8 +283,6 @@ bool DevTools::authorized(const HttpRequestPtr &req, std::string &reason) const
     }
     if (callback)
     {
-        // Invoke outside authMutex_: a callback that (re)configures auth
-        // would otherwise deadlock on the mutex it is called under.
         bool ok = false;
         try
         {
@@ -314,9 +314,6 @@ bool DevTools::authorized(const HttpRequestPtr &req, std::string &reason) const
     }
     if (!configUsername_.empty() || !configPassword_.empty())
     {
-        // Partial Basic configuration must never authenticate: with only
-        // one field set, the other would compare against empty and any
-        // credentials with an empty password (or username) would pass.
         if (configUsername_.empty() || configPassword_.empty())
         {
             reason = "incomplete basic auth configuration";
@@ -347,9 +344,6 @@ bool DevTools::authorized(const HttpRequestPtr &req, std::string &reason) const
         }
         return true;
     }
-    // Fail closed: DevTools exposes SQL text and a state-changing
-    // dead-letter retry. Without any configured credential or auth
-    // callback, nothing is authorized.
     reason = "no authentication configured for DevTools";
     return false;
 }
@@ -483,6 +477,7 @@ void DevTools::onPreRouting(const HttpRequestPtr &req)
         std::any{std::chrono::duration_cast<std::chrono::nanoseconds>(
                      std::chrono::steady_clock::now().time_since_epoch())
                      .count()});
+    req->attributes()->insert(kInFlightKey, std::any{true});
     inFlight_.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -496,13 +491,14 @@ void DevTools::onPostHandling(const HttpRequestPtr &req,
     recordObserved(req);
     requestCount_.fetch_add(1, std::memory_order_relaxed);
 
-    const int64_t startedNs = req->attributes()->get<int64_t>(kStartKey);
-    if (startedNs > 0)
+    if (req->attributes()->find(kInFlightKey))
     {
+        req->attributes()->erase(kInFlightKey);
         const uint64_t before = inFlight_.load(std::memory_order_relaxed);
         if (before > 0)
             inFlight_.fetch_sub(1, std::memory_order_relaxed);
     }
+    const int64_t startedNs = req->attributes()->get<int64_t>(kStartKey);
     if (startedNs > 0)
     {
         const int64_t nowNs =
@@ -550,7 +546,7 @@ void DevTools::recordObserved(const HttpRequestPtr &req)
 {
     std::string pattern(req->matchedPathPattern());
     if (pattern.empty())
-        pattern = req->getPath();
+        return;
     std::string method = req->methodString() != nullptr
                              ? req->methodString()
                              : std::string{};
@@ -561,6 +557,22 @@ void DevTools::recordObserved(const HttpRequestPtr &req)
     entry.method = method;
     entry.hits += 1;
     entry.lastSeenUnixMs = nowUnixMs();
+    if (observedRoutes_.size() > kMaxObservedRoutes)
+    {
+        const size_t target = kMaxObservedRoutes * 3 / 4;
+        while (observedRoutes_.size() > target)
+        {
+            auto oldest = observedRoutes_.begin();
+            for (auto it = observedRoutes_.begin();
+                 it != observedRoutes_.end(); ++it)
+            {
+                if (it->second.lastSeenUnixMs <
+                    oldest->second.lastSeenUnixMs)
+                    oldest = it;
+            }
+            observedRoutes_.erase(oldest);
+        }
+    }
 }
 
 HttpResponsePtr DevTools::makeJson(JsonValue &&body, int statusCode) const

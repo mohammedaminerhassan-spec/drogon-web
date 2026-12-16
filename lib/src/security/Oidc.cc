@@ -21,10 +21,6 @@ constexpr int64_t kMinTtlSeconds = 60;
 constexpr int64_t kMaxTtlSeconds = 86400;
 constexpr int64_t kDiscoveryRetryCooldownSeconds = 10;
 constexpr std::size_t kMaxJwksHardKeys = 1024;
-// Hard caps on queued async waiters while a discovery/JWKS fetch is in
-// flight. Beyond the cap, callers fail fast with a rate-limited error
-// instead of growing process memory without bound (an unknown-kid
-// flood could otherwise queue callbacks for the whole fetch timeout).
 constexpr std::size_t kMaxDiscoveryWaiters = 1024;
 constexpr std::size_t kMaxKeyWaiters = 1024;
 
@@ -188,6 +184,68 @@ bool isAbsoluteHttpUrl(std::string_view url) noexcept
     std::string origin;
     std::string path;
     return splitAbsoluteUrl(url, origin, path);
+}
+
+// Lowercased scheme ("http"/"https") of an absolute URL, or "" when the
+// URL has no usable scheme.
+std::string urlSchemeLower(std::string_view url) noexcept
+{
+    const std::size_t sep = url.find("://");
+    if (sep == std::string_view::npos || sep == 0)
+        return "";
+    std::string scheme(url.substr(0, sep));
+    for (char &c : scheme)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return scheme;
+}
+
+// Lowercased host of an absolute URL (port stripped, IPv6 literals kept
+// in their bracketed form), or "" when unparseable.
+std::string urlHostLower(std::string_view url) noexcept
+{
+    const std::size_t sep = url.find("://");
+    if (sep == std::string_view::npos)
+        return "";
+    std::size_t hostBegin = sep + 3;
+    std::size_t hostEnd = url.size();
+    for (std::size_t i = hostBegin; i < url.size(); ++i)
+    {
+        if (url[i] == '/' || url[i] == '?')
+        {
+            hostEnd = i;
+            break;
+        }
+    }
+    std::string_view authority = url.substr(hostBegin, hostEnd - hostBegin);
+    std::string_view host = authority;
+    if (!authority.empty() && authority.front() == '[')
+    {
+        const std::size_t close = authority.find(']');
+        host = (close == std::string_view::npos) ? authority
+                                                 : authority.substr(0, close + 1);
+    }
+    else
+    {
+        const std::size_t colon = authority.find(':');
+        if (colon != std::string_view::npos)
+            host = authority.substr(0, colon);
+    }
+    std::string lowered(host);
+    for (char &c : lowered)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return lowered;
+}
+
+// True for hosts that are unambiguously this machine: the "localhost"
+// name, any 127.0.0.0/8 loopback address, or the ::1 IPv6 loopback.
+// Used to allow plaintext http only for local development issuers.
+bool isLocalhostHost(std::string_view host)
+{
+    if (host.empty())
+        return false;
+    if (host == "localhost" || host == "::1" || host == "[::1]")
+        return true;
+    return host.size() >= 4 && host.compare(0, 4, "127.") == 0;
 }
 
 std::string formEncode(
@@ -875,6 +933,23 @@ void OidcClient::fetchDiscoveryAsync(bool forceRefresh,
         finish(std::nullopt, "issuer URL is malformed");
         return;
     }
+    // The issuer must be https, or http on localhost for development.
+    // A plaintext (non-loopback) issuer would expose the discovery
+    // document, tokens and keys to on-path attackers, so reject it
+    // before any network traffic. This is checked before the fetch so
+    // a misconfigured issuer fails fast.
+    {
+        const std::string issuerScheme = urlSchemeLower(config_.issuer);
+        const std::string issuerHost = urlHostLower(config_.issuer);
+        if (issuerScheme != "https" &&
+            !(issuerScheme == "http" && isLocalhostHost(issuerHost)))
+        {
+            finish(std::nullopt,
+                   "issuer must use https (http is only allowed on "
+                   "localhost)");
+            return;
+        }
+    }
     std::string discoveryUrl = origin;
     if (issuerPath != "/")
     {
@@ -942,6 +1017,35 @@ void OidcClient::fetchDiscoveryAsync(bool forceRefresh,
             if (documentIssuer != configuredIssuer)
             {
                 finish(std::nullopt, "discovery issuer mismatch");
+                return;
+            }
+            // Pin every absolute endpoint's scheme to the issuer's. A
+            // compromised or downgraded issuer must not be able to
+            // point jwks_uri / token_endpoint at a different scheme —
+            // above all plaintext http for a TLS issuer — because key
+            // and token traffic redirected to an attacker endpoint
+            // yields forged id_tokens. Relative endpoints are left to
+            // the per-use absolute-URL validation.
+            const std::string issuerScheme = urlSchemeLower(expectedIssuer);
+            const auto endpointSchemePinned =
+                [&issuerScheme](const std::string &endpoint) {
+                    if (endpoint.empty())
+                        return true;  // optional endpoint absent
+                    if (!isAbsoluteHttpUrl(endpoint))
+                        return true;  // relative/malformed: judged later
+                    return urlSchemeLower(endpoint) == issuerScheme;
+                };
+            if (!endpointSchemePinned(discovery->jwksUri) ||
+                !endpointSchemePinned(discovery->tokenEndpoint) ||
+                !endpointSchemePinned(discovery->authorizationEndpoint) ||
+                !endpointSchemePinned(discovery->userinfoEndpoint) ||
+                !endpointSchemePinned(discovery->revocationEndpoint) ||
+                !endpointSchemePinned(discovery->introspectionEndpoint) ||
+                !endpointSchemePinned(discovery->endSessionEndpoint))
+            {
+                finish(std::nullopt,
+                       "discovery endpoint scheme does not match issuer "
+                       "scheme");
                 return;
             }
             finish(discovery, std::string());
@@ -1064,9 +1168,6 @@ void OidcClient::resolveKeyAsync(std::string_view kid,
         leader = jwks_->tryBeginRefetch();
         if (!leader)
         {
-            // Cap total queued callbacks across all groups (a same-kid
-            // flood must not bypass the cap via coalescing), then
-            // coalesce by (kid, algorithm).
             std::size_t totalWaiters = 0;
             for (const auto &group : keyWaiters_)
                 totalWaiters += group.callbacks.size();

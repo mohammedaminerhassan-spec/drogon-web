@@ -230,11 +230,6 @@ struct BuiltRequest
     std::vector<std::pair<std::string, std::string>> query;
 };
 
-// Per-call streaming accumulation state. One instance lives in a
-// heap object captured by the stream callback for exactly one
-// chatStream call, so concurrent streams on the same client can
-// never share or race on it (previously these fields lived on the
-// provider client object itself).
 struct StreamAccum
 {
     std::string content;
@@ -406,9 +401,6 @@ class ProviderBase : public LlmClient,
     virtual ChatResponse finishStream(int httpStatus,
                                       StreamAccum &accum) = 0;
 
-    // Append streaming text/fragment bytes under the response cap.
-    // Throws LlmException once accumulated content would exceed
-    // maxResponseBytes (0 means unbounded, matching the option).
     void accumAppend(StreamAccum &accum,
                      std::string &target,
                      std::string_view piece)
@@ -431,8 +423,6 @@ class ProviderBase : public LlmClient,
     std::string origin_;
     std::string prefix_;
     HttpClientPtr http_;
-    HttpClientPtr streamHttp_;
-    std::mutex streamMutex_;
     std::shared_ptr<ultrantor::ConcurrentTaskQueue> taskQueue_;
     CircuitBreaker breaker_;
 
@@ -451,9 +441,6 @@ class ProviderBase : public LlmClient,
                 LlmExceptionCallback &&exceptionCallback)
     {
         auto self = shared_from_this();
-        // Bounded worker pool instead of one detached thread per
-        // call. The queued task captures the queue itself so the
-        // queue (and its workers) cannot die while tasks are queued.
         auto queue = taskQueue_;
         try
         {
@@ -553,9 +540,6 @@ class ProviderBase : public LlmClient,
                            "circuit breaker is open");
         }
         const int attempts = options_.maxRetries + 1;
-        // Build and serialize once; retries reuse the same body text
-        // (previously the whole JsonValue tree was rebuilt and
-        // re-serialized on every attempt).
         BuiltRequest built = buildRequest(request, false);
         const std::string serializedBody = jsonText(built.body);
         for (int attempt = 0; attempt < attempts; ++attempt)
@@ -585,6 +569,12 @@ class ProviderBase : public LlmClient,
                 if (body.empty() ||
                     !JsonValue::tryParse(body, root, &errs))
                 {
+                    // A consistently malformed backend (200 OK with
+                    // unparseable body) must trip the breaker like any
+                    // other failing backend; otherwise the circuit
+                    // never opens and every caller keeps paying the
+                    // round trip.
+                    breakerFailure();
                     throw llmError(
                         LlmErrorCode::kConversionError, provider_,
                         "invalid JSON in response: " + excerpt(errs));
@@ -633,41 +623,38 @@ class ProviderBase : public LlmClient,
             throw llmError(LlmErrorCode::kCircuitOpen, provider_,
                            "circuit breaker is open");
         }
-        // Streams on this client are serialized: they share the one
-        // reusable streaming HttpClient below, whose stream callback
-        // is per-client state. Accumulation state itself is per-call
-        // (StreamAccum), so serialization only guards the callback
-        // slot, never shared content.
-        std::lock_guard<std::mutex> streamLock(streamMutex_);
         BuiltRequest built = buildRequest(request, true);
         const std::string serializedBody = jsonText(built.body);
-        if (!streamHttp_)
+        // Per-call streaming HTTP client. A single shared client
+        // guarded by a mutex serialized every stream through one
+        // LlmClient, so only one SSE stream could run at a time (and
+        // the mutex was held across the whole blocking stream).
+        // Building the client per call lets concurrent streams run in
+        // parallel; the trade-off is losing keep-alive reuse between
+        // streams, which concurrency is worth here.
+        HttpClientPtr client;
+        try
         {
-            try
-            {
-                streamHttp_ = HttpClient::newHttpClient(origin_,
-                                                        options_.loop,
-                                                        options_.validateCert);
-            }
-            catch (const std::exception &e)
-            {
-                breakerFailure();
-                throw llmError(LlmErrorCode::kConnection, provider_,
-                               std::string("failed to create streaming HTTP "
-                                           "client: ") +
-                                   e.what());
-            }
-            for (const auto &[field, value] : options_.headers)
-            {
-                streamHttp_->addHeader(field, value);
-            }
-            if (options_.maxResponseBytes > 0)
-            {
-                streamHttp_->setMaxResponseBodySize(
-                    options_.maxResponseBytes);
-            }
+            client = HttpClient::newHttpClient(origin_,
+                                               options_.loop,
+                                               options_.validateCert);
         }
-        HttpClientPtr client = streamHttp_;
+        catch (const std::exception &e)
+        {
+            breakerFailure();
+            throw llmError(LlmErrorCode::kConnection, provider_,
+                           std::string("failed to create streaming HTTP "
+                                       "client: ") +
+                               e.what());
+        }
+        for (const auto &[field, value] : options_.headers)
+        {
+            client->addHeader(field, value);
+        }
+        if (options_.maxResponseBytes > 0)
+        {
+            client->setMaxResponseBodySize(options_.maxResponseBytes);
+        }
         auto accum = std::make_shared<StreamAccum>();
         auto state = std::make_shared<StreamState>();
         state->tokenCallback = tokenCallback;
@@ -1582,9 +1569,6 @@ struct LlmGateway::Impl
 {
     mutable std::mutex mutex;
     std::map<LlmProvider, std::shared_ptr<LlmClient>> clients;
-    // One bounded queue (4 workers) shared by every client this
-    // gateway registers; replaces thread-per-request dispatch.
-    std::shared_ptr<ultrantor::ConcurrentTaskQueue> taskQueue;
     std::atomic<int64_t> promptTokens{0};
     std::atomic<int64_t> completionTokens{0};
     std::atomic<int64_t> totalTokens{0};
@@ -1775,13 +1759,17 @@ void LlmGateway::addClient(LlmProvider provider,
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (client)
     {
-        if (!impl_->taskQueue)
-        {
-            impl_->taskQueue =
-                std::make_shared<ultrantor::ConcurrentTaskQueue>(
-                    4, "llm-gateway");
-        }
-        client->setTaskQueue(impl_->taskQueue);
+        // Per-provider worker queue. Retry backoff sleeps on the worker
+        // thread (see sleepBackoff), so a shared queue lets one
+        // provider's retrying calls occupy every worker and head-of-line
+        // block ALL providers' LLM calls. A dedicated queue per provider
+        // bounds that blast radius to a single provider. (Eliminating
+        // the worker sleep entirely via scheduled re-queue / runAfter is
+        // the more complete fix but a larger refactor of the sync retry
+        // loop; per-provider queues are the low-risk containment.)
+        client->setTaskQueue(std::make_shared<
+                             ultrantor::ConcurrentTaskQueue>(
+                4, "llm-gateway"));
     }
     impl_->clients[provider] = std::move(client);
 }

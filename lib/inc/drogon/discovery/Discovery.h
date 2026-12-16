@@ -45,6 +45,22 @@ using InstancesCallback =
                        const std::vector<ServiceInstance> &)>;
 using StringCallback =
     std::function<void(const DiscoveryResult &, const std::string &)>;
+
+struct DROGON_EXPORT WatchSnapshot
+{
+    bool endpointValid{false};
+    std::string pathPrefix;
+    std::string token;
+    std::string datacenter;
+    double timeoutSeconds{5.0};
+    double maxWatchWaitSeconds{0.0};
+    double watchPollSeconds{0.0};
+    double watchPollIntervalSeconds{0.0};
+    HttpClientPtr client;
+    std::atomic<bool> destroyed{false};
+};
+using WatchSnapshotPtr = std::shared_ptr<WatchSnapshot>;
+
 class DROGON_EXPORT WatchHandle
 {
   public:
@@ -85,6 +101,7 @@ class DROGON_EXPORT ConsulClient
     };
 
     explicit ConsulClient(ConsulConfig config, HttpClientPtr client = {});
+    ~ConsulClient();
     void registerService(const Registration &registration,
                          DiscoveryCallback callback);
     void deregisterService(const std::string &serviceId,
@@ -101,14 +118,15 @@ class DROGON_EXPORT ConsulClient
                            uint64_t consulIndex)> onChange);
 
   private:
-    void watchStep(const std::string &serviceName,
-                   bool passingOnly,
-                   uint64_t index,
-                   const WatchHandlePtr &handle,
-                   const std::function<void(const DiscoveryResult &,
-                                            const std::vector<ServiceInstance> &,
-                                            uint64_t)> &onChange,
-                   double backoffSeconds);
+    static void watchStep(const WatchSnapshotPtr &snapshot,
+                          const std::string &serviceName,
+                          bool passingOnly,
+                          uint64_t index,
+                          const WatchHandlePtr &handle,
+                          const std::function<void(const DiscoveryResult &,
+                                                   const std::vector<ServiceInstance> &,
+                                                   uint64_t)> &onChange,
+                          double backoffSeconds);
     HttpRequestPtr makeRequest(HttpMethod method, const std::string &path);
 
     ConsulConfig config_;
@@ -116,6 +134,7 @@ class DROGON_EXPORT ConsulClient
     std::string clientHost_;
     std::string pathPrefix_;
     bool endpointValid_{false};
+    WatchSnapshotPtr watchSnapshot_;
 };
 
 struct EtcdConfig
@@ -130,6 +149,7 @@ class DROGON_EXPORT EtcdClient
 {
   public:
     explicit EtcdClient(EtcdConfig config, HttpClientPtr client = {});
+    ~EtcdClient();
     void put(const std::string &key,
              const std::string &value,
              DiscoveryCallback callback);
@@ -142,24 +162,32 @@ class DROGON_EXPORT EtcdClient
                            int64_t modRevision)> onChange);
 
   private:
-    void watchStep(const std::string &key,
-                   const WatchHandlePtr &handle,
-                   int64_t knownRevision,
-                   const std::chrono::steady_clock::time_point &deadline,
-                   const std::function<void(const DiscoveryResult &,
-                                            const std::string &,
-                                            int64_t)> &onChange,
-                   double backoffSeconds);
+    static void watchStep(const WatchSnapshotPtr &snapshot,
+                          const std::string &key,
+                          const WatchHandlePtr &handle,
+                          int64_t knownRevision,
+                          const std::chrono::steady_clock::time_point &deadline,
+                          const std::function<void(const DiscoveryResult &,
+                                                   const std::string &,
+                                                   int64_t)> &onChange,
+                          double backoffSeconds);
     void postJson(const std::string &path,
                   const JsonValue &body,
                   const std::function<void(const DiscoveryResult &,
                                            const JsonValue &)> &done);
+    static void postJsonSnapshot(const WatchSnapshotPtr &snapshot,
+                                 const std::string &path,
+                                 const JsonValue &body,
+                                 const std::function<void(const DiscoveryResult &,
+                                                          const JsonValue &)>
+                                     &done);
 
     EtcdConfig config_;
     HttpClientPtr client_;
     std::string clientHost_;
     std::string pathPrefix_;
     bool endpointValid_{false};
+    WatchSnapshotPtr watchSnapshot_;
 };
 class DROGON_EXPORT ServiceRegistryCache
 {
@@ -169,14 +197,9 @@ class DROGON_EXPORT ServiceRegistryCache
              std::chrono::milliseconds ttl);
     bool erase(const std::string &service);
     void clear();
-    // Copies the cached instances (kept for compatibility). Prefer
-    // getSnapshot() on hot paths: it shares the immutable vector.
     std::optional<std::vector<ServiceInstance>> get(
         const std::string &service,
         bool includeStale = false) const;
-    // Shared immutable snapshot of the cached instances, or
-    // nullopt. Expired entries are evicted by this call (unless
-    // includeStale is set, which returns them as before).
     std::shared_ptr<const std::vector<ServiceInstance>> getSnapshot(
         const std::string &service,
         bool includeStale = false) const;
@@ -193,7 +216,6 @@ class DROGON_EXPORT ServiceRegistryCache
         bool stale{false};
     };
     mutable std::mutex mutex_;
-    // Mutable: const getSnapshot() evicts expired entries on access.
     mutable std::unordered_map<std::string, Entry> entries_;
     std::string lastError_;
 };
