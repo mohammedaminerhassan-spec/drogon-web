@@ -437,6 +437,13 @@ void IoUringPoller::onChannelDestroyed(Channel *channel)
     removeAwaiting_.erase(channel);
     multishotExcluded_.erase(channel);
     multishotEofPending_.erase(channel);
+    // removeChannel() erases these; destruction without a prior
+    // removeChannel() must not leave the staged multishot bytes or the
+    // fd mapping behind — a later Channel reusing the same heap address
+    // would otherwise inherit the dead connection's staged data
+    // (cross-connection delivery) and the staged vectors would leak.
+    stagedByChannel_.erase(channel);
+    fdByChannel_.erase(channel);
 }
 
 void IoUringPoller::resetAfterFork()

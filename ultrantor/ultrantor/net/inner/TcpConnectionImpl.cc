@@ -950,14 +950,19 @@ bool TcpConnectionImpl::uringSendInFlight(BufferNode *node) const
 }
 bool TcpConnectionImpl::checkQueuedWriteHardCap()
 {
-    if (!highWaterMarkCallback_)
-        return false;
     const size_t queued = queuedMemBytes();
-    if (queued > highWaterMarkLen_)
+    // High-water notification stays opt-in (callback installed). The
+    // hard cap is NOT opt-in: gating it on highWaterMarkCallback_ left
+    // applications that never install the callback (highWaterMarkLen_
+    // defaults to 0) with unbounded writeBufferList_ growth against a
+    // slow peer. kMaxQueuedMemWriteBytes is the DoS safety net and
+    // counts memory nodes only — file nodes stream via sendfile and
+    // are not buffered in RAM.
+    if (highWaterMarkCallback_ && queued > highWaterMarkLen_)
     {
         highWaterMarkCallback_(shared_from_this(), queued);
     }
-    if (highWaterMarkLen_ > 0 && queued > kMaxQueuedMemWriteBytes)
+    if (queued > kMaxQueuedMemWriteBytes)
     {
         LOG_ERROR << "queued write bytes exceed hard cap, force close";
         deferForceClose();
@@ -1554,7 +1559,17 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr)
             if (!ioChannelPtr_->isWriting())
                 ioChannelPtr_->enableWriting();
         }
-        return bytesSent;
+        // On EAGAIN/EINTR (isEAGAIN covers both) the memory path's
+        // writeRaw returns 0, and both sendFile() call sites re-queue
+        // the node only when n >= 0 with bytes remaining. Returning the
+        // raw -1 here silently dropped the file node: the remainder of
+        // the file was never sent and EPOLLOUT was armed for nothing
+        // (static-file serving to a slow client hit this on the very
+        // first sendfile whenever the socket buffer was full).
+        // Normalize the transient case to 0 so the node survives for
+        // the next write callback; genuine fatal errors still return -1
+        // via the branch above.
+        return bytesSent > 0 ? bytesSent : 0;
     }
 #endif
     LOG_TRACE << "send node in loop";
