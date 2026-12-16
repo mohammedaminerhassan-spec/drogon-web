@@ -255,7 +255,7 @@ Whether you are building **infinite-scroll social feeds (Reels / Shorts)**, **li
 | 48 | **OIDC client** | Discovery, PKCE, token exchange/refresh, JWKS rotation, introspection | `#include <drogon/security/Oidc.h>` |
 | 49 | **RBAC** | Role-based authorization filter | `#include <drogon/plugins/RbacFilter.h>` |
 | 50 | **CSRF protection** | Synchronizer-token filter | `#include <drogon/plugins/CsrfFilter.h>` |
-| 51 | **SSRF guard** | Post-DNS, pre-connect destination validation (disabled by default) | `#include <drogon/security/SsrfGuard.h>` |
+| 51 | **SSRF guard** | Post-DNS, pre-connect destination validation (enabled by default, fail-closed) | `#include <drogon/security/SsrfGuard.h>` |
 | 52 | **mTLS** | Certificate-based peer authentication helpers | `#include <drogon/security/Mtls.h>` |
 | 53 | **SAML 2.0** | Service-provider core; signature verification is pluggable and fail-closed by default | `#include <drogon/security/Saml.h>` |
 | 54 | **WebAuthn / passkeys** | Registration and assertion verification | `#include <drogon/security/WebAuthn.h>` |
