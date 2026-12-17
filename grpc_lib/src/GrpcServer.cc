@@ -2,6 +2,7 @@
 
 #include <drogon/grpc/GrpcException.h>
 #include <grpcpp/completion_queue.h>
+#include <grpcpp/impl/codegen/service_type.h>
 #include <grpcpp/resource_quota.h>
 #include <grpcpp/security/server_credentials.h>
 #include <grpcpp/server.h>
