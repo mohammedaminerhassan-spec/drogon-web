@@ -734,15 +734,18 @@ void GrpcServer::shutdown(std::chrono::milliseconds grace)
         {
             server->Shutdown(systemNow + grace);
         }
-        server.reset();
     }
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        resourceQuota_.reset();
         if (listenerCq_)
         {
-            // Must follow the server shutdown (grpc++ requirement);
-            // drain any pending tags before the CQ is destroyed.
+            // Must follow the server shutdown (grpc++ requirement) and
+            // precede destruction of the Server object: grpc posts
+            // internal request tags (e.g. UnimplementedAsyncRequest)
+            // whose FinalizeResult dereferences live server state, so
+            // draining after server.reset() segfaults (ASan trace:
+            // GenericAsyncRequest::FinalizeResult <- AsyncNextInternal
+            // <- this drain loop).
             listenerCq_->Shutdown();
             void *tag = nullptr;
             bool ok = false;
@@ -751,6 +754,11 @@ void GrpcServer::shutdown(std::chrono::milliseconds grace)
             }
             listenerCq_.reset();
         }
+    }
+    server.reset();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        resourceQuota_.reset();
     }
 }
 
