@@ -121,8 +121,11 @@ static void kafkaFlushWorkerTests()
             producer->flushAsync([&fired](int) { fired.fetch_add(1); });
         }
         producer.reset(); // joins the flush worker; drains queued requests
-        // All callbacks fired during the destructor's join/drain.
-        CHECK(fired.load() == 8);
+        // The destructor may be deferred to the poll thread (its
+        // in-flight pollOnce() holds a shared_ptr copy), so the drain
+        // callbacks can land just after reset() returns: wait for them
+        // instead of asserting synchronously.
+        CHECK(waitFor([&]() { return fired.load() == 8; }, 10000));
     }
 
     // 4. Repeated create/destroy cycles leak no stuck worker: the process

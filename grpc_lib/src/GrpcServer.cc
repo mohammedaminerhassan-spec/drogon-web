@@ -634,8 +634,9 @@ bool GrpcServer::start()
         if (!server)
         {
             LOG_ERROR << "gRPC server: failed to build/start server on "
-                      << address_
-                      << " (bind failure or invalid configuration)";
+                      << address_ << " (selectedPort=" << selectedPort
+                      << ", services=" << services_.size()
+                      << "; bind failure or invalid configuration)";
             resourceQuota_.reset();
             return false;
         }

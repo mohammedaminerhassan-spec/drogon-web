@@ -355,7 +355,8 @@ class RawClient
     // loop).
     bool connect(const std::string &host,
                  uint16_t port,
-                 double overallTimeoutSeconds = 5.0)
+                 double overallTimeoutSeconds = 5.0,
+                 const std::string &bindIp = "")
     {
         const auto deadline =
             std::chrono::steady_clock::now() +
@@ -366,6 +367,25 @@ class RawClient
             fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
             if (fd_ < 0)
                 return false;
+            if (!bindIp.empty())
+            {
+                // Pin the source address: on loopback the kernel would
+                // otherwise pick 127.0.0.1 as the source for every
+                // 127.x destination, making distinct "remote" callers
+                // indistinguishable to the server (see the idempotency
+                // scope-separation test).
+                sockaddr_in bindAddr{};
+                bindAddr.sin_family = AF_INET;
+                bindAddr.sin_port = 0;
+                bindAddr.sin_addr.s_addr = inet_addr(bindIp.c_str());
+                if (::bind(fd_,
+                           reinterpret_cast<sockaddr *>(&bindAddr),
+                           sizeof(bindAddr)) != 0)
+                {
+                    close();
+                    return false;
+                }
+            }
             sockaddr_in addr{};
             addr.sin_family = AF_INET;
             addr.sin_port = htons(port);
@@ -1112,10 +1132,13 @@ void testIdempotencyScopeSeparation()
         return req;
     };
 
+    // Bind each client to its own loopback source address: without an
+    // explicit bind the kernel selects 127.0.0.1 as the source for both
+    // destinations, and the server correctly sees one remote caller.
     RawClient clientA;
-    CHECK(clientA.connect(kHost, kPort));
+    CHECK(clientA.connect(kHost, kPort, 5.0, "127.0.0.1"));
     RawClient clientB;
-    CHECK(clientB.connect("127.0.0.2", kPort));
+    CHECK(clientB.connect("127.0.0.2", kPort, 5.0, "127.0.0.2"));
 
     // A: first use of the key -> handler runs.
     CHECK(clientA.sendAll(postRequest("ub13-key-1")));

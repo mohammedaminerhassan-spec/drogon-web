@@ -37,6 +37,14 @@ static int g_failures = 0;
 #include <drogon/grpc/GrpcServer.h>
 #include <google/protobuf/empty.pb.h>
 #include <ultrantor/net/EventLoopThread.h>
+#include <grpcpp/impl/codegen/service_type.h>
+
+// No-op service: some grpc++ versions reject BuildAndStart() with zero
+// registered services. The lifecycle test exercises no RPCs; it only
+// needs the server to bind, report its port, and shut down cleanly.
+class Ub14DummyService final : public ::grpc::Service
+{
+};
 
 static void grpcServerShutdownGraceTests()
 {
@@ -49,7 +57,9 @@ static void grpcServerShutdownGraceTests()
     // start() binds, shutdown() returns promptly within the default grace,
     // and the destructor's implicit shutdown is a no-op that cannot hang.
     {
+        Ub14DummyService dummy;
         drogon::grpc::GrpcServer server("127.0.0.1:0");
+        CHECK(server.addService(&dummy));
         CHECK(server.start());
         CHECK(server.isRunning());
         CHECK(server.port() != 0);
@@ -62,8 +72,10 @@ static void grpcServerShutdownGraceTests()
     }
     // Destructor path (implicit shutdown with the default grace).
     {
+        Ub14DummyService dummy;
         auto server = std::make_unique<drogon::grpc::GrpcServer>(
             "127.0.0.1:0");
+        CHECK(server->addService(&dummy));
         CHECK(server->start());
         server.reset();
         CHECK(true); // reached: destructor did not hang
