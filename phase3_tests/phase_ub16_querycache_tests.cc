@@ -329,7 +329,12 @@ void singleFlightTests()
     CHECK(client->calls == 4);
     client->completeNext(Result(nullptr));
     CHECK(delivered.load() == 5);
-    CHECK(cache.stats().dbExecutions == 3);
+    // Four DB round trips were issued: SELECT 6 (coalesced pair),
+    // SELECT 66, SELECT 7 (coalesced pair, then failed), and the fresh
+    // SELECT 7 after the error fan-out removed the record. dbExecutions
+    // counts every issued query (the failed one included); only the
+    // three successful stores bump puts.
+    CHECK(cache.stats().dbExecutions == 4);
     CHECK(cache.stats().puts == 3);
     TenantContext::clear();
 }
