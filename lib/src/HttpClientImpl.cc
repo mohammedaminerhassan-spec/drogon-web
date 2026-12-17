@@ -229,8 +229,9 @@ const std::string &HttpClientImpl::connectionKey()
 
 void HttpClientImpl::refreshHostCache()
 {
+    cachedServerIp_ = serverAddr_.toIp();
     auto snapshot = std::make_shared<const std::string>(
-        domain_.empty() ? serverAddr_.toIp() : domain_);
+        domain_.empty() ? cachedServerIp_ : domain_);
     {
         std::lock_guard<std::mutex> lock(hostMutex_);
         hostCache_ = std::move(snapshot);
@@ -1145,7 +1146,14 @@ RedirectUrl resolveRedirectLocation(const RedirectUrl &current,
 
 void injectTraceHeaders(const HttpRequestPtr &req)
 {
-    if (!req || !req->getHeader("traceparent").empty())
+    // findHeaderView avoids forcing header materialization (and its
+    // per-header string copies) just for this presence check; an
+    // empty view covers both absent and present-but-empty, as the
+    // previous getHeader().empty() test did.
+    if (!req ||
+        !static_cast<const HttpRequestImpl *>(req.get())
+             ->findHeaderView("traceparent")
+             .empty())
         return;
     const auto *current = drogon::utils::getCurrentTraceContext();
     if (!current)
@@ -1491,23 +1499,33 @@ void HttpClientImpl::sendRequestInLoopImpl(const drogon::HttpRequestPtr &req,
         return;
     }
     outstandingRequests_.fetch_add(1, std::memory_order_relaxed);
+    // Materialize once and reuse the map for every presence check
+    // below instead of re-entering headers()/getHeader() (virtual
+    // dispatch + key copy + lowercase + materialize branch) per
+    // header. Keys are stored lowercased, matching getHeader().
+    const auto &reqHeaders = req->headers();
+    const auto headerMissingOrEmpty =
+        [&reqHeaders](std::string_view name) {
+            const auto it = reqHeaders.find(name);
+            return it == reqHeaders.end() || it->second.empty();
+        };
     for (const auto &header : headers_)
     {
         if (proxy_ && header.first == "proxy-authorization")
             continue;
-        if (req->headers().find(header.first) == req->headers().end())
+        if (reqHeaders.find(header.first) == reqHeaders.end())
         {
             req->addHeader(header.first, header.second);
         }
     }
     if (!static_cast<drogon::HttpRequestImpl *>(req.get())->passThrough())
     {
-        if (req->getHeader("connection").empty())
+        if (headerMissingOrEmpty("connection"))
             req->addHeader("connection", "Keep-Alive");
-        if (!userAgent_.empty() && req->getHeader("user-agent").empty())
+        if (!userAgent_.empty() && headerMissingOrEmpty("user-agent"))
             req->addHeader("user-agent", userAgent_);
     }
-    if (req->getHeader("host").empty())
+    if (headerMissingOrEmpty("host"))
     {
         if (proxy_)
         {
@@ -1515,15 +1533,14 @@ void HttpClientImpl::sendRequestInLoopImpl(const drogon::HttpRequestPtr &req,
         }
         else if (onDefaultPort())
         {
-            if (domain_.empty())
-                req->addHeader("host", serverAddr_.toIp());
-            else
-                req->addHeader("host", domain_);
+            req->addHeader("host",
+                           domain_.empty() ? cachedServerIp_ : domain_);
         }
         else
         {
             std::string hostHeader =
-                domain_.empty() ? serverAddr_.toIp() : domain_;
+                domain_.empty() ? cachedServerIp_ : domain_;
+            hostHeader.reserve(hostHeader.size() + 6);
             hostHeader.push_back(':');
             char portBuf[8];
             const auto portResult = std::to_chars(portBuf,
@@ -1532,18 +1549,25 @@ void HttpClientImpl::sendRequestInLoopImpl(const drogon::HttpRequestPtr &req,
             hostHeader.append(portBuf,
                               static_cast<size_t>(portResult.ptr -
                                                   portBuf));
-            req->addHeader("host", hostHeader);
+            req->addHeader("host", std::move(hostHeader));
         }
     }
 
-    const auto cookieNow = ultrantor::Date::now();
-    for (auto &cookie : validCookies_)
+    if (!validCookies_.empty())
     {
-        if ((cookie.expiresDate().microSecondsSinceEpoch() == 0 ||
-             cookie.expiresDate() > cookieNow) &&
-            (cookie.path().empty() || req->path().find(cookie.path()) == 0))
+        const auto cookieNow = ultrantor::Date::now();
+        const std::string &reqPath = req->path();
+        for (auto &cookie : validCookies_)
         {
-            req->addCookie(cookie.key(), cookie.value());
+            const std::string &cookiePath = cookie.path();
+            if ((cookie.expiresDate().microSecondsSinceEpoch() == 0 ||
+                 cookie.expiresDate() > cookieNow) &&
+                (cookiePath.empty() ||
+                 (reqPath.size() >= cookiePath.size() &&
+                  reqPath.compare(0, cookiePath.size(), cookiePath) == 0)))
+            {
+                req->addCookie(cookie.key(), cookie.value());
+            }
         }
     }
 
@@ -1559,7 +1583,7 @@ void HttpClientImpl::sendRequestInLoopImpl(const drogon::HttpRequestPtr &req,
         std::shared_ptr<drogon::http3::Http3Client> client3;
         std::string h3CacheKey;
         const std::string h3Host =
-            domain_.empty() ? serverAddr_.toIp() : domain_;
+            domain_.empty() ? cachedServerIp_ : domain_;
         const uint16_t h3Port = port();
         try
         {
@@ -1988,12 +2012,13 @@ void HttpClientImpl::dispatchRequests()
     loop_->assertInLoopThread();
     while (!requestsBuffer_.empty())
     {
-        const bool frontIsFileUpload =
-            dynamic_cast<HttpFileUploadRequest *>(
-                requestsBuffer_.front().req.get()) != nullptr;
+        // dynamic_cast is pure: short-circuiting on the HTTP/2 flag
+        // first skips the RTTI walk entirely when HTTP/2 is off
+        // (the default), with identical results.
         const bool preferHttp2 =
             http2Enabled_.load(std::memory_order_relaxed) &&
-            !frontIsFileUpload;
+            dynamic_cast<HttpFileUploadRequest *>(
+                requestsBuffer_.front().req.get()) == nullptr;
 
         auto conn = checkoutIdleConnection();
         bool fromPool = conn != nullptr;
@@ -2187,7 +2212,12 @@ void HttpClientImpl::releaseConnection(const ConnectionPtr &conn)
     dropConnection(conn);
     conn->fromPool = false;
     conn->idleSince = std::chrono::steady_clock::now();
-    conn->retainedBytes = samplePooledConnectionBytes(conn);
+    // retainedBytes only feeds the pooled-bytes cap; skip sampling
+    // when the cap is disabled (it is re-sampled on demand then).
+    conn->retainedBytes =
+        maxPooledBytes_.load(std::memory_order_relaxed) > 0
+            ? samplePooledConnectionBytes(conn)
+            : 0;
     idleConns_.push_back(conn);
     conn->tracked = true;
     auto maxTotal =
@@ -3563,7 +3593,10 @@ bool HttpClientImpl::releaseConnectionToSharedPool(
     dropConnection(conn);
     conn->fromPool = false;
     conn->idleSince = now;
-    conn->retainedBytes = samplePooledConnectionBytes(conn);
+    conn->retainedBytes =
+        maxPooledBytes_.load(std::memory_order_relaxed) > 0
+            ? samplePooledConnectionBytes(conn)
+            : 0;
     conn->tracked = true;
     conn->owner = weak_from_this();
     entries.push_back(
@@ -3922,7 +3955,7 @@ std::string HttpClientImpl::initialRedirectUrl(
 {
     RedirectUrl url;
     url.scheme = useSSL_ ? "https" : "http";
-    url.host = domain_.empty() ? serverAddr_.toIp() : domain_;
+    url.host = domain_.empty() ? cachedServerIp_ : domain_;
     std::transform(url.host.begin(),
                    url.host.end(),
                    url.host.begin(),
@@ -4563,10 +4596,24 @@ void HttpClientImpl::setPipeliningDepth(size_t depth)
     if (!loop_ || loop_->isInLoopThread())
     {
         pipeliningDepth_ = depth;
+        // Wake buffered requests a deeper pipeline can now absorb
+        // instead of waiting for the next completion event. Queued
+        // (not run in place) so a setter called from a callback
+        // synchronously inside dispatch cannot re-enter it.
+        if (loop_)
+        {
+            loop_->queueInLoop([weakPtr = weak_from_this()]() {
+                if (auto self = weakPtr.lock())
+                    self->dispatchRequests();
+            });
+        }
         return;
     }
     loop_->queueInLoop([weakPtr = weak_from_this(), depth]() {
         if (auto self = weakPtr.lock())
+        {
             self->pipeliningDepth_ = depth;
+            self->dispatchRequests();
+        }
     });
 }

@@ -515,7 +515,8 @@ void HttpRequestImpl::appendToBuffer(
         output->append("\r\n");
     }
     if (proxyAuthorization &&
-        headers_.find("proxy-authorization") == headers_.end() &&
+        headers_.find(std::string_view{"proxy-authorization"}) ==
+            headers_.end() &&
         isValidHeader("proxy-authorization", *proxyAuthorization))
     {
         output->append("proxy-authorization: ");
@@ -784,12 +785,10 @@ std::string_view HttpRequestImpl::findHeaderView(
     }
     if (alreadyLower)
     {
-        // SafeStringMap::find takes const std::string& (its unordered
-        // index is not transparent); one key construction keeps the
-        // O(1) hash lookup instead of falling back to the O(header
-        // count) case-insensitive scan below.
-        const std::string lowerKey(lowerField);
-        auto it = headers_.find(lowerKey);
+        // Heterogeneous string_view lookup: O(1) hash lookup (or a
+        // short linear scan before promotion) with no temporary
+        // std::string key construction.
+        auto it = headers_.find(lowerField);
         return it != headers_.end() ? it->second : std::string_view{};
     }
     for (auto it = headers_.begin(); it != headers_.end(); ++it)
@@ -981,7 +980,9 @@ void HttpRequestImpl::removeHeaderView(std::string_view lowerField)
 {
     if (headersMaterialized_)
     {
-        headers_.erase(std::string(lowerField));
+        auto it = headers_.find(lowerField);
+        if (it != headers_.end())
+            headers_.erase(it);
         return;
     }
     for (size_t i = 0; i < headerViews_.size(); ++i)

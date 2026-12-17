@@ -535,6 +535,10 @@ class HttpClientImpl final : public HttpClient,
     mutable std::mutex hostMutex_;
     std::shared_ptr<const std::string> hostCache_{
         std::make_shared<const std::string>()};
+    // serverAddr_.toIp() cached by refreshHostCache() (ctor / loop
+    // thread only, like domain_) so the per-request Host header
+    // path does not re-run inet_ntop + allocate per request.
+    std::string cachedServerIp_;
     std::atomic<uint16_t> cachedPort_{0};
     bool dns_{false};
     std::shared_ptr<ultrantor::Resolver> resolverPtr_;

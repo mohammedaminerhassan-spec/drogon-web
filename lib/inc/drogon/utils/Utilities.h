@@ -530,7 +530,8 @@ DROGON_EXPORT extern const size_t fixedRandomNumber;
 
 struct SafeStringHash
 {
-    size_t operator()(const std::string &str) const
+    using is_transparent = void;
+    size_t operator()(std::string_view str) const
     {
         const size_t A = 6665339;
         const size_t B = 2534641;
@@ -538,6 +539,10 @@ struct SafeStringHash
         for (char ch : str)
             h = (h * A) ^ (ch * B);
         return h;
+    }
+    size_t operator()(const std::string &str) const
+    {
+        return (*this)(std::string_view(str));
     }
 };
 }
@@ -565,9 +570,18 @@ class SafeStringMap
     {
         Entry entries[kBlockSize];
     };
+    struct TransparentStringEqual
+    {
+        using is_transparent = void;
+        bool operator()(std::string_view lhs, std::string_view rhs) const
+        {
+            return lhs == rhs;
+        }
+    };
     using Index = std::unordered_map<std::string,
                                      std::pair<Entry *, size_type>,
-                                     utils::internal::SafeStringHash>;
+                                     utils::internal::SafeStringHash,
+                                     TransparentStringEqual>;
 
   public:
     template <bool IsConst>
@@ -710,6 +724,49 @@ class SafeStringMap
     size_type count(const key_type &key) const
     {
         return findIndex(key) == npos ? 0 : 1;
+    }
+    // Heterogeneous lookup by string_view: no temporary std::string
+    // key is constructed. Constrained to string_view so that
+    // const char* / string-literal calls keep resolving to the
+    // const key_type& overloads above (a plain string_view
+    // overload would make those calls ambiguous).
+    template <typename K,
+              std::enable_if_t<std::is_same_v<std::decay_t<K>,
+                                              std::string_view>,
+                               int> = 0>
+    iterator find(const K &key)
+    {
+        const size_type idx = findIndexView(key);
+        return idx == npos ? end() : iterator{this, idx};
+    }
+    template <typename K,
+              std::enable_if_t<std::is_same_v<std::decay_t<K>,
+                                              std::string_view>,
+                               int> = 0>
+    const_iterator find(const K &key) const
+    {
+        const size_type idx = findIndexView(key);
+        return idx == npos ? end() : const_iterator{this, idx};
+    }
+    template <typename K,
+              std::enable_if_t<std::is_same_v<std::decay_t<K>,
+                                              std::string_view>,
+                               int> = 0>
+    size_type count(const K &key) const
+    {
+        return findIndexView(key) == npos ? 0 : 1;
+    }
+    bool contains(const key_type &key) const
+    {
+        return findIndex(key) != npos;
+    }
+    template <typename K,
+              std::enable_if_t<std::is_same_v<std::decay_t<K>,
+                                              std::string_view>,
+                               int> = 0>
+    bool contains(const K &key) const
+    {
+        return findIndexView(key) != npos;
     }
     mapped_type &at(const key_type &key)
     {
@@ -913,6 +970,10 @@ class SafeStringMap
         return slot;
     }
     size_type findIndex(const key_type &key) const
+    {
+        return findIndexView(key);
+    }
+    size_type findIndexView(std::string_view key) const
     {
         if (hashed_)
         {

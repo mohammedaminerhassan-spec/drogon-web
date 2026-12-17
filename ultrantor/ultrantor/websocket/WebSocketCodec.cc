@@ -304,18 +304,22 @@ void WebSocketCodec::encodeFrame(MsgBuffer &outBuf,
         header[hlen++] = static_cast<std::uint8_t>(maskKey & 0xFF);
     }
 
+    // One ensure + one hasWritten for header and payload together;
+    // masking is applied in place on the bytes just copied in, so
+    // neither the caller's payload nor the wire buffer pays an
+    // extra pass or copy.
     outBuf.ensureWritableBytes(hlen + len);
-    outBuf.append(reinterpret_cast<const char *>(header), hlen);
+    char *dst = outBuf.beginWrite();
+    std::memcpy(dst, header, hlen);
     if (len > 0)
     {
-        char *dst = outBuf.beginWrite();
-        std::memcpy(dst, payload.data(), len);
+        std::memcpy(dst + hlen, payload.data(), len);
         if (masked)
         {
-            applyMask(dst, len, maskKey);
+            applyMask(dst + hlen, len, maskKey);
         }
-        outBuf.hasWritten(len);
     }
+    outBuf.hasWritten(hlen + len);
 }
 
 }  // namespace ws

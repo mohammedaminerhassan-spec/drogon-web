@@ -130,13 +130,17 @@ class WebSocketConnectionImpl final
     bool closeReceived_{false};
     WebSocketMessageParser parser_;
     ultrantor::TimerId pingTimerId_{ultrantor::InvalidTimerId};
-    std::vector<uint32_t> masks_;
-    std::atomic<bool> usingMask_;
     static constexpr size_t kMaxPingsPerWindow = 10;
     static constexpr std::chrono::seconds kPingWindow{1};
     size_t pingCountInWindow_{0};
     std::chrono::steady_clock::time_point pingWindowStart_{};
     std::optional<std::chrono::steady_clock::time_point> awaitingPongSince_;
+    // Masking-key pool for client sends, guarded by maskMutex_. The
+    // previous spin-flag scheme fell back to one
+    // secureRandomBytes() syscall per contended message; batching
+    // under a mutex amortizes one syscall over the whole pool.
+    std::mutex maskMutex_;
+    std::vector<uint32_t> masks_;
     static constexpr size_t kMinCompressSize = 64;
     bool permessageDeflate_{false};
     // Reused across messages instead of deflateInit2/deflateEnd per
@@ -154,6 +158,9 @@ class WebSocketConnectionImpl final
     // through sendv gather. Recursive because the transport invokes
     // its high-water callback inline during send (after slices are
     // copied); a reentrant send must not deadlock on this lock.
+    // Its size is kept equal to its capacity (grown once, like
+    // deflateScratch_) so steady-state sends never pay a
+    // value-initializing resize() memset before masking.
     std::recursive_mutex maskedScratchMutex_;
     std::string maskedScratch_;
 

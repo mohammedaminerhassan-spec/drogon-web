@@ -274,8 +274,7 @@ WebSocketConnectionImpl::WebSocketConnectionImpl(
     : tcpConnectionPtr_(conn),
       localAddr_(conn->localAddr()),
       peerAddr_(conn->peerAddr()),
-      isServer_(isServer),
-      usingMask_(false)
+      isServer_(isServer)
 {
 }
 
@@ -350,38 +349,23 @@ void WebSocketConnectionImpl::sendWsData(const char *msg,
         headerLen + (masked ? 4 : 0) + static_cast<size_t>(payloadLen);
 
     const auto nextMask = [this]() -> std::optional<uint32_t> {
-        uint32_t random = 0;
-        if (!usingMask_.exchange(true, std::memory_order_acq_rel))
+        std::lock_guard<std::mutex> lock(maskMutex_);
+        if (masks_.empty())
         {
-            if (masks_.empty())
-            {
-                masks_.resize(16);
-                bool status =
-                    utils::secureRandomBytes(masks_.data(),
-                                             masks_.size() * sizeof(uint32_t));
-                if (status == false)
-                {
-                    LOG_ERROR << "Failed to generate random numbers for "
-                                 "WebSocket mask";
-                    masks_.clear();
-                    usingMask_.store(false, std::memory_order_release);
-                    return std::nullopt;
-                }
-            }
-            random = masks_.back();
-            masks_.pop_back();
-            usingMask_.store(false, std::memory_order_release);
-        }
-        else
-        {
-            bool status = utils::secureRandomBytes(&random, sizeof(random));
+            masks_.resize(16);
+            bool status =
+                utils::secureRandomBytes(masks_.data(),
+                                         masks_.size() * sizeof(uint32_t));
             if (status == false)
             {
-                LOG_ERROR
-                    << "Failed to generate random numbers for WebSocket mask";
+                LOG_ERROR << "Failed to generate random numbers for "
+                             "WebSocket mask";
+                masks_.clear();
                 return std::nullopt;
             }
         }
+        const uint32_t random = masks_.back();
+        masks_.pop_back();
         return random;
     };
     char prefix[14];
@@ -422,56 +406,61 @@ void WebSocketConnectionImpl::sendWsData(const char *msg,
         prefixLen += sizeof(maskWord);
     }
 
+    if (!masked)
+    {
+        // Gather the stack header and the caller's payload directly:
+        // sendv consumes the slices synchronously (they are written
+        // or copied into send nodes before returning), so no payload
+        // copy and no heap-allocated slice vector are needed at any
+        // size. This also drops the extra stack memcpy the <=512
+        // single-buffer path used to do for small server frames.
+        ultrantor::IoSlice slices[2];
+        slices[0] = ultrantor::IoSlice{prefix, prefixLen};
+        std::size_t sliceCount = 1;
+        if (payloadLen > 0)
+        {
+            slices[1] = ultrantor::IoSlice{payload,
+                                           static_cast<size_t>(payloadLen)};
+            sliceCount = 2;
+        }
+        tcpConnectionPtr_->sendv(slices, sliceCount);
+        return;
+    }
     if (total <= 512)
     {
         char stackBuf[512];
         std::memcpy(stackBuf, prefix, prefixLen);
-        char *out = stackBuf + prefixLen;
-        if (masked)
-        {
-            applyWebSocketMask(out,
-                               payload,
-                               static_cast<size_t>(payloadLen),
-                               maskWord,
-                               reinterpret_cast<const unsigned char *>(
-                                   prefix + prefixLen - 4));
-        }
-        else if (payloadLen > 0)
-        {
-            std::memcpy(out, payload, static_cast<size_t>(payloadLen));
-        }
+        applyWebSocketMask(stackBuf + prefixLen,
+                           payload,
+                           static_cast<size_t>(payloadLen),
+                           maskWord,
+                           reinterpret_cast<const unsigned char *>(
+                               prefix + prefixLen - 4));
         tcpConnectionPtr_->send(stackBuf, total);
-        return;
-    }
-    if (!masked)
-    {
-        std::vector<ultrantor::IoSlice> slices;
-        slices.reserve(2);
-        slices.push_back(ultrantor::IoSlice{prefix, prefixLen});
-        if (payloadLen > 0)
-        {
-            slices.push_back(
-                ultrantor::IoSlice{payload, static_cast<size_t>(payloadLen)});
-        }
-        tcpConnectionPtr_->sendv(std::move(slices));
         return;
     }
     if (!tcpConnectionPtr_->isSSLConnection())
     {
         std::lock_guard<std::recursive_mutex> lock(maskedScratchMutex_);
-        maskedScratch_.resize(static_cast<size_t>(payloadLen));
+        // Keep size == capacity (grown once, like deflateScratch_):
+        // resize(payloadLen) here would value-initialize the whole
+        // payload with a memset that the mask pass then overwrites.
+        if (maskedScratch_.capacity() < static_cast<size_t>(payloadLen))
+        {
+            maskedScratch_.reserve(static_cast<size_t>(payloadLen));
+            maskedScratch_.resize(maskedScratch_.capacity());
+        }
         applyWebSocketMask(maskedScratch_.data(),
                            payload,
                            static_cast<size_t>(payloadLen),
                            maskWord,
                            reinterpret_cast<const unsigned char *>(
                                prefix + prefixLen - 4));
-        std::vector<ultrantor::IoSlice> slices;
-        slices.reserve(2);
-        slices.push_back(ultrantor::IoSlice{prefix, prefixLen});
-        slices.push_back(
-            ultrantor::IoSlice{maskedScratch_.data(), maskedScratch_.size()});
-        tcpConnectionPtr_->sendv(std::move(slices));
+        ultrantor::IoSlice slices[2] = {
+            ultrantor::IoSlice{prefix, prefixLen},
+            ultrantor::IoSlice{maskedScratch_.data(),
+                               static_cast<size_t>(payloadLen)}};
+        tcpConnectionPtr_->sendv(slices, 2);
         return;
     }
     std::string frame;
@@ -589,8 +578,9 @@ bool WebSocketMessageParser::parse(ultrantor::MsgBuffer *buffer, bool isServer)
     gotAll_ = false;
     while (buffer->readableBytes() >= 2)
     {
+        const char *hdr = buffer->peek();
         const unsigned char firstByte =
-            static_cast<unsigned char>((*buffer)[0]);
+            static_cast<unsigned char>(hdr[0]);
         const bool rsv1 = (firstByte & 0x40) != 0;
         if ((firstByte & 0x30) != 0)
         {
@@ -603,7 +593,7 @@ bool WebSocketMessageParser::parse(ultrantor::MsgBuffer *buffer, bool isServer)
                          "not negotiated";
             return false;
         }
-        unsigned char opcode = (*buffer)[0] & 0x0f;
+        unsigned char opcode = firstByte & 0x0f;
         bool isControlFrame = false;
         WebSocketMessageType frameType = WebSocketMessageType::Unknown;
         switch (opcode)
@@ -653,13 +643,13 @@ bool WebSocketMessageParser::parse(ultrantor::MsgBuffer *buffer, bool isServer)
             return false;
         }
 
-        bool isFin = (((*buffer)[0] & 0x80) == 0x80);
+        bool isFin = ((firstByte & 0x80) != 0);
         if (!isFin && isControlFrame)
         {
             LOG_ERROR << "Bad frame: all control frames MUST NOT be fragmented";
             return false;
         }
-        auto secondByte = (*buffer)[1];
+        auto secondByte = hdr[1];
         size_t length = secondByte & 127;
         int isMasked = (secondByte & 0x80);
         if (isMasked != 0)
@@ -701,8 +691,8 @@ bool WebSocketMessageParser::parse(ultrantor::MsgBuffer *buffer, bool isServer)
             }
             if (indexFirstMask == 4)
             {
-                length = (unsigned char)(*buffer)[2];
-                length = (length << 8) + (unsigned char)(*buffer)[3];
+                length = (unsigned char)hdr[2];
+                length = (length << 8) + (unsigned char)hdr[3];
             }
             else if (indexFirstMask == 10)
             {
@@ -715,7 +705,7 @@ bool WebSocketMessageParser::parse(ultrantor::MsgBuffer *buffer, bool isServer)
                             << "Payload length too large to handle safely";
                         return false;
                     }
-                    length = (length << 8) + (unsigned char)(*buffer)[i];
+                    length = (length << 8) + (unsigned char)hdr[i];
                 }
             }
             else
@@ -753,25 +743,70 @@ bool WebSocketMessageParser::parse(ultrantor::MsgBuffer *buffer, bool isServer)
             payload.clear();
         }
         auto rawData = buffer->peek() + headerLen;
+        const auto oldLen = payload.length();
+        const size_t needed = oldLen + length;
+        if (payload.capacity() < needed)
+        {
+            // Grow geometrically (1.5x) so a fragmented message does
+            // not reallocate and re-copy its prefix on every
+            // fragment; a first frame (oldLen == 0, capacity possibly
+            // retained from an earlier swap) reserves exactly what
+            // it needs when that is larger.
+            const size_t cap = payload.capacity();
+            const size_t grown = cap + cap / 2;
+            payload.reserve(grown > needed ? grown : needed);
+        }
         if (isMasked != 0)
         {
             auto masks = buffer->peek() + indexFirstMask;
-            auto oldLen = payload.length();
-            if (payload.capacity() < oldLen + length)
-                payload.reserve(oldLen + length);
-            payload.resize(oldLen + length);
             const uint32_t maskWord = load32(masks);
-            char *out = payload.data() + oldLen;
-            applyWebSocketMask(out,
-                               rawData,
-                               length,
-                               maskWord,
-                               reinterpret_cast<const unsigned char *>(masks));
+            if (oldLen == 0)
+            {
+                // resize(length) would value-initialize the fresh
+                // bytes (a memset pass) right before the mask
+                // overwrites every one of them. Write the masked
+                // payload directly into its final home instead.
+#if defined(__cpp_lib_string_resize_and_overwrite) && \
+    __cpp_lib_string_resize_and_overwrite >= 202110L
+                payload.resize_and_overwrite(
+                    length,
+                    [rawData, length, maskWord, masks](
+                        char *p, std::size_t) noexcept {
+                        applyWebSocketMask(
+                            p,
+                            rawData,
+                            length,
+                            maskWord,
+                            reinterpret_cast<const unsigned char *>(masks));
+                        return length;
+                    });
+#else
+                payload.resize(length);
+                applyWebSocketMask(
+                    payload.data(),
+                    rawData,
+                    length,
+                    maskWord,
+                    reinterpret_cast<const unsigned char *>(masks));
+#endif
+            }
+            else
+            {
+                // Fragment continuation: append has no
+                // value-initialization pass; unmask in place in the
+                // just-appended region (the SIMD/scalar loops are
+                // safe with out == in).
+                payload.append(rawData, length);
+                applyWebSocketMask(payload.data() + oldLen,
+                                   payload.data() + oldLen,
+                                   length,
+                                   maskWord,
+                                   reinterpret_cast<const unsigned char *>(
+                                       masks));
+            }
         }
         else
         {
-            if (payload.capacity() < payload.length() + length)
-                payload.reserve(payload.length() + length);
             payload.append(rawData, length);
         }
         buffer->retrieve(headerLen + length);
