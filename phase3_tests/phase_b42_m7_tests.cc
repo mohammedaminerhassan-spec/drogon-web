@@ -386,12 +386,15 @@ struct M7TestModel
     inline static const std::string primaryKeyName{"id"};
     inline static const std::string tableName{"tm3"};
     // Mapper.h mentions T::primaryKeyName only in unevaluated contexts
-    // (decltype default template arguments), so the member is never
-    // odr-used by the exercised paths; this one reference binding
-    // odr-uses it (keeping -Wunneeded-internal-declaration quiet under
-    // clang) without the address-of that gcc -Waddress rejects.
-    [[maybe_unused]] static const std::string &kPrimaryKeyNameRef =
-        primaryKeyName;
+    // (decltype default template arguments), so nothing odr-uses the
+    // member (which tripped -Wunneeded-internal-declaration). This
+    // accessor odr-uses it; as an implicitly-inline member function it
+    // never warns as unused, and returning a reference avoids the gcc
+    // -Waddress "address will never be NULL" that an address-of hits.
+    static const std::string &primaryKeyNameRef()
+    {
+        return primaryKeyName;
+    }
     int id{0};
     std::string name;
     explicit M7TestModel(const Row &row)
