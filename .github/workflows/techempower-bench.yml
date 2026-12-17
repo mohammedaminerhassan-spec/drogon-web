@@ -35,14 +35,15 @@ jobs:
 
       - name: Configure Release build (Clang + LLVM libc++ + ThinLTO)
         run: |
-          cmake -S . -B build -G Ninja \
+          if ! cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_CXX_STANDARD=20 \
-            -DCMAKE_CXX_FLAGS="-stdlib=libc++ -O3 -march=native -flto=thin -DNDEBUG" \
-            -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld -stdlib=libc++ -flto=thin" \
-            -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld -stdlib=libc++ -flto=thin" \
+            -DCMAKE_CXX_FLAGS="-stdlib=libc++" \
+            -DCMAKE_CXX_FLAGS_RELEASE="-O3 -march=native -flto=thin -DNDEBUG" \
+            -DCMAKE_EXE_LINKER_FLAGS_RELEASE="-fuse-ld=lld -flto=thin" \
+            -DCMAKE_SHARED_LINKER_FLAGS_RELEASE="-fuse-ld=lld -flto=thin" \
             -DBUILD_SHARED_LIBS=OFF \
             -DBUILD_POSTGRESQL=OFF \
             -DBUILD_MYSQL=OFF \
@@ -50,7 +51,10 @@ jobs:
             -DBUILD_GRPC=OFF \
             -DDROGON_BUILD_BENCHMARKS=ON \
             -DBUILD_EXAMPLES=OFF \
-            -DBUILD_CTL=OFF
+            -DBUILD_CTL=OFF; then
+            cat build/CMakeFiles/CMakeConfigureLog.yaml 2>/dev/null | tail -n 80 || true
+            exit 1
+          fi
 
       - name: Build tfb_server and drogon_bench
         run: |
