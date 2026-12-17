@@ -85,12 +85,14 @@ static void kafkaFlushWorkerTests()
         auto &executor = drogon::nosql::sharedBoundedExecutor();
         std::atomic<bool> release{false};
         std::atomic<int> started{0};
+        std::atomic<int> finished{0};
         const size_t workers = executor.workerCount();
         for (size_t i = 0; i < workers; ++i)
         {
             CHECK(executor.trySubmit([&]() {
                 started.fetch_add(1);
                 waitFor([&]() { return release.load(); }, 30000);
+                finished.fetch_add(1);
             }));
         }
         CHECK(waitFor([&]() { return started.load() ==
@@ -106,7 +108,17 @@ static void kafkaFlushWorkerTests()
         producer->flushAsync([&flushed](int) { flushed.fetch_add(1); });
         CHECK(waitFor([&]() { return flushed.load() == 1; }, 10000));
         release.store(true);
-        CHECK(waitFor([&]() { return executor.queuedCount() == 0; }, 10000));
+        // queuedCount()==0 alone is NOT enough: it only proves the
+        // tasks were dequeued, not that they finished. The saturation
+        // lambdas capture started/release/finished by reference, so
+        // the scope must not exit until every one of them RETURNED
+        // (ASan stack-use-after-scope caught exactly this race).
+        CHECK(waitFor(
+            [&]() {
+                return finished.load() == static_cast<int>(workers) &&
+                       executor.queuedCount() == 0;
+            },
+            10000));
     }
 
     // 3. Destructor while flushes are pending: no hang, and every caller
