@@ -477,7 +477,12 @@ void IoUringPoller::resetAfterFork()
                 markDirty(channel);
         }
     }
-    if (initRing())
+    // initRing() does not set ringValid_ itself (the constructor
+    // assigns it); omitting the assignment here left poll() taking
+    // the invalid-ring sleep path forever in the fork child, so no
+    // timer ever fired (fork tests b42_m1/ub10 under io_uring).
+    ringValid_ = initRing();
+    if (ringValid_)
     {
         probeFeatures();
         tryRegisterRingFd();
