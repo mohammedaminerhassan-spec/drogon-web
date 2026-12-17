@@ -30,6 +30,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build clang lld libc++-dev libc++abi-dev \
             libsqlite3-dev libssl-dev zlib1g-dev libc-ares-dev uuid-dev \
+            libargon2-dev libnghttp2-dev libbrotli-dev libzstd-dev \
             wrk curl
 
       - name: Configure Release build (Clang + LLVM libc++ + ThinLTO)
@@ -40,8 +41,8 @@ jobs:
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_CXX_STANDARD=20 \
             -DCMAKE_CXX_FLAGS="-stdlib=libc++ -O3 -march=native -flto=thin -DNDEBUG" \
-            -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld -stdlib=libc++ -lc++abi -flto=thin" \
-            -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld -stdlib=libc++ -lc++abi -flto=thin" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld -stdlib=libc++ -flto=thin" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld -stdlib=libc++ -flto=thin" \
             -DBUILD_SHARED_LIBS=OFF \
             -DBUILD_POSTGRESQL=OFF \
             -DBUILD_MYSQL=OFF \
