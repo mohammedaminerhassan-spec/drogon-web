@@ -1,17 +1,18 @@
 # drogon-web — Test and Benchmark Results Record
 
 Last updated: 2026-12-17
-Code tip: `06c62d6` (pushed to `main` together with this record).
-Earlier records below (`62a694b`, `c93fe92`).
+Code tip: `584c97c` (pushed to `main` together with this record).
+Earlier records below (`06c62d6`, `62a694b`, `c93fe92`).
 CI runs: **50082551610** — first fully green run of the repair series
 (every build job compiles the whole framework + tests + drogon_bench +
 drogon_ctl with `-Wall -Wextra -Werror` and zero warning lines; all 29
 test suites pass in the Linux Release, ASan/UBSan and io_uring jobs;
-FULL drogon_bench green with errors=0) — and **50085579059**, the
-scaled-up (3x workloads, ~5.4M operations) FULL benchmark run recorded
-below, also fully green.
+FULL drogon_bench green with errors=0) — **50085579059**, the scaled-up
+(3x workloads, ~5.4M operations) FULL benchmark run — and **50128255463**
+(the same scaled recipes after the hot-path allocation/copy removal
+audits, also fully green with errors=0; see the perf section below).
 
-## Current state (commit `06c62d6`, runs 50082551610 + 50085579059)
+## Current state (commit `584c97c`, runs 50082551610 + 50085579059 + 50128255463)
 
 ### Build: green, zero warnings
 
@@ -48,13 +49,24 @@ WebSocket messages, 300k SQLite ops, 150k Redis ops). Indicative only
 | Redis SET (sync) | 17,640 ops/s | - | - | 0 |
 | Redis GET (sync, all matched) | 17,104 ops/s | - | - | 0 |
 
-Server process after load: VmRSS 54.7 MB, VmHWM 58.4 MB, CPU ticks
-utime 1081 + stime 2358 (HZ=100). Honest reading: this sample drew a
-fast, lightly loaded runner (throughputs ~2-3x the previous sample on
-the same code) — exactly the shared-runner variance documented below.
-No improvement claim is made from single samples; the meaningful exits
-of this series are structural (zero-warning build, 29/29 suites, the
-library bugs fixed along the way).
+### Hot-path audits (run 50128255463 vs 50085579059, same 3x recipes)
+
+Three parallel audits removed per-request/per-message allocations and
+copies from the hot paths (SafeStringMap transparent lookup, single
+header materialization per client send, stack IoSlice gather for
+unmasked WebSocket frames, resize_and_overwrite receive, batch mask
+pool, etc.). The code is structurally leaner (fewer heap operations
+per request/message), but the shared-runner measurement cannot prove
+a throughput delta: the two samples sit inside each other's noise
+band (±30-40% run-to-run variance, see the historical table below),
+and single-run deltas under 20% are not regression or improvement
+evidence. Server RSS held steady (54.3 MB vs 54.7 MB). The real
+benefit will show on dedicated hardware under production-shaped load,
+not on this noisy shared runner; the audits remain correct and are
+kept.
+
+Server process after load (run 50128255463): VmRSS 54.3 MB, VmHWM
+58.6 MB, CPU ticks utime 1128 + stime 2700 (HZ=100).
 
 ### Tests: 29/29 suites pass in every test job
 
