@@ -35,7 +35,7 @@ class EpollPoller : public Poller
 
   private:
 #if defined __linux__ || defined _WIN32
-    static const int kInitEventListSize = 16;
+    static const int kInitEventListSize = 256;
     static constexpr size_t kMaxEventListSize = 4096;
 #ifdef _WIN32
     void *epollfd_;

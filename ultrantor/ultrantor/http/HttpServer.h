@@ -2,6 +2,7 @@
 
 #include <ultrantor/exports.h>
 #include <ultrantor/http/HttpParser.h>
+#include <ultrantor/http/RadixRouter.h>
 #include <ultrantor/net/TcpServer.h>
 #include <ultrantor/utils/MsgBuffer.h>
 #include <ultrantor/utils/NonCopyable.h>
@@ -18,8 +19,10 @@ namespace http
 class ULTRANTOR_EXPORT HttpResponseWriter : NonCopyable
 {
   public:
-    explicit HttpResponseWriter(MsgBuffer &outBuf, bool keepAlive) noexcept
-        : outBuf_(outBuf), keepAlive_(keepAlive)
+    explicit HttpResponseWriter(MsgBuffer &outBuf,
+                                bool keepAlive,
+                                bool includeDate = false) noexcept
+        : outBuf_(outBuf), keepAlive_(keepAlive), includeDate_(includeDate)
     {
     }
 
@@ -53,6 +56,7 @@ class ULTRANTOR_EXPORT HttpResponseWriter : NonCopyable
 
     MsgBuffer &outBuf_;
     bool keepAlive_{true};
+    bool includeDate_{false};
     bool statusWritten_{false};
     bool sent_{false};
 };
@@ -77,6 +81,10 @@ class ULTRANTOR_EXPORT HttpServer : NonCopyable
     void setThreadPerCoreAffinity(bool enable);
     void setReusePortAcceptors(bool enable);
     void setZeroCopyEnabled(bool enable);
+    void setDateHeaderEnabled(bool enable) noexcept
+    {
+        includeDate_ = enable;
+    }
     void setIdleTimeout(std::size_t seconds);
     void setParserLimits(HttpParserLimits limits);
     void enableSSL(TLSPolicyPtr policy);
@@ -84,6 +92,11 @@ class ULTRANTOR_EXPORT HttpServer : NonCopyable
     void setHandler(HttpHandler handler)
     {
         handler_ = std::move(handler);
+    }
+
+    void route(HttpMethod method, std::string_view path, HttpHandler handler)
+    {
+        router_.addRoute(method, path, std::move(handler));
     }
 
     void start();
@@ -98,10 +111,12 @@ class ULTRANTOR_EXPORT HttpServer : NonCopyable
     struct ConnContext
     {
         explicit ConnContext(HttpParserLimits limits)
-            : parser(limits), outBuf(8192)
+            : parser(limits), outBuf(16384)
         {
         }
         HttpRequestParser parser;
+        HttpRequestView req;
+        RadixRouter::MatchResult routeMatch;
         MsgBuffer outBuf;
     };
 
@@ -110,7 +125,9 @@ class ULTRANTOR_EXPORT HttpServer : NonCopyable
 
     TcpServer tcpServer_;
     HttpHandler handler_;
+    RadixRouter router_;
     HttpParserLimits limits_;
+    bool includeDate_{false};
 };
 
 }  // namespace http

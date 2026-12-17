@@ -30,6 +30,12 @@ HttpClient::HttpClient(EventLoop *loop,
 
 HttpClient::~HttpClient()
 {
+    if (deadlineTimerId_ != InvalidTimerId && loop_ != nullptr &&
+        loop_->isInLoopThread())
+    {
+        loop_->invalidateTimer(deadlineTimerId_);
+        deadlineTimerId_ = InvalidTimerId;
+    }
     if (tcpClient_)
     {
         tcpClient_->stop();
@@ -53,6 +59,118 @@ void HttpClient::sendRequest(HttpClientRequest req, HttpClientCallback cb)
     }
 }
 
+void HttpClient::sendRequestView(std::string_view method,
+                                 std::string_view path,
+                                 std::string_view host,
+                                 const HttpHeaderView *headers,
+                                 std::size_t headerCount,
+                                 std::string_view body,
+                                 bool keepAlive,
+                                 double timeoutSeconds,
+                                 HttpClientCallback cb)
+{
+    if (loop_->isInLoopThread())
+    {
+        sendRequestViewInLoop(method,
+                              path,
+                              host,
+                              headers,
+                              headerCount,
+                              body,
+                              keepAlive,
+                              timeoutSeconds,
+                              std::move(cb));
+        return;
+    }
+    HttpClientRequest req;
+    req.method.assign(method);
+    req.path.assign(path);
+    req.host.assign(host);
+    req.headers.reserve(headerCount);
+    for (std::size_t i = 0; i < headerCount; ++i)
+    {
+        req.headers.emplace_back(std::string{headers[i].name},
+                                 std::string{headers[i].value});
+    }
+    req.body.assign(body);
+    req.keepAlive = keepAlive;
+    req.timeoutSeconds = timeoutSeconds;
+    sendRequest(std::move(req), std::move(cb));
+}
+
+void HttpClient::sendRequestViewInLoop(std::string_view method,
+                                       std::string_view path,
+                                       std::string_view host,
+                                       const HttpHeaderView *headers,
+                                       std::size_t headerCount,
+                                       std::string_view body,
+                                       bool keepAlive,
+                                       double timeoutSeconds,
+                                       HttpClientCallback cb)
+{
+    loop_->assertInLoopThread();
+    if (pending_.size() >= maxPending_)
+    {
+        if (cb)
+            cb(ClientError::kConnectionFailed, nullptr);
+        return;
+    }
+
+    const bool wasEmpty = pending_.empty();
+    const bool canSendNow =
+        conn_ && conn_->connected() && (wasEmpty || pipeliningEnabled_);
+
+    PendingRequest item;
+    item.headMethod = (method == "HEAD");
+    item.cb = std::move(cb);
+    if (timeoutSeconds > 0.0)
+    {
+        item.hasDeadline = true;
+        item.deadline =
+            std::chrono::steady_clock::now() +
+            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::duration<double>(timeoutSeconds));
+    }
+
+    if (canSendNow)
+    {
+        sendBuf_.retrieveAll();
+        serializeRequestView(
+            method, path, host, headers, headerCount, body, keepAlive, sendBuf_);
+        conn_->send(sendBuf_.peek(), sendBuf_.readableBytes());
+        sendBuf_.retrieveAll();
+        item.sent = true;
+        pending_.push_back(std::move(item));
+    }
+    else
+    {
+        HttpClientRequest req;
+        req.method.assign(method);
+        req.path.assign(path);
+        req.host.assign(host);
+        req.headers.reserve(headerCount);
+        for (std::size_t i = 0; i < headerCount; ++i)
+        {
+            req.headers.emplace_back(std::string{headers[i].name},
+                                     std::string{headers[i].value});
+        }
+        req.body.assign(body);
+        req.keepAlive = keepAlive;
+        req.timeoutSeconds = timeoutSeconds;
+        item.deferredReq = std::move(req);
+        pending_.push_back(std::move(item));
+        if (!conn_ && !connecting_)
+        {
+            connectInLoop();
+        }
+    }
+
+    if (pending_.back().hasDeadline && deadlineTimerId_ == InvalidTimerId)
+    {
+        scheduleDeadlineTimer();
+    }
+}
+
 void HttpClient::sendRequestInLoop(HttpClientRequest req,
                                    HttpClientCallback cb)
 {
@@ -64,53 +182,44 @@ void HttpClient::sendRequestInLoop(HttpClientRequest req,
         return;
     }
 
-    auto item = std::make_shared<PendingRequest>();
-    item->headMethod = (req.method == "HEAD");
-    item->req = std::move(req);
-    item->cb = std::move(cb);
+    const bool wasEmpty = pending_.empty();
+    const bool canSendNow =
+        conn_ && conn_->connected() && (wasEmpty || pipeliningEnabled_);
 
-    if (item->req.timeoutSeconds > 0.0)
+    PendingRequest item;
+    item.headMethod = (req.method == "HEAD");
+    item.cb = std::move(cb);
+    if (req.timeoutSeconds > 0.0)
     {
-        std::weak_ptr<HttpClient> weakSelf = shared_from_this();
-        std::weak_ptr<PendingRequest> weakItem = item;
-        item->timerId = loop_->runAfter(
-            item->req.timeoutSeconds, [weakSelf, weakItem]() {
-                auto self = weakSelf.lock();
-                auto p = weakItem.lock();
-                if (!self || !p || p->completed)
-                    return;
-                p->completed = true;
-                auto cbMoved = std::move(p->cb);
-                for (auto it = self->pending_.begin();
-                     it != self->pending_.end();
-                     ++it)
-                {
-                    if (*it == p)
-                    {
-                        self->pending_.erase(it);
-                        break;
-                    }
-                }
-                if (cbMoved)
-                    cbMoved(ClientError::kTimeout, nullptr);
-                if (self->conn_ && self->conn_->connected())
-                    self->conn_->forceClose();
-            });
+        item.hasDeadline = true;
+        item.deadline =
+            std::chrono::steady_clock::now() +
+            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::duration<double>(req.timeoutSeconds));
     }
 
-    const bool wasEmpty = pending_.empty();
-    pending_.push_back(item);
-
-    if (conn_ && conn_->connected())
+    if (canSendNow)
     {
-        if (wasEmpty)
+        sendBuf_.retrieveAll();
+        serializeRequest(req, sendBuf_);
+        conn_->send(sendBuf_.peek(), sendBuf_.readableBytes());
+        sendBuf_.retrieveAll();
+        item.sent = true;
+        pending_.push_back(std::move(item));
+    }
+    else
+    {
+        item.deferredReq = std::move(req);
+        pending_.push_back(std::move(item));
+        if (!conn_ && !connecting_)
         {
-            dispatchNextInLoop();
+            connectInLoop();
         }
     }
-    else if (!connecting_)
+
+    if (pending_.back().hasDeadline && deadlineTimerId_ == InvalidTimerId)
     {
-        connectInLoop();
+        scheduleDeadlineTimer();
     }
 }
 
@@ -149,10 +258,52 @@ void HttpClient::connectInLoop()
     tcpClient_->connect();
 }
 
+void HttpClient::serializeRequestView(std::string_view method,
+                                      std::string_view path,
+                                      std::string_view host,
+                                      const HttpHeaderView *headers,
+                                      std::size_t headerCount,
+                                      std::string_view body,
+                                      bool keepAlive,
+                                      MsgBuffer &out) const
+{
+    out.append(method);
+    out.append(" ", 1);
+    out.append(path.empty() ? std::string_view("/") : path);
+    out.append(" HTTP/1.1\r\nHost: ", 17);
+    out.append(host.empty() ? std::string_view(defaultHost_) : host);
+    out.append("\r\n", 2);
+
+    for (std::size_t i = 0; i < headerCount; ++i)
+    {
+        out.append(headers[i].name);
+        out.append(": ", 2);
+        out.append(headers[i].value);
+        out.append("\r\n", 2);
+    }
+
+    if (!body.empty() || method == "POST" || method == "PUT" ||
+        method == "PATCH")
+    {
+        out.append("Content-Length: ", 16);
+        char tmp[32];
+        auto res = std::to_chars(tmp, tmp + sizeof(tmp), body.size());
+        out.append(tmp, static_cast<std::size_t>(res.ptr - tmp));
+        out.append("\r\n", 2);
+    }
+
+    if (keepAlive)
+        out.append("Connection: keep-alive\r\n\r\n", 26);
+    else
+        out.append("Connection: close\r\n\r\n", 21);
+
+    if (!body.empty())
+        out.append(body);
+}
+
 void HttpClient::serializeRequest(const HttpClientRequest &req,
                                   MsgBuffer &out) const
 {
-    out.retrieveAll();
     out.append(req.method);
     out.append(" ", 1);
     out.append(req.path.empty() ? std::string_view("/") : std::string_view(req.path));
@@ -192,8 +343,34 @@ void HttpClient::dispatchNextInLoop()
 {
     if (!conn_ || !conn_->connected() || pending_.empty())
         return;
-    const auto &front = pending_.front();
-    serializeRequest(front->req, sendBuf_);
+    if (pipeliningEnabled_)
+    {
+        sendBuf_.retrieveAll();
+        bool anyToSend = false;
+        for (auto &item : pending_)
+        {
+            if (item.sent || !item.deferredReq.has_value())
+                continue;
+            serializeRequest(*item.deferredReq, sendBuf_);
+            item.deferredReq.reset();
+            item.sent = true;
+            anyToSend = true;
+        }
+        if (anyToSend && sendBuf_.readableBytes() > 0)
+        {
+            conn_->send(sendBuf_.peek(), sendBuf_.readableBytes());
+            sendBuf_.retrieveAll();
+        }
+        return;
+    }
+
+    auto &front = pending_.front();
+    if (front.sent || !front.deferredReq.has_value())
+        return;
+    sendBuf_.retrieveAll();
+    serializeRequest(*front.deferredReq, sendBuf_);
+    front.deferredReq.reset();
+    front.sent = true;
     conn_->send(sendBuf_.peek(), sendBuf_.readableBytes());
     sendBuf_.retrieveAll();
 }
@@ -220,13 +397,12 @@ void HttpClient::onConnection(const TcpConnectionPtr &conn)
 void HttpClient::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf)
 {
     loop_->assertInLoopThread();
-    HttpResponseView resp;
     while (!pending_.empty() && buf->readableBytes() > 0)
     {
-        auto front = pending_.front();
+        const bool headMethod = pending_.front().headMethod;
         std::size_t consumed = 0;
         const ParseStatus st =
-            parser_.parse(*buf, resp, consumed, front->headMethod);
+            parser_.parse(*buf, resp_, consumed, headMethod);
         if (st == ParseStatus::kIncomplete)
             break;
         if (st == ParseStatus::kError)
@@ -238,43 +414,105 @@ void HttpClient::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf)
         }
 
         buf->retrieve(consumed);
+        auto cb = std::move(pending_.front().cb);
         pending_.pop_front();
-        if (front->timerId != InvalidTimerId)
-            loop_->invalidateTimer(front->timerId);
 
-        if (!front->completed)
-        {
-            front->completed = true;
-            if (front->cb)
-                front->cb(ClientError::kOk, &resp);
-        }
+        if (cb)
+            cb(ClientError::kOk, &resp_);
 
-        if (!resp.keepAlive)
+        if (!resp_.keepAlive)
         {
             conn->shutdown();
             return;
         }
-        if (!pending_.empty())
+        if (!pending_.empty() && !pending_.front().sent)
         {
             dispatchNextInLoop();
         }
     }
+    if (pending_.empty() && deadlineTimerId_ != InvalidTimerId)
+    {
+        loop_->invalidateTimer(deadlineTimerId_);
+        deadlineTimerId_ = InvalidTimerId;
+    }
+}
+
+void HttpClient::scheduleDeadlineTimer()
+{
+    loop_->assertInLoopThread();
+    if (deadlineTimerId_ != InvalidTimerId)
+    {
+        loop_->invalidateTimer(deadlineTimerId_);
+        deadlineTimerId_ = InvalidTimerId;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    bool found = false;
+    std::chrono::steady_clock::time_point earliest{};
+    for (const auto &item : pending_)
+    {
+        if (!item.hasDeadline)
+            continue;
+        if (!found || item.deadline < earliest)
+        {
+            earliest = item.deadline;
+            found = true;
+        }
+    }
+    if (!found)
+        return;
+
+    double delaySec =
+        std::chrono::duration<double>(earliest - now).count();
+    if (delaySec < 0.001)
+        delaySec = 0.001;
+    std::weak_ptr<HttpClient> weakSelf = shared_from_this();
+    deadlineTimerId_ = loop_->runAfter(delaySec, [weakSelf]() {
+        if (auto self = weakSelf.lock())
+        {
+            self->deadlineTimerId_ = InvalidTimerId;
+            self->onDeadlineTimer();
+        }
+    });
+}
+
+void HttpClient::onDeadlineTimer()
+{
+    loop_->assertInLoopThread();
+    if (pending_.empty())
+        return;
+    const auto now = std::chrono::steady_clock::now();
+    bool timedOut = false;
+    for (const auto &item : pending_)
+    {
+        if (item.hasDeadline && item.deadline <= now)
+        {
+            timedOut = true;
+            break;
+        }
+    }
+    if (timedOut)
+    {
+        failAllPending(ClientError::kTimeout);
+        if (conn_ && conn_->connected())
+            conn_->forceClose();
+        return;
+    }
+    scheduleDeadlineTimer();
 }
 
 void HttpClient::failAllPending(ClientError err)
 {
+    if (deadlineTimerId_ != InvalidTimerId)
+    {
+        loop_->invalidateTimer(deadlineTimerId_);
+        deadlineTimerId_ = InvalidTimerId;
+    }
     while (!pending_.empty())
     {
-        auto item = pending_.front();
+        auto cb = std::move(pending_.front().cb);
         pending_.pop_front();
-        if (item->timerId != InvalidTimerId)
-            loop_->invalidateTimer(item->timerId);
-        if (!item->completed)
-        {
-            item->completed = true;
-            if (item->cb)
-                item->cb(err, nullptr);
-        }
+        if (cb)
+            cb(err, nullptr);
     }
 }
 

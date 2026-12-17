@@ -1,5 +1,7 @@
 #include <ultrantor/http/HttpServer.h>
 #include <charconv>
+#include <cstring>
+#include <ctime>
 
 namespace ultrantor
 {
@@ -8,22 +10,35 @@ namespace http
 namespace
 {
 
-std::string_view fastStatusLine(int code) noexcept
+// Pre-baked HTTP/1.1 status lines (adapted from Cinatra's response_cv.hpp).
+constexpr std::string_view fastStatusLine(int code) noexcept
 {
     switch (code)
     {
+        case 100:
+            return "HTTP/1.1 100 Continue\r\n";
+        case 101:
+            return "HTTP/1.1 101 Switching Protocols\r\n";
         case 200:
             return "HTTP/1.1 200 OK\r\n";
         case 201:
             return "HTTP/1.1 201 Created\r\n";
+        case 202:
+            return "HTTP/1.1 202 Accepted\r\n";
         case 204:
             return "HTTP/1.1 204 No Content\r\n";
+        case 206:
+            return "HTTP/1.1 206 Partial Content\r\n";
         case 301:
             return "HTTP/1.1 301 Moved Permanently\r\n";
         case 302:
             return "HTTP/1.1 302 Found\r\n";
         case 304:
             return "HTTP/1.1 304 Not Modified\r\n";
+        case 307:
+            return "HTTP/1.1 307 Temporary Redirect\r\n";
+        case 308:
+            return "HTTP/1.1 308 Permanent Redirect\r\n";
         case 400:
             return "HTTP/1.1 400 Bad Request\r\n";
         case 401:
@@ -34,19 +49,59 @@ std::string_view fastStatusLine(int code) noexcept
             return "HTTP/1.1 404 Not Found\r\n";
         case 405:
             return "HTTP/1.1 405 Method Not Allowed\r\n";
+        case 408:
+            return "HTTP/1.1 408 Request Timeout\r\n";
+        case 409:
+            return "HTTP/1.1 409 Conflict\r\n";
         case 413:
             return "HTTP/1.1 413 Payload Too Large\r\n";
+        case 415:
+            return "HTTP/1.1 415 Unsupported Media Type\r\n";
+        case 422:
+            return "HTTP/1.1 422 Unprocessable Entity\r\n";
         case 429:
             return "HTTP/1.1 429 Too Many Requests\r\n";
         case 500:
             return "HTTP/1.1 500 Internal Server Error\r\n";
+        case 501:
+            return "HTTP/1.1 501 Not Implemented\r\n";
         case 502:
             return "HTTP/1.1 502 Bad Gateway\r\n";
         case 503:
             return "HTTP/1.1 503 Service Unavailable\r\n";
+        case 504:
+            return "HTTP/1.1 504 Gateway Timeout\r\n";
         default:
             return {};
     }
+}
+
+// Thread-local 1-second cached RFC 7231 Date header line (Cinatra/userver
+// pattern: zero allocations, formatted at most once per second per thread).
+std::string_view cachedHttpDateHeader() noexcept
+{
+    struct Cache
+    {
+        std::time_t lastSec{0};
+        char buf[40]{};
+        std::size_t len{0};
+    };
+    thread_local Cache cache;
+    const std::time_t now = std::time(nullptr);
+    if (now != cache.lastSec || cache.len == 0)
+    {
+        cache.lastSec = now;
+        std::tm tmUtc{};
+#ifdef _WIN32
+        gmtime_s(&tmUtc, &now);
+#else
+        gmtime_r(&now, &tmUtc);
+#endif
+        const std::size_t n = std::strftime(
+            cache.buf, sizeof(cache.buf), "Date: %a, %d %b %Y %H:%M:%S GMT\r\n", &tmUtc);
+        cache.len = n;
+    }
+    return std::string_view(cache.buf, cache.len);
 }
 
 inline void appendUint(MsgBuffer &buf, std::size_t val)
@@ -104,16 +159,23 @@ void HttpResponseWriter::send(std::string_view body)
         return;
     sent_ = true;
     ensureStatusWritten(200);
-    outBuf_.append("Content-Length: ", 16);
-    appendUint(outBuf_, body.size());
+    // Format Content-Length + Connection + CRLF in one stack buffer to avoid
+    // multiple MsgBuffer::append calls and ensureWritableBytes checks.
+    char tail[96];
+    std::memcpy(tail, "Content-Length: ", 16);
+    auto res = std::to_chars(tail + 16, tail + 40, body.size());
+    std::size_t pos = static_cast<std::size_t>(res.ptr - tail);
     if (keepAlive_)
     {
-        outBuf_.append("\r\nConnection: keep-alive\r\n\r\n", 28);
+        std::memcpy(tail + pos, "\r\nConnection: keep-alive\r\n\r\n", 28);
+        pos += 28;
     }
     else
     {
-        outBuf_.append("\r\nConnection: close\r\n\r\n", 23);
+        std::memcpy(tail + pos, "\r\nConnection: close\r\n\r\n", 23);
+        pos += 23;
     }
+    outBuf_.append(tail, pos);
     if (!body.empty())
     {
         outBuf_.append(body);
@@ -126,6 +188,58 @@ void HttpResponseWriter::send(int statusCode,
 {
     if (sent_)
         return;
+    if (!statusWritten_ && contentType.size() <= 128)
+    {
+        const auto fast = fastStatusLine(statusCode);
+        if (!fast.empty())
+        {
+            sent_ = true;
+            statusWritten_ = true;
+            char hdr[320];
+            std::size_t pos = 0;
+            std::memcpy(hdr, fast.data(), fast.size());
+            pos += fast.size();
+            if (!contentType.empty())
+            {
+                std::memcpy(hdr + pos, "Content-Type: ", 14);
+                pos += 14;
+                std::memcpy(hdr + pos, contentType.data(), contentType.size());
+                pos += contentType.size();
+                hdr[pos++] = '\r';
+                hdr[pos++] = '\n';
+            }
+            if (includeDate_)
+            {
+                const auto dt = cachedHttpDateHeader();
+                if (!dt.empty() && pos + dt.size() + 64 < sizeof(hdr))
+                {
+                    std::memcpy(hdr + pos, dt.data(), dt.size());
+                    pos += dt.size();
+                }
+            }
+            std::memcpy(hdr + pos, "Content-Length: ", 16);
+            pos += 16;
+            auto res = std::to_chars(hdr + pos, hdr + pos + 24, body.size());
+            pos = static_cast<std::size_t>(res.ptr - hdr);
+            if (keepAlive_)
+            {
+                std::memcpy(
+                    hdr + pos, "\r\nConnection: keep-alive\r\n\r\n", 28);
+                pos += 28;
+            }
+            else
+            {
+                std::memcpy(hdr + pos, "\r\nConnection: close\r\n\r\n", 23);
+                pos += 23;
+            }
+            outBuf_.append(hdr, pos);
+            if (!body.empty())
+            {
+                outBuf_.append(body);
+            }
+            return;
+        }
+    }
     writeStatus(statusCode);
     if (!contentType.empty())
     {
@@ -248,7 +362,7 @@ void HttpServer::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf)
 
     ctx->outBuf.retrieveAll();
     bool closeAfterSend = false;
-    HttpRequestView req;
+    HttpRequestView &req = ctx->req;
 
     // Pipelining loop: parse and batch-serialize all complete requests
     // currently in buf before issuing a single socket write.
@@ -269,8 +383,24 @@ void HttpServer::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf)
             break;
         }
 
-        HttpResponseWriter writer(ctx->outBuf, req.keepAlive);
-        if (handler_)
+        HttpResponseWriter writer(ctx->outBuf, req.keepAlive, includeDate_);
+        if (router_.hasRoutes())
+        {
+            if (router_.match(req.method, req.path, ctx->routeMatch) &&
+                ctx->routeMatch.handler && *ctx->routeMatch.handler)
+            {
+                (*ctx->routeMatch.handler)(req, writer);
+            }
+            else if (handler_)
+            {
+                handler_(req, writer);
+            }
+            else
+            {
+                writer.sendText("Not Found", 404);
+            }
+        }
+        else if (handler_)
         {
             handler_(req, writer);
         }

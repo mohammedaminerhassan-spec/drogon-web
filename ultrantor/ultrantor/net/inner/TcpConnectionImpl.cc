@@ -369,6 +369,7 @@ void TcpConnectionImpl::readCallback()
     }
     static constexpr int kMaxReadsPerEvent = 8;
     size_t totalReceived = 0;
+    TcpConnectionPtr selfConn;
     for (int i = 0; i < kMaxReadsPerEvent; ++i)
     {
         int ret = 0;
@@ -413,7 +414,9 @@ void TcpConnectionImpl::readCallback()
         noteReadBufferPeak();
         if (recvMsgCallback_)
         {
-            recvMsgCallback_(shared_from_this(), &readBuffer_);
+            if (!selfConn)
+                selfConn = shared_from_this();
+            recvMsgCallback_(selfConn, &readBuffer_);
         }
         if (status_ != ConnStatus::Connected || readPaused_ ||
             tlsProviderPtr_ || encryptionPending_)
@@ -424,6 +427,12 @@ void TcpConnectionImpl::readCallback()
                 releaseReadBufferIfOversized();
             return;
         }
+#ifndef _WIN32
+        // MsgBuffer::readFd always passes at least 8192 bytes (extBuffer);
+        // a short read means the socket receive buffer is already drained.
+        if (n < 8192)
+            break;
+#endif
     }
     extendLife();
     if (readBuffer_.readableBytes() == 0)

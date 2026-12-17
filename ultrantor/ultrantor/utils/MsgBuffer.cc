@@ -28,7 +28,7 @@ MsgBuffer::MsgBuffer(size_t len)
 
 MsgBuffer::~MsgBuffer()
 {
-    delete[] bufferData_;
+    SlabAllocator::deallocate(bufferData_, capacity_);
 }
 
 MsgBuffer::MsgBuffer(const MsgBuffer &other)
@@ -37,7 +37,7 @@ MsgBuffer::MsgBuffer(const MsgBuffer &other)
 {
     if (capacity_ > 0)
     {
-        bufferData_ = new char[capacity_];
+        bufferData_ = static_cast<char *>(SlabAllocator::allocate(capacity_));
         const size_t readable = other.readableBytes();
         if (readable > 0)
         {
@@ -53,14 +53,14 @@ MsgBuffer &MsgBuffer::operator=(const MsgBuffer &other)
     char *fresh = nullptr;
     if (other.capacity_ > 0)
     {
-        fresh = new char[other.capacity_];
+        fresh = static_cast<char *>(SlabAllocator::allocate(other.capacity_));
         const size_t readable = other.readableBytes();
         if (readable > 0)
         {
             std::memcpy(fresh + other.head_, other.peek(), readable);
         }
     }
-    delete[] bufferData_;
+    SlabAllocator::deallocate(bufferData_, capacity_);
     bufferData_ = fresh;
     capacity_ = other.capacity_;
     head_ = other.head_;
@@ -82,7 +82,7 @@ MsgBuffer &MsgBuffer::operator=(MsgBuffer &&other) noexcept
 {
     if (this == &other)
         return *this;
-    delete[] bufferData_;
+    SlabAllocator::deallocate(bufferData_, capacity_);
     bufferData_ = other.bufferData_;
     capacity_ = other.capacity_;
     head_ = other.head_;
@@ -126,12 +126,12 @@ void MsgBuffer::ensureWritableBytes(size_t len)
     size_t newSize = capacity_ + capacity_ / 2;
     if (newSize < needed || newSize < capacity_)
         newSize = needed;
-    char *fresh = new char[newSize];
+    char *fresh = static_cast<char *>(SlabAllocator::allocate(newSize));
     if (readable > 0)
     {
         std::memcpy(fresh + kBufferOffset, begin() + head_, readable);
     }
-    delete[] bufferData_;
+    SlabAllocator::deallocate(bufferData_, capacity_);
     bufferData_ = fresh;
     capacity_ = newSize;
     head_ = kBufferOffset;
@@ -255,10 +255,12 @@ void MsgBuffer::retrieveAll()
             : std::max(initCap_ * 4, kShrinkMinBufferSize);
     if (capacity_ > shrinkThreshold)
     {
-        char *smaller = new char[initCap_ + kBufferOffset];
-        delete[] bufferData_;
+        const size_t smallerCap = initCap_ + kBufferOffset;
+        char *smaller =
+            static_cast<char *>(SlabAllocator::allocate(smallerCap));
+        SlabAllocator::deallocate(bufferData_, capacity_);
         bufferData_ = smaller;
-        capacity_ = initCap_ + kBufferOffset;
+        capacity_ = smallerCap;
     }
     tail_ = head_ = kBufferOffset;
 }

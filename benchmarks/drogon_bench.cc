@@ -26,7 +26,10 @@
 #include <drogon/WebSocketController.h>
 #include <drogon/security/SsrfGuard.h>
 #include <drogon/config.h>
+#include <ultrantor/http/HttpClient.h>
+#include <ultrantor/http/HttpServer.h>
 #include <ultrantor/net/EventLoopThread.h>
+#include <ultrantor/net/EventLoopThreadPool.h>
 #include <ultrantor/net/InetAddress.h>
 
 #include <algorithm>
@@ -239,6 +242,7 @@ int runServer(const Options &opt)
                                      std::thread::hardware_concurrency())
                                : opt.threads;
     app.setThreadNum(threads);
+    app.enableReusePort();
     // Media-upload measurements exceed the 1 MiB default body cap.
     app.setClientMaxBodySize(256 * 1024 * 1024);
     app.setClientMaxMemoryBodySize(256 * 1024 * 1024);
@@ -902,18 +906,217 @@ void printUsage()
 {
     std::printf(
         "usage:\n"
-        "  drogon_bench server  [--port=18080] [--threads=4]\n"
-        "  drogon_bench client  [--host=127.0.0.1] [--port=18080] "
+        "  drogon_bench server           [--port=18080] [--threads=4]\n"
+        "  drogon_bench ultrantor_server [--port=18080] [--threads=4]\n"
+        "  drogon_bench client           [--host=127.0.0.1] [--port=18080] "
         "[--path=/json]\n"
-        "                       [--method=GET] [--body-size=N|--body=text]\n"
-        "                       [--requests=10000] [--concurrency=50] "
+        "                                [--method=GET] [--body-size=N|--body=text]\n"
+        "                                [--requests=10000] [--concurrency=50] "
         "[--loops=4] [--timeout=30] [--warmup=N]\n"
-        "  drogon_bench wsclient [--host=127.0.0.1] [--port=18080] "
+        "  drogon_bench ultrantor_client [--host=127.0.0.1] [--port=18080] "
+        "[--path=/json]\n"
+        "                                [--method=GET] [--body-size=N|--body=text]\n"
+        "                                [--requests=10000] [--concurrency=50] "
+        "[--loops=4] [--timeout=30] [--warmup=N]\n"
+        "  drogon_bench wsclient         [--host=127.0.0.1] [--port=18080] "
         "[--path=/echo]\n"
-        "                       [--clients=10] [--messages=1000]\n"
-        "  drogon_bench db      [--file=drogon_bench.db] [--ops=10000]\n"
-        "  drogon_bench redis   [--host=127.0.0.1] [--port=6379] "
+        "                                [--clients=10] [--messages=1000]\n"
+        "  drogon_bench db               [--file=drogon_bench.db] [--ops=10000]\n"
+        "  drogon_bench redis            [--host=127.0.0.1] [--port=6379] "
         "[--ops=10000]\n");
+}
+
+int runUltrantorServer(const Options &opt)
+{
+    const size_t threads = opt.threads == 0
+                               ? std::max<size_t>(
+                                     2,
+                                     std::thread::hardware_concurrency())
+                               : opt.threads;
+    ultrantor::EventLoop mainLoop;
+    ultrantor::InetAddress addr("0.0.0.0", opt.port);
+    ultrantor::http::HttpServer server(&mainLoop, addr, "ultrantor_bench", true, true);
+    server.setIoLoopNum(threads);
+    server.setReusePortAcceptors(true);
+    server.setThreadPerCoreAffinity(true);
+    server.setZeroCopyEnabled(true);
+    server.setDateHeaderEnabled(true);
+
+    static const std::string kBigMax(16 * 1024 * 1024, 'x');
+    server.route(
+        ultrantor::http::HttpMethod::kGet,
+        "/",
+        [](const ultrantor::http::HttpRequestView &,
+           ultrantor::http::HttpResponseWriter &resp) {
+            resp.sendText("ok");
+        });
+    server.route(
+        ultrantor::http::HttpMethod::kGet,
+        "/json",
+        [](const ultrantor::http::HttpRequestView &,
+           ultrantor::http::HttpResponseWriter &resp) {
+            resp.sendJson("{\"hello\":\"world\",\"n\":42}");
+        });
+    auto echoHandler = [](const ultrantor::http::HttpRequestView &req,
+                          ultrantor::http::HttpResponseWriter &resp) {
+        resp.send(200, "application/octet-stream", req.body);
+    };
+    server.route(ultrantor::http::HttpMethod::kPost, "/echo", echoHandler);
+    server.route(ultrantor::http::HttpMethod::kPut, "/echo", echoHandler);
+    auto uploadHandler = [](const ultrantor::http::HttpRequestView &req,
+                            ultrantor::http::HttpResponseWriter &resp) {
+        char buf[32];
+        const int n = std::snprintf(buf, sizeof(buf), "%zu", req.body.size());
+        resp.sendText(
+            std::string_view(buf, n > 0 ? static_cast<size_t>(n) : 0));
+    };
+    server.route(ultrantor::http::HttpMethod::kPost, "/upload", uploadHandler);
+    server.route(ultrantor::http::HttpMethod::kPut, "/upload", uploadHandler);
+    server.route(
+        ultrantor::http::HttpMethod::kGet,
+        "/big",
+        [](const ultrantor::http::HttpRequestView &req,
+           ultrantor::http::HttpResponseWriter &resp) {
+            size_t bytes = 1024;
+            const auto pos = req.query.find("bytes=");
+            if (pos != std::string_view::npos)
+            {
+                const char *p = req.query.data() + pos + 6;
+                const char *end = req.query.data() + req.query.size();
+                size_t parsed = 0;
+                while (p < end && *p >= '0' && *p <= '9')
+                {
+                    parsed = parsed * 10 + static_cast<size_t>(*p - '0');
+                    ++p;
+                }
+                if (parsed > 0)
+                    bytes = parsed;
+            }
+            bytes = (std::min)(bytes, kBigMax.size());
+            resp.send(200,
+                      "application/octet-stream",
+                      std::string_view(kBigMax.data(), bytes));
+        });
+
+    server.start();
+    std::printf("drogon_bench ultrantor_server listening port=%u threads=%zu\n",
+                static_cast<unsigned>(opt.port),
+                threads);
+    std::fflush(stdout);
+    mainLoop.loop();
+    return 0;
+}
+
+int runUltrantorClient(const Options &opt)
+{
+    const long long total = opt.requests > 0 ? opt.requests : 1;
+    const long long warmup =
+        opt.warmup >= 0
+            ? opt.warmup
+            : (std::min)(static_cast<long long>(1000), total / 10);
+    const size_t loopsCount = static_cast<size_t>(
+        std::max<long long>(1, opt.loops));
+    const size_t conc = static_cast<size_t>(
+        std::max<long long>(1, opt.concurrency));
+
+    std::string bodyData = opt.body;
+    if (bodyData.empty() && opt.bodySize > 0)
+        bodyData.assign(opt.bodySize, 'a');
+
+    ultrantor::EventLoopThreadPool pool(loopsCount, "ubench");
+    pool.start();
+
+    ultrantor::InetAddress serverAddr(opt.host, opt.port);
+    std::vector<std::shared_ptr<ultrantor::http::HttpClient>> clients;
+    clients.reserve(conc);
+    for (size_t i = 0; i < conc; ++i)
+    {
+        auto c = ultrantor::http::HttpClient::newHttpClient(
+            pool.getNextLoop(), serverAddr);
+        c->setPipeliningEnabled(true);
+        clients.push_back(std::move(c));
+    }
+
+    auto runPhase = [&](long long count,
+                        std::vector<uint64_t> *latenciesOut,
+                        long long &errorsOut) {
+        if (count <= 0)
+            return;
+        std::atomic<long long> nextIdx{0};
+        std::atomic<long long> completed{0};
+        std::atomic<long long> errs{0};
+        std::mutex doneMu;
+        std::condition_variable doneCv;
+
+        if (latenciesOut)
+            latenciesOut->assign(static_cast<size_t>(count), 0);
+
+        auto issueNext = [&](size_t clientIdx, auto &selfRef) -> void {
+            const long long idx = nextIdx.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= count)
+                return;
+            auto &c = clients[clientIdx];
+            const auto start = Clock::now();
+            c->sendRequestView(
+                opt.method,
+                opt.path,
+                opt.host,
+                nullptr,
+                0,
+                bodyData,
+                true,
+                opt.timeoutSeconds,
+                [&, clientIdx, idx, start](
+                    ultrantor::http::ClientError err,
+                    const ultrantor::http::HttpResponseView *resp) {
+                    if (err != ultrantor::http::ClientError::kOk ||
+                        resp == nullptr || resp->statusCode >= 500)
+                    {
+                        errs.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (latenciesOut)
+                    {
+                        (*latenciesOut)[static_cast<size_t>(idx)] =
+                            elapsedUs(start, Clock::now());
+                    }
+                    if (completed.fetch_add(1, std::memory_order_acq_rel) + 1 >=
+                        count)
+                    {
+                        std::lock_guard<std::mutex> lk(doneMu);
+                        doneCv.notify_one();
+                        return;
+                    }
+                    selfRef(clientIdx, selfRef);
+                });
+        };
+
+        const size_t initialWindow =
+            static_cast<size_t>((std::min)(count, static_cast<long long>(conc)));
+        for (size_t i = 0; i < initialWindow; ++i)
+        {
+            auto *loop = clients[i]->getLoop();
+            loop->runInLoop([i, &issueNext]() { issueNext(i, issueNext); });
+        }
+
+        std::unique_lock<std::mutex> lk(doneMu);
+        doneCv.wait(lk, [&]() {
+            return completed.load(std::memory_order_acquire) >= count;
+        });
+        errorsOut = errs.load(std::memory_order_relaxed);
+    };
+
+    long long warmupErrors = 0;
+    runPhase(warmup, nullptr, warmupErrors);
+
+    std::vector<uint64_t> latencies;
+    long long errors = 0;
+    const auto t0 = Clock::now();
+    runPhase(total, &latencies, errors);
+    const double elapsed =
+        std::chrono::duration<double>(Clock::now() - t0).count();
+    printPercentiles("ultrantor_client", latencies, elapsed, total, errors);
+    clients.clear();
+    return errors == 0 ? 0 : 1;
 }
 
 }  // namespace
@@ -925,8 +1128,12 @@ int main(int argc, char *argv[])
     {
         if (opt.mode == "server")
             return runServer(opt);
+        if (opt.mode == "ultrantor_server")
+            return runUltrantorServer(opt);
         if (opt.mode == "client")
             return runClient(opt);
+        if (opt.mode == "ultrantor_client")
+            return runUltrantorClient(opt);
         if (opt.mode == "wsclient" || opt.mode == "ws")
             return runWsClient(opt);
         if (opt.mode == "db")

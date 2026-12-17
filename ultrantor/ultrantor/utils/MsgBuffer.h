@@ -1,5 +1,6 @@
 #pragma once
 #include <ultrantor/utils/NonCopyable.h>
+#include <ultrantor/utils/SlabAllocator.h>
 #include <ultrantor/exports.h>
 #include <vector>
 #include <string>
@@ -69,7 +70,7 @@ class ULTRANTOR_EXPORT MsgBuffer
     }
     void releaseAll()
     {
-        delete[] bufferData_;
+        SlabAllocator::deallocate(bufferData_, capacity_);
         bufferData_ = nullptr;
         capacity_ = 0;
         head_ = tail_ = 8;

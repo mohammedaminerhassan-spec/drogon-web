@@ -1,0 +1,30 @@
+{
+  "framework": "drogon-ultrantor",
+  "tests": [
+    {
+      "default": {
+        "plaintext_url": "/plaintext",
+        "json_url": "/json",
+        "db_url": "/db",
+        "query_url": "/queries?queries=",
+        "fortune_url": "/fortunes",
+        "update_url": "/updates?queries=",
+        "cached_query_url": "/cached-worlds?count=",
+        "port": 8080,
+        "approach": "Realistic",
+        "classification": "Fullstack",
+        "database": "SQLite",
+        "framework": "drogon-ultrantor",
+        "language": "C++",
+        "flavor": "None",
+        "orm": "Raw",
+        "platform": "Ultrantor",
+        "webserver": "Ultrantor",
+        "os": "Linux",
+        "database_os": "Linux",
+        "display_name": "drogon-ultrantor",
+        "notes": "ultrantor::http::HttpServer + RadixRouter + SlabAllocator + drogon::orm"
+      }
+    }
+  ]
+}

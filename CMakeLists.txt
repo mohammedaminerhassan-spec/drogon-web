@@ -607,8 +607,21 @@ set(ultrantor_public_utils_headers
     ${ULTRANTOR_DIR}/ultrantor/utils/SerialTaskQueue.h
     ${ULTRANTOR_DIR}/ultrantor/utils/SlabAllocator.h
     ${ULTRANTOR_DIR}/ultrantor/utils/TaskQueue.h
+    ${ULTRANTOR_DIR}/ultrantor/utils/TemporaryBuffer.h
+    ${ULTRANTOR_DIR}/ultrantor/utils/ThreadAffinity.h
     ${ULTRANTOR_DIR}/ultrantor/utils/TimingWheel.h
     ${ULTRANTOR_DIR}/ultrantor/utils/Utilities.h
+)
+
+set(ultrantor_public_http_headers
+    ${ULTRANTOR_DIR}/ultrantor/http/HttpClient.h
+    ${ULTRANTOR_DIR}/ultrantor/http/HttpParser.h
+    ${ULTRANTOR_DIR}/ultrantor/http/HttpServer.h
+    ${ULTRANTOR_DIR}/ultrantor/http/RadixRouter.h
+)
+
+set(ultrantor_public_ws_headers
+    ${ULTRANTOR_DIR}/ultrantor/websocket/WebSocketCodec.h
 )
 
 target_sources(
@@ -617,12 +630,15 @@ target_sources(
           ${CMAKE_CURRENT_BINARY_DIR}/ultrantor/exports/ultrantor/exports.h
           ${ultrantor_public_net_headers}
           ${ultrantor_public_utils_headers}
+          ${ultrantor_public_http_headers}
+          ${ultrantor_public_ws_headers}
           ${ultrantor_private_headers}
 )
 
 source_group(
   "Public API" FILES ${CMAKE_CURRENT_BINARY_DIR}/ultrantor/exports/ultrantor/exports.h ${ultrantor_public_net_headers}
-                     ${ultrantor_public_utils_headers}
+                     ${ultrantor_public_utils_headers} ${ultrantor_public_http_headers}
+                     ${ultrantor_public_ws_headers}
 )
 
 source_group("Private Headers" FILES ${ultrantor_private_headers})
@@ -637,6 +653,8 @@ install(
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/ultrantor/exports/ultrantor/exports.h DESTINATION ${INSTALL_INCLUDE_DIR}/ultrantor)
 install(FILES ${ultrantor_public_net_headers} DESTINATION ${INSTALL_INCLUDE_DIR}/ultrantor/net)
 install(FILES ${ultrantor_public_utils_headers} DESTINATION ${INSTALL_INCLUDE_DIR}/ultrantor/utils)
+install(FILES ${ultrantor_public_http_headers} DESTINATION ${INSTALL_INCLUDE_DIR}/ultrantor/http)
+install(FILES ${ultrantor_public_ws_headers} DESTINATION ${INSTALL_INCLUDE_DIR}/ultrantor/websocket)
 
 include(CMakePackageConfigHelpers)
 file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/ultrantor/CMakeFiles)

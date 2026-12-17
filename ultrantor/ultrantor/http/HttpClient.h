@@ -7,10 +7,12 @@
 #include <ultrantor/net/TcpClient.h>
 #include <ultrantor/utils/MsgBuffer.h>
 #include <ultrantor/utils/NonCopyable.h>
+#include <chrono>
 #include <cstddef>
 #include <deque>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -66,9 +68,22 @@ class ULTRANTOR_EXPORT HttpClient
     ~HttpClient();
 
     void sendRequest(HttpClientRequest req, HttpClientCallback cb);
+    void sendRequestView(std::string_view method,
+                         std::string_view path,
+                         std::string_view host,
+                         const HttpHeaderView *headers,
+                         std::size_t headerCount,
+                         std::string_view body,
+                         bool keepAlive,
+                         double timeoutSeconds,
+                         HttpClientCallback cb);
     void setMaxPendingRequests(std::size_t maxPending) noexcept
     {
         maxPending_ = maxPending;
+    }
+    void setPipeliningEnabled(bool enable) noexcept
+    {
+        pipeliningEnabled_ = enable;
     }
     void setParserLimits(HttpParserLimits limits) noexcept
     {
@@ -83,20 +98,40 @@ class ULTRANTOR_EXPORT HttpClient
   private:
     struct PendingRequest
     {
-        HttpClientRequest req;
+        std::optional<HttpClientRequest> deferredReq;
         HttpClientCallback cb;
-        TimerId timerId{InvalidTimerId};
+        std::chrono::steady_clock::time_point deadline{};
+        bool hasDeadline{false};
         bool headMethod{false};
-        bool completed{false};
+        bool sent{false};
     };
 
     void sendRequestInLoop(HttpClientRequest req, HttpClientCallback cb);
+    void sendRequestViewInLoop(std::string_view method,
+                               std::string_view path,
+                               std::string_view host,
+                               const HttpHeaderView *headers,
+                               std::size_t headerCount,
+                               std::string_view body,
+                               bool keepAlive,
+                               double timeoutSeconds,
+                               HttpClientCallback cb);
     void connectInLoop();
     void dispatchNextInLoop();
     void onConnection(const TcpConnectionPtr &conn);
     void onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf);
+    void onDeadlineTimer();
+    void scheduleDeadlineTimer();
     void failAllPending(ClientError err);
     void serializeRequest(const HttpClientRequest &req, MsgBuffer &out) const;
+    void serializeRequestView(std::string_view method,
+                              std::string_view path,
+                              std::string_view host,
+                              const HttpHeaderView *headers,
+                              std::size_t headerCount,
+                              std::string_view body,
+                              bool keepAlive,
+                              MsgBuffer &out) const;
 
     EventLoop *loop_;
     InetAddress serverAddr_;
@@ -105,10 +140,13 @@ class ULTRANTOR_EXPORT HttpClient
     std::shared_ptr<TcpClient> tcpClient_;
     TcpConnectionPtr conn_;
     bool connecting_{false};
-    std::deque<std::shared_ptr<PendingRequest>> pending_;
+    bool pipeliningEnabled_{false};
+    std::deque<PendingRequest> pending_;
     std::size_t maxPending_{4096};
+    TimerId deadlineTimerId_{InvalidTimerId};
     HttpParserLimits limits_;
     HttpResponseParser parser_;
+    HttpResponseView resp_;
     MsgBuffer sendBuf_{4096};
     std::string defaultHost_;
 };

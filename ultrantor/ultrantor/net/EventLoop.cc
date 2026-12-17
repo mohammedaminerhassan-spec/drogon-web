@@ -537,6 +537,15 @@ void EventLoop::invalidateTimer(TimerId id)
 }
 void EventLoop::doRunInLoopFuncs()
 {
+    std::uint64_t ringTicket = 0;
+    const bool ringHasWork = funcs_.peekHeadTicket(ringTicket);
+    const bool overflowHasWork =
+        overflowPending_.load(std::memory_order_relaxed);
+    if (!ringHasWork && !overflowHasWork)
+    {
+        return;
+    }
+
     callingFuncs_ = true;
     {
         auto callingFlagCleaner =
@@ -549,7 +558,6 @@ void EventLoop::doRunInLoopFuncs()
         {
             Func func;
             bool gotFunc = false;
-            std::uint64_t ringTicket = 0;
             const bool ringReady = funcs_.peekHeadTicket(ringTicket);
             if (overflowPending_.load(std::memory_order_relaxed))
             {
