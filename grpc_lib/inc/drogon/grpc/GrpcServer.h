@@ -17,6 +17,7 @@ namespace grpc
 class Service;
 class ServerCredentials;
 class Server;
+class ServerCompletionQueue;
 class ResourceQuota;
 class ServerContextBase;
 }
@@ -105,6 +106,11 @@ class DROGON_EXPORT GrpcServer
     mutable std::mutex mutex_;
     std::unique_ptr<::grpc::ResourceQuota> resourceQuota_;
     std::unique_ptr<::grpc::Server> server_;
+    // Frequently-polled listener CQ supplied by start() only when no
+    // registered service has sync/callback methods (grpc++ otherwise
+    // refuses to start: "At least one of the completion queues must be
+    // frequently polled"). Shut down and drained in shutdown().
+    std::unique_ptr<::grpc::ServerCompletionQueue> listenerCq_;
     alignas(64) std::atomic<bool> running_{false};
     alignas(64) std::atomic<uint16_t> boundPort_{0};
 };

@@ -1,6 +1,7 @@
 #include <drogon/grpc/GrpcServer.h>
 
 #include <drogon/grpc/GrpcException.h>
+#include <grpcpp/completion_queue.h>
 #include <grpcpp/resource_quota.h>
 #include <grpcpp/security/server_credentials.h>
 #include <grpcpp/server.h>
@@ -550,6 +551,29 @@ bool GrpcServer::start()
         {
             builder.RegisterService(service);
         }
+        // grpc++ refuses to start a server with no frequently-polled
+        // completion queue ("At least one of the completion queues must
+        // be frequently polled"): its internal sync CQs are only
+        // created when a registered service has synchronous methods,
+        // and the callback CQ only for callback APIs. A method-less
+        // (or empty) service set would therefore never bind. Supply
+        // one frequently-polled CQ of our own in exactly that case and
+        // keep it alive until shutdown() (see listenerCq_).
+        bool anySyncOrCallback = false;
+        for (::grpc::Service *service : services_)
+        {
+            if (service != nullptr &&
+                (service->has_synchronous_methods() ||
+                 service->has_callback_methods()))
+            {
+                anySyncOrCallback = true;
+                break;
+            }
+        }
+        if (!anySyncOrCallback)
+        {
+            listenerCq_ = builder.AddCompletionQueue(true);
+        }
         int selectedPort = 0;
         builder.AddListeningPort(address_, credentials, &selectedPort);
 
@@ -638,6 +662,11 @@ bool GrpcServer::start()
                       << ", services=" << services_.size()
                       << "; bind failure or invalid configuration)";
             resourceQuota_.reset();
+            if (listenerCq_)
+            {
+                listenerCq_->Shutdown();
+                listenerCq_.reset();
+            }
             return false;
         }
         server_ = std::move(server);
@@ -666,6 +695,11 @@ bool GrpcServer::start()
     }
     server_.reset();
     resourceQuota_.reset();
+    if (listenerCq_)
+    {
+        listenerCq_->Shutdown();
+        listenerCq_.reset();
+    }
     running_.store(false, std::memory_order_release);
     return false;
 }
@@ -704,6 +738,18 @@ void GrpcServer::shutdown(std::chrono::milliseconds grace)
     {
         std::lock_guard<std::mutex> lock(mutex_);
         resourceQuota_.reset();
+        if (listenerCq_)
+        {
+            // Must follow the server shutdown (grpc++ requirement);
+            // drain any pending tags before the CQ is destroyed.
+            listenerCq_->Shutdown();
+            void *tag = nullptr;
+            bool ok = false;
+            while (listenerCq_->Next(&tag, &ok))
+            {
+            }
+            listenerCq_.reset();
+        }
     }
 }
 

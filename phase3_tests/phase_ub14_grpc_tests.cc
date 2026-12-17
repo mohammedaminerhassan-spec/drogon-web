@@ -39,9 +39,12 @@ static int g_failures = 0;
 #include <ultrantor/net/EventLoopThread.h>
 #include <grpcpp/impl/codegen/service_type.h>
 
-// No-op service: some grpc++ versions reject BuildAndStart() with zero
-// registered services. The lifecycle test exercises no RPCs; it only
-// needs the server to bind, report its port, and shut down cleanly.
+// No-op (method-less) service: exercising this path matters - grpc++
+// refuses to start a server whose services have no sync/callback
+// methods ("At least one of the completion queues must be frequently
+// polled") unless the wrapper supplies its own listening CQ, which
+// GrpcServer::start() now does. The lifecycle test exercises no RPCs;
+// it only needs the server to bind, report its port, and shut down.
 class Ub14DummyService final : public ::grpc::Service
 {
 };
