@@ -464,38 +464,38 @@ jobs:
           B=./build/benchmarks/drogon_bench
           echo "=== HTTP GET /json concurrency=50 ==="
           "$B" client --host=127.0.0.1 --port=18080 --path=/json \
-            --requests=200000 --concurrency=50 --timeout=60
+            --requests=600000 --concurrency=50 --timeout=60
           echo "=== HTTP GET /json concurrency=200 ==="
           "$B" client --host=127.0.0.1 --port=18080 --path=/json \
-            --requests=200000 --concurrency=200 --timeout=60
+            --requests=600000 --concurrency=200 --timeout=60
           echo "=== HTTP GET /json concurrency=1000 ==="
           "$B" client --host=127.0.0.1 --port=18080 --path=/json \
-            --requests=200000 --concurrency=1000 --timeout=120
+            --requests=600000 --concurrency=1000 --timeout=120
           echo "=== HTTP GET / (smallest response) ==="
           "$B" client --host=127.0.0.1 --port=18080 --path=/ \
-            --requests=200000 --concurrency=200 --timeout=60
+            --requests=600000 --concurrency=200 --timeout=60
           echo "=== HTTP GET /big 64KiB ==="
           "$B" client --host=127.0.0.1 --port=18080 --path=/big?bytes=65536 \
-            --requests=20000 --concurrency=50 --timeout=120
+            --requests=60000 --concurrency=50 --timeout=120
           echo "=== HTTP POST /upload 1MiB ==="
           "$B" client --host=127.0.0.1 --port=18080 --path=/upload \
             --method=POST --body-size=1048576 \
-            --requests=2000 --concurrency=10 --timeout=120
+            --requests=6000 --concurrency=10 --timeout=120
           echo "=== HTTP POST /upload 64KiB ==="
           "$B" client --host=127.0.0.1 --port=18080 --path=/upload \
             --method=POST --body-size=65536 \
-            --requests=10000 --concurrency=50 --timeout=120
+            --requests=30000 --concurrency=50 --timeout=120
           echo "=== HTTP POST /echo 1KiB ==="
           "$B" client --host=127.0.0.1 --port=18080 --path=/echo \
             --method=POST --body-size=1024 \
-            --requests=100000 --concurrency=100 --timeout=120
-          echo "=== WebSocket ping-pong 20 clients x 20000 ==="
+            --requests=300000 --concurrency=100 --timeout=120
+          echo "=== WebSocket ping-pong 20 clients x 60000 ==="
           "$B" wsclient --host=127.0.0.1 --port=18080 --path=/echo \
-            --clients=20 --messages=20000 --timeout=300
-          echo "=== SQLite DB ops=100000 ==="
-          "$B" db --file=bench_full.db --ops=100000
-          echo "=== Redis SET/GET ops=50000 ==="
-          "$B" redis --host=127.0.0.1 --port=6379 --ops=50000
+            --clients=20 --messages=60000 --timeout=300
+          echo "=== SQLite DB ops=300000 ==="
+          "$B" db --file=bench_full.db --ops=300000
+          echo "=== Redis SET/GET ops=150000 ==="
+          "$B" redis --host=127.0.0.1 --port=6379 --ops=150000
           echo "=== server process memory/cpu after load ==="
           grep -E "VmRSS|VmHWM" "/proc/$server_pid/status" || true
           awk '{print "server.utime_ticks=" $14 " stime_ticks=" $15}' \
