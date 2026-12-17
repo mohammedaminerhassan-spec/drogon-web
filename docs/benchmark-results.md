@@ -1,17 +1,17 @@
 # drogon-web — Test and Benchmark Results Record
 
 Last updated: 2026-12-17
-Code tip: `95b6ba5` (on `codex/drogonx-runtime-foundation`; this is the
-tip proposed for `main`). Earlier records below (`62a694b`, `c93fe92`).
-CI run: **50051684483** — the first run in this series whose *build*
-stage is fully green (every build job compiles the whole framework +
-tests + drogon_bench + drogon_ctl with `-Wall -Wextra -Werror` and zero
-warning lines), whose FULL drogon_bench job is green with errors=0, and
-whose test stage runs all 29 suites (25 pass; the 4 remaining failures
-are pre-existing and listed below — they were already failing at the
-`13b4aea` baseline, before any of the build-repair work in this series).
+Code tip: `06c62d6` (pushed to `main` together with this record).
+Earlier records below (`62a694b`, `c93fe92`).
+CI runs: **50082551610** — first fully green run of the repair series
+(every build job compiles the whole framework + tests + drogon_bench +
+drogon_ctl with `-Wall -Wextra -Werror` and zero warning lines; all 29
+test suites pass in the Linux Release, ASan/UBSan and io_uring jobs;
+FULL drogon_bench green with errors=0) — and **50085579059**, the
+scaled-up (3x workloads, ~5.4M operations) FULL benchmark run recorded
+below, also fully green.
 
-## Current state (commit `95b6ba5`, run 50051684483)
+## Current state (commit `06c62d6`, runs 50082551610 + 50085579059)
 
 ### Build: green, zero warnings
 
@@ -24,60 +24,65 @@ suppressions (`-Wno-array-bounds`, `-Wno-maybe-uninitialized`) are
 scoped to the ASan job only and documented in the workflow; the
 Release/io_uring/fuzz jobs carry no suppressions.
 
-### FULL drogon_bench — run 50051684483, errors = 0 everywhere
+### FULL drogon_bench (scaled 3x) — run 50085579059, errors = 0 everywhere
 
-Server: 4 threads. Client: loopback, 4-core shared runner. ~1.7M
-requests total. Indicative only (shared-runner variance is large; see
-the historical table).
+Server: 4 threads. Client: loopback, 4-core shared runner. ~5.4M
+operations total (600k requests per /json concurrency level, 1.2M
+WebSocket messages, 300k SQLite ops, 150k Redis ops). Indicative only
+(shared-runner variance is large; see the historical table).
 
 | Workload | Throughput | p50 | p99 | Errors |
 |---|---|---|---|---|
-| GET /json conc=50 | 88,497 rps | 269 us | 3,653 us | 0 |
-| GET /json conc=200 | 91,209 rps | 1,772 us | 7,093 us | 0 |
-| GET /json conc=1000 | 80,251 rps | 11,299 us | 24,475 us | 0 |
-| GET / (smallest) | 99,159 rps | 1,868 us | 6,312 us | 0 |
-| GET /big 64 KiB | 25,593 rps (~1.68 GB/s) | 1,665 us | 5,713 us | 0 |
-| POST /upload 1 MiB | 2,498 rps (~2.62 GB/s) | 3,286 us | 13,702 us | 0 |
-| POST /upload 64 KiB | 27,945 rps (~1.83 GB/s) | 1,700 us | 4,584 us | 0 |
-| POST /echo 1 KiB | 90,906 rps | 534 us | 5,325 us | 0 |
-| WebSocket ping-pong (20x20000) | 65,779 msg/s | 177 us | 2,358 us | 0 |
-| SQLite insert-sync | 35,700 ops/s | - | - | 0 |
-| SQLite select by id | 42,942 ops/s | - | - | 0 |
-| SQLite tx-batch (1000) | 42,274 ops/s | - | - | 0 |
-| Redis SET (sync) | 11,154 ops/s | - | - | 0 |
-| Redis GET (sync, all matched) | 11,136 ops/s | - | - | 0 |
+| GET /json conc=50 | 227,441 rps | 76 us | 2,431 us | 0 |
+| GET /json conc=200 | 237,172 rps | 417 us | 4,347 us | 0 |
+| GET /json conc=1000 | 211,027 rps | 4,658 us | 9,515 us | 0 |
+| GET / (smallest) | 242,873 rps | 781 us | 3,162 us | 0 |
+| GET /big 64 KiB | 48,153 rps (~3.16 GB/s) | 1,026 us | 2,661 us | 0 |
+| POST /upload 1 MiB | 4,281 rps (~4.49 GB/s) | 1,752 us | 7,277 us | 0 |
+| POST /upload 64 KiB | 56,305 rps (~3.69 GB/s) | 768 us | 3,046 us | 0 |
+| POST /echo 1 KiB | 225,661 rps | 161 us | 3,388 us | 0 |
+| WebSocket ping-pong (20x60000) | 175,559 msg/s | 63 us | 519 us | 0 |
+| SQLite insert-sync | 75,308 ops/s | - | - | 0 |
+| SQLite select by id | 135,856 ops/s | - | - | 0 |
+| SQLite tx-batch (1000) | 120,347 ops/s | - | - | 0 |
+| Redis SET (sync) | 17,640 ops/s | - | - | 0 |
+| Redis GET (sync, all matched) | 17,104 ops/s | - | - | 0 |
 
-Server process after load: VmRSS 50.5 MB, VmHWM 57.9 MB, CPU ticks
-utime 794 + stime 2043 (HZ=100). These sit inside the historical band
-(see below); the shared runner's ~2x run-to-run swing dwarfs any single
-run's deltas, so no improvement/regression claim is made.
+Server process after load: VmRSS 54.7 MB, VmHWM 58.4 MB, CPU ticks
+utime 1081 + stime 2358 (HZ=100). Honest reading: this sample drew a
+fast, lightly loaded runner (throughputs ~2-3x the previous sample on
+the same code) — exactly the shared-runner variance documented below.
+No improvement claim is made from single samples; the meaningful exits
+of this series are structural (zero-warning build, 29/29 suites, the
+library bugs fixed along the way).
 
-### Tests: 25/29 suites pass; 4 pre-existing failures (not regressions)
+### Tests: 29/29 suites pass in every test job
 
-The 4 failing suites were already failing at the `13b4aea` baseline
-(before the build-repair series), because earlier runs died in the
-build stage before reaching the tests. They are independent, deeper
-issues, none introduced by the build-repair work:
+All 29 suites pass under Linux Release (Clang++), ASan/UBSan (GCC) and
+io_uring (GCC) in runs 50082551610 and 50085579059. Getting here took
+one full repair series (each fix verified by the next CI run); the
+load-bearing ones:
 
-1. `phase_ub13_httpcore_tests` — `testIdempotencyScopeSeparation`
-   (lines 1135-1149): an unauthenticated caller from a second remote
-   address (127.0.0.2) replays the first caller's (127.0.0.1)
-   idempotency record instead of running the handler again; the
-   per-remote-IP keyspace scoping (finding 14) is not taking effect.
-2. `phase_ub14_grpc_tests` — `GrpcServer::start()` returns false on an
-   ephemeral loopback port in the CI sandbox (likely an environment /
-   gRPC-resource issue, not a logic error; the sync-call guard tests in
-   the same suite pass).
-3. `phase_ub14_kafka_tests` — 1 of 17 checks: the flush-worker contract
-   against a deliberately-closed broker port does not complete as the
-   test expects with the CI's librdkafka build.
-4. `phase_ub16_querycache_tests` — `singleFlightTests` line 332:
-   `stats().dbExecutions` is 4 where the test asserts 3 (the test
-   appears to miscount the post-error fresh re-execution; needs a
-   careful look at whether the counter or the assertion is wrong).
-
-These are tracked as follow-up work; they do not affect the build, the
-benchmark, or the 25 passing suites.
+- `phase_ub16_querycache_tests`: assertion miscount corrected
+  (dbExecutions counts the failed execution too: 4, not 3).
+- `phase_ub13_httpcore_tests`: idempotency clients now bind their
+  source IP explicitly — without it the kernel picks 127.0.0.1 for
+  both loopback destinations and the remote-IP scoping could never
+  engage; filter-chain hand-off in `doFilterChains` fixed (a pass
+  filter followed by an answering filter delivered nothing).
+- `phase_ub14_kafka_tests`: synchronization fixed (destructor drain
+  waits; executor saturation completion counter instead of
+  dequeue-only check that raced stack lifetimes under ASan).
+- `phase_ub14_grpc_tests` + library: `GrpcServer::start()` now
+  supplies a frequently-polled listener CQ when no registered service
+  has sync/callback methods (grpc++ otherwise refuses to start), and
+  `shutdown()` drains it before destroying the server object
+  (draining after segfaulted in `UnimplementedAsyncRequest`
+  finalization).
+- `phase_b42_m1`/`phase_ub10` fork tests under io_uring:
+  `IoUringPoller::resetAfterFork` never restored `ringValid_` after
+  re-initializing the ring, so the child slept in the invalid-ring
+  path and no timer ever fired; now assigned from `initRing()`.
 
 ## How to read this document (honesty rules)
 
