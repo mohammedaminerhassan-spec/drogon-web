@@ -76,12 +76,13 @@ void headerViewTests()
     CHECK(req->addHeader("Connection: close"));
     CHECK(!req->keepAlive());
 
-    // Cookies are parsed into the cookie map and are not stored as
-    // headers (pre-existing observable semantics).
+    // Cookies are parsed into the cookie map AND kept as a regular
+    // header view (the Cookie header is a real request header; filters
+    // and middleware must see it via getHeader/headers()/findHeaderView).
     CHECK(req->addHeader("Cookie: a=1; b=two words"));
     CHECK(req->getCookie("a") == "1");
     CHECK(req->getCookie("b") == "two words");
-    CHECK(req->findHeaderView("cookie").empty());
+    CHECK(req->findHeaderView("cookie") == "a=1; b=two words");
 
     // Invalid lines are rejected.
     CHECK(!req->addHeader("NoColonLine"));
@@ -90,8 +91,8 @@ void headerViewTests()
     // Materialization preserves values and flips later adds to the
     // map path.
     CHECK(req->getHeaderBy("host") == "example.com");
-    CHECK(req->headers().size() == 5);
-    CHECK(req->headers().find("cookie") == req->headers().end());
+    CHECK(req->headers().size() == 6);
+    CHECK(req->headers().find("cookie") != req->headers().end());
     CHECK(req->findHeaderView("x-custom-header") ==
           "some-long-value-over-15");
     CHECK(!req->addHeader("Host: third.example"));
@@ -118,7 +119,9 @@ void cookieOnlyTests()
     CHECK(req->addHeader("Cookie: session=abc; theme=dark"));
     CHECK(req->getCookie("session") == "abc");
     CHECK(req->getCookie("theme") == "dark");
-    CHECK(req->headers().empty());
+    // The raw Cookie header is also visible as a regular header.
+    CHECK(req->headers().size() == 1);
+    CHECK(req->headers().find("cookie") != req->headers().end());
 }
 
 struct BinderCapture

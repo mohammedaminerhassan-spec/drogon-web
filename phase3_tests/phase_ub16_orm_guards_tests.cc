@@ -62,11 +62,11 @@ struct Ub16Model
     inline static const std::string tableName{"ub16_model"};
     // Mapper.h mentions T::primaryKeyName only in unevaluated contexts
     // (decltype default template arguments), so the member is never
-    // odr-used by the exercised paths; this one address-of keeps
-    // -Wunneeded-internal-declaration quiet without changing the model
-    // contract (the member itself is required by the Mapper templates).
-    [[maybe_unused]] static const bool kPrimaryKeyNameUsed =
-        static_cast<bool>(&primaryKeyName);
+    // odr-used by the exercised paths; this one reference binding
+    // odr-uses it (keeping -Wunneeded-internal-declaration quiet under
+    // clang) without the address-of that gcc -Waddress rejects.
+    [[maybe_unused]] static const std::string &kPrimaryKeyNameRef =
+        primaryKeyName;
     struct MetaData
     {
         const std::string colName_;

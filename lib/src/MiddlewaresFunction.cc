@@ -66,6 +66,17 @@ static void doFilterChains(
     if (index < filters.size())
     {
         auto &filter = filters[index];
+        // Per-filter hand-off flag: set when THIS filter invokes the
+        // chain callback (fccb). The catch paths below must not deliver
+        // an exception response after the chain already moved on (the
+        // downstream filters / exhaustion own delivery from that
+        // point). Critically, the hand-off must NOT flip the shared
+        // `answered` flag: doing so made a pass-filter followed by an
+        // answering filter deliver nothing (the answer was swallowed
+        // by the hand-off's exchange). handedOff lives on this stack
+        // frame and is only touched synchronously (fccb is invoked
+        // inside doFilter, mirroring the &filters capture below).
+        bool handedOff = false;
         try
         {
             filter->doFilter(
@@ -74,9 +85,10 @@ static void doFilterChains(
                     if (!context->answered.exchange(true))
                         context->callback(resp);
                 },
-                [index, req, context, &filters]() mutable {
-                    if (context->answered.exchange(true))
+                [index, req, context, &filters, &handedOff]() mutable {
+                    if (context->answered.load())
                         return;
+                    handedOff = true;
                     auto ioLoop = req->getLoop();
                     if (ioLoop && !ioLoop->isInLoopThread())
                     {
@@ -108,7 +120,7 @@ static void doFilterChains(
         }
         catch (const std::exception &e)
         {
-            if (!context->answered.exchange(true))
+            if (!context->answered.exchange(true) && !handedOff)
             {
                 internal::handleException(
                     e,
@@ -120,7 +132,7 @@ static void doFilterChains(
         }
         catch (...)
         {
-            if (!context->answered.exchange(true))
+            if (!context->answered.exchange(true) && !handedOff)
             {
                 internal::handleException(
                     std::runtime_error(

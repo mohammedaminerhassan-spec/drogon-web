@@ -387,11 +387,11 @@ struct M7TestModel
     inline static const std::string tableName{"tm3"};
     // Mapper.h mentions T::primaryKeyName only in unevaluated contexts
     // (decltype default template arguments), so the member is never
-    // odr-used by the exercised paths; this one address-of keeps
-    // -Wunneeded-internal-declaration quiet without changing the model
-    // contract (the member itself is required by the Mapper templates).
-    [[maybe_unused]] static const bool kPrimaryKeyNameUsed =
-        static_cast<bool>(&primaryKeyName);
+    // odr-used by the exercised paths; this one reference binding
+    // odr-uses it (keeping -Wunneeded-internal-declaration quiet under
+    // clang) without the address-of that gcc -Waddress rejects.
+    [[maybe_unused]] static const std::string &kPrimaryKeyNameRef =
+        primaryKeyName;
     int id{0};
     std::string name;
     explicit M7TestModel(const Row &row)
