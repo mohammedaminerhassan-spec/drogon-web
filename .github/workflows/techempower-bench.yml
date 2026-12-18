@@ -68,22 +68,6 @@ jobs:
             cmake --build build --parallel --target tfb_server drogon_bench 2>&1 | tee build.log
           fi
 
-      - name: Show server log on failure
-        if: failure()
-        run: |
-          echo "===== tfb_server.log ====="
-          cat tfb_server.log 2>/dev/null || echo "(no server log)"
-
-      - name: Upload build logs on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: techempower-build-logs
-          path: |
-            configure.log
-            build.log
-            tfb_server.log
-
       - name: Run TechEmpower 7-test suite (tfb_server + wrk)
         run: |
           set -euo pipefail
@@ -156,3 +140,22 @@ jobs:
           ./build/benchmarks/drogon_bench ultrantor_client \
             --host=127.0.0.1 --port=18081 --path=/json \
             --requests=200000 --concurrency=200 --loops="${CORES}"
+
+      - name: Show logs on failure
+        if: failure()
+        run: |
+          echo "===== tfb_server.log ====="
+          cat tfb_server.log 2>/dev/null || echo "(no server log)"
+          echo "===== u_server.log ====="
+          cat u_server.log 2>/dev/null || echo "(no ultrantor server log)"
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: techempower-build-logs
+          path: |
+            configure.log
+            build.log
+            tfb_server.log
+            u_server.log
