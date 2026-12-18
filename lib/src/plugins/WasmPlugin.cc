@@ -517,7 +517,7 @@ void WasmPlugin::registerModuleRoute(const Module &module)
 {
     const std::string route =
         basePath_ + "/" + module.name + "/" + module.exportName;
-    std::weak_ptr<WasmPlugin> weakPtr = shared_from_this();
+    std::weak_ptr<WasmPlugin> weakPtr = weak_from_this();
     drogon::app().registerHandler(
         route,
         [weakPtr,
@@ -745,7 +745,7 @@ void WasmPlugin::handleInvoke(
                                "unavailable"));
         return;
     }
-    auto weakPtr = shared_from_this();
+    std::weak_ptr<WasmPlugin> weakPtr = weak_from_this();
     workers->runTaskInQueue([weakPtr, moduleId, exportName, args, callback]() {
         auto self = weakPtr.lock();
         if (!self || !self->runtime_)

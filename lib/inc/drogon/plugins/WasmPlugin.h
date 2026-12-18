@@ -23,7 +23,8 @@ namespace drogon
 namespace plugin
 {
 
-class WasmPlugin : public Plugin<WasmPlugin>
+class WasmPlugin : public Plugin<WasmPlugin>,
+                   public std::enable_shared_from_this<WasmPlugin>
 {
   public:
     WasmPlugin();
