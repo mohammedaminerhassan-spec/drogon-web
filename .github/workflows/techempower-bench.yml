@@ -31,6 +31,7 @@ jobs:
             cmake ninja-build clang lld libc++-dev libc++abi-dev \
             libsqlite3-dev libssl-dev zlib1g-dev libc-ares-dev uuid-dev \
             libargon2-dev libnghttp2-dev libbrotli-dev libzstd-dev \
+            libprotobuf-dev \
             wrk curl
 
       - name: Configure and Build tfb_server + drogon_bench (Clang + LLVM lld + ThinLTO)
