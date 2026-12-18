@@ -112,3 +112,39 @@ under identical runner hardware.
 Rerun requested 2026-12-16 after vendoring `ultrantor/` in-tree
 (single-repo layout, no submodule checkout) to confirm the full suite
 still passes and to record fresh numbers for that layout.
+
+## Recorded numbers and external reference (December 2026)
+
+GitHub Actions run 50295123268 (commit `5e3d187`, shared 4-core
+`ubuntu-latest`, client and server on the same box, loopback) recorded:
+
+| Workload | Throughput | p50 | p99 | Errors |
+|---|---|---|---|---|
+| GET /json conc=50 | 263,236 rps | 66 us | 1,711 us | 0 |
+| GET /json conc=200 | 260,203 rps | 361 us | 4,175 us | 0 |
+| GET /json conc=1000 | 230,705 rps | 4,111 us | 9,824 us | 0 |
+| GET / (smallest) | 262,734 rps | 332 us | 4,439 us | 0 |
+| GET /big 64 KiB | 50,793 rps (~3.33 GB/s) | 967 us | 2,269 us | 0 |
+| POST /upload 1 MiB | 4,324 rps (~4.54 GB/s) | 1,963 us | 6,009 us | 0 |
+| POST /upload 64 KiB | 56,335 rps (~3.69 GB/s) | 608 us | 3,312 us | 0 |
+| POST /echo 1 KiB | 250,190 rps | 140 us | 3,051 us | 0 |
+| WebSocket (20 x 60000) | 198,129 msg/s | 97 us | 206 us | 0 |
+| SQLite insert / select / tx-batch | 85,184 / 137,078 / 129,083 ops/s | - | - | 0 |
+| Redis SET / GET | 19,272 / 19,543 ops/s | - | - | 0 |
+
+Reference figures supplied for 2026 (TechEmpower-style dedicated-harness
+runs, **not** the same hardware or load policy as the numbers above):
+
+- Single query, round 23: leader `drogon` at ~2.45 M req/s (100%), followed
+  by `phlox` ~2.35 M (96%), `uWebSockets.js` ~2.02 M (94%), `lily`
+  ~1.91 M (86%), `actix-web` ~1.83 M (86%), `axum` ~1.58 M (75%),
+  `fastify` ~1.32 M (68%).
+- Pipeline QPS: `c++ (cinatra)` 6,777,495 versus `rust` 4,256,619.
+
+Reading: on raw req/s these external harness numbers are roughly 8-26x
+the loopback numbers above, so a direct ranking is not scientifically
+valid. The only defensible statement is that this framework belongs to
+the `drogon` C++ lineage that leads the cited single-query chart; it has
+not been entered in that round, and no same-hardware head-to-head run has
+been performed. Publish the table above with its runner context, not as
+a world ranking.

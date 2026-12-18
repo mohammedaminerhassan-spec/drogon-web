@@ -12,6 +12,53 @@ FULL drogon_bench green with errors=0) — **50085579059**, the scaled-up
 (the same scaled recipes after the hot-path allocation/copy removal
 audits, also fully green with errors=0; see the perf section below).
 
+## Latest verification (commit `5e3d187`, CI run 50295123268)
+
+Build repaired: `WasmCapability` is a scoped enum and the plugin used
+`capabilities |= ...` without a compound-assignment operator. Added
+`operator|=` / `operator&=` in `lib/inc/drogon/wasm/WasmRuntime.h`. With
+that fix, 7 of the 8 executed framework-CI jobs are green (Linux Release
+build + full test suite, ASan/UBSan, libFuzzer, drogon_bench smoke, FULL
+drogon_bench, bench-ASan diagnosis), with zero compiler warning lines and
+`errors=0` in every benchmark workload. The `perf-profile` job is
+marker-gated on `[perf-profile]` and was skipped, not failed.
+
+The `io_uring` job exposed a separate correctness bug: commit `e3e0853`
+made `IORING_SETUP_SINGLE_ISSUER` the default, but ultrantor pollers are
+often constructed on one thread and driven on another (and re-armed after
+fork). `io_uring_submit()` then fails with `EEXIST`, hanging
+`phase3_tests` (600 s timeout) and failing `phase_b42_m4_tests`. The flag
+is restored to opt-in via `ULTRANTOR_IO_URING_SINGLE_ISSUER`; deployments
+that guarantee a single issuer thread can still enable it.
+
+FULL drogon_bench from run 50295123268 (4 server threads, shared
+4-core `ubuntu-latest` runner, loopback, client and server on the same
+box):
+
+| Workload | Throughput | p50 | p99 | Errors |
+|---|---|---|---|---|
+| GET /json conc=50 | 263,236 rps | 66 us | 1,711 us | 0 |
+| GET /json conc=200 | 260,203 rps | 361 us | 4,175 us | 0 |
+| GET /json conc=1000 | 230,705 rps | 4,111 us | 9,824 us | 0 |
+| GET / (smallest) | 262,734 rps | 332 us | 4,439 us | 0 |
+| GET /big 64 KiB | 50,793 rps (~3.33 GB/s) | 967 us | 2,269 us | 0 |
+| POST /upload 1 MiB | 4,324 rps (~4.54 GB/s) | 1,963 us | 6,009 us | 0 |
+| POST /upload 64 KiB | 56,335 rps (~3.69 GB/s) | 608 us | 3,312 us | 0 |
+| POST /echo 1 KiB | 250,190 rps | 140 us | 3,051 us | 0 |
+| WebSocket (20 x 60000) | 198,129 msg/s | 97 us | 206 us | 0 |
+| SQLite insert-sync | 85,184 ops/s | - | - | 0 |
+| SQLite select by id | 137,078 ops/s | - | - | 0 |
+| SQLite tx-batch (1000) | 129,083 ops/s | - | - | 0 |
+| Redis SET (sync) | 19,272 ops/s | - | - | 0 |
+| Redis GET (sync) | 19,543 ops/s | - | - | 0 |
+
+Server after load: VmRSS 54,228 kB (~53 MB), VmHWM 56,896 kB (~56 MB),
+CPU utime 976 + stime 2,208 ticks (HZ=100).
+
+These numbers are not comparable to dedicated-hardware TechEmpower
+results: the client shares the 4 vCPUs with the server. See the
+comparison note in `benchmarks/README.md`.
+
 ## Current state (commit `584c97c`, runs 50082551610 + 50085579059 + 50128255463)
 
 ### Build: green, zero warnings
