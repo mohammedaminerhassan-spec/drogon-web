@@ -1133,30 +1133,49 @@ void HttpServer::httpRequestHandling(
     state->binderPtr = binderPtr;
     state->callback = std::move(callback);
 
-    auto &binderRef = *binderPtr;
-    binderRef.handleRequest(
-        req,
-        [state](const HttpResponsePtr &resp) {
-            if (resp && resp->expiredTime() >= 0 &&
-                resp->statusCode() != k404NotFound)
-            {
-                static_cast<HttpResponseImpl *>(resp.get())->makeHeaderString();
-                auto loop = state->req->getLoop();
-                if (loop->isInLoopThread())
+    auto dispatch = [state]() {
+        auto &binderRef = *state->binderPtr;
+        binderRef.handleRequest(
+            state->req,
+            [state](const HttpResponsePtr &resp) {
+                if (resp && resp->expiredTime() >= 0 &&
+                    resp->statusCode() != k404NotFound)
                 {
-                    state->binderPtr->responseCache_.setThreadData(resp);
+                    static_cast<HttpResponseImpl *>(resp.get())
+                        ->makeHeaderString();
+                    auto loop = state->req->getLoop();
+                    if (loop->isInLoopThread())
+                    {
+                        state->binderPtr->responseCache_.setThreadData(resp);
+                    }
+                    else
+                    {
+                        loop->queueInLoop(
+                            [binderPtr = state->binderPtr, resp]() {
+                                binderPtr->responseCache_.setThreadData(resp);
+                            });
+                    }
                 }
-                else
-                {
-                    loop->queueInLoop(
-                        [binderPtr = state->binderPtr, resp]() {
-                            binderPtr->responseCache_.setThreadData(resp);
-                        });
-                }
-            }
+                AopAdvice::instance().passPostHandlingAdvices(state->req, resp);
+                state->callback(resp);
+            });
+    };
+
+    if (auto *pool = HttpAppFrameworkImpl::instance().asyncHandlerPool();
+        pool != nullptr)
+    {
+        if (!pool->trySubmit(dispatch))
+        {
+            auto resp = HttpResponse::newHttpResponse(
+                k503ServiceUnavailable, CT_TEXT_PLAIN);
+            resp->addHeader("Retry-After", "1");
+            resp->setBody("Service Unavailable");
             AopAdvice::instance().passPostHandlingAdvices(state->req, resp);
             state->callback(resp);
-        });
+        }
+        return;
+    }
+    dispatch();
 }
 
 void HttpServer::onWebsocketRequest(

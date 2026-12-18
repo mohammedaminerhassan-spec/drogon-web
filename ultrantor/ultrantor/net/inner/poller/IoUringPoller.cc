@@ -39,7 +39,16 @@ bool sqPollEnvEnabled()
 }
 bool singleIssuerEnvEnabled()
 {
-    return envFlagEnabled("ULTRANTOR_IO_URING_SINGLE_ISSUER");
+    const char *value = std::getenv("ULTRANTOR_IO_URING_SINGLE_ISSUER");
+    if (value == nullptr)
+        return true;
+    return !(std::strcmp(value, "0") == 0 ||
+             std::strcmp(value, "false") == 0 ||
+             std::strcmp(value, "FALSE") == 0 ||
+             std::strcmp(value, "off") == 0 ||
+             std::strcmp(value, "OFF") == 0 ||
+             std::strcmp(value, "no") == 0 ||
+             std::strcmp(value, "NO") == 0);
 }
 bool registerRingFdsEnvEnabled()
 {

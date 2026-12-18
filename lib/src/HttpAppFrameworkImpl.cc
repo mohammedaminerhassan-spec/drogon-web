@@ -166,6 +166,10 @@ static void TERMFunction(int sig)
 
 HttpAppFrameworkImpl::~HttpAppFrameworkImpl() noexcept
 {
+    if (asyncHandlerPool_)
+    {
+        asyncHandlerPool_->stop();
+    }
 #if !defined(_WIN32) && !TARGET_OS_IOS
     sharedLibManagerPtr_.reset();
 #endif
@@ -335,6 +339,24 @@ HttpAppFramework &HttpAppFrameworkImpl::setThreadNum(size_t threadNum)
         return *this;
     }
     threadNum_ = threadNum;
+    return *this;
+}
+
+HttpAppFramework &HttpAppFrameworkImpl::setAsyncHandlerPool(
+    size_t workerThreads,
+    size_t queueCapacity)
+{
+    if (workerThreads == 0)
+    {
+        if (asyncHandlerPool_)
+        {
+            asyncHandlerPool_->stop();
+            asyncHandlerPool_.reset();
+        }
+        return *this;
+    }
+    asyncHandlerPool_ = std::make_unique<ultrantor::BoundedWorkerPool>(
+        workerThreads, queueCapacity);
     return *this;
 }
 
@@ -1129,6 +1151,10 @@ void HttpAppFrameworkImpl::stopListeners()
 
 void HttpAppFrameworkImpl::finishShutdown()
 {
+    if (asyncHandlerPool_)
+    {
+        asyncHandlerPool_->stop();
+    }
     listenerManagerPtr_.reset();
     StaticFileRouter::instance().reset();
     HttpControllersRouter::instance().reset();

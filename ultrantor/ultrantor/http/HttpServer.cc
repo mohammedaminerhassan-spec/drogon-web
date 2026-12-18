@@ -414,6 +414,10 @@ void HttpServer::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf)
     {
         conn->send(ctx->outBuf.peek(), ctx->outBuf.readableBytes());
         ctx->outBuf.retrieveAll();
+        if (ctx->outBuf.capacityBytes() > 64 * 1024)
+        {
+            ctx->outBuf.releaseAll();
+        }
     }
     if (closeAfterSend)
     {

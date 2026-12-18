@@ -139,6 +139,8 @@ void HttpClient::sendRequestViewInLoop(std::string_view method,
             method, path, host, headers, headerCount, body, keepAlive, sendBuf_);
         conn_->send(sendBuf_.peek(), sendBuf_.readableBytes());
         sendBuf_.retrieveAll();
+        if (sendBuf_.capacityBytes() > 64 * 1024)
+            sendBuf_.releaseAll();
         item.sent = true;
         pending_.push_back(std::move(item));
     }
@@ -204,6 +206,8 @@ void HttpClient::sendRequestInLoop(HttpClientRequest req,
         serializeRequest(req, sendBuf_);
         conn_->send(sendBuf_.peek(), sendBuf_.readableBytes());
         sendBuf_.retrieveAll();
+        if (sendBuf_.capacityBytes() > 64 * 1024)
+            sendBuf_.releaseAll();
         item.sent = true;
         pending_.push_back(std::move(item));
     }
@@ -228,7 +232,7 @@ void HttpClient::connectInLoop()
     loop_->assertInLoopThread();
     connecting_ = true;
     parser_.reset();
-    tcpClient_ = std::make_shared<TcpClient>(loop_, serverAddr_, "UlultrantorHttpClient");
+    tcpClient_ = std::make_shared<TcpClient>(loop_, serverAddr_, "UltrantorHttpClient");
     if (useSSL_)
     {
         if (tlsPolicy_)

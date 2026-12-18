@@ -331,6 +331,8 @@ class DROGON_EXPORT HttpAppFramework : public ultrantor::NonCopyable
     virtual const JsonValue &getCustomConfig() const = 0;
     virtual HttpAppFramework &setThreadNum(size_t threadNum) = 0;
     virtual size_t getThreadNum() const = 0;
+    virtual HttpAppFramework &setAsyncHandlerPool(size_t workerThreads,
+                                                  size_t queueCapacity = 4096) = 0;
     virtual HttpAppFramework &setSSLFiles(const std::string &certPath,
                                           const std::string &keyPath) = 0;
     virtual HttpAppFramework &setSSLConfigCommands(

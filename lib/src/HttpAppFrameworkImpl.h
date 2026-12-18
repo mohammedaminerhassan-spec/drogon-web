@@ -11,6 +11,7 @@
 #include "SessionManager.h"
 #include "drogon/utils/Utilities.h"
 #include "impl_forwards.h"
+#include <ultrantor/utils/BoundedWorkerPool.h>
 
 namespace ultrantor
 {
@@ -63,6 +64,14 @@ class HttpAppFrameworkImpl final : public HttpAppFramework
     size_t getThreadNum() const override
     {
         return threadNum_;
+    }
+
+    HttpAppFramework &setAsyncHandlerPool(size_t workerThreads,
+                                          size_t queueCapacity = 4096) override;
+
+    ultrantor::BoundedWorkerPool *asyncHandlerPool() const noexcept
+    {
+        return asyncHandlerPool_.get();
     }
 
     HttpAppFramework &setSSLConfigCommands(
@@ -768,6 +777,7 @@ class HttpAppFrameworkImpl final : public HttpAppFramework
 
     size_t threadNum_{1};
     std::unique_ptr<ultrantor::EventLoopThreadPool> ioLoopThreadPool_;
+    std::unique_ptr<ultrantor::BoundedWorkerPool> asyncHandlerPool_;
     std::thread listenerShutdownThread_;
 
 #if !defined(_WIN32) && !TARGET_OS_IOS

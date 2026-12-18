@@ -598,7 +598,9 @@ set(ultrantor_public_utils_headers
     ${ULTRANTOR_DIR}/ultrantor/utils/ConcurrentTaskQueue.h
     ${ULTRANTOR_DIR}/ultrantor/utils/Date.h
     ${ULTRANTOR_DIR}/ultrantor/utils/Funcs.h
+    ${ULTRANTOR_DIR}/ultrantor/utils/BoundedWorkerPool.h
     ${ULTRANTOR_DIR}/ultrantor/utils/LockFreeQueue.h
+    ${ULTRANTOR_DIR}/ultrantor/utils/NumaArena.h
     ${ULTRANTOR_DIR}/ultrantor/utils/LogStream.h
     ${ULTRANTOR_DIR}/ultrantor/utils/Logger.h
     ${ULTRANTOR_DIR}/ultrantor/utils/MsgBuffer.h
@@ -1064,6 +1066,9 @@ if(DROGON_BUILD_MCP)
     set(DROGON_SOURCES ${DROGON_SOURCES}
         lib/src/mcp/McpClient.cc
         lib/src/mcp/McpServer.cc)
+    if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/mcp/McpProcessTransport.cc)
+        set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/mcp/McpProcessTransport.cc)
+    endif()
 endif()
 if(DROGON_BUILD_AI)
     set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/ai/LlmGateway.cc)
@@ -1112,6 +1117,9 @@ endif()
 if(DROGON_BUILD_MEDIA AND EXISTS ${PROJECT_SOURCE_DIR}/lib/src/media/MediaHttpHandler.cc)
     set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/media/MediaHttpHandler.cc)
 endif()
+if(DROGON_BUILD_MEDIA AND EXISTS ${PROJECT_SOURCE_DIR}/lib/src/media/RtpIngest.cc)
+    set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/media/RtpIngest.cc)
+endif()
 if(DROGON_BUILD_S3 AND EXISTS ${PROJECT_SOURCE_DIR}/lib/src/s3/GcsClient.cc)
     set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/s3/GcsClient.cc)
 endif()
@@ -1120,6 +1128,9 @@ if(DROGON_BUILD_S3 AND EXISTS ${PROJECT_SOURCE_DIR}/lib/src/s3/AzureBlobClient.c
 endif()
 if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/plugins/DevTools.cc)
     set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/plugins/DevTools.cc)
+endif()
+if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/plugins/WasmPlugin.cc)
+    set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/plugins/WasmPlugin.cc)
 endif()
 if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/notify/NotificationBus.cc)
     set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/notify/NotificationBus.cc)
@@ -1966,6 +1977,11 @@ set(DROGON_PLUGIN_HEADERS
     lib/inc/drogon/plugins/CongestionControl.h
     lib/inc/drogon/plugins/DevTools.h
     lib/inc/drogon/plugins/SqlTimingHook.h)
+if(EXISTS ${PROJECT_SOURCE_DIR}/lib/inc/drogon/plugins/WasmPlugin.h)
+    set(DROGON_PLUGIN_HEADERS
+        ${DROGON_PLUGIN_HEADERS}
+        lib/inc/drogon/plugins/WasmPlugin.h)
+endif()
 file(GLOB _drogon_security_plugin_headers CONFIGURE_DEPENDS
      ${PROJECT_SOURCE_DIR}/lib/inc/drogon/plugins/*Jwt*.h
      ${PROJECT_SOURCE_DIR}/lib/inc/drogon/plugins/*Csrf*.h
@@ -2009,6 +2025,10 @@ if(DROGON_BUILD_MCP AND EXISTS ${PROJECT_SOURCE_DIR}/lib/inc/drogon/mcp/McpClien
 endif()
 if(DROGON_BUILD_MCP AND EXISTS ${PROJECT_SOURCE_DIR}/lib/inc/drogon/mcp/McpServer.h)
     install(FILES ${PROJECT_SOURCE_DIR}/lib/inc/drogon/mcp/McpServer.h
+            DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/mcp)
+endif()
+if(DROGON_BUILD_MCP AND EXISTS ${PROJECT_SOURCE_DIR}/lib/inc/drogon/mcp/McpProcessTransport.h)
+    install(FILES ${PROJECT_SOURCE_DIR}/lib/inc/drogon/mcp/McpProcessTransport.h
             DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/mcp)
 endif()
 

@@ -1,9 +1,139 @@
 #include <ultrantor/net/EventLoopThreadPool.h>
 #include <ultrantor/utils/ThreadAffinity.h>
+#include <algorithm>
+#include <charconv>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <string_view>
 using namespace ultrantor;
 
 namespace
 {
+#if defined(__linux__)
+std::vector<int> parseSysfsCpuList(std::string_view text)
+{
+    std::vector<int> cpus;
+    std::size_t cursor = 0;
+    while (cursor < text.size())
+    {
+        const std::size_t comma = text.find(',', cursor);
+        const std::string_view item = text.substr(
+            cursor,
+            comma == std::string_view::npos ? text.size() - cursor
+                                            : comma - cursor);
+        if (item.empty())
+            return {};
+        const std::size_t dash = item.find('-');
+        int first = 0;
+        int last = 0;
+        const auto firstText = item.substr(0, dash);
+        const auto firstRes = std::from_chars(
+            firstText.data(), firstText.data() + firstText.size(), first);
+        if (firstRes.ec != std::errc{} ||
+            firstRes.ptr != firstText.data() + firstText.size() || first < 0)
+            return {};
+        last = first;
+        if (dash != std::string_view::npos)
+        {
+            const auto lastText = item.substr(dash + 1);
+            const auto lastRes = std::from_chars(
+                lastText.data(), lastText.data() + lastText.size(), last);
+            if (lastText.empty() || lastRes.ec != std::errc{} ||
+                lastRes.ptr != lastText.data() + lastText.size() ||
+                last < first)
+                return {};
+        }
+        if (last - first > 1000000)
+            return {};
+        for (int cpu = first; cpu <= last; ++cpu)
+            cpus.push_back(cpu);
+        if (comma == std::string_view::npos)
+            break;
+        if (comma + 1 == text.size())
+            return {};
+        cursor = comma + 1;
+    }
+    return cpus;
+}
+
+std::vector<int> numaInterleavedCpuIds()
+{
+    const auto allowed = onlineCpuIds();
+    if (allowed.size() <= 1)
+        return allowed;
+
+    struct NodeCpus
+    {
+        unsigned int id{0};
+        std::vector<int> cpus;
+    };
+    std::vector<NodeCpus> nodes;
+    std::error_code ec;
+    const std::filesystem::path sysfsRoot{"/sys/devices/system/node"};
+    for (std::filesystem::directory_iterator it{sysfsRoot, ec}, end;
+         !ec && it != end;
+         it.increment(ec))
+    {
+        if (!it->is_directory(ec) || ec)
+            continue;
+        const std::string name = it->path().filename().string();
+        if (name.size() <= 4 || name.compare(0, 4, "node") != 0)
+            continue;
+        unsigned int id = 0;
+        const std::string_view digits{name.data() + 4, name.size() - 4};
+        const auto parsed =
+            std::from_chars(digits.data(), digits.data() + digits.size(), id);
+        if (parsed.ec != std::errc{} ||
+            parsed.ptr != digits.data() + digits.size())
+            continue;
+        std::ifstream input{it->path() / "cpulist"};
+        std::string line;
+        if (!std::getline(input, line))
+            continue;
+        auto cpus = parseSysfsCpuList(line);
+        cpus.erase(std::remove_if(cpus.begin(),
+                                  cpus.end(),
+                                  [&allowed](int cpu) {
+                                      return std::find(allowed.begin(),
+                                                       allowed.end(),
+                                                       cpu) == allowed.end();
+                                  }),
+                   cpus.end());
+        std::sort(cpus.begin(), cpus.end());
+        cpus.erase(std::unique(cpus.begin(), cpus.end()), cpus.end());
+        if (!cpus.empty())
+            nodes.push_back(NodeCpus{id, std::move(cpus)});
+    }
+    if (nodes.size() <= 1)
+        return allowed;
+
+    std::sort(nodes.begin(),
+              nodes.end(),
+              [](const NodeCpus &a, const NodeCpus &b) { return a.id < b.id; });
+
+    std::vector<int> interleaved;
+    interleaved.reserve(allowed.size());
+    std::size_t depth = 0;
+    for (;;)
+    {
+        bool any = false;
+        for (const auto &node : nodes)
+        {
+            if (depth < node.cpus.size())
+            {
+                interleaved.push_back(node.cpus[depth]);
+                any = true;
+            }
+        }
+        if (!any)
+            break;
+        ++depth;
+    }
+    return interleaved.empty() ? allowed : interleaved;
+}
+#endif
+
 void assignCpusByIndex(
     const std::vector<std::shared_ptr<EventLoopThread>> &threads,
     const std::shared_ptr<const std::vector<int>> &mask)
@@ -12,7 +142,11 @@ void assignCpusByIndex(
     if (mask && !mask->empty())
         cpus = *mask;
     else
+#if defined(__linux__)
+        cpus = numaInterleavedCpuIds();
+#else
         cpus = onlineCpuIds();
+#endif
     std::vector<int> valid;
     for (size_t i = 0; i < cpus.size(); ++i)
     {
