@@ -853,9 +853,11 @@ int runUltrantorServer(const Options &opt)
                                      2,
                                      std::thread::hardware_concurrency())
                                : opt.threads;
-    ultrantor::EventLoop mainLoop;
+    // Reuse the framework's thread-local loop: the ORM/app static loop may
+    // already exist in this thread, and a second EventLoop throws here.
+    ultrantor::EventLoop *mainLoop = drogon::app().getLoop();
     ultrantor::InetAddress addr("0.0.0.0", opt.port);
-    ultrantor::http::HttpServer server(&mainLoop, addr, "ultrantor_bench", true, true);
+    ultrantor::http::HttpServer server(mainLoop, addr, "ultrantor_bench", true, true);
     server.setIoLoopNum(threads);
     server.setReusePortAcceptors(true);
     server.setThreadPerCoreAffinity(true);
@@ -923,7 +925,7 @@ int runUltrantorServer(const Options &opt)
                 static_cast<unsigned>(opt.port),
                 threads);
     std::fflush(stdout);
-    mainLoop.loop();
+    mainLoop->loop();
     return 0;
 }
 

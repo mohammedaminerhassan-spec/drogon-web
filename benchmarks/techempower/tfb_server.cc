@@ -402,6 +402,9 @@ int main(int argc, char *argv[])
                 char *end = appendWorldJson(tmp, id, newRnd);
                 out.append(tmp, static_cast<size_t>(end - tmp));
             }
+#if USE_SQLITE3
+            tx->commit();
+#endif
             out.push_back(']');
             resp.sendJson(out);
         });
