@@ -1,4 +1,5 @@
 
+#include <drogon/HttpAppFramework.h>
 #include <drogon/config.h>
 #include <ultrantor/http/HttpServer.h>
 #include <ultrantor/net/EventLoop.h>
@@ -207,13 +208,16 @@ int main(int argc, char *argv[])
                 f.id,
                 f.message);
         }
+        tx->commit();
     }
     auto dbMu = std::make_shared<std::mutex>();
 #endif
 
-    ultrantor::EventLoop mainLoop;
+    // The ORM initializes drogon::app()'s thread-local loop on the main
+    // thread; creating a second EventLoop here would throw at startup.
+    ultrantor::EventLoop *mainLoop = drogon::app().getLoop();
     ultrantor::InetAddress addr("0.0.0.0", opt.port);
-    ultrantor::http::HttpServer server(&mainLoop, addr, "tfb_ultrantor", true, true);
+    ultrantor::http::HttpServer server(mainLoop, addr, "tfb_ultrantor", true, true);
     server.setIoLoopNum(threads);
     server.setReusePortAcceptors(true);
     server.setThreadPerCoreAffinity(true);
@@ -431,6 +435,6 @@ int main(int argc, char *argv[])
                 static_cast<unsigned>(opt.port),
                 threads);
     std::fflush(stdout);
-    mainLoop.loop();
+    mainLoop->loop();
     return 0;
 }
