@@ -764,7 +764,7 @@ int runDb(const Options &opt)
 }
 
 
-int runRedis(const Options &opt)
+int runRedis([[maybe_unused]] const Options &opt)
 {
 #if defined(USE_REDIS)
     auto client = drogon::nosql::RedisClient::newRedisClient(

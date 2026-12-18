@@ -34,7 +34,7 @@ static void initFastDbClients(IOThreadStorage<orm::DbClientPtr> &storage,
                               const std::string &connInfo,
                               ClientType dbType,
                               size_t connNum,
-                              bool autoBatch,
+                              [[maybe_unused]] bool autoBatch,
                               double timeout,
                               double reconnectInterval,
                               size_t maxQueuedBytes)
