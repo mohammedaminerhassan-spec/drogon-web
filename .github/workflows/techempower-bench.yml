@@ -68,6 +68,12 @@ jobs:
             cmake --build build --parallel --target tfb_server drogon_bench 2>&1 | tee build.log
           fi
 
+      - name: Show server log on failure
+        if: failure()
+        run: |
+          echo "===== tfb_server.log ====="
+          cat tfb_server.log 2>/dev/null || echo "(no server log)"
+
       - name: Upload build logs on failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -76,6 +82,7 @@ jobs:
           path: |
             configure.log
             build.log
+            tfb_server.log
 
       - name: Run TechEmpower 7-test suite (tfb_server + wrk)
         run: |
