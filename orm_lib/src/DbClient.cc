@@ -34,6 +34,9 @@ std::shared_ptr<DbClient> DbClient::newPgClient(const std::string &connInfo,
     client->init();
     return client;
 #else
+    (void)connInfo;
+    (void)connNum;
+    (void)autoBatch;
     throw Failure(
         "PostgreSQL support is not compiled in. Build with "
         "BUILD_POSTGRESQL ON and install the libpq development files.");
@@ -55,6 +58,8 @@ std::shared_ptr<DbClient> DbClient::newMysqlClient(const std::string &connInfo,
     client->init();
     return client;
 #else
+    (void)connInfo;
+    (void)connNum;
     throw Failure(
         "MySQL support is not compiled in. Build with BUILD_MYSQL ON and "
         "install the MariaDB/MySQL client development files.");
