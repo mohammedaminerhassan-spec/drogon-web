@@ -13,8 +13,8 @@ using namespace drogon::orm;
 DbListener::~DbListener() = default;
 
 std::shared_ptr<DbListener> DbListener::newPgListener(
-    const std::string &connInfo,
-    ultrantor::EventLoop *loop)
+    [[maybe_unused]] const std::string &connInfo,
+    [[maybe_unused]] ultrantor::EventLoop *loop)
 {
 #if USE_POSTGRESQL
     std::shared_ptr<PgListener> pgListener =
