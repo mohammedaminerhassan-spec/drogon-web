@@ -17,27 +17,6 @@ namespace drogon
 namespace nosql
 {
 
-// BoundedExecutor is a fixed-size worker pool with a bounded task queue.
-//
-// trySubmit() never blocks and never silently drops work: it returns false
-// when the executor is stopped or when the queue is full, and the caller
-// must surface that rejection (the NoSQL clients invoke their exception
-// callback with an overload error in that case, exactly as they already did
-// when a detached worker thread could not be spawned).
-//
-// Byte admission (Phase-1): trySubmit(task, payloadBytes) additionally
-// rejects when queued payload bytes plus payloadBytes would exceed the
-// byte limit (default 256 MiB process-wide; 0 disables byte admission).
-// The count bound alone does not bound memory when tasks capture large
-// payloads (JsonValue trees, document vectors), so byte-aware callers pass
-// an estimate (exact serialized length where already built, otherwise a
-// documented estimate). Rejection is reported exactly like count overload:
-// return false, caller surfaces its overload error. Bytes are released
-// when the wrapped task completes.
-//
-// Shutdown semantics: the destructor stops accepting new tasks, lets each
-// worker finish the task it is currently running, and discards tasks that
-// are still queued. Discarding happens only at shutdown, never on overload.
 class BoundedExecutor
 {
   public:
@@ -88,9 +67,6 @@ class BoundedExecutor
                     return false;
                 }
             }
-            // Wrap so payload bytes are released on completion even when
-            // the task throws (workerLoop also catches, but the guard
-            // here runs during unwinding of the wrapper itself).
             auto wrapped = [this, payloadBytes, task = std::move(task)]()
                 mutable {
                 struct ByteGuard
@@ -115,7 +91,6 @@ class BoundedExecutor
         return true;
     }
 
-    // Set the process-wide queued-payload byte limit (0 = unlimited).
     void setMaxQueuedBytes(size_t bytes)
     {
         maxQueuedBytes_.store(bytes);
@@ -151,8 +126,6 @@ class BoundedExecutor
         }
         workers_.clear();
         {
-            // Discarded queued tasks never run their byte guard; reset the
-            // accounting so a restarted view of the executor is consistent.
             std::lock_guard<std::mutex> lock(mutex_);
             queue_ = std::queue<std::function<void()>>{};
             queuedBytes_.store(0);
@@ -194,13 +167,10 @@ class BoundedExecutor
                 });
                 if (queue_.empty())
                 {
-                    // Stopped and drained (or nothing left at shutdown).
                     return;
                 }
                 if (stopped_)
                 {
-                    // Shutdown discards still-queued work; a task in hand
-                    // would still run, but queued tasks are dropped here.
                     return;
                 }
                 task = std::move(queue_.front());
@@ -231,19 +201,8 @@ class BoundedExecutor
     std::vector<std::thread> workers_;
 };
 
-// Shared process-wide executor used by the MongoDB and HTTP NoSQL clients
-// (ClickHouse, Elasticsearch, Meilisearch, Milvus, Qdrant) in place of a
-// detached thread per operation. Worker count scales with hardware
-// concurrency (clamped to [4, 32]); the queue holds at most 4096 pending
-// operations and 256 MiB of declared payload bytes process-wide.
-// Overload is reported to the submitting client
-// through its exception callback, never by dropping work silently.
 inline BoundedExecutor &sharedBoundedExecutor()
 {
-    // Intentionally leaked: worker threads are never joined during static
-    // destruction, so client tasks queued at process exit cannot deadlock
-    // against destruction-order hazards. The operating system reclaims the
-    // threads and memory at exit.
     static BoundedExecutor *executor = []() {
         size_t workers = std::thread::hardware_concurrency();
         if (workers == 0)

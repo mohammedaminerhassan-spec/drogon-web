@@ -53,9 +53,6 @@ class DROGON_EXPORT PromExporter
                        std::shared_ptr<drogon::monitoring::CollectorBase>>
         collectors_;
     std::string path_{"/metrics"};
-    // Bearer token from the env var named by config "bearer_token_env".
-    // Empty with bearerConfigured_ means configured but unavailable:
-    // all scrapes are rejected (fail closed).
     bool bearerConfigured_{false};
     std::string bearerToken_;
     std::string exportMetrics();

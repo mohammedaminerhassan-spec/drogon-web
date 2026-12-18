@@ -34,20 +34,6 @@ TcpServer::TcpServer(EventLoop *loop,
 TcpServer::~TcpServer()
 {
     LOG_TRACE << "TcpServer::~TcpServer [" << serverName_ << "] destructing";
-    // ~Acceptor unregisters its channel from the poller, which
-    // asserts loop-thread confinement; an exception escaping a
-    // destructor calls std::terminate. Tear the acceptors down on
-    // their own loop threads, mirroring stop():
-    //  - on the owning loop thread: release now (deferred past the
-    //    current event-handling iteration if one is in progress, via
-    //    releaseAfterEventHandling);
-    //  - off-thread with a running loop: hand ownership to the loop
-    //    thread for deferred destruction. If the loop stops before
-    //    running the closure the acceptor leaks its fd — strictly
-    //    safer than throwing from a destructor;
-    //  - stopped loop (or no loop): destroy directly; ~Acceptor then
-    //    skips the poller unregistration and ~Channel/~Socket clean
-    //    up (nothing else touches the pollers while stopped).
     if (loop_ != nullptr && loop_->isInLoopThread())
     {
         if (acceptorPtr_)
@@ -63,12 +49,6 @@ TcpServer::~TcpServer()
                 ioLoop->releaseAfterEventHandling(acceptor);
             else
             {
-                // queueInLoop stores the callable in std::function,
-                // which requires a copy-constructible target: a lambda
-                // capturing the unique_ptr directly does not compile.
-                // Wrap it in a shared_ptr so the closure is copyable;
-                // the acceptor still dies on the loop thread when the
-                // closure runs and releases its last reference.
                 auto holder = std::make_shared<std::unique_ptr<Acceptor>>(
                     std::move(acceptor));
                 ioLoop->queueInLoop([holder]() {
@@ -81,15 +61,8 @@ TcpServer::~TcpServer()
     }
     else if (loop_ != nullptr && loop_->isRunning())
     {
-        // One closure per acceptor: stop accepting first, then let
-        // the closure end destroy it on the loop thread. (Between
-        // this destructor's return and the closure running, a pending
-        // accept event could still reach the TcpServer callbacks —
-        // destroying a running server off-thread without stop() is an
-        // application-contract violation; this minimizes the window.)
         if (acceptorPtr_)
         {
-            // shared_ptr holder: see the ioAcceptors_ loop above.
             auto holder = std::make_shared<std::unique_ptr<Acceptor>>(
                 std::move(acceptorPtr_));
             loop_->queueInLoop([holder]() {
@@ -118,8 +91,6 @@ TcpServer::~TcpServer()
         acceptorPtr_.reset();
         ioAcceptors_.clear();
     }
-    // connSet_ / shardConnSets_ / timingWheelMap_ / loopPoolPtr_ are
-    // destroyed by the remaining member teardown as before.
 }
 
 void TcpServer::setBeforeListenSockOptCallback(SockOptCallback cb)

@@ -130,7 +130,6 @@ FrameParseStatus WebSocketCodec::parseFrame(MsgBuffer &buf,
     if (payloadLen > maxPayloadBytes_)
         return FrameParseStatus::kError;
 
-    // Control frames (Close, Ping, Pong) must have payload <= 125 and FIN=1.
     if (op >= 0x8 && (!fin || payloadLen > 125))
         return FrameParseStatus::kError;
 
@@ -244,7 +243,6 @@ FrameParseStatus WebSocketCodec::parseFrame(TemporaryBuffer &input,
     }
     else
     {
-        // Zero-copy slice directly from TemporaryBuffer (Seastar style).
         outFrame.payload =
             input.share(headerLen, static_cast<std::size_t>(payloadLen));
         if (masked)
@@ -304,10 +302,6 @@ void WebSocketCodec::encodeFrame(MsgBuffer &outBuf,
         header[hlen++] = static_cast<std::uint8_t>(maskKey & 0xFF);
     }
 
-    // One ensure + one hasWritten for header and payload together;
-    // masking is applied in place on the bytes just copied in, so
-    // neither the caller's payload nor the wire buffer pays an
-    // extra pass or copy.
     outBuf.ensureWritableBytes(hlen + len);
     char *dst = outBuf.beginWrite();
     std::memcpy(dst, header, hlen);
@@ -322,5 +316,5 @@ void WebSocketCodec::encodeFrame(MsgBuffer &outBuf,
     outBuf.hasWritten(hlen + len);
 }
 
-}  // namespace ws
-}  // namespace ultrantor
+}
+}

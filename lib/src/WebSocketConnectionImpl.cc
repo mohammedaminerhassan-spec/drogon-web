@@ -100,11 +100,6 @@ inline bool isValidUtf8Text(const char *data, size_t len)
         return jsonic::validate_utf8(data, len);
     return utils::isValidUTF8(std::string_view(data, len));
 }
-// RFC 6455 §7.4.1: a close frame's status code must be one of the
-// registered codes. 0-999 (reserved/protocol), 1004-1006, 1015 and
-// unassigned values above 4999 must not appear on the wire; 3000-4999
-// are registered for libraries/frameworks. An invalid code used to be
-// echoed back to the sender verbatim.
 inline bool isValidWebSocketCloseCode(uint16_t code)
 {
     switch (code)
@@ -408,12 +403,6 @@ void WebSocketConnectionImpl::sendWsData(const char *msg,
 
     if (!masked)
     {
-        // Gather the stack header and the caller's payload directly:
-        // sendv consumes the slices synchronously (they are written
-        // or copied into send nodes before returning), so no payload
-        // copy and no heap-allocated slice vector are needed at any
-        // size. This also drops the extra stack memcpy the <=512
-        // single-buffer path used to do for small server frames.
         ultrantor::IoSlice slices[2];
         slices[0] = ultrantor::IoSlice{prefix, prefixLen};
         std::size_t sliceCount = 1;
@@ -442,9 +431,6 @@ void WebSocketConnectionImpl::sendWsData(const char *msg,
     if (!tcpConnectionPtr_->isSSLConnection())
     {
         std::lock_guard<std::recursive_mutex> lock(maskedScratchMutex_);
-        // Keep size == capacity (grown once, like deflateScratch_):
-        // resize(payloadLen) here would value-initialize the whole
-        // payload with a memset that the mask pass then overwrites.
         if (maskedScratch_.capacity() < static_cast<size_t>(payloadLen))
         {
             maskedScratch_.reserve(static_cast<size_t>(payloadLen));
@@ -747,11 +733,6 @@ bool WebSocketMessageParser::parse(ultrantor::MsgBuffer *buffer, bool isServer)
         const size_t needed = oldLen + length;
         if (payload.capacity() < needed)
         {
-            // Grow geometrically (1.5x) so a fragmented message does
-            // not reallocate and re-copy its prefix on every
-            // fragment; a first frame (oldLen == 0, capacity possibly
-            // retained from an earlier swap) reserves exactly what
-            // it needs when that is larger.
             const size_t cap = payload.capacity();
             const size_t grown = cap + cap / 2;
             payload.reserve(grown > needed ? grown : needed);
@@ -762,10 +743,6 @@ bool WebSocketMessageParser::parse(ultrantor::MsgBuffer *buffer, bool isServer)
             const uint32_t maskWord = load32(masks);
             if (oldLen == 0)
             {
-                // resize(length) would value-initialize the fresh
-                // bytes (a memset pass) right before the mask
-                // overwrites every one of them. Write the masked
-                // payload directly into its final home instead.
 #if defined(__cpp_lib_string_resize_and_overwrite) && \
     __cpp_lib_string_resize_and_overwrite >= 202110L
                 payload.resize_and_overwrite(
@@ -792,10 +769,6 @@ bool WebSocketMessageParser::parse(ultrantor::MsgBuffer *buffer, bool isServer)
             }
             else
             {
-                // Fragment continuation: append has no
-                // value-initialization pass; unmask in place in the
-                // just-appended region (the SIMD/scalar loops are
-                // safe with out == in).
                 payload.append(rawData, length);
                 applyWebSocketMask(payload.data() + oldLen,
                                    payload.data() + oldLen,
@@ -816,8 +789,6 @@ bool WebSocketMessageParser::parse(ultrantor::MsgBuffer *buffer, bool isServer)
             if (frameType == WebSocketMessageType::Close &&
                 payload.size() >= 2)
             {
-                // A one-byte payload was rejected earlier; here the
-                // first two payload bytes are the close status code.
                 const uint16_t closeCode = static_cast<uint16_t>(
                     ((static_cast<unsigned char>(payload[0])) << 8) |
                     static_cast<unsigned char>(payload[1]));

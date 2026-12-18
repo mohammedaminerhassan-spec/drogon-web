@@ -403,9 +403,8 @@ static HttpResponsePtr makeFileResponseFromFdKnownSize(
     const std::string &attachmentFileName,
     ContentType type,
     const std::string &typeString,
-    const HttpRequestPtr &/*req: kept for signature symmetry with the
-      path-based variant, which uses it for 404/416 responses; the
-      fd-known-size path never needs it*/)
+    const HttpRequestPtr &
+)
 {
 #ifndef _WIN32
     LOG_TRACE << "send http file from fd:" << fd << " offset " << offset
@@ -616,9 +615,8 @@ HttpResponsePtr HttpResponse::newStreamResponse(
     const std::string &attachmentFileName,
     ContentType type,
     const std::string &typeString,
-    const HttpRequestPtr &/*req: kept for API symmetry with the other
-      new*Response factories (they pass it to newNotFoundResponse);
-      the stream path has no not-found fallback that needs it*/)
+    const HttpRequestPtr &
+)
 {
     LOG_TRACE << "send stream as "s
               << (attachmentFileName.empty() ? "raw data"s
@@ -1137,10 +1135,6 @@ std::shared_ptr<ultrantor::MsgBuffer> HttpResponseImpl::renderToBuffer()
     LOG_TRACE << "response(no body):"
               << std::string_view{httpString->peek(),
                                   httpString->readableBytes()};
-    // Same gate as the buffer overload and the iovec path: a 204/1xx
-    // (or any code where a body is not allowed) must not emit body
-    // bytes on the cached/expired>=0 path while the headers claim
-    // none.
     if (bodyPtr_ && contentLengthIsAllowed())
         httpString->append(bodyPtr_->data(), bodyPtr_->length());
     if (expriedTime_ >= 0)
@@ -1392,8 +1386,6 @@ HttpResponseImpl::HttpResponseImpl(const HttpResponseImpl &other)
       customStatusCode_(other.customStatusCode_),
       statusCode_(other.statusCode_),
       statusMessage_(other.statusMessage_),
-      // Share ownership of a custom status message so the copied
-      // statusMessage_ view stays valid for the copy's lifetime.
       ownedStatusMessage_(other.ownedStatusMessage_),
       creationDate_(other.creationDate_),
       version_(other.version_),

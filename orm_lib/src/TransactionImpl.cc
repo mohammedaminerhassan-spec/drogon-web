@@ -442,11 +442,6 @@ void TransactionImpl::execSqlInLoopWithTimeout(
     std::chrono::duration<double> timeoutDuration,
     Deadline deadline)
 {
-    // When the timeout comes from the client-level setTimeout() rather
-    // than an explicit Deadline, synthesize a deadline so the backend's
-    // cancel machinery (PQcancel / mariadb_cancel / ODBC QUERY_TIMEOUT /
-    // SQLite progress handler) is armed; otherwise the query keeps
-    // running server-side after the user is told "timeout".
     if (deadline.isNone())
     {
         auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(

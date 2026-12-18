@@ -16,34 +16,17 @@
 namespace drogon
 {
 
-// Sentinel for JsonValueParseOptions::maxRetainedBytes: resolve to the
-// process-wide default (see below) at parse time instead of the value
-// frozen when the options object was constructed.
 inline constexpr std::size_t kJsonDefaultMaxRetainedBytes =
     (std::numeric_limits<std::size_t>::max)();
-// Process-wide retained-parser ceiling used when options carry the
-// sentinel above. Initially 8 MiB. An explicit per-options value
-// (including zero) always wins over this default.
 DROGON_EXPORT void setDefaultJsonMaxRetainedBytes(std::size_t bytes);
 DROGON_EXPORT std::size_t defaultJsonMaxRetainedBytes() noexcept;
 
 struct JsonValueParseOptions
 {
-    // jsonic allocates depth-proportional stack buffers from this
-    // value, capped at 65536 inside the bridge (its own hard limit is
-    // far higher). Raising that cap would let a caller force large
-    // allocations through options alone, so it is a deliberate
-    // denial-of-service decision, not a constant to tune casually.
-    // Documents nested deeper than the cap fail inside jsonic even
-    // when maxDepth allows more.
     std::size_t maxDepth = 512;
     std::size_t maxElements = 1000000;
     std::size_t maxBytes = 64 * 1024 * 1024;
     bool bigintAsDouble = true;
-    // Retained thread-local parser buffers are trimmed back to this
-    // bound after each parse. Zero disables trimming (grow-only
-    // retention). The default sentinel resolves to
-    // defaultJsonMaxRetainedBytes() at parse time.
     std::size_t maxRetainedBytes = kJsonDefaultMaxRetainedBytes;
 };
 
@@ -155,13 +138,7 @@ class DROGON_EXPORT JsonValue
     bool isArray() const noexcept;
     bool isObject() const noexcept;
     bool isMember(std::string_view key) const;
-    // Zero-copy member lookup: nullptr when this is not an object or
-    // the key is absent. Prefer this over get(key, default) +
-    // asString() on hot paths to avoid deep copies.
     const JsonValue *find(std::string_view key) const noexcept;
-    // Mutable counterpart of operator[](key): a null value becomes
-    // an object and a missing member is default-inserted; throws
-    // std::runtime_error for other non-object values.
     JsonValue &find(std::string_view key);
     bool asBool() const;
     int asInt() const;

@@ -238,10 +238,6 @@ void KqueuePoller::fillActiveChannels(int numEvents,
         auto *channel = static_cast<Channel *>(ev.udata);
         if (channel == nullptr)
             continue;
-        // Validate by pointer value BEFORE dereferencing: a kevent
-        // whose udata Channel was destroyed without a prior
-        // removeChannel still carries the dangling pointer, and
-        // channel->fd() on it is a use-after-free.
         if (liveChannels_.count(channel) == 0)
             continue;
         const auto it = channels_.find(channel->fd());
@@ -360,11 +356,6 @@ void KqueuePoller::removeChannel(Channel *channel, bool fdClosed)
 
 void KqueuePoller::onChannelDestroyed(Channel *channel)
 {
-    // List-only bookkeeping (see Poller::onChannelDestroyed): drop
-    // the live-channel entry so fillActiveChannels rejects kevents
-    // still carrying this channel's udata before dereferencing them.
-    // The kernel filter is left to die with the fd (or at the next
-    // EV_DELETE for that fd); no syscall here, safe from any thread.
     if (channel != nullptr)
         liveChannels_.erase(channel);
 }

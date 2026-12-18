@@ -97,8 +97,6 @@ class DROGON_EXPORT Cors : public drogon::Plugin<Cors>,
     bool allowHeadersConfigured_{false};
     bool allowHeadersWildcard_{false};
     std::vector<std::string> exposeHeaders_;
-    // Precomputed joined header values (built once at init instead
-    // of per request).
     std::string allowMethodsJoined_;
     std::string allowHeadersJoined_;
     std::string exposeHeadersJoined_;

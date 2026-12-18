@@ -110,12 +110,6 @@ void RealIpResolver::initAndStart(const JsonValue &config)
         trustCIDRs_.emplace_back(ipOrCidr.asString());
     }
 
-    // The advice must not outlive this plugin object: capture a weak
-    // reference (the GlobalFilters pattern) instead of raw `this`,
-    // which used to dangle if the plugin was destroyed before the
-    // (never-unregistered) advice ran again. When the plugin is gone
-    // there is nothing to resolve; GetRealAddr() falls back to the
-    // peer address in that case.
     auto selfPtr = std::dynamic_pointer_cast<RealIpResolver>(
         drogon::app().getSharedPlugin(classTypeName()));
     if (!selfPtr)
@@ -226,13 +220,6 @@ bool comparePrefixBytes(const char *addr,
 bool RealIpResolver::matchCidr(const ultrantor::InetAddress &addr,
                                const CIDRs &trustCIDRs)
 {
-    // Allocation-free address extraction: ipNetEndian()/ip6NetEndian()
-    // expose the binary address in place, while toIpNetEndian() builds
-    // a std::string per request (heap-allocating for IPv6, whose 16
-    // bytes exceed the SSO buffer). The byte layout matches
-    // CIDR::network_ (built with toIpNetEndian() at configuration
-    // time), and the family dispatch mirrors toIpNetEndian() exactly
-    // (empty/unknown family -> no match).
     const char *addrBytes = nullptr;
     size_t addrLen = 0;
     const sa_family_t family = addr.family();

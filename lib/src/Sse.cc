@@ -152,8 +152,6 @@ void SseParser::feedInternal(
         if (maxLineBytes_ > 0 &&
             lineBuffer_.size() + (end - pos) > maxLineBytes_)
         {
-            // Drop the overlong line whole instead of processing a
-            // truncated prefix as if it were the complete field.
             lineBuffer_.clear();
             swallowLf_ = chunk[end] == '\r';
             pos = end + 1;
@@ -229,9 +227,6 @@ void SseParser::processLine(
         if (maxEventBytes_ > 0 &&
             currentData_.size() + value.size() + 1 > maxEventBytes_)
         {
-            // Drop the whole event: buffered fields are cleared and
-            // the remaining lines up to the blank dispatch line are
-            // ignored in processLine().
             currentData_.clear();
             currentEvent_.clear();
             hasData_ = false;
@@ -309,9 +304,6 @@ bool SseEmitter::bindStream(ResponseStreamPtr stream)
         return false;
     if (autoProbeInstalled_)
     {
-        // The auto-probe points at the previous stream; drop it
-        // before replacing stream_ so it can never be called on a
-        // dead stream.
         options_.pendingBytesProbe = nullptr;
         autoProbeState_.reset();
         autoProbeInstalled_ = false;
@@ -319,12 +311,6 @@ bool SseEmitter::bindStream(ResponseStreamPtr stream)
     stream_ = std::move(stream);
     if (!options_.pendingBytesProbe)
     {
-        // Auto-install the SPEC-D probe from the bound stream. The
-        // capability rule lives in the probe: a stream proves it can
-        // report its queue only by reporting a non-zero count. Until
-        // proven, the probe contributes 0 (legacy no-probe behavior:
-        // the emitter never claims the underlying queue is empty on
-        // an unproven report). Once proven, 0 is trusted.
         auto state = std::make_shared<StreamProbeState>();
         state->stream = stream_.get();
         autoProbeState_ = state;
@@ -441,10 +427,6 @@ bool SseEmitter::writeFrame(std::string frame)
         if (highWaterMark != 0 && frame.size() <= highWaterMark &&
             saturatedAdd(underlying, frame.size()) > highWaterMark)
         {
-            // The transport already holds a full window of bytes:
-            // keep this frame buffered instead of growing its queue.
-            // A single frame larger than the mark still goes out
-            // directly, otherwise it could never be delivered.
             buffer_.append(frame);
             return false;
         }
@@ -553,8 +535,6 @@ std::size_t SseEmitter::underlyingPendingBytesLocked() const
 void SseEmitter::setPendingBytesProbe(std::function<std::size_t()> probe)
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    // An explicit probe (including nullptr) replaces any auto-probe
-    // and disables auto-installation at the next bind.
     autoProbeState_.reset();
     autoProbeInstalled_ = false;
     options_.pendingBytesProbe = std::move(probe);

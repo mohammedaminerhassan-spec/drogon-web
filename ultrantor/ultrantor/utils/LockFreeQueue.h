@@ -75,15 +75,6 @@ class MpscQueue : public NonCopyable
         std::atomic<BufferNode *> next_{nullptr};
     };
 
-    // Node storage goes through SlabAllocator (size-class free lists)
-    // instead of the global heap: enqueue is the hottest path of the
-    // queue, and the slab reduces the steady-state node alloc/free to
-    // a thread-local free-list pop/push. Nodes are allocated by
-    // producers and reclaimed by the single consumer, so blocks
-    // migrate across threads' free lists — harmless by SlabAllocator's
-    // design (regions live for the process lifetime; see its header).
-    // All atomic operations and their memory orders are unchanged;
-    // only node storage/reclaim differs.
     static BufferNode *newNode()
     {
         void *mem = SlabAllocator::allocate(sizeof(BufferNode));
@@ -111,8 +102,6 @@ class MpscQueue : public NonCopyable
             throw;
         }
     }
-    // Not noexcept: matches the pre-slab `delete` semantics, which
-    // let a throwing ~T propagate (T is std::function in practice).
     static void deleteNode(BufferNode *node)
     {
         if (node == nullptr)

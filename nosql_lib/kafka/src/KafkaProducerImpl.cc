@@ -136,11 +136,6 @@ KafkaProducerImpl::~KafkaProducerImpl()
             pollThread_.join();
         }
     }
-    // Stop the dedicated flush worker. The thread handle is moved out under
-    // flushMutex_ so a concurrent flushAsync() cannot start a new worker
-    // while we join (flushAsync rejects once flushStopFlag_ is set). The
-    // worker fails any still-queued requests with -1 before exiting, so
-    // every flushAsync caller gets exactly one callback.
     {
         std::lock_guard<std::mutex> lock(flushMutex_);
         *flushStopFlag_ = true;
@@ -155,8 +150,6 @@ KafkaProducerImpl::~KafkaProducerImpl()
     {
         if (flushToJoin.get_id() == std::this_thread::get_id())
         {
-            // Destroyed from the flush worker itself (a flush callback
-            // dropped the last reference): detach instead of joining self.
             flushToJoin.detach();
         }
         else
@@ -426,13 +419,6 @@ int KafkaProducerImpl::flush(int timeoutMs)
 
 void KafkaProducer::flushAsync(KafkaFlushCallback callback)
 {
-    // KafkaProducer itself does not derive from enable_shared_from_this, so
-    // the default implementation has no safe way to keep `this` alive past
-    // the call. KafkaProducerImpl (the factory-created subclass) provides
-    // the real dedicated-worker implementation; delegate to it when the
-    // dynamic type is the impl. For any other subclass the honest result is
-    // -1 ("flush could not be queued"), never a raw-this capture that could
-    // outlive the producer.
     auto *impl = dynamic_cast<KafkaProducerImpl *>(this);
     if (!impl)
     {
@@ -447,11 +433,6 @@ void KafkaProducer::flushAsync(KafkaFlushCallback callback)
 
 void KafkaProducerImpl::ensureFlushWorker()
 {
-    // Called with flushMutex_ held. Lazily starts the single dedicated
-    // flush worker. The shared bounded executor is deliberately NOT used
-    // here: a flush blocks for up to flushTimeoutMs, and occupying a shared
-    // worker that long starved every other NoSQL client (Mongo/ES/Meili/
-    // Milvus/Qdrant/ClickHouse) into kOverloaded.
     if (flushThreadStarted_)
     {
         return;
@@ -484,8 +465,6 @@ void KafkaProducerImpl::flushAsync(KafkaFlushCallback callback)
         std::lock_guard<std::mutex> lock(flushMutex_);
         if (flushStopFlag_->load(std::memory_order_acquire) || closed_)
         {
-            // Shutting down: report the documented "could not be queued"
-            // result (-1) instead of touching a dying object.
             if (callback)
             {
                 callback(-1);
@@ -531,10 +510,6 @@ void KafkaProducerImpl::flushWorkerLoop()
             request = std::move(flushQueue_.front());
             flushQueue_.pop_front();
         }
-        // Bounded wait in small slices: rd_kafka_flush(0) is a cheap
-        // outqheight poll and the 10ms slice keeps the worker responsive to
-        // shutdown/close while a flush is outstanding. This wait runs on
-        // the producer's OWN worker, never on a shared executor thread.
         int remaining = -1;
         while (true)
         {
@@ -571,10 +546,6 @@ void KafkaProducerImpl::flushWorkerLoop()
             }
         }
     }
-    // Shutdown: fail any still-queued requests so every flushAsync caller
-    // gets exactly one callback (matching the previous executor-based
-    // behavior, where a queued flush reported -1 once the producer was
-    // gone).
     while (true)
     {
         FlushRequest request;

@@ -393,10 +393,6 @@ void Logger::disableSpdLog(int index)
 #endif
 }
 
-// Logger configuration storage (see the configuration comment in
-// Logger.h). The snapshot pointers themselves are function-local
-// statics (initialized once, thread-safe); their pointees are
-// immutable and swapped by re-binding the pointer under configMutex_.
 std::shared_ptr<Logger::OutputFunction> &Logger::defaultOutputFunc_()
 {
     static std::shared_ptr<OutputFunction> func =

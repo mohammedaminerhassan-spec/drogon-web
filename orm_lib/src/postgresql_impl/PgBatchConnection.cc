@@ -32,10 +32,6 @@ bool checkSql(const std::string_view &sql_)
 {
     if (sql_.length() > 1024)
         return true;
-    // Write/maintenance statements that must not be pipelined without a
-    // sync point (autoBatch read-your-write correctness). Matched as
-    // whole words only: identifiers like "updated_at" or "truncate_log"
-    // in a read statement must not count as writes.
     static const char *const keywords[] = {"update",
                                            "insert",
                                            "into",
@@ -109,8 +105,6 @@ int PgConnection::flush()
 PgConnection::PgConnection(ultrantor::EventLoop *loop,
                            const std::string &connInfo,
                            bool autoBatch)
-    // Initializer order matches the PgConnection member declaration
-    // order (connectionPtr_ -> channel_ -> autoBatch_); -Wreorder.
     : DbConnection(loop),
       connectionPtr_(
           std::shared_ptr<PGconn>(PQconnectStart(connInfo.c_str()),
@@ -291,10 +285,6 @@ void PgConnection::execSqlInLoop(
     {
         exceptCallback(std::make_exception_ptr(Failure(
             "Too many queries in buffer (queued bytes limit exceeded)")));
-        // Only release the connection when nothing is outstanding: a
-        // pipeline sync (or other result) may still be in flight, and
-        // idling here would double-release the connection into the pool
-        // when that result arrives and idles it again.
         if (batchSqlCommands_.empty() &&
             batchCommandsForWaitingResults_.empty() && !isWorking_)
         {
@@ -651,9 +641,6 @@ void PgConnection::handleRead()
                  std::shared_ptr<PGnotify>(PQnotifies(connectionPtr_.get()),
                                            [](PGnotify *p) { PQfreemem(p); })))
         {
-            // Plain ORM connections never install a message callback (only
-            // PgListener does); an unguarded call would throw
-            // std::bad_function_call on LISTEN+NOTIFY traffic.
             if (messageCallback_)
             {
                 messageCallback_({notify->relname}, {notify->extra});
@@ -825,14 +812,6 @@ void PgConnection::handleFatalError(bool clearAll,
     }
     else
     {
-        // Prefer the waiting-results front: results arrive in FIFO order,
-        // so the first error result belongs to the oldest command whose
-        // execution was sent. The preparing front (PREPARE sent, execution
-        // not yet sent) is always newer than every waiting command;
-        // delivering an error there would hand it to the wrong command,
-        // and the waiting command could later receive a bogus SUCCESS (the
-        // PREPARE result) via handleRead. Only use the preparing front
-        // when the waiting list is empty.
         if (!batchCommandsForWaitingResults_.empty())
         {
             auto &cmd = batchCommandsForWaitingResults_.front();

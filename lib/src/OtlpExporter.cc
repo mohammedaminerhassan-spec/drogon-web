@@ -1017,8 +1017,6 @@ void OtlpExporter::postOnLoop(std::string path,
             httpClient_->addHeader(kv.first, kv.second);
     }
     const std::string retryPath = path;
-    // Retries share the immutable body instead of copying it again
-    // for every attempt.
     auto retryBody = body;
     auto req = HttpRequest::newHttpJsonRequest(JsonValue(JsonValue::Type::Object));
     req->setMethod(Post);

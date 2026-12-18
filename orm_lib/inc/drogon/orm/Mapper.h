@@ -72,10 +72,6 @@ struct has_sqlForDeletingByPrimaryKey
     static constexpr bool value = std::is_same_v<decltype(test<T>(0)), yes>;
 };
 
-// Mapper::increment() (and CoroMapper::increment()) negate negative
-// arguments to build "col = col - $?" SQL. Negating the most negative
-// signed value is undefined behavior (its magnitude is not representable
-// in the type); reject it explicitly instead of wrapping.
 template <typename T>
 inline T checkedIncrementMagnitude(T value)
 {
@@ -1298,9 +1294,6 @@ inline void Mapper<T>::insert(const T &obj,
             if (needSelection)
             {
                 auto tmp = Mapper<T>(client);
-                // Read back from the primary: with replicas configured the
-                // read-back could otherwise hit a lagging replica and
-                // return 0 rows (UnexpectedRows) or stale state.
                 DbRouting::ScopedReadFromPrimary primaryGuard;
                 tmp.findByPrimaryKey(newObj.getPrimaryKey(), rcb, ecb);
             }
@@ -1345,9 +1338,6 @@ inline std::future<T> Mapper<T>::insertFuture(const T &obj) noexcept
             if (needSelection)
             {
                 auto tmp = Mapper<T>(client);
-                // Read back from the primary: with replicas configured the
-                // read-back could otherwise hit a lagging replica and
-                // return 0 rows (UnexpectedRows) or stale state.
                 DbRouting::ScopedReadFromPrimary primaryGuard;
                 tmp.findByPrimaryKey(
                     newObj.getPrimaryKey(),
@@ -1909,9 +1899,6 @@ inline size_t Mapper<T>::deleteBy(const Criteria &criteria) noexcept(false)
                   "No primary key in the table!");
     if (!criteria)
     {
-        // An empty Criteria would produce "DELETE FROM t" with no WHERE
-        // clause: an accidental full-table delete. Require an explicit
-        // condition instead.
         throw UsageError(
             "deleteBy() requires a non-empty Criteria; an empty Criteria "
             "would delete every row of '" +

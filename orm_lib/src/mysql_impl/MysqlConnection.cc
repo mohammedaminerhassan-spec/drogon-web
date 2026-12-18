@@ -1166,8 +1166,6 @@ void MysqlConnection::execSqlInLoop(
         activeStmtCacheKey_ = preparedSql_;
         stmtCacheParamCount_ = cacheIt->second.paramCount;
         activeStmtMeta_ = cacheIt->second.meta;
-        // True LRU (L4): a hit moves the key to the most-recently-used
-        // end so hot statements are not evicted FIFO.
         stmtCacheOrder_.splice(stmtCacheOrder_.end(),
                                stmtCacheOrder_,
                                cacheIt->second.lruIt);
@@ -1186,17 +1184,6 @@ void MysqlConnection::execSqlInLoop(
     }
 }
 
-// Server-side cancel for libmysqlclient builds, which have no cancel API
-// (MariaDB Connector/C uses mariadb_cancel instead). A dedicated thread
-// opens its own blocking connection and issues KILL QUERY for the server
-// thread id of the timed-out query; the loop-thread state machine then
-// observes the resulting error and maps it to TimeoutError. Known
-// limitation: thread ids are per-connection, so if the timed-out query
-// already finished and this connection started a new query on the same
-// server thread before the kill lands, KILL QUERY aborts that newer
-// query instead. Requires KILL privilege on the server thread; if the
-// kill connection or privilege fails, behavior degrades to the previous
-// flag-only mapping (deadline reported, server work runs to completion).
 void MysqlConnection::cancelCurrentQueryViaKill()
 {
     const unsigned long threadId = mysql_thread_id(mysqlPtr_.get());
@@ -1209,22 +1196,12 @@ void MysqlConnection::cancelCurrentQueryViaKill()
     const std::string passwd = passwd_;
     const std::string dbname = dbname_;
     const unsigned int port = port_.empty() ? 3306 : atol(port_.c_str());
-    // Bounded in-flight token: at most one kill thread runs per
-    // connection; the thread resets the flag when it finishes.
     if (killInFlight_->exchange(true))
     {
         return;
     }
     try
     {
-        // Detach instead of joining/assigning a member thread: this runs
-        // on the event loop thread, and joining here would block the loop
-        // for up to the kill connection's connect timeout plus KILL
-        // latency on every deadline (and the destructor join delayed
-        // shutdown the same way). The thread captures only copies (the
-        // connection parameters, the thread id, the shared in-flight
-        // flag) - no connection state - so outliving the connection
-        // object is safe.
         std::thread([host, user, passwd, dbname, port, threadId,
                      inFlight = killInFlight_]() {
             struct FlagReset
@@ -1298,9 +1275,6 @@ void MysqlConnection::outputError()
         }
         catch (const std::exception &e)
         {
-            // A throwing user callback must not skip the cleanup below,
-            // or the connection stays stuck in the working state (and a
-            // lost connection would never trigger the pool reconnect).
             LOG_ERROR << "MySQL exception callback threw: " << e.what();
         }
         catch (...)
@@ -1404,9 +1378,6 @@ void MysqlConnection::getResult(MYSQL_RES *res)
         }
         catch (const std::exception &e)
         {
-            // A throwing user callback must not skip the cleanup below,
-            // or the connection stays stuck in the working state and the
-            // pool slot leaks.
             LOG_ERROR << "MySQL result callback threw: " << e.what();
         }
         catch (...)
@@ -1666,9 +1637,6 @@ void MysqlConnection::finishStmtResult()
         }
         catch (const std::exception &e)
         {
-            // A throwing user callback must not skip the cleanup below,
-            // or the connection stays stuck in the working state and the
-            // pool slot leaks.
             LOG_ERROR << "MySQL result callback threw: " << e.what();
         }
         catch (...)
@@ -1759,10 +1727,6 @@ void MysqlConnection::failStmtExecution(std::string message)
             }
             catch (const std::exception &e)
             {
-                // A throwing user callback must not skip the cleanup
-                // below, or the connection stays stuck in the working
-                // state (and a lost server would never trigger the pool
-                // reconnect).
                 LOG_ERROR << "MySQL exception callback threw: " << e.what();
             }
             catch (...)
@@ -1826,7 +1790,6 @@ bool MysqlConnection::insertStmtCache(const std::string &key,
     }
     if (stmtCache_.size() >= kMaxCachedStmts && !stmtCacheOrder_.empty())
     {
-        // Evict the least recently used statement (front of the list).
         const std::string victim = stmtCacheOrder_.front();
         stmtCacheOrder_.pop_front();
         auto it = stmtCache_.find(

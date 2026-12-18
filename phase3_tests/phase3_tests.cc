@@ -1,14 +1,3 @@
-// Phase 3 verification suite for web-drogon.
-//
-// Covers the Track 1-6 additions (JSON fast floats and On-Demand, JWT and
-// OIDC helpers, API keys, ABAC, tenancy, GraphQL, ORM on SQLite plus
-// migrations, Redis cluster slot math, media engine, job JSON round trip,
-// MCP server in-process, Stripe webhook verification, WASM null runtime,
-// SQL timing hook, streaming gzip) plus one loopback integration section
-// (radix routing through the public app API, HttpClient, MemoryJobStore).
-// HTTP/3 client runtime and external services (Redis, MongoDB, Kafka,
-// search engines, cloud storage) are intentionally out of scope here:
-// they need live servers and certificates.
 
 #include <drogon/HttpAppFramework.h>
 #include <drogon/HttpClient.h>
@@ -62,7 +51,7 @@ std::string gzipCompressStreaming(const char *data, std::size_t ndata);
 std::string gzipDecompressStreaming(const char *data,
                                     std::size_t ndata,
                                     std::size_t maxOutputSize);
-}  // namespace drogon::utils
+}
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -105,9 +94,6 @@ static void jsonTests()
     CHECK(!JsonValue::tryParse("{not json", bad));
     CHECK(!JsonValue::tryParseOnDemand("{not json", bad));
 
-    // Float formatting: shortest round trip through std::to_chars, and
-    // type-preserving: 1.0 serializes as "1.0" so it re-parses as a
-    // double, not an integer.
     CHECK(drogon::json::toJsonString(0.1) == "0.1");
     CHECK(drogon::json::toJsonString(1.0) == "1.0");
     CHECK(drogon::json::toJsonString(1e20) == "1e+20");
@@ -116,7 +102,6 @@ static void jsonTests()
     CHECK(styled01.find("0.10000000000000001") == std::string::npos);
     const std::string styled10 = JsonValue(1.0).toStyledString();
     CHECK(styled10.find("1.0") != std::string::npos);
-    // Non-finite values serialize as null on every writer path.
     const double inf = std::numeric_limits<double>::infinity();
     CHECK(JsonValue(inf).toStyledString().find("null") !=
           std::string::npos);
@@ -125,7 +110,6 @@ static void jsonTests()
           std::string::npos);
     CHECK(drogon::json::toJsonString(inf) == "null");
 
-    // Generic serializer must keep object keys for JsonValue inputs.
     JsonValue obj = makeObject();
     obj["k"] = JsonValue(2);
     obj["name"] = JsonValue("x");
@@ -133,7 +117,6 @@ static void jsonTests()
     CHECK(generic.find("\"k\":2") != std::string::npos);
     CHECK(generic.find("\"name\":\"x\"") != std::string::npos);
 
-    // Zero-copy accessors and single-walk insert.
     JsonValue s("hello");
     CHECK(s.asStringView() == "hello");
     JsonValue ins = makeObject();
@@ -147,7 +130,6 @@ static void jsonTests()
     CHECK(ins["arr"].size() == 1);
     CHECK(ins["arr"][0] == JsonValue(7));
 
-    // String escaping stays intact.
     CHECK(drogon::json::toJsonString(std::string("a\"b\\c")) ==
           "\"a\\\"b\\\\c\"");
 }
@@ -190,7 +172,6 @@ static void jwtTests()
     CHECK(encExpired.ok);
     CHECK(!decodeAndVerify(encExpired.token, key, expected).ok);
 
-    // alg=none must be rejected even with a well-formed token.
     const std::string header = base64UrlEncode("{\"alg\":\"none\"}");
     const std::string payload =
         base64UrlEncode("{\"sub\":\"user1\"}");
@@ -624,7 +605,6 @@ static void utilsTests()
     CHECK(!drogon::utils::ci_equals("chunked", "gzip"));
 }
 
-// Defined in phase4_tests.cc (same executable).
 std::pair<int, int> runPhase4Tests();
 
 struct ThrowingMiddleware : drogon::HttpMiddleware<ThrowingMiddleware, false>
@@ -713,14 +693,6 @@ static void odbcGracefulTests()
             "SELECT 1",
             [done](const Result &) { done->set_value(true); },
             [done](const DrogonDbException &) { done->set_value(true); });
-        // A missing driver is a permanent configuration error: the pool
-        // keeps retrying the connection (the same queued semantics as an
-        // unavailable PostgreSQL server), so a blocking exec would wait
-        // forever. The async probe accepts either a failure callback or
-        // a short timeout as graceful behavior (clear log lines, no
-        // crash). Timed-out clients are intentionally leaked because
-        // destroying one would join the reconnect loop; main() then
-        // exits via _Exit on Linux.
         if (fut.wait_for(std::chrono::seconds(3)) ==
             std::future_status::timeout)
         {
@@ -749,12 +721,12 @@ static void wasmtimeTests()
         return;
     CHECK(runtime->name() == "wasmtime");
     const unsigned char addModule[] = {
-        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,  // magic+version
-        0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f,  // type
-        0x03, 0x02, 0x01, 0x00,  // func
-        0x07, 0x07, 0x01, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00,  // export add
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f,
+        0x03, 0x02, 0x01, 0x00,
+        0x07, 0x07, 0x01, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00,
         0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01,
-        0x6a, 0x0b};  // code: local.get0 local.get1 i32.add end
+        0x6a, 0x0b};
     const std::string moduleBytes(
         reinterpret_cast<const char *>(addModule), sizeof(addModule));
     drogon::wasm::IWasmRuntime::ModuleId id = 0;
@@ -815,7 +787,6 @@ static void integrationTests()
             resp->setBody(par);
             cb(resp);
         });
-    // Exception-isolation and decompression-bomb regression handlers.
     app().registerHandler(
         "/t/throwstd",
         [](const HttpRequestPtr &,
@@ -879,8 +850,6 @@ static void integrationTests()
 
     auto client = HttpClient::newHttpClient("http://127.0.0.1:18099",
                                             app().getLoop());
-    // Loopback test server: opt into the pre-Phase-1 tiered policy
-    // (strict default blocks loopback/private destinations).
     {
         drogon::security::SsrfPolicy loopbackPolicy;
         loopbackPolicy.blockPrivate = false;
@@ -895,29 +864,22 @@ static void integrationTests()
     CHECK(param.first == ReqResult::Ok);
     CHECK(param.second == "world");
 
-    // A throwing handler must produce a 500, not a dead loop thread.
     const auto throwStd = doGetFull(client, "/t/throwstd");
     CHECK(throwStd.result == ReqResult::Ok);
     CHECK(throwStd.status == 500);
 
-    // A non-std exception must also produce a 500 (previously the
-    // request hung forever: the catch(...) path never answered).
     const auto throwNonStd = doGetFull(client, "/t/thrownonstd");
     CHECK(throwNonStd.result == ReqResult::Ok);
     CHECK(throwNonStd.status == 500);
 
-    // A throwing middleware is isolated the same way.
     const auto mwThrow = doGetFull(client, "/t/mwthrow");
     CHECK(mwThrow.result == ReqResult::Ok);
     CHECK(mwThrow.status == 500);
 
-    // Legitimate gzip still decodes end to end.
     const auto gzipOk = doGetFull(client, "/t/gzipok");
     CHECK(gzipOk.result == ReqResult::Ok);
     CHECK(gzipOk.body == "hello-gzip");
 
-    // A 2MB decompression bomb against a 64KB client cap must fail as
-    // BadResponse without materializing the expanded body.
     auto bombClient =
         HttpClient::newHttpClient("http://127.0.0.1:18099", app().getLoop());
     {

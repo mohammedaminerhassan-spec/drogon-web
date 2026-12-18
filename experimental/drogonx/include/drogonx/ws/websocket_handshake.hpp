@@ -105,10 +105,6 @@ struct HandshakeResult {
     std::array<char, 29> accept_value{};
 };
 
-// RFC 6455 HTTP/1.1 opening handshake. The server validates the mandatory
-// fields, rejects duplicate singleton security headers, computes the SHA-1/Base64
-// accept value, and writes a complete 101 response to caller-owned storage.
-// Subprotocol and extension negotiation are left to the application.
 template <std::size_t MaxHeaders, std::size_t MaxHeaderBytes,
           std::size_t MaxBodyBytes>
 [[nodiscard]] inline HandshakeResult write_websocket_handshake(
@@ -225,5 +221,5 @@ template <std::size_t MaxHeaders, std::size_t MaxHeaderBytes,
     return result;
 }
 
-} // namespace drogonx::ws
-#endif // DROGONX_HAS_OPENSSL
+}
+#endif

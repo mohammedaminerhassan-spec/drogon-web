@@ -396,7 +396,6 @@ std::string JsonValue::toJsonString(
 void JsonValue::writeToString(std::string &out,
                               const JsonValueWriteOptions &options) const
 {
-    // Single walk: string growth is amortized, so no size pre-walk.
     appendJsonTo(out, options, 0);
     if (options.trailingNewline)
     {

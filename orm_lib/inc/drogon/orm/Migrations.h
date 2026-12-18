@@ -171,10 +171,6 @@ class MigrationRunner
     {
         return splitStatementViews(sql, false);
     }
-    // backslashEscapes: MySQL's default sql_mode treats the backslash as
-    // an escape character inside '...' and "..." string literals; without
-    // handling it, 'a\'; DROP TABLE x; --' splits at the wrong quote.
-    // No other supported backend escapes with backslash by default.
     static std::vector<std::string_view> splitStatementViews(
         std::string_view sql,
         bool backslashEscapes)
@@ -283,9 +279,6 @@ class MigrationRunner
             if (backslashEscapes && sql[i] == '\\' &&
                 (q == '\'' || q == '"'))
             {
-                // Escape character inside a string literal: skip the next
-                // character. Backtick-quoted identifiers are not affected
-                // (MySQL does not escape inside them).
                 i += 2;
                 continue;
             }
@@ -385,13 +378,6 @@ class MigrationRunner
                        "name TEXT NOT NULL DEFAULT '', "
                        "applied_at TEXT NOT NULL DEFAULT (datetime('now')))";
             case ClientType::Oracle:
-                // Oracle has no CREATE TABLE IF NOT EXISTS, and
-                // isApplied()/appliedVersions() call ensureTable() on
-                // every check, so a bare CREATE TABLE would raise
-                // ORA-00955 ("name already used by an existing object")
-                // from the second call on and make the runner unusable
-                // after the first run. A PL/SQL anonymous block swallows
-                // ORA-00955 and re-raises anything else.
                 return "BEGIN EXECUTE IMMEDIATE "
                        "'CREATE TABLE drogon_schema_migrations "
                        "(version VARCHAR2(64) PRIMARY KEY, "
@@ -518,12 +504,6 @@ class MigrationRunner
                 trans->execSqlSync(
                     "SELECT pg_advisory_xact_lock(hashtext("
                     "'drogon_schema_migrations'))");
-                // Two processes can pass the pre-transaction isApplied()
-                // check at the same time. Re-check inside the transaction,
-                // after the advisory xact lock has serialized them, so the
-                // loser does not re-execute the migration SQL (with its
-                // non-idempotent side effects) before failing on the PK
-                // insert of the version row.
                 const auto recheck = trans->execSqlSync(
                     std::string{"SELECT 1 FROM drogon_schema_migrations "
                                 "WHERE version = "} +
@@ -532,8 +512,6 @@ class MigrationRunner
                 const bool nowApplied = recheck.size() > 0;
                 if (nowApplied == isUp)
                 {
-                    // applyUp: somebody applied it while we waited for the
-                    // lock; applyDown: somebody removed it while we waited.
                     trans->rollback();
                     trans.reset();
                     setError(isUp ? "migration already applied: " +

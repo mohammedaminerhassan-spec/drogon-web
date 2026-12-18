@@ -1,24 +1,3 @@
-// drogon_bench - reproducible benchmark driver for drogon-web.
-//
-// Modes:
-//   server    HTTP/1.1 + WebSocket echo server used as the bench target.
-//             Endpoints: GET / -> "ok", GET /json, POST /echo (body echo),
-//             POST /upload (counts body bytes), GET /big?bytes=N,
-//             WS /echo (echoes every message back with the same type).
-//   client    Async HTTP client load generator against any HTTP server
-//             (drogon, nginx, ... on the same host): fixed total requests,
-//             bounded in-flight window, latency percentiles, errors,
-//             process peak RSS and CPU time.
-//   wsclient  Ping-pong WebSocket load generator (send next message only
-//             after the echo of the previous one, per connection).
-//   db        SQLite3 ORM throughput: sync inserts, primary-key selects
-//             and transactional batch inserts, each timed separately.
-//   redis     Redis SET/GET throughput through the sync client API.
-//
-// Every mode prints one "key=value" summary block at the end so results
-// can be captured and compared across runs and machines. Numbers are
-// only meaningful for identical hardware, compiler, payload and load;
-// see benchmarks/README.md.
 
 #include <drogon/drogon.h>
 #include <drogon/WebSocketClient.h>
@@ -77,7 +56,6 @@ struct Options
     std::string body;
     size_t bodySize{0};
     long long requests{10000};
-    // -1 selects the default: min(1000, requests/10) warmup requests.
     long long warmup{-1};
     long long concurrency{50};
     long long loops{4};
@@ -204,7 +182,6 @@ uint64_t elapsedUs(Clock::time_point start, Clock::time_point end)
             .count());
 }
 
-// ---------------------------------------------------------------- server
 
 class BenchWsController : public drogon::WebSocketController<BenchWsController>
 {
@@ -243,7 +220,6 @@ int runServer(const Options &opt)
                                : opt.threads;
     app.setThreadNum(threads);
     app.enableReusePort();
-    // Media-upload measurements exceed the 1 MiB default body cap.
     app.setClientMaxBodySize(256 * 1024 * 1024);
     app.setClientMaxMemoryBodySize(256 * 1024 * 1024);
     app.addListener("0.0.0.0", opt.port);
@@ -315,7 +291,6 @@ int runServer(const Options &opt)
     return 0;
 }
 
-// ---------------------------------------------------------------- client
 
 struct HttpClientState
 {
@@ -379,15 +354,7 @@ void issueMore(const std::shared_ptr<HttpClientState> &st)
             }
         }
         if (!st->body.empty())
-            // HttpRequest::setBody(const std::string &) copies into
-            // the request; no string_view body API exists. st->body
-            // outlives every issued request (st is held by each
-            // callback until completion), so a future view-based
-            // setter could drop this per-request copy safely.
             req->setBody(st->body);
-        // Stamp after bench-side request construction so latency
-        // excludes generator overhead; client queueing inside
-        // sendRequest is included.
         st->starts[static_cast<size_t>(seq)] = Clock::now();
         st->client->sendRequest(
             req,
@@ -405,9 +372,6 @@ void issueMore(const std::shared_ptr<HttpClientState> &st)
                     st->completed.fetch_add(1, std::memory_order_acq_rel) + 1;
                 if (doneNow >= st->total)
                 {
-                    // Signal completion only; the worker thread stops
-                    // the loop after destroying the client (whose
-                    // destructor queues work on the loop).
                     st->done->set_value();
                     return;
                 }
@@ -432,20 +396,12 @@ drogon::HttpMethod benchMethod(const std::string &method)
 
 int runClient(const Options &opt)
 {
-    // One worker = one loop thread + one HttpClient (this mirrors
-    // drogon_ctl/press.cc). A single client object is capped by its
-    // connection pool (8 by default) and one loop thread, which would
-    // make the bench measure the client instead of the server.
     const long long loopCount = (std::max)(1LL, opt.loops);
     struct WorkerOutcome
     {
         std::vector<uint64_t> latenciesUs;
         long long errors{0};
     };
-    // Warmup is issued and discarded before the timed phase so
-    // thread/loop startup, connection establishment and pool ramp
-    // do not contaminate the reported numbers. Default total:
-    // min(1000, requests/10); --warmup=N overrides (0 disables).
     const long long totalWarmup =
         opt.warmup >= 0 ? opt.warmup
                         : (std::min)(1000LL, opt.requests / 10);
@@ -473,8 +429,6 @@ int runClient(const Options &opt)
     const long long windowPerWorker =
         (std::max)(1LL, (opt.concurrency + workers - 1) / workers);
 
-    // Timed-phase barrier: every worker finishes warmup, then the
-    // last arrival stamps phaseStart and releases all workers.
     std::mutex barrierMutex;
     std::condition_variable barrierCv;
     long long barrierArrived{0};
@@ -495,10 +449,6 @@ int runClient(const Options &opt)
                               windowPerWorker,
                               quotas,
                                workers]() {
-            // Declaration order is lifetime order: elt is declared first
-            // so it is destroyed LAST. HttpClientImpl's destructor calls
-            // queueInLoop on its loop, so the client state must die
-            // before the loop thread (ASan heap-use-after-free otherwise).
             ultrantor::EventLoopThread elt{"drogon-bench-client"};
             auto st = std::make_shared<HttpClientState>();
             st->total = quotas[w];
@@ -514,9 +464,6 @@ int runClient(const Options &opt)
             const auto pooled = static_cast<size_t>(
                 (std::max)(8LL, windowPerWorker + 4));
             st->client->setMaxPooledConnections(pooled);
-            // Benchmark targets are operator-configured loopback
-            // servers; opt into the tiered policy explicitly (the
-            // strict SSRF default would block every request).
             {
                 drogon::security::SsrfPolicy benchPolicy;
                 benchPolicy.blockPrivate = false;
@@ -525,9 +472,6 @@ int runClient(const Options &opt)
             }
             st->client->setMaxIdleConnections((std::max)(size_t{4},
                                                          pooled / 2));
-            // One full run (warmup or timed) on this worker's loop:
-            // resets all counters/timers, issues exactly quota
-            // requests, blocks until the last one completes.
             const auto runPhase = [st](long long quota) {
                 if (quota == 0)
                     return;
@@ -556,9 +500,6 @@ int runClient(const Options &opt)
             runPhase(quotas[w]);
             outcomes[w].latenciesUs = std::move(st->latenciesUs);
             outcomes[w].errors = st->errors.load();
-            // Destroy client and state while the loop is still running
-            // (their destructors queue work on it), then stop the loop.
-            // elt is declared first, so joining happens at scope exit.
             st->client.reset();
             st.reset();
             elt.getLoop()->quit();
@@ -566,8 +507,6 @@ int runClient(const Options &opt)
     }
     for (auto &thread : threads)
         thread.join();
-    // Timed window starts at the post-warmup barrier release, not
-    // at thread spawn.
     const double elapsed =
         std::chrono::duration<double>(Clock::now() - phaseStart).count();
 
@@ -591,7 +530,6 @@ int runClient(const Options &opt)
     return errors == 0 ? 0 : 1;
 }
 
-// ---------------------------------------------------------------- wsclient
 
 struct WsState
 {
@@ -600,8 +538,6 @@ struct WsState
     std::atomic<long long> finishedConnections{0};
     std::atomic<long long> errors{0};
     std::atomic<bool> signalled{false};
-    // Written only on the client loop thread; read after the watchdog
-    // thread has been joined.
     std::vector<uint64_t> latenciesUs;
     ultrantor::EventLoop *loop{nullptr};
     std::shared_ptr<std::promise<void>> done;
@@ -609,7 +545,6 @@ struct WsState
 
 struct WsConnectionState
 {
-    // Anchors the client object for the whole connection lifetime.
     drogon::WebSocketClientPtr client;
     drogon::WebSocketConnectionPtr conn;
     long long sent{0};
@@ -636,7 +571,6 @@ void wsSignalDoneIfComplete(const std::shared_ptr<WsState> &st)
             st->totalClients &&
         !st->signalled.exchange(true, std::memory_order_acq_rel))
     {
-        // Signal only; runWsClient stops the loop after teardown.
         st->done->set_value();
     }
 }
@@ -658,8 +592,6 @@ void wsFinishConnection(const std::shared_ptr<WsConnectionState> &cs,
 
 int runWsClient(const Options &opt)
 {
-    // elt declared first so it is destroyed last: WebSocketClient
-    // teardown may queue work on the loop, which must outlive it.
     ultrantor::EventLoopThread elt{"drogon-bench-ws"};
     auto st = std::make_shared<WsState>();
     st->perConnection = opt.messages;
@@ -714,9 +646,6 @@ int runWsClient(const Options &opt)
             });
     }
 
-    // Completion is signalled by the last finishing connection on the
-    // loop thread. This watchdog only bounds the run: if the overall
-    // timeout expires first, it records one error and ends the run.
     std::thread watchdog([st, opt, wallStart]() {
         while (!st->signalled.load(std::memory_order_acquire))
         {
@@ -743,8 +672,6 @@ int runWsClient(const Options &opt)
     auto latenciesUs = std::move(st->latenciesUs);
     const long long total = static_cast<long long>(latenciesUs.size());
     const long long errors = st->errors.load();
-    // Stop clients and release per-connection state while the loop is
-    // still running, then stop the loop itself.
     for (auto &cs : allStates)
     {
         if (cs->client)
@@ -762,7 +689,6 @@ int runWsClient(const Options &opt)
     return errors == 0 ? 0 : 1;
 }
 
-// ---------------------------------------------------------------- db
 
 int runDb(const Options &opt)
 {
@@ -837,18 +763,12 @@ int runDb(const Options &opt)
 #endif
 }
 
-// ---------------------------------------------------------------- redis
 
 int runRedis(const Options &opt)
 {
 #if defined(USE_REDIS)
     auto client = drogon::nosql::RedisClient::newRedisClient(
         ultrantor::InetAddress(opt.host, opt.port), 4);
-    // The NOSQL-FIX loop guard refuses unbounded blocking sync waits
-    // without a configured timeout; the bench's redis workload is a
-    // single-threaded CLI tool, so a bounded 30 s per-command timeout
-    // keeps the sync API legitimate here (replies arrive on the
-    // client's own loop threads - no deadlock possible).
     client->setTimeout(30);
     const std::string key = "drogon_bench:key";
     const std::string value = "value";
@@ -1119,7 +1039,7 @@ int runUltrantorClient(const Options &opt)
     return errors == 0 ? 0 : 1;
 }
 
-}  // namespace
+}
 
 int main(int argc, char *argv[])
 {

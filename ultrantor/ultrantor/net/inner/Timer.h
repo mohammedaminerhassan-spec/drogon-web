@@ -31,9 +31,6 @@ class Timer : public NonCopyable
     }
     void run() const;
     void restart(const TimePoint &now);
-    // Reinitialize an expired timer object for reuse as a
-    // TimerQueue slab slot. A fresh id is issued; the previous id
-    // must already have been erased from TimerQueue's id set.
     void resetForReuse(const TimerCallback &cb,
                        const TimePoint &when,
                        const TimeInterval &interval);
@@ -55,9 +52,6 @@ class Timer : public NonCopyable
     {
         return id_;
     }
-    // Index of this object inside TimerQueue's slab deque, or the
-    // invalid sentinel when not slab-owned (e.g. a Timer being
-    // transported from a producer thread before adoption).
     std::uint32_t slotIndex() const
     {
         return slotIndex_;

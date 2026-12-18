@@ -21,12 +21,6 @@ namespace utils
 {
 namespace
 {
-// One reused context per thread: EVP_MD_fetch (provider lookup plus
-// refcounting) and EVP_MD_CTX_new otherwise dominated the cost of
-// hashing small inputs. The EVP_MD objects cached per algorithm in
-// the functions below are intentionally leaked (never EVP_MD_free):
-// one per algorithm for the process lifetime, and freeing them would
-// race with contexts still referencing them at static destruction.
 bool digestWithMd(const EVP_MD *md,
                   const void* data,
                   size_t len,
@@ -44,7 +38,7 @@ bool digestWithMd(const EVP_MD *md,
         return false;
     return EVP_DigestFinal_ex(ctx, out, nullptr) == 1;
 }
-}  // namespace
+}
 
 Hash128 md5(const void* data, size_t len)
 {
@@ -158,5 +152,5 @@ Hash256 blake2b(const void* data, size_t len)
     return hash;
 }
 
-}  // namespace utils
-}  // namespace ultrantor
+}
+}

@@ -32,27 +32,8 @@ void ensureMongocInit()
 constexpr size_t kMaxBsonJsonBytes = 16 * 1024 * 1024;
 constexpr size_t kMaxJsonDepth = 200;
 constexpr size_t kMaxJsonNodes = 1000000;
-// Pool-pop wait bound. This wait runs ON a shared BoundedExecutor worker:
-// keeping it at 5s let a handful of MongoDB operations against an
-// exhausted pool stall every other NoSQL client (they share the
-// process-wide worker pool) into kOverloaded. 2s still covers transient
-// pool exhaustion; the per-client in-flight cap in launch() bounds how
-// many workers a single client can occupy at once.
 constexpr int32_t kPoolPopTimeoutMs = 2000;
-// Accumulated-size cap for doFind(): a find with maxDocs==0 used to
-// accumulate the ENTIRE result set into a std::vector<JsonValue> with no
-// byte bound (only the 100000-document kHardMaxDocs count bound applied),
-// so one large collection could retain hundreds of MiB on a worker. The
-// estimate is the same node/string estimator used for executor byte
-// admission; exceeding the cap fails the operation with kTooLarge instead
-// of growing without bound. Callers that need more should pass an explicit
-// maxDocs and paginate with skip.
 constexpr size_t kMaxFindResultBytes = 64 * 1024 * 1024;
-// Internal soft in-flight cap applied when the user did not call
-// setMaxInFlight(): bounds how many shared-executor workers ONE MongoDB
-// client can occupy with pool-pop/operation waits, so a slow or down
-// MongoDB server cannot starve the other NoSQL clients sharing the
-// process-wide pool. Clamped to [2, 16]; setMaxInFlight() overrides.
 size_t internalDefaultInFlightCap()
 {
     const size_t workers = sharedBoundedExecutor().workerCount();
@@ -1451,11 +1432,6 @@ void MongoClientImpl::launch(MongoResultCallback &&resultCallback,
                              size_t payloadBytes)
 {
     const size_t configured = maxInFlight_.load();
-    // When the user did not set maxInFlight, an internal soft cap applies
-    // (internalDefaultInFlightCap): operations are ALWAYS counted now so
-    // one MongoDB client cannot occupy every shared-executor worker with
-    // pool-pop/operation waits and starve the other NoSQL clients sharing
-    // the process-wide pool. setMaxInFlight() overrides the cap.
     const size_t limit =
         configured > 0 ? configured : internalDefaultInFlightCap();
     if (inFlightOps_.fetch_add(1) >= limit)
@@ -1821,11 +1797,6 @@ MongoResult MongoClientImpl::doFind(mongoc_client_t *client,
     {
         documents.reserve((std::min)(maxDocs, size_t{4096}));
     }
-    // Accumulated-byte bound: maxDocs==0 means "no count limit", which
-    // used to mean the whole matching set was accumulated into memory.
-    // The estimate is per-document (the same estimator the executor byte
-    // admission uses); exceeding kMaxFindResultBytes fails the operation
-    // with kTooLarge instead of growing without bound.
     size_t accumulatedBytes = 0;
     const bson_t *doc = nullptr;
     bool capped = false;

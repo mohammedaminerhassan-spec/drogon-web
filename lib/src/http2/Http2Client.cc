@@ -374,9 +374,6 @@ bool Http2ClientSession::Impl::submitRequest(const HttpRequestPtr &req,
     }
     const std::string_view bodyView = reqImpl->bodyView();
     const bool passThrough = reqImpl->passThrough();
-    // One contiguous block for every header name and value instead
-    // of one allocation per field. nv pointers are fixed up after
-    // the block is complete; nghttp2 copies the fields at submit.
     std::string arena;
     struct FieldRef
     {

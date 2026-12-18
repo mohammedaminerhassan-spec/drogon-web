@@ -23,9 +23,6 @@ bool isPowerOfTwo(size_t value) noexcept
 {
     return value != 0 && (value & (value - 1)) == 0;
 }
-// Callers guarantee alignment is a power of two (validated in
-// Arena::allocate and ArenaOptions), so masking replaces the
-// division a modulo would emit on every allocation.
 size_t paddingFor(const void *ptr, size_t alignment) noexcept
 {
     const auto address = reinterpret_cast<std::uintptr_t>(ptr);

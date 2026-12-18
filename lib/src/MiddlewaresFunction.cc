@@ -14,34 +14,18 @@ namespace middlewares_function
 {
 namespace
 {
-// Shared per-request state for the filter chain: the continuation
-// callback plus its exactly-once flag in ONE allocation (previously
-// the callback shared_ptr plus a make_shared<atomic<bool>> per filter
-// per request). The flag preserves the old guard semantics: a filter
-// that answers (or chains) and then throws must not deliver a second
-// response from the catch path.
 struct FilterChainContext
 {
     std::atomic<bool> answered{false};
     std::function<void(const HttpResponsePtr &)> callback;
 };
 
-// Shared per-middleware state: the outer callback plus its
-// exactly-once flag in ONE allocation (previously the callback copy
-// plus a make_shared<atomic<bool>> per middleware per request). The
-// gate keeps the outer callback alive for the exception path (the
-// original is moved into invoke(), so a throwing middleware would
-// otherwise leave nothing callable).
 struct MiddlewareGate
 {
     std::atomic<bool> answered{false};
     std::function<void(const HttpResponsePtr &)> outer;
 };
 
-// Exception path of passMiddlewareChains: exactly-once guarded by the
-// gate, then the outer callback is invoked unconditionally (the guard
-// was just flipped here, mirroring the previous failWithException
-// lambda).
 void failMiddlewareWithException(const std::shared_ptr<MiddlewareGate> &gate,
                                  const HttpRequestImplPtr &req,
                                  const std::exception &e)
@@ -66,16 +50,6 @@ static void doFilterChains(
     if (index < filters.size())
     {
         auto &filter = filters[index];
-        // Per-filter hand-off flag: set when THIS filter invokes the
-        // chain callback (fccb). The catch paths below must not deliver
-        // an exception response after the chain already moved on (the
-        // downstream filters / exhaustion own delivery from that
-        // point). Critically, the hand-off must NOT flip the shared
-        // `answered` flag: doing so made a pass-filter followed by an
-        // answering filter deliver nothing (the answer was swallowed
-        // by the hand-off's exchange). handedOff lives on this stack
-        // frame and is only touched synchronously (fccb is invoked
-        // inside doFilter, mirroring the &filters capture below).
         bool handedOff = false;
         try
         {
@@ -92,9 +66,6 @@ static void doFilterChains(
                     auto ioLoop = req->getLoop();
                     if (ioLoop && !ioLoop->isInLoopThread())
                     {
-                        // The queued continuation must own the chain:
-                        // copying the vector here allocates only on this
-                        // off-loop hop and keeps it alive until it runs.
                         auto filtersCopy =
                             std::make_shared<const std::vector<
                                 std::shared_ptr<HttpFilterBase>>>(filters);
@@ -184,8 +155,6 @@ static void passMiddlewareChains(
                     auto ioLoop = req->getLoop();
                     if (ioLoop && !ioLoop->isInLoopThread())
                     {
-                        // Own the chain for the queued continuation; the
-                        // copy only happens on this off-loop hop.
                         auto middlewaresCopy =
                             std::make_shared<const std::vector<
                                 std::shared_ptr<HttpMiddlewareBase>>>(

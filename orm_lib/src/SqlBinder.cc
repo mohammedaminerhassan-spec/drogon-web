@@ -18,14 +18,12 @@ using namespace drogon::orm::internal;
 
 namespace
 {
-// Word characters for $N placeholder boundary checks (matches the \b of
-// the regex this replaced).
 bool isPlaceholderWordChar(char c)
 {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
            (c >= '0' && c <= '9') || c == '_';
 }
-}  // namespace
+}
 
 void SqlBinder::exec()
 {
@@ -369,15 +367,6 @@ SqlBinder &SqlBinder::operator<<(DefaultValue dv)
     {
         if (!sqlPtr_)
             sqlPtr_ = std::make_shared<std::string>();
-        // Single pass, gap-tolerant: the $K placeholder for this
-        // DefaultValue (K = the next binder position) becomes the
-        // "default" keyword; every higher-numbered placeholder shifts
-        // down by one because this parameter slot no longer consumes a
-        // SQL placeholder. The previous regex-based version stopped
-        // renumbering at the first gap (SQL with skipped numbers such as
-        // "$1, $10" broke) and rebuilt the regex on every call. The
-        // rewrite goes into a separate string because sqlViewPtr_ may
-        // alias *sqlPtr_.
         const std::string_view sqlView{sqlViewPtr_, sqlViewLength_};
         const uint64_t target = parametersNumber_ + 1;
         const size_t n = sqlView.size();

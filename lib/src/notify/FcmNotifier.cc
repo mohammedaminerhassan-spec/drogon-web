@@ -202,10 +202,6 @@ void FcmNotifier::ensureToken(
     if (!startFetch)
         return;
 
-    // Keep the notifier alive for the whole async token exchange by
-    // capturing a shared_ptr instead of a raw `this` (which would
-    // dangle if the provider is destroyed while the request is in
-    // flight).
     auto self = shared_from_this();
     auto completeAll = [self](const std::string &token,
                               int64_t expiresAt) {
@@ -311,9 +307,6 @@ void FcmNotifier::send(const NotificationMessage &message,
         return;
     }
 
-    // Capture a shared_ptr (not `this`) so the notifier stays alive
-    // across the async token exchange + send; a raw `this` would dangle
-    // if the provider is destroyed mid-flight.
     auto self = shared_from_this();
     ensureToken([self, body = std::move(body), callback = std::move(callback)](
                     const std::string &accessToken) mutable {

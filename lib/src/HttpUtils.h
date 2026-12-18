@@ -85,10 +85,6 @@ inline std::pair<std::string_view, std::string_view> parseLine(
     return std::make_pair(std::string_view(), std::string_view());
 }
 
-// SWAR variant of parseLine: finds the colon 8 bytes at a time. The
-// returned value view skips a single space after the colon when present;
-// callers trim further as needed. A default-constructed pair signals
-// "no colon found" (value view has a null data pointer).
 inline std::pair<std::string_view, std::string_view> parseHeaderLineSwar(
     const char *begin,
     const char *end)

@@ -769,11 +769,6 @@ std::string_view HttpRequestImpl::findHeaderView(
         }
         return std::string_view{};
     }
-    // Materialized path: keys are stored lowered, so an already-lower
-    // key (the framework convention — all internal callers pass
-    // lowercase literals) can go straight to the hash lookup instead
-    // of the O(header-count) scan with per-character tolower. Fall
-    // back to the case-insensitive scan for mixed-case inputs.
     bool alreadyLower = true;
     for (const unsigned char c : lowerField)
     {
@@ -785,9 +780,6 @@ std::string_view HttpRequestImpl::findHeaderView(
     }
     if (alreadyLower)
     {
-        // Heterogeneous string_view lookup: O(1) hash lookup (or a
-        // short linear scan before promotion) with no temporary
-        // std::string key construction.
         auto it = headers_.find(lowerField);
         return it != headers_.end() ? it->second : std::string_view{};
     }
@@ -866,10 +858,6 @@ bool HttpRequestImpl::addHeaderViewLine(std::string_view line)
     if (utils::ci_equals(fieldView, "cookie"))
     {
         storeCookieHeader(valueView);
-        // Also store as a regular header view: the Cookie header is a
-        // real request header, and filters/middleware reading it via
-        // getHeader("cookie")/headers()/findHeaderView("cookie") must
-        // see it (previously it vanished into the cookie parser only).
         storeHeaderView(fieldView, valueView);
         return true;
     }
@@ -1041,9 +1029,6 @@ bool HttpRequestImpl::addHeader(std::string_view line)
     if (field.length() == 6 && field == "cookie")
     {
         storeCookieHeader(value);
-        // Same as the unmaterialized path: the raw Cookie header is
-        // also stored as a regular header (first wins on duplicates,
-        // matching findHeaderView/materializeHeaders semantics).
         headers_.emplace(std::move(field), std::move(value));
     }
     else if (field == "content-length")
@@ -1540,8 +1525,6 @@ StreamDecompressStatus HttpRequestImpl::decompressBodyBrotli() noexcept
     size_t availableIn = compressed.size();
     auto nextIn = (const uint8_t *)(compressed.data());
     auto decompressed = std::string(minVal(maxMemorySize, availableIn * 3), 0);
-    // The Brotli output pointer is re-derived per iteration below
-    // (decompressed may reallocate); no separate cursor is kept.
     size_t totalOut{0};
     auto s = BrotliDecoderCreateInstance(nullptr, nullptr, nullptr);
     size_t lastOut = 0;
@@ -1686,10 +1669,6 @@ StreamDecompressStatus HttpRequestImpl::decompressBodyGzip() noexcept
         contentHolder = std::move(content_);
         compressed = contentHolder;
     }
-    // zlib's uInt is 32 bits wide: a body above 4 GiB (only reachable
-    // with an absurd client_max_body_size) would truncate avail_in and
-    // corrupt or stall the inflate loop. Reject it up front instead of
-    // feeding zlib a silently truncated length.
     if (compressed.size() > (std::numeric_limits<uInt>::max)())
     {
         return StreamDecompressStatus::TooLarge;

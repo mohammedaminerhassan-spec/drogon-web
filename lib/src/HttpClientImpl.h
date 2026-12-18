@@ -48,13 +48,6 @@ struct RequestCallbackParams
     HttpReqCallback callback;
     std::shared_ptr<HttpClientImpl> clientPtr;
     bool timeoutFlag{false};
-    // Identity of this request's entry in HttpClientImpl::deadlines_
-    // (set ordering key is deadline+sequence, so the pair suffices
-    // to find and erase the entry on completion). deadlineErased
-    // makes the erase exactly-once across every completion path:
-    // TimedRequestCallback delivery, fireRequestDeadline (where
-    // drainDeadlines has already popped the entry), retries (the
-    // single entry spans the whole retry chain), and rejections.
     std::optional<std::chrono::steady_clock::time_point> deadline;
     uint64_t deadlineSequence{0};
     bool deadlineErased{false};
@@ -64,9 +57,6 @@ class HttpClientImpl final : public HttpClient,
                              public std::enable_shared_from_this<HttpClientImpl>
 {
   public:
-    // Erases the request-timeout deadline entry for completed
-    // requests; called by TimedRequestCallback in the .cc file
-    // (internal header only, not part of the public HttpClient API).
     void eraseRequestDeadline(RequestCallbackParams &params);
     HttpClientImpl(ultrantor::EventLoop *loop,
                    const ultrantor::InetAddress &addr,
@@ -511,9 +501,6 @@ class HttpClientImpl final : public HttpClient,
     std::vector<ConnectionPtr> activeConns_;
     std::vector<ConnectionPtr> idleConns_;
     ultrantor::MsgBuffer sendScratch_;
-    // Reused gather slices for trySendRequestGathered (loop thread
-    // only); capacity retained across requests instead of one
-    // vector allocation per request.
     std::vector<ultrantor::IoSlice> sendSlices_;
     std::string keyCache_;
     bool keyCacheValid_{false};
@@ -535,9 +522,6 @@ class HttpClientImpl final : public HttpClient,
     mutable std::mutex hostMutex_;
     std::shared_ptr<const std::string> hostCache_{
         std::make_shared<const std::string>()};
-    // serverAddr_.toIp() cached by refreshHostCache() (ctor / loop
-    // thread only, like domain_) so the per-request Host header
-    // path does not re-run inet_ntop + allocate per request.
     std::string cachedServerIp_;
     std::atomic<uint16_t> cachedPort_{0};
     bool dns_{false};
@@ -587,12 +571,6 @@ class HttpClientImpl final : public HttpClient,
     std::unordered_map<std::string, std::weak_ptr<http3::Http3Client>>
         http3ClientCache_;
 #endif
-    // Bounded cache of ephemeral cross-origin redirect hop clients,
-    // keyed by origin URL + cert paths. Per-instance (not global):
-    // a cached hop client carries this client's copied settings
-    // and cookie jar, i.e. the same context as direct requests
-    // through this client. Entries are weak_ptrs pruned lazily on
-    // insert.
     std::unordered_map<std::string, std::weak_ptr<HttpClientImpl>>
         redirectClientCache_;
     size_t validCookiesBytes_{0};

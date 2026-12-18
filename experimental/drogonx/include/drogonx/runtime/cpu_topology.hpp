@@ -35,7 +35,6 @@ struct AffinityResult
     }
 };
 
-// Returns CPUs allowed to this process, not merely hardware_concurrency().
 [[nodiscard]] inline std::vector<CpuId> available_cpus()
 {
     std::vector<CpuId> result;
@@ -90,7 +89,6 @@ struct AffinityResult
     return result;
 }
 
-// Pins only the calling thread. Assignment and reservation remain caller-owned.
 [[nodiscard]] inline AffinityResult pin_current_thread(CpuId cpu) noexcept
 {
 #if defined(__linux__)
@@ -142,4 +140,4 @@ struct AffinityResult
     return {AffinityStatus::unsupported, 0};
 #endif
 }
-} // namespace drogonx::runtime
+}

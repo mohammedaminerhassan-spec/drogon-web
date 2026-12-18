@@ -4,9 +4,6 @@
 #include <ultrantor/utils/NonCopyable.h>
 #include "Socket.h"
 #include <ultrantor/net/InetAddress.h>
-// Public path form: Channel.h lives in net/ (not net/inner/), and this
-// header is included by out-of-tree consumers (e.g. phase_ub10 test)
-// that only see the public include root.
 #include <ultrantor/net/Channel.h>
 #include <functional>
 

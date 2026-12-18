@@ -1,18 +1,3 @@
-// Phase UB16 QueryCache hardening tests.
-//
-// Covers the audit fixes that are testable deterministically without a
-// live Redis server, using a DbClient fake that defers query completion
-// so a query can be held "in flight" across tenant switches,
-// invalidations and further queries on a single thread:
-//   S1  tenant-generation fail-closed store guard
-//   M9  in-flight stores dropped across invalidateTag()/clear()
-//   O1  single-flight request coalescing (+ error fan-out)
-//
-// Redis-only aspects (M7 tag-set EXPIRE, M8 L2 DEL, the L2 promotion
-// path) require a live Redis server and are skipped with a note.
-//
-// Standalone executable: own int main(), auto-registered by the
-// phase_ub*_tests.cc glob in the top-level CMakeLists.txt.
 
 #include <drogon/config.h>
 #include <drogon/orm/DbClient.h>
@@ -50,8 +35,6 @@ static int g_ub16QcFailures = 0;
 namespace
 {
 
-// A DbClient that captures exec callbacks and fires them on demand, so
-// tests can hold queries in flight deterministically on one thread.
 class DeferredFakeClient : public DbClient
 {
   public:
@@ -138,8 +121,6 @@ void tenantGenerationTests()
 {
     TenantContext::clear();
 
-    // Control: unchanged tenant during flight -> result is cached and a
-    // second identical query is an L1 hit.
     {
         QueryCache cache;
         auto client = std::make_shared<DeferredFakeClient>();
@@ -163,17 +144,12 @@ void tenantGenerationTests()
                               {"ctl"},
                               [onResult](const CachedQueryResult &) { onResult(); },
                               [](const std::exception_ptr &) { CHECK(false); });
-        CHECK(client->calls == 1);  // L1 hit: no new DB query
+        CHECK(client->calls == 1);
         CHECK(delivered.load() == 2);
         CHECK(cache.stats().l1Hits >= 1);
     }
     TenantContext::clear();
 
-    // S1 fail-closed: the tenant context changed on the issuing thread
-    // while the query was in flight (another request installed its own
-    // tenant across a suspension point): the result is still delivered,
-    // but it must NOT be cached under a key that may no longer match the
-    // caller's tenant.
     {
         QueryCache cache;
         auto client = std::make_shared<DeferredFakeClient>();
@@ -189,8 +165,8 @@ void tenantGenerationTests()
         CHECK(client->calls == 1);
         TenantContext::set("tenantY");
         client->completeNext(Result(nullptr));
-        CHECK(delivered.load() == 1);     // delivered...
-        CHECK(cache.stats().puts == 0);   // ...but not cached
+        CHECK(delivered.load() == 1);
+        CHECK(cache.stats().puts == 0);
     }
     TenantContext::clear();
 }
@@ -199,7 +175,6 @@ void inFlightInvalidationTests()
 {
     TenantContext::clear();
 
-    // Control: without invalidation the in-flight store lands.
     {
         QueryCache cache;
         auto client = std::make_shared<DeferredFakeClient>();
@@ -215,8 +190,6 @@ void inFlightInvalidationTests()
         CHECK(cache.stats().puts == 1);
     }
 
-    // M9: a store issued before invalidateTag() must be dropped, so the
-    // just-invalidated rows do not resurrect.
     {
         QueryCache cache;
         auto client = std::make_shared<DeferredFakeClient>();
@@ -228,11 +201,10 @@ void inFlightInvalidationTests()
                               [&delivered](const CachedQueryResult &) { ++delivered; },
                               [](const std::exception_ptr &) { CHECK(false); });
         CHECK(client->calls == 1);
-        cache.invalidateTag("m9");  // nothing indexed yet; bumps epoch
+        cache.invalidateTag("m9");
         client->completeNext(Result(nullptr));
-        CHECK(delivered.load() == 1);  // delivered...
-        CHECK(cache.stats().puts == 0);  // ...store dropped
-        // A query issued after the invalidation caches normally.
+        CHECK(delivered.load() == 1);
+        CHECK(cache.stats().puts == 0);
         cache.execSelectAsync(client,
                               "SELECT 4",
                               {},
@@ -245,7 +217,6 @@ void inFlightInvalidationTests()
         CHECK(cache.stats().puts == 1);
     }
 
-    // M9: same for clear().
     {
         QueryCache cache;
         auto client = std::make_shared<DeferredFakeClient>();
@@ -278,8 +249,6 @@ void singleFlightTests()
     const CountFn onResult = [&delivered]() { ++delivered; };
     const CountFn onError = [&failed]() { ++failed; };
 
-    // O1: two concurrent misses on the same key+tags coalesce into one
-    // DB round trip; both waiters get the result.
     cache.execSelectAsync(client, "SELECT 6", {}, {"o1"},
                           [onResult](const CachedQueryResult &) { onResult(); },
                           [onError](const std::exception_ptr &) { onError(); });
@@ -291,17 +260,14 @@ void singleFlightTests()
 
     client->completeNext(Result(nullptr));
     CHECK(delivered.load() == 2);
-    CHECK(cache.stats().puts == 1);  // stored exactly once
+    CHECK(cache.stats().puts == 1);
 
-    // A later query is an L1 hit.
     cache.execSelectAsync(client, "SELECT 6", {}, {"o1"},
                           [onResult](const CachedQueryResult &) { onResult(); },
                           [onError](const std::exception_ptr &) { onError(); });
     CHECK(client->calls == 1);
     CHECK(delivered.load() == 3);
 
-    // Heterogeneous tags do not join the record (the stored entry is
-    // indexed under the initiator's tags): an independent query runs.
     cache.execSelectAsync(client, "SELECT 66", {}, {"other"},
                           [onResult](const CachedQueryResult &) { onResult(); },
                           [onError](const std::exception_ptr &) { onError(); });
@@ -309,8 +275,6 @@ void singleFlightTests()
     client->completeNext(Result(nullptr));
     CHECK(delivered.load() == 4);
 
-    // Errors fan out to every coalesced waiter; the record is removed so
-    // the next query starts a fresh in-flight entry.
     cache.execSelectAsync(client, "SELECT 7", {}, {"o1e"},
                           [onResult](const CachedQueryResult &) { onResult(); },
                           [onError](const std::exception_ptr &) { onError(); });
@@ -329,17 +293,12 @@ void singleFlightTests()
     CHECK(client->calls == 4);
     client->completeNext(Result(nullptr));
     CHECK(delivered.load() == 5);
-    // Four DB round trips were issued: SELECT 6 (coalesced pair),
-    // SELECT 66, SELECT 7 (coalesced pair, then failed), and the fresh
-    // SELECT 7 after the error fan-out removed the record. dbExecutions
-    // counts every issued query (the failed one included); only the
-    // three successful stores bump puts.
     CHECK(cache.stats().dbExecutions == 4);
     CHECK(cache.stats().puts == 3);
     TenantContext::clear();
 }
 
-}  // namespace
+}
 
 int main()
 {

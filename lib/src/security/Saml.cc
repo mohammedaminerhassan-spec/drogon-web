@@ -625,16 +625,6 @@ using BioPtr = std::unique_ptr<BIO, BioDeleter>;
 using BnPtr = std::unique_ptr<BIGNUM, BnDeleter>;
 using EcdsaSigPtr = std::unique_ptr<ECDSA_SIG, EcdsaSigDeleter>;
 
-// Inclusive canonical XML (W3C REC-xml-c14n-20010315) without
-// comments, over the XmlNode tree above. Subset limits inherited
-// from the parser model, all failing closed through digest
-// mismatch rather than acceptance: an element text node holds all
-// direct text concatenated, so mixed content is emitted as one text
-// block before child elements; comments and processing instructions
-// never reach the tree. Namespace nodes are rendered for moved
-// bindings only (apex renders every in-scope binding), sorted by
-// prefix, before attributes sorted by namespace URI then local
-// name. The xml prefix is implicitly bound and never rendered.
 constexpr const char *kXmlNamespaceUri =
     "http://www.w3.org/XML/1998/namespace";
 constexpr const char *kEnvelopedSignatureTransform =
@@ -1124,7 +1114,6 @@ std::optional<std::string> decodeStdBase64(std::string_view input)
     }
     if (pos < input.size())
     {
-        // Unpadded tail of two or three characters.
         const std::size_t remaining = input.size() - pos;
         if (remaining != 2 && remaining != 3)
             return std::nullopt;
@@ -1374,8 +1363,6 @@ bool verifyPinnedSignature(const std::shared_ptr<EVP_PKEY> &pinnedKey,
         if (!signatureBytes)
             return false;
 
-        // The pinned key was parsed once when the verifier was
-        // created; verification must not re-parse PEM per assertion.
         EvpPkeySharedPtr pkey = pinnedKey;
         if (!pkey)
             return false;
@@ -1489,9 +1476,6 @@ std::optional<SamlSignatureVerifier> makePinnedSamlSignatureVerifier(
     ERR_clear_error();
     if (!probe)
         return std::nullopt;
-    // Capture the already-parsed key (shared, read-only at verify
-    // time) instead of the PEM text, so each verification reuses
-    // this parse rather than running PEM_read_bio_PUBKEY again.
     EvpPkeySharedPtr pinnedKey(probe.release(), EvpPkeyDeleter{});
     return SamlSignatureVerifier{
         [pinnedKey](const SamlSignatureContext &context) {

@@ -42,17 +42,6 @@ struct JsonNumberInfo
     double doubleValue{0.0};
 };
 
-// Cursor over one On-Demand document. The reader owns a padded copy of
-// the input plus the document handle, and borrows the thread-local
-// On-Demand parser only for the duration of one bind. Consumption is
-// depth-first through enter/next/leave calls, exactly like the bridge
-// materialization walk: an iterator advance skips a value that was not
-// consumed, so unknown fields may be passed over. A reader is not
-// reentrant: opening a second reader on the same thread while one is
-// open fails instead of corrupting the shared parser state. String
-// views returned by asString and fieldName point into parser-owned
-// scratch and stay valid only until the next string read on this
-// reader; copy them (the string and map traits below already do).
 class DROGON_EXPORT JsonReader
 {
   public:
@@ -109,13 +98,6 @@ class DROGON_EXPORT JsonReader
     bool nextObjectField();
     bool leaveObject();
     std::string_view fieldName() const;
-    // Random access: rescans the current object for the field through
-    // jsonic find_field_unordered and positions the cursor on its
-    // value, pushing the parent object so leaveField() restores it
-    // for the next lookup. Returns false without setting the failure
-    // state when the field is absent. Do not mix with sequential
-    // nextObjectField iteration on the same node. Only the found node
-    // is counted; skipped sibling subtrees are not visited.
     bool findField(std::string_view name);
     bool leaveField();
     bool finish();
@@ -144,50 +126,6 @@ inline bool failJsonOutOfRange(JsonReader &reader)
         std::string{"json binding: integer out of range"});
 }
 
-// Deserialization traits, mirroring JsonSerializeTraits for writing.
-// The primary template is intentionally undefined: a user type binds
-// only through an explicit specialization. A specialization provides
-//   static bool read(JsonReader &reader, T &out)
-// and reports failure by returning false (reader.error() describes it).
-//
-// Worked example (specialize in namespace drogon::detail):
-//
-// struct Point { int x{}; int y{}; };
-// namespace drogon::detail {
-// template <>
-// struct JsonDeserializeTraits<Point> {
-//     static bool read(JsonReader &reader, Point &out)
-//     {
-//         if (!reader.enterObject())
-//             return false;
-//         Point tmp{};
-//         bool hasX = false;
-//         bool hasY = false;
-//         while (reader.nextObjectField())
-//         {
-//             const std::string name{reader.fieldName()};
-//             if (name == "x")
-//                 hasX = JsonDeserializeTraits<int>::read(reader, tmp.x);
-//             else if (name == "y")
-//                 hasY = JsonDeserializeTraits<int>::read(reader, tmp.y);
-//             if (reader.failed())
-//                 return false;
-//         }
-//         if (reader.failed() || !reader.leaveObject())
-//             return false;
-//         if (!hasX)
-//             return reader.failWith("json binding: missing field x");
-//         if (!hasY)
-//             return reader.failWith("json binding: missing field y");
-//         out = std::move(tmp);
-//         return true;
-//     }
-// };
-// }  // namespace drogon::detail
-//
-// Unknown fields are skipped by advancing the iterator. Copy
-// fieldName() into a string before reading the field value, because
-// the name view shares scratch storage with value strings.
 template <typename T>
 struct JsonDeserializeTraits;
 
@@ -399,17 +337,11 @@ struct JsonDeserializeTraits<std::optional<T>>
     }
 };
 
-}  // namespace drogon::detail
+}
 
 namespace drogon
 {
 
-// Bind one JSON document to T through the On-Demand reader. On failure
-// out is left untouched when T is default-initializable (the value is
-// built in a temporary and moved out only after the whole document
-// validates); otherwise the traits write into out directly and a
-// failure may leave it partially written. Container and optional
-// traits assign only on success at their own level either way.
 template <typename T>
 bool tryParseJsonAs(std::string_view utf8Json,
                     T &out,
@@ -457,4 +389,4 @@ bool tryParseJsonAs(std::string_view utf8Json,
     }
 }
 
-}  // namespace drogon
+}

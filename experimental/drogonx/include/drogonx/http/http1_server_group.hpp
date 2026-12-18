@@ -23,17 +23,6 @@
 
 namespace drogonx::http {
 
-// Multi-core HTTP/1 listener. Every worker owns an independent Http1Server,
-// epoll reactor and fixed connection table. SO_REUSEPORT lets the kernel
-// distribute accepted TCP connections among these listener sockets.
-//
-// The same handler/context (or Router) is visible to all workers: application
-// callbacks and shared context must therefore be thread-safe. Configure routes
-// before start() and do not mutate the router while workers are running.
-//
-// worker_count is explicit because each worker owns MaxConnections sets of
-// bounded HTTP buffers. Memory usage scales approximately with worker_count *
-// MaxConnections * per-connection buffer capacity.
 template <std::size_t MaxConnections = 128,
           std::size_t RxCapacity = 64 * 1024,
           std::size_t TxCapacity = 64 * 1024,
@@ -85,8 +74,6 @@ public:
             throw std::runtime_error(
                 "strict NUMA binding requested but no allowed NUMA node is available");
 
-        // Interleave CPUs by NUMA node so a small worker group spans
-        // sockets/nodes before consuming additional cores from one node.
         std::vector<runtime::CpuId> worker_cpus;
         worker_cpus.reserve(cpus_.size());
         for (std::size_t offset = 0;
@@ -193,9 +180,6 @@ public:
             worker->server->enable_async_workers(workers_per_server);
     }
 
-    // All SO_REUSEPORT sockets are bound before any event-loop thread starts.
-    // When port == 0, the first socket chooses an ephemeral port and the others
-    // bind that exact port.
     [[nodiscard]] std::uint16_t start(
         std::uint16_t port, std::string_view address = "0.0.0.0") {
         require_configurable();
@@ -207,8 +191,6 @@ public:
                 (void)workers_[i]->server->start(bound_port, address);
             }
         } catch (...) {
-            // Destroying a server which was bound but never run closes its
-            // listener and per-server reactor resources.
             workers_.clear();
             stopped_ = true;
             throw;
@@ -261,7 +243,6 @@ public:
         stopped_.store(true, std::memory_order_release);
     }
 
-    // Call from one controller thread; joins every event loop.
     void join() noexcept {
         for (auto &worker : workers_)
             if (worker->thread.joinable())
@@ -337,7 +318,6 @@ public:
 
 private:
     struct Worker {
-        // Declared before server so it outlives the server's PMR connection table.
         std::unique_ptr<runtime::NumaArena> connection_arena;
         std::unique_ptr<Server> server;
         runtime::CpuId cpu{0};
@@ -367,6 +347,6 @@ private:
     std::atomic<bool> stopped_{false};
 };
 
-} // namespace drogonx::http
+}
 
-#endif // __linux__
+#endif

@@ -37,9 +37,6 @@ DbClientLockFree::DbClientLockFree(const std::string &connInfo,
 #else
                                    size_t connectionNumberPerLoop)
 #endif
-    // Initializer order matches the DbClientLockFree member declaration
-    // order (connectionInfo_ -> loop_ -> numberOfConnections_ ->
-    // autoBatch_); -Wreorder.
     : connectionInfo_(connInfo),
       loop_(loop),
       numberOfConnections_(connectionNumberPerLoop)
@@ -70,12 +67,6 @@ DbClientLockFree::~DbClientLockFree() noexcept
 
 void DbClientLockFree::closeAll()
 {
-    // Drain the queued work before tearing connections down: otherwise
-    // callbacks for queued commands and transaction waiters are silently
-    // dropped and their coroutine/promise waiters hang forever at
-    // shutdown. Invoking these callbacks also claims any pending
-    // per-command/per-transaction timeout flag (first-claim-wins), so no
-    // callback runs twice.
     std::deque<std::shared_ptr<SqlCmd>> commands;
     commands.swap(sqlCmdBuffer_);
     queuedCmdBytes_ = 0;
@@ -197,9 +188,6 @@ void DbClientLockFree::execSql(
                         auto thisPtr = weakThis.lock();
                         if (!thisPtr)
                         {
-                            // Client destroyed; drop the result instead of
-                            // touching freed members (queued work has been
-                            // resolved by closeAll()).
                             return;
                         }
                         if (thisPtr->sqlCmdBuffer_.empty())
@@ -236,9 +224,6 @@ void DbClientLockFree::execSql(
                             auto thisPtr = weakThis.lock();
                             if (!thisPtr)
                             {
-                                // Client destroyed; drop the result instead
-                                // of touching freed members (queued work
-                                // has been resolved by closeAll()).
                                 return;
                             }
                             if (thisPtr->sqlCmdBuffer_.empty())
@@ -300,9 +285,6 @@ void DbClientLockFree::execSql(
             auto thisPtr = weakThis.lock();
             if (!thisPtr)
             {
-                // Client destroyed; drop the result instead of touching
-                // freed members (queued work has been resolved by
-                // closeAll()).
                 return;
             }
             if (thisPtr->sqlCmdBuffer_.empty())
@@ -413,9 +395,6 @@ void DbClientLockFree::newTransactionAsyncImpl(
     {
         auto newCallbackPtr = std::make_shared<std::weak_ptr<
             std::function<void(const std::shared_ptr<Transaction> &)>>>();
-        // Capture weakly: the timer is not cancelled on client
-        // destruction, and a raw `this` capture would touch transCallbacks_
-        // after the client is gone (UAF). Mirrors DbClientImpl.
         std::weak_ptr<DbClientLockFree> weakThis = weak_from_this();
         auto timeoutFlagPtr = std::make_shared<TaskTimeoutFlag>(
             loop_,
@@ -710,12 +689,6 @@ void DbClientLockFree::execSqlWithTimeout(
     std::chrono::duration<double> timeoutDuration,
     Deadline deadline)
 {
-    // When the timeout comes from the client-level setTimeout() rather
-    // than an explicit Deadline, synthesize a deadline so the backend's
-    // cancel machinery (PQcancel / mariadb_cancel / ODBC QUERY_TIMEOUT /
-    // SQLite progress handler) is armed. Without it the user is told
-    // "timeout" while the query keeps running server-side and the
-    // connection stays busy until natural completion.
     if (deadline.isNone())
     {
         auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -787,9 +760,6 @@ void DbClientLockFree::execSqlWithTimeout(
                         auto thisPtr = weakThis.lock();
                         if (!thisPtr)
                         {
-                            // Client destroyed; drop the result instead of
-                            // touching freed members (queued work has been
-                            // resolved by closeAll()).
                             return;
                         }
                         if (thisPtr->sqlCmdBuffer_.empty())
@@ -830,9 +800,6 @@ void DbClientLockFree::execSqlWithTimeout(
                             auto thisPtr = weakThis.lock();
                             if (!thisPtr)
                             {
-                                // Client destroyed; drop the result instead
-                                // of touching freed members (queued work
-                                // has been resolved by closeAll()).
                                 return;
                             }
                             if (thisPtr->sqlCmdBuffer_.empty())
@@ -900,9 +867,6 @@ void DbClientLockFree::execSqlWithTimeout(
             auto thisPtr = weakThis.lock();
             if (!thisPtr)
             {
-                // Client destroyed; drop the result instead of touching
-                // freed members (queued work has been resolved by
-                // closeAll()).
                 return;
             }
             if (thisPtr->sqlCmdBuffer_.empty())

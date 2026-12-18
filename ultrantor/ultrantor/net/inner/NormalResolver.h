@@ -33,12 +33,6 @@ class NormalResolver : public Resolver,
         std::string,
         std::pair<std::shared_ptr<std::vector<ultrantor::InetAddress>>,
                   ultrantor::Date>>;
-    // Caller must hold globalMutex(). Hard bound mirroring
-    // HttpClient's dnsCacheInsert: on a new-host insert into a full
-    // cache, purge expired entries first, then evict an arbitrary
-    // one. timeoutSeconds==0 keeps the historical never-expire
-    // semantics (nothing counts as expired, so eviction falls back
-    // to begin()).
     static void insertCacheEntry(CacheMap& cache,
                                  const std::string& hostname,
                                  const std::shared_ptr<

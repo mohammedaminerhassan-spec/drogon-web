@@ -1,14 +1,3 @@
-// phase_ub10_server_lifecycle_tests.cc — standalone suite for the
-// net-core audit fixes (UB-10 batch) in the server/acceptor lifecycle:
-//   - ~Acceptor / ~TcpServer off the loop thread must not throw from
-//     a destructor (std::logic_error from the poller assertion would
-//     call std::terminate): teardown is skipped off-thread or handed
-//     to the loop thread,
-//   - a throwing accept callback must not leak the accepted fd.
-//
-// Standalone executable (own int main()); auto-registered by the
-// parent CMake glob for phase3_tests/phase_ub*_tests.cc.
-// Style mirrors phase_b42_m1_tests.cc (CHECK macro + runSection).
 
 #include <ultrantor/net/EventLoop.h>
 #include <ultrantor/net/EventLoopThread.h>
@@ -60,9 +49,6 @@ namespace
 {
 
 #ifdef _WIN32
-// Self-contained winsock init: the repo itself never calls
-// WSAStartup, and the raw-socket port check below needs it. No
-// WSACleanup: the test binary exits right after.
 struct WinsockInit
 {
     WinsockInit()
@@ -96,10 +82,6 @@ void runSection(const char *name, Fn &&fn)
     }
 }
 
-// Bounded wait for an atomic flag set by another thread. Returns true
-// when the flag was observed; false on timeout (a wait mechanism,
-// never a timing assertion: the success path completes in
-// milliseconds).
 bool waitFlag(const std::atomic<bool> &flag, int timeoutMs)
 {
     const auto deadline =
@@ -113,8 +95,6 @@ bool waitFlag(const std::atomic<bool> &flag, int timeoutMs)
     return flag.load(std::memory_order_acquire);
 }
 
-// Extracts the port number from an InetAddress::toIpPort() string
-// like "127.0.0.1:54321". Returns 0 when unparseable.
 int portOf(const std::string &ipPort)
 {
     const size_t colon = ipPort.rfind(':');
@@ -130,9 +110,6 @@ int portOf(const std::string &ipPort)
     }
 }
 
-// True once connect() to 127.0.0.1:port is refused (the listening fd
-// is closed). Loopback connects fail immediately, so this is a
-// bounded poll, not a timing race.
 bool portRefused(int port)
 {
     if (port <= 0)
@@ -151,7 +128,7 @@ bool portRefused(int port)
     const int err = rc == 0 ? 0 : WSAGetLastError();
     ::closesocket(cs);
     if (rc == 0)
-        return false; // still listening
+        return false;
     return err == WSAECONNREFUSED || err == WSAENOTCONN ||
            err == WSAECONNRESET;
 #else
@@ -167,7 +144,7 @@ bool portRefused(int port)
     const int savedErrno = errno;
     ::close(cs);
     if (rc == 0)
-        return false; // still listening
+        return false;
     return savedErrno == ECONNREFUSED || savedErrno == ENOTCONN ||
            savedErrno == ENETUNREACH || savedErrno == ECONNRESET;
 #endif
@@ -175,10 +152,6 @@ bool portRefused(int port)
 
 void acceptorOffLoopDestruction()
 {
-    // ~Acceptor used to call disableAccepting() unconditionally: off
-    // the loop thread that throws std::logic_error from a destructor
-    // -> std::terminate. It must now survive, and the loop must keep
-    // working afterwards.
     ultrantor::EventLoopThread loopThread("ub10-acceptor");
     loopThread.run();
     ultrantor::EventLoop *loop = loopThread.getLoop();
@@ -197,8 +170,6 @@ void acceptorOffLoopDestruction()
         });
         CHECK(fut.wait_for(std::chrono::seconds(5)) ==
               std::future_status::ready);
-        // ~Acceptor runs HERE, on the main thread, while the loop is
-        // running: must not throw/terminate.
     }
 
     std::atomic<bool> markerRan{false};
@@ -208,9 +179,6 @@ void acceptorOffLoopDestruction()
 
 void tcpServerOffLoopDestruction()
 {
-    // Same contract for ~TcpServer: it owns the acceptor(s); off the
-    // loop thread it must hand them to their loops instead of tearing
-    // them down inline (which threw and terminated).
     ultrantor::EventLoopThread loopThread("ub10-server");
     loopThread.run();
     ultrantor::EventLoop *loop = loopThread.getLoop();
@@ -223,25 +191,18 @@ void tcpServerOffLoopDestruction()
         ultrantor::TcpServer server(
             loop, ultrantor::InetAddress("127.0.0.1", 0), "ub10-offloop");
         server.start();
-        // A marker queued after start() runs after start's own
-        // runInLoop closure (FIFO), so the listener is up.
         std::atomic<bool> started{false};
         loop->runInLoop([&]() { started.store(true); });
         CHECK(waitFlag(started, 5000));
         ipPort = server.ipPort();
         CHECK(!ipPort.empty());
         CHECK(portOf(ipPort) > 0);
-        // ~TcpServer runs HERE, off the loop thread, while the loop
-        // is running: must not throw/terminate; the acceptor
-        // destruction is deferred onto the loop.
     }
 
     std::atomic<bool> markerRan{false};
     loop->runInLoop([&]() { markerRan.store(true); });
     CHECK(waitFlag(markerRan, 5000));
 
-    // The listening port must eventually close: the deferred acceptor
-    // destruction ran on the loop and closed the fd.
     const int port = portOf(ipPort);
     bool closed = false;
     const auto deadline =
@@ -273,10 +234,6 @@ std::size_t countOpenFds()
 
 void acceptCallbackThrowDoesNotLeakFd()
 {
-    // A throwing new-connection callback must not leak the accepted
-    // fd: the Acceptor catches, closes the fd and keeps accepting.
-    // Pre-fix the fd leaked on every throw (20 fds below) and the
-    // exception unwound to the loop's channel handler.
     ultrantor::EventLoopThread loopThread("ub10-throw");
     loopThread.run();
     ultrantor::EventLoop *loop = loopThread.getLoop();
@@ -322,8 +279,6 @@ void acceptCallbackThrowDoesNotLeakFd()
             CHECK(rc == 0 || errno == EINPROGRESS || errno == EWOULDBLOCK);
             ::close(cs);
         }
-        // Wait until every connection reached the (throwing) callback,
-        // then settle so the catch-and-close paths complete.
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::seconds(10);
         while (throwCount.load() < kConnections &&
@@ -335,16 +290,11 @@ void acceptCallbackThrowDoesNotLeakFd()
         CHECK(fdsBefore != static_cast<std::size_t>(-1));
         if (fdsBefore != static_cast<std::size_t>(-1))
         {
-            // The fix closes every rejected fd. A tiny slack absorbs
-            // unrelated allocator/threading activity; the pre-fix
-            // leak of kConnections fds is far above it.
             const long long delta =
                 static_cast<long long>(fdsAfter) -
                 static_cast<long long>(fdsBefore);
             CHECK(delta <= 2);
         }
-        // ~Acceptor here, off-thread with the loop running: must not
-        // throw/terminate.
     }
 
     std::atomic<bool> markerRan{false};
@@ -353,7 +303,7 @@ void acceptCallbackThrowDoesNotLeakFd()
 }
 #endif
 
-} // namespace
+}
 
 int main()
 {

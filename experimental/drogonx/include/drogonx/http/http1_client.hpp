@@ -40,12 +40,6 @@ enum class ClientStatus {
     protocol_error
 };
 
-// Bounded synchronous HTTP/1 client for Linux. perform()/perform_tls() use a
-// one-shot connection; perform_keep_alive()/perform_tls_keep_alive() retain one
-// exclusive socket for sequential requests to the same peer. This object is
-// single-thread-owned and does not pipeline concurrent requests. DNS resolution
-// uses the system resolver and may block independently of the I/O timeout. Response
-// views are backed by this object and invalidated by the next perform() call.
 template <std::size_t MaxRequestBytes = 16 * 1024,
           std::size_t MaxResponseBytes = 4 * 1024 * 1024,
           std::size_t MaxHeaders = 64,
@@ -122,7 +116,6 @@ public:
     }
 #endif
 
-    // Explicitly close the currently pooled keep-alive transport.
     void disconnect() noexcept {
 #if defined(DROGONX_HAS_OPENSSL)
         persistent_tls_session_.reset();
@@ -464,8 +457,6 @@ private:
             std::ptrdiff_t received = -1;
 #if defined(DROGONX_HAS_OPENSSL)
             if (tls_session) {
-                // SSL may already have decrypted application bytes buffered
-                // internally, so attempt the TLS read before polling the socket.
                 const auto result = tls_session->read(std::span<std::byte>{
                     reinterpret_cast<std::byte *>(response_buffer_.data() + response_size_),
                     response_buffer_.size() - response_size_});
@@ -686,5 +677,5 @@ private:
     ParsedResponse response_{};
     bool response_available_{false};
 };
-} // namespace drogonx::http
-#endif // __linux__
+}
+#endif

@@ -67,12 +67,6 @@ class OdbcResultImpl : public ResultImpl
         cells_.push_back(
             Cell{offset, static_cast<uint32_t>(storedLen), false});
     }
-    // Streaming cell construction: SQLGetData chunks are appended straight
-    // into the arena (one allocation per cell payload instead of building
-    // an intermediate std::string and copying it in). beginCell() records
-    // the cell slot, appendCellChunk() accumulates payload bytes, and
-    // endCell() NUL-terminates the value. reserveRowCells() keeps the cell
-    // vector growth-free for a full row.
     void reserveRowCells(size_t count)
     {
         cells_.reserve(cells_.size() + count);

@@ -121,13 +121,6 @@ class HttpRequestParser : public ultrantor::NonCopyable,
     }
 
   private:
-    // Per-connection pool cap. Each pooled request pins its body
-    // buffer (up to the 64 KiB retain threshold in
-    // recyclePooledRequest) plus its arena blocks (up to the arena's
-    // maxRetainedBytes), so a large cap multiplied by concurrent busy
-    // keep-alive connections pinned several MB each. 8 covers typical
-    // pipelining bursts while keeping the hot-path reuse benefit;
-    // larger bursts simply allocate as before.
     static constexpr size_t kMaxPooledRequests = 8;
     HttpRequestImplPtr makeRequestForPool(HttpRequestImpl *p);
     void recyclePooledRequest(HttpRequestImpl *p);

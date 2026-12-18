@@ -1,14 +1,3 @@
-// tfb_server - TechEmpower Framework Benchmarks (TFB) suite for
-// ultrantor::http + drogon.
-//
-// Implements all 7 official TFB test types:
-//   1. GET /plaintext                (Plaintext)
-//   2. GET /json                     (JSON serialization)
-//   3. GET /db                       (Single database query)
-//   4. GET /queries?queries=N        (Multiple database queries, 1..500)
-//   5. GET /fortunes                 (Fortunes HTML + sorting + escaping)
-//   6. GET /updates?queries=N        (Data updates, 1..500)
-//   7. GET /cached-worlds?count=N    (Cached queries, 1..500)
 
 #include <drogon/config.h>
 #include <ultrantor/http/HttpServer.h>
@@ -153,7 +142,7 @@ struct WorldCache
     std::vector<FortuneRow> baseFortunes;
 };
 
-}  // namespace
+}
 
 int main(int argc, char *argv[])
 {
@@ -231,7 +220,6 @@ int main(int argc, char *argv[])
     server.setZeroCopyEnabled(true);
     server.setDateHeaderEnabled(true);
 
-    // 1. Plaintext
     server.route(
         ultrantor::http::HttpMethod::kGet,
         "/plaintext",
@@ -240,7 +228,6 @@ int main(int argc, char *argv[])
             resp.sendText("Hello, World!");
         });
 
-    // 2. JSON serialization
     server.route(
         ultrantor::http::HttpMethod::kGet,
         "/json",
@@ -249,7 +236,6 @@ int main(int argc, char *argv[])
             resp.sendJson("{\"message\":\"Hello, World!\"}");
         });
 
-    // 3. Single database query (/db)
     server.route(
         ultrantor::http::HttpMethod::kGet,
         "/db",
@@ -278,7 +264,6 @@ int main(int argc, char *argv[])
             resp.sendJson(std::string_view(buf, static_cast<size_t>(end - buf)));
         });
 
-    // 4. Multiple database queries (/queries?queries=N)
     server.route(
         ultrantor::http::HttpMethod::kGet,
         "/queries",
@@ -319,7 +304,6 @@ int main(int argc, char *argv[])
             resp.sendJson(out);
         });
 
-    // 5. Fortunes (/fortunes)
     server.route(
         ultrantor::http::HttpMethod::kGet,
         "/fortunes",
@@ -374,7 +358,6 @@ int main(int argc, char *argv[])
             resp.send(200, "text/html; charset=UTF-8", html);
         });
 
-    // 6. Data updates (/updates?queries=N)
     server.route(
         ultrantor::http::HttpMethod::kGet,
         "/updates",
@@ -419,7 +402,6 @@ int main(int argc, char *argv[])
             resp.sendJson(out);
         });
 
-    // 7. Cached queries (/cached-worlds?count=N)
     server.route(
         ultrantor::http::HttpMethod::kGet,
         "/cached-worlds",

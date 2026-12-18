@@ -12,9 +12,6 @@
 namespace drogonx::runtime
 {
 
-// A single-producer/single-consumer worker with a bounded, allocation-free
-// submission path. The producer must stop submitting before stop() is called.
-// Task context lifetime remains the caller's responsibility until execution.
 template <std::size_t QueueCapacity = 1024>
 class PinnedWorker final
 {
@@ -42,7 +39,6 @@ class PinnedWorker final
     PinnedWorker(PinnedWorker &&) = delete;
     PinnedWorker &operator=(PinnedWorker &&) = delete;
 
-    // Exactly one producer may call submit(). A false return means full/stopped.
     [[nodiscard]] bool submit(Task task) noexcept
     {
         if (task.function == nullptr || stopping_.load(std::memory_order_acquire))
@@ -54,7 +50,6 @@ class PinnedWorker final
         return true;
     }
 
-    // Call only after the producer has stopped submitting. Queued tasks drain.
     void stop() noexcept
     {
         if (!thread_.joinable())
@@ -94,7 +89,6 @@ class PinnedWorker final
                 break;
 
             const auto observed = wake_sequence_.load(std::memory_order_acquire);
-            // Recheck after observing the sequence to avoid sleeping over a push.
             if (queue_.try_pop(task))
             {
                 task.function(task.context);
@@ -105,8 +99,6 @@ class PinnedWorker final
             wake_sequence_.wait(observed, std::memory_order_relaxed);
         }
 
-        // stop() is only legal after the sole producer has stopped. Drain any
-        // work published before the stop request.
         Task task;
         while (queue_.try_pop(task))
             task.function(task.context);
@@ -122,4 +114,4 @@ class PinnedWorker final
     std::thread thread_;
 };
 
-} // namespace drogonx::runtime
+}

@@ -62,15 +62,6 @@ class DROGON_EXPORT GrpcServer
     GrpcServer &operator=(const GrpcServer &) = delete;
     GrpcServer(GrpcServer &&) = delete;
     GrpcServer &operator=(GrpcServer &&) = delete;
-    // Default graceful-shutdown window for shutdown() and ~GrpcServer:
-    // in-flight RPCs get this long to finish; grpc++ then force-cancels
-    // what is left. The previous default (milliseconds::max()) blocked
-    // until EVERY RPC finished, so ~GrpcServer could hang forever on a
-    // stuck stream. Pass std::chrono::milliseconds::max() (or any large
-    // value) to restore the wait-forever behavior. Residual: grpc++ cannot
-    // force-kill a sync-API handler that is already running (it would
-    // leave server state corrupt), so such a handler can still delay
-    // shutdown past the deadline.
     static constexpr std::chrono::milliseconds kDefaultShutdownGrace{5000};
 
     bool addService(::grpc::Service *service);
@@ -106,10 +97,6 @@ class DROGON_EXPORT GrpcServer
     mutable std::mutex mutex_;
     std::unique_ptr<::grpc::ResourceQuota> resourceQuota_;
     std::unique_ptr<::grpc::Server> server_;
-    // Frequently-polled listener CQ supplied by start() only when no
-    // registered service has sync/callback methods (grpc++ otherwise
-    // refuses to start: "At least one of the completion queues must be
-    // frequently polled"). Shut down and drained in shutdown().
     std::unique_ptr<::grpc::ServerCompletionQueue> listenerCq_;
     alignas(64) std::atomic<bool> running_{false};
     alignas(64) std::atomic<uint16_t> boundPort_{0};

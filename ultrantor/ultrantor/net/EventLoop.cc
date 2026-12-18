@@ -159,12 +159,6 @@ void EventLoop::resetAfterFork()
         overflowMutex_.~mutex();
         new (&overflowMutex_) std::mutex();
     }
-    // Drop every closure the parent had queued but not yet run: the
-    // child inherits their memory, but the parent's threads, sockets
-    // and objects behind the captures do not exist here, so running
-    // them in the child would dereference dangling state. The child
-    // is single-threaded at this point, so draining the ring and the
-    // on-quit queue single-consumer is safe.
     {
         Func dropped;
         while (funcs_.tryDequeue(dropped))
@@ -233,12 +227,6 @@ void EventLoop::quit()
     quit_.store(true, std::memory_order_release);
     if (!looping_.load(std::memory_order_acquire))
     {
-        // quit() before the first loop(): latch it. loop() resets
-        // quit_ to give a never-quit loop a fresh start; without the
-        // latch a pre-start quit() would be silently undone and the
-        // loop would run forever (e.g. quit() from another thread
-        // between construction and loop(), or quit-after-run followed
-        // by a restart that should honor the request).
         quitBeforeStart_.store(true, std::memory_order_release);
     }
 
@@ -274,8 +262,6 @@ void EventLoop::loop()
     assert(!looping_);
     assertInLoopThread();
     looping_.store(true, std::memory_order_release);
-    // A quit() issued before this loop() started must survive: only
-    // reset quit_ when no pre-start quit was latched.
     if (!quitBeforeStart_.exchange(false, std::memory_order_acq_rel))
         quit_.store(false, std::memory_order_release);
 
@@ -617,10 +603,6 @@ void EventLoop::wakeup()
 #endif
     if (ret < 0)
     {
-        // A failed write (closed fd, saturated nonblocking fd) must
-        // not leave wakeupPending_ stuck true forever, which would
-        // silently suppress every later cross-thread wakeup. Clear
-        // the flag so the next wakeup retries; log once.
         wakeupPending_.store(false, std::memory_order_relaxed);
         static std::atomic<bool> errorLogged{false};
         if (!errorLogged.exchange(true))

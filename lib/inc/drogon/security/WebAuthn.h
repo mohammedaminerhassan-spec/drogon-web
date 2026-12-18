@@ -69,10 +69,6 @@ struct WebAuthnX5cContext
     std::vector<std::string> certificateChainDer;
     CosePublicKey credentialPublicKey;
 };
-// The callback receives the signed attestation data and the x5c
-// certificate chain. Validating that chain to a trusted attestation
-// root is the responsibility of the callback. When x5c data is
-// present and no callback is configured, registration fails closed.
 using WebAuthnX5cVerifier =
     std::function<bool(const WebAuthnX5cContext &)>;
 
@@ -151,15 +147,6 @@ class WebAuthnCredentialStore
         std::string_view credentialIdBytes) const = 0;
     virtual bool updateSignCount(std::string_view credentialIdBytes,
                                  uint32_t signCount) = 0;
-    // Compare-and-swap the stored sign count: succeeds only when the
-    // currently stored count still equals expectedSignCount, in which
-    // case it is replaced with nextSignCount. The default
-    // implementation is a non-atomic read-modify-write fallback for
-    // custom stores (storedSignCount + updateSignCount); it is NOT
-    // race-free under concurrent assertions for the same credential.
-    // Stores backed by a database or shared map should override this
-    // with a single atomic operation (one lock hold, or one
-    // conditional UPDATE ... WHERE sign_count = expected).
     virtual bool casSignCount(std::string_view credentialIdBytes,
                               uint32_t expectedSignCount,
                               uint32_t nextSignCount)

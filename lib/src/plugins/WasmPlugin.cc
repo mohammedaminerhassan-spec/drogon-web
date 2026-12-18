@@ -125,7 +125,7 @@ std::string toLowerAscii(std::string value)
                    });
     return value;
 }
-}  // namespace
+}
 
 WasmPlugin::WasmPlugin() = default;
 
@@ -305,7 +305,7 @@ wasm::WasmCapability WasmPlugin::parseCapabilities(const JsonValue &entry)
 
 wasm::WasmLimits WasmPlugin::parseLimits(const JsonValue &entry)
 {
-    wasm::WasmLimits limits;  // zero fields = runtime defaults
+    wasm::WasmLimits limits;
     if (!entry.isMember("limits"))
     {
         return limits;
@@ -468,8 +468,6 @@ void WasmPlugin::loadModuleFromConfig(const JsonValue &entry)
         const auto it = kvStore_.find(std::string(key));
         if (it != kvStore_.end())
         {
-            // Update in place: the key never changes, so the map ordering
-            // stays valid; only the value bytes are re-accounted.
             kvBytes_ -= it->second.size();
             it->second.assign(value.data(), value.size());
             kvBytes_ += it->second.size();
@@ -589,7 +587,7 @@ std::optional<std::string> WasmPlugin::fetchUrl(std::string_view url)
         fullUrl.substr(authorityStart, authorityEnd - authorityStart);
     if (authority.empty() || authority.find('@') != std::string::npos)
     {
-        return std::nullopt;  // userinfo is not allowed
+        return std::nullopt;
     }
     std::string host = authority;
     if (!host.empty() && host.front() == '[')
@@ -690,9 +688,6 @@ void WasmPlugin::handleInvoke(
                                "no such wasm module: " + moduleName));
         return;
     }
-    // The wasm invoke contract only accepts null or a JSON array of scalar
-    // values. The POST body wins when present; otherwise the "args" query
-    // parameter carries the JSON array.
     JsonValue args;
     std::string parseError;
     const std::string_view body = req->body();
@@ -792,7 +787,7 @@ void WasmPlugin::shutdown()
 {
     if (!enabled_.exchange(false))
     {
-        return;  // already shut down (or never initialized)
+        return;
     }
     if (runtime_)
     {
@@ -806,9 +801,6 @@ void WasmPlugin::shutdown()
             }
             modules_.clear();
         }
-        // The runtime serializes invokes internally, so in-flight calls
-        // complete before their module is unloaded; invokes racing with
-        // the unload simply report not_found.
         for (const auto id : ids)
         {
             const wasm::WasmStatus status = runtime_->unload(id);
@@ -819,9 +811,5 @@ void WasmPlugin::shutdown()
             }
         }
     }
-    // The worker queue is deliberately NOT stopped here: stopping it could
-    // drop queued invokes whose callbacks would never fire. It is stopped
-    // and joined by its destructor when the plugin is destroyed (which the
-    // framework only does after all requests are drained).
     LOG_INFO << "WasmPlugin plugin is shutdown";
 }

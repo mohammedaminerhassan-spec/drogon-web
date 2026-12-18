@@ -121,11 +121,6 @@ class DROGON_EXPORT LiveStreamEngine
         int priority{2};
         uint64_t droppedSegments{0};
         uint64_t lastDeliveredSequence{0};
-        // Incremental pending-bytes cache for applySubscriberCap:
-        // capScanBytes is the summed payload size of ring segments
-        // with sequence in [capScanFrom, capScanSeq]. capScanFrom==0
-        // means the cache is cold. Mutable because pendingBytes()
-        // takes a const Subscription& but may warm the cache.
         mutable uint64_t capScanFrom{0};
         mutable uint64_t capScanSeq{0};
         mutable std::size_t capScanBytes{0};
@@ -217,9 +212,6 @@ class DROGON_EXPORT LiveStreamEngine
                                 bool hasEndHint);
     void applySubscriberCap(const ChannelState &state,
                             Subscription &subscription) const;
-    // Reconciles subscription.capScan* to [cursor.nextSequence,
-    // ring.latestSequence()] and returns the summed payload bytes in
-    // that window. Amortized O(newly published + skipped) segments.
     std::size_t subscriptionPendingBytes(
         const ChannelState &state,
         const Subscription &subscription) const;
@@ -230,8 +222,6 @@ class DROGON_EXPORT LiveStreamEngine
         const std::shared_ptr<ChannelState> &state) const;
 
     const std::chrono::milliseconds segmentDuration_;
-    // Retained from EngineOptions for the segment-ring sizing contract;
-    // no current reader (segment retention is driven by ChannelState).
     [[maybe_unused]] const std::size_t ringSegments_;
     const EngineOptions engineOptions_;
     std::string defaultChannelName_{"default"};

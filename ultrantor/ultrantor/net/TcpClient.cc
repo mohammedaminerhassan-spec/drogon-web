@@ -63,9 +63,6 @@ TcpClient::~TcpClient()
         return;
     }
     assert(loop_ == connection_->getLoop());
-    // mutex_ is held for the whole destructor, so a plain copy under the
-    // lock is equivalent to the old atomic_load_explicit (deprecated in
-    // C++20 and rejected by -Werror=deprecated-declarations).
     auto conn = connection_;
     loop_->runInLoop([conn = std::move(conn)]() {
         conn->setCloseCallback([](const TcpConnectionPtr &connPtr) mutable {
@@ -260,8 +257,6 @@ void TcpClient::enableSSL(TLSPolicyPtr policy, SSLContextPtr context)
     {
         sslContextPtr_ = newSSLContext(*tlsPolicyPtr_, false);
     }
-    // Otherwise a context installed via setSSLContext() (or a
-    // context-taking enableSSL()) is kept and reused as-is.
 }
 
 void TcpClient::setSSLContext(SSLContextPtr context)

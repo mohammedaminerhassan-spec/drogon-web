@@ -118,8 +118,6 @@ void RedisTransactionImpl::execCommandAsync(
     {
         if (exceptionCallback)
         {
-            // Propagate a failed initial MULTI (recorded by doBegin)
-            // instead of only the generic cancellation.
             std::optional<RedisException> beginError;
             {
                 std::lock_guard<std::mutex> lock(beginErrorMutex_);
@@ -347,14 +345,6 @@ void RedisTransactionImpl::execCommandsBatch(
 void RedisTransactionImpl::doBegin()
 {
     assert(!isExecutedOrCancelled_.load());
-    // Propagate a MULTI failure instead of swallowing it in an empty
-    // callback: handleCommandError (invoked by execCommandAsync's error
-    // wrapper before this callback) marks the transaction cancelled and
-    // releases the connection reservation; recording the error here makes
-    // the first user command fail with the real MULTI error. Capturing
-    // shared_from_this keeps the transaction alive until the MULTI reply
-    // (or connection failure) arrives, mirroring the per-command
-    // wrappers in execCommandAsync.
     execCommandAsync(
         [](const RedisResult & ) {},
         [thisPtr = shared_from_this()](const RedisException &err) {

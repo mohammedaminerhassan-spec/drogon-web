@@ -1,10 +1,3 @@
-// Phase UB-14 (Kafka) tests: flushAsync runs on the producer's DEDICATED
-// flush worker, not the shared NoSQL executor (finding 1), and the worker
-// shuts down cleanly (destructor never hangs, every flushAsync caller gets
-// exactly one callback).
-//
-// No live broker: the closed loopback port means the outq is empty, so
-// rd_kafka_flush(0) reports 0 immediately (phase_b42_m8 pattern).
 
 #include "../nosql_lib/BoundedExecutor.h"
 
@@ -52,15 +45,13 @@ static bool waitFor(Pred &&pred, int timeoutMs)
 static drogon::nosql::KafkaProducerConfig closedBrokerConfig()
 {
     drogon::nosql::KafkaProducerConfig config;
-    config.brokers = "127.0.0.1:19092"; // closed port
+    config.brokers = "127.0.0.1:19092";
     config.flushTimeoutMs = 2000;
     return config;
 }
 
 static void kafkaFlushWorkerTests()
 {
-    // 1. Multiple concurrent flushAsync callbacks all fire (one worker
-    //    services them in arrival order).
     {
         auto producer = drogon::nosql::KafkaProducer::newKafkaProducer(
             closedBrokerConfig());
@@ -74,13 +65,9 @@ static void kafkaFlushWorkerTests()
             });
         }
         CHECK(waitFor([&]() { return fired.load() == 5; }, 10000));
-        // Empty outq against a closed broker: fully flushed.
         CHECK(lastRemaining.load() == 0);
     }
 
-    // 2. flushAsync does NOT occupy the shared bounded executor: saturate
-    //    every shared worker + the whole queue, then a flush must still
-    //    complete (the dedicated worker is unaffected).
     {
         auto &executor = drogon::nosql::sharedBoundedExecutor();
         std::atomic<bool> release{false};
@@ -98,7 +85,6 @@ static void kafkaFlushWorkerTests()
         CHECK(waitFor([&]() { return started.load() ==
                                       static_cast<int>(workers); },
                       5000));
-        // Fill the queued-task bound as well.
         while (executor.trySubmit([]() {}))
         {
         }
@@ -108,11 +94,6 @@ static void kafkaFlushWorkerTests()
         producer->flushAsync([&flushed](int) { flushed.fetch_add(1); });
         CHECK(waitFor([&]() { return flushed.load() == 1; }, 10000));
         release.store(true);
-        // queuedCount()==0 alone is NOT enough: it only proves the
-        // tasks were dequeued, not that they finished. The saturation
-        // lambdas capture started/release/finished by reference, so
-        // the scope must not exit until every one of them RETURNED
-        // (ASan stack-use-after-scope caught exactly this race).
         CHECK(waitFor(
             [&]() {
                 return finished.load() == static_cast<int>(workers) &&
@@ -121,9 +102,6 @@ static void kafkaFlushWorkerTests()
             10000));
     }
 
-    // 3. Destructor while flushes are pending: no hang, and every caller
-    //    still gets exactly one callback (queued ones report -1, the
-    //    in-flight one reports its current remaining count).
     {
         auto producer = drogon::nosql::KafkaProducer::newKafkaProducer(
             closedBrokerConfig());
@@ -132,16 +110,10 @@ static void kafkaFlushWorkerTests()
         {
             producer->flushAsync([&fired](int) { fired.fetch_add(1); });
         }
-        producer.reset(); // joins the flush worker; drains queued requests
-        // The destructor may be deferred to the poll thread (its
-        // in-flight pollOnce() holds a shared_ptr copy), so the drain
-        // callbacks can land just after reset() returns: wait for them
-        // instead of asserting synchronously.
+        producer.reset();
         CHECK(waitFor([&]() { return fired.load() == 8; }, 10000));
     }
 
-    // 4. Repeated create/destroy cycles leak no stuck worker: the process
-    //    stays responsive and each producer's flush still completes.
     {
         for (int cycle = 0; cycle < 3; ++cycle)
         {
@@ -153,7 +125,7 @@ static void kafkaFlushWorkerTests()
         }
     }
 }
-#endif // USE_KAFKA
+#endif
 
 int main()
 {

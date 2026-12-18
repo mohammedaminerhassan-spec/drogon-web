@@ -235,15 +235,11 @@ void Hodor::onHttpRequest(const drogon::HttpRequestPtr &req,
     {
         userId = userIdGetter_(req);
     }
-    // Trusted peers bypass every strategy; evaluate the CIDR list
-    // once per request instead of once per strategy.
     if (RealIpResolver::matchCidr(ip, trustCIDRs_))
     {
         chainCallback();
         return;
     }
-    // Match the path against every strategy pattern exactly once and
-    // keep the matched set for the limiter checks below.
     std::array<char, 8> matchedBuf{};
     std::vector<char> matchedBig;
     char *matched = matchedBuf.data();

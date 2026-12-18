@@ -147,8 +147,6 @@ class ULTRANTOR_EXPORT EventLoop : NonCopyable
     std::atomic<bool> looping_;
     std::thread::id threadId_;
     std::atomic<bool> quit_;
-    // Latches a quit() issued before loop() started so loop() does
-    // not undo it with its fresh-start quit_ reset (see quit()).
     std::atomic<bool> quitBeforeStart_{false};
     std::unique_ptr<Poller> poller_;
 

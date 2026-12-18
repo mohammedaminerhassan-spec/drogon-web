@@ -74,14 +74,6 @@ function(drogon_create_views arg)
   target_sources(${ARGV0} PRIVATE ${VIEWSRC})
 endfunction(drogon_create_views)
 
-# ParseAndAddDrogonTests(<target_name>)
-#
-# Glob the test sources (*.cc/*.cpp/*.cxx) in the current source
-# directory -- the same directory whose test_main.<ext> the generated
-# test/CMakeLists.txt already builds into <target_name> -- and build
-# them (including test_main, which provides main()) into an executable
-# named <target_name>_tests linked against Drogon::Drogon, registered
-# with CTest. With no test sources present this only warns.
 function(ParseAndAddDrogonTests target_name)
   file(GLOB _drogon_test_sources CONFIGURE_DEPENDS
        ${CMAKE_CURRENT_SOURCE_DIR}/*.cc

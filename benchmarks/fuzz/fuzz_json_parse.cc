@@ -1,8 +1,3 @@
-// Fuzz driver for the public JsonValue parse entries (DOM and
-// On-Demand materialization). Mirrors the shape of
-// experimental/drogonx/fuzz/http_request_fuzz.cpp: cap the input size,
-// feed every entry point, and check postconditions that must hold for
-// every input, accepted or rejected.
 
 #include <drogon/JsonValue.h>
 
@@ -13,9 +8,6 @@
 
 namespace
 {
-// Parsers materialize padded copies internally; inputs beyond this cap
-// only exercise the size-governance rejection path, so skip them to
-// keep each fuzz iteration cheap.
 constexpr std::size_t kMaxInputSize = 64 * 1024;
 
 void exerciseParse(std::string_view input)
@@ -24,7 +16,6 @@ void exerciseParse(std::string_view input)
     std::string error;
     if (!drogon::JsonValue::tryParse(input, value, &error))
         return;
-    // A successful DOM parse must round-trip through the writer.
     const std::string rendered = value.toJsonString();
     if (rendered.empty() && !value.isNull())
         __builtin_trap();
@@ -40,7 +31,7 @@ void exerciseParseOnDemand(std::string_view input)
     if (rendered.empty() && !value.isNull())
         __builtin_trap();
 }
-} // namespace
+}
 
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data,
                                       std::size_t size)

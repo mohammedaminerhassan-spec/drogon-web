@@ -27,10 +27,6 @@ struct SessionEvent {
     std::uint16_t close_code{0};
 };
 
-// Bounded WebSocket receive-side connection state. It validates fragmentation,
-// continuation ordering, UTF-8 text and close reasons, control frame limits,
-// mask direction and maximum message size. No allocations occur after construction.
-// The input and returned message/control spans remain owned by this object.
 template <std::size_t MaxMessageBytes = 1024 * 1024,
           std::size_t InputCapacity = 64 * 1024>
 class WebSocketSession final {
@@ -75,7 +71,6 @@ public:
             const std::uint8_t opcode = frame.opcode;
             if (opcode >= 8) {
                 if (fragmented_ && opcode == 8 && message_size_ != 0) {
-                    // Close may interrupt a fragmented message; discard the partial message.
                     message_size_ = 0;
                     fragmented_ = false;
                 }
@@ -109,7 +104,7 @@ public:
                     }
                     close_code_ = code;
                 } else {
-                    close_code_ = 1005; // no status code present on the wire
+                    close_code_ = 1005;
                 }
                 closed_ = true;
                 return {SessionStatus::close, 8,
@@ -236,9 +231,6 @@ private:
 
 enum class EncodeStatus { complete, invalid_frame, output_too_small };
 
-// Encodes one WebSocket frame without allocation. A client must mask frames it
-// sends; supply a fresh unpredictable key from the caller's secure RNG.
-// Server frames must not be masked. Fragmentation policy belongs to the caller.
 [[nodiscard]] inline EncodeStatus encode_frame(
     std::uint8_t opcode, bool final, std::span<const std::byte> payload,
     bool mask, std::array<std::byte, 4> mask_key,
@@ -282,4 +274,4 @@ enum class EncodeStatus { complete, invalid_frame, output_too_small };
     written = cursor;
     return EncodeStatus::complete;
 }
-} // namespace drogonx::ws
+}

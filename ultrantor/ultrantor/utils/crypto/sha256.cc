@@ -26,10 +26,6 @@ void ultrantor_sha256_transform(SHA256_CTX *ctx, const uint8_t data[])
 {
     uint32_t a, b, c, d, e, f, g, h, i, j, t1, t2, m[64];
 
-    // Big-endian word assembly. The uint32_t casts matter: a bare
-    // `data[j] << 24` promotes to int, and bytes >= 0x80 overflow the
-    // signed shift (undefined behavior); the casts keep the arithmetic
-    // in uint32_t.
     for (i = 0, j = 0; i < 16; ++i, j += 4)
         m[i] = (static_cast<uint32_t>(data[j]) << 24) |
                (static_cast<uint32_t>(data[j + 1]) << 16) |

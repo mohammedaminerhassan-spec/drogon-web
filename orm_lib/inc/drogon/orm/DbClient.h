@@ -267,7 +267,6 @@ class DROGON_EXPORT DbClient : public ultrantor::NonCopyable
     template <int N>
     internal::SqlBinder operator<<(const char (&sql)[N])
     {
-        // Own the SQL text: async execution outlives the caller frame.
         return internal::SqlBinder(std::string(sql, N - 1), *this, type_);
     }
 

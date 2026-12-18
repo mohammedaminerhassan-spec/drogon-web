@@ -235,9 +235,6 @@ void EpollPoller::unlinkChannel(Channel *channel)
 }
 void EpollPoller::onChannelDestroyed(Channel *channel)
 {
-    // List-only cleanup (see Poller::onChannelDestroyed): the fd
-    // was already unregistered by removeChannel on the normal
-    // path; this covers destruction without a prior remove.
     unlinkChannel(channel);
 #ifndef NDEBUG
     auto it = channels_.find(channel->fd());
@@ -247,11 +244,6 @@ void EpollPoller::onChannelDestroyed(Channel *channel)
 }
 void EpollPoller::resetAfterFork()
 {
-    // The inherited epoll instance is shared with the parent
-    // process (same open file description): registrations made
-    // here would affect the parent and vice versa. Close it and
-    // re-register every currently added channel on a fresh fd.
-    // Called in the fork child, before the loop runs there.
 #ifdef _WIN32
     if (epollfd_ != nullptr)
         epoll_close(epollfd_);

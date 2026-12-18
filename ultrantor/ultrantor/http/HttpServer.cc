@@ -10,7 +10,6 @@ namespace http
 namespace
 {
 
-// Pre-baked HTTP/1.1 status lines (adapted from Cinatra's response_cv.hpp).
 constexpr std::string_view fastStatusLine(int code) noexcept
 {
     switch (code)
@@ -76,8 +75,6 @@ constexpr std::string_view fastStatusLine(int code) noexcept
     }
 }
 
-// Thread-local 1-second cached RFC 7231 Date header line (Cinatra/userver
-// pattern: zero allocations, formatted at most once per second per thread).
 std::string_view cachedHttpDateHeader() noexcept
 {
     struct Cache
@@ -111,7 +108,7 @@ inline void appendUint(MsgBuffer &buf, std::size_t val)
     buf.append(tmp, static_cast<std::size_t>(res.ptr - tmp));
 }
 
-}  // namespace
+}
 
 void HttpResponseWriter::writeStatus(int statusCode, std::string_view reason)
 {
@@ -159,8 +156,6 @@ void HttpResponseWriter::send(std::string_view body)
         return;
     sent_ = true;
     ensureStatusWritten(200);
-    // Format Content-Length + Connection + CRLF in one stack buffer to avoid
-    // multiple MsgBuffer::append calls and ensureWritableBytes checks.
     char tail[96];
     std::memcpy(tail, "Content-Length: ", 16);
     auto res = std::to_chars(tail + 16, tail + 40, body.size());
@@ -364,8 +359,6 @@ void HttpServer::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf)
     bool closeAfterSend = false;
     HttpRequestView &req = ctx->req;
 
-    // Pipelining loop: parse and batch-serialize all complete requests
-    // currently in buf before issuing a single socket write.
     while (buf->readableBytes() > 0)
     {
         std::size_t consumed = 0;
@@ -428,5 +421,5 @@ void HttpServer::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf)
     }
 }
 
-}  // namespace http
-}  // namespace ultrantor
+}
+}

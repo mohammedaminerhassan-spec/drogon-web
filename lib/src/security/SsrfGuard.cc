@@ -21,15 +21,9 @@ namespace security
 namespace
 {
 
-// Canonical block-reason strings. The allowlist rebinding floor in
-// allowListBypasses() matches on these, so they are named here to keep
-// the producer (v4/v6BlockReason) and the consumer in sync.
 constexpr const char kMetadataReason[] = "cloud metadata address";
 constexpr const char kLinkLocalReason[] = "link-local address";
 
-// True when the hostname explicitly opted in to trusting DNS
-// rebinding (see SsrfPolicy::allowHostsTrustRebinding). Such hosts are
-// allowed to resolve to any address, including metadata/link-local.
 bool trustsRebinding(std::string_view configuredHost,
                      const SsrfPolicy &policy)
 {
@@ -129,10 +123,6 @@ const char *v4BlockReason(const std::array<std::uint8_t, 4> &b,
         return "CGNAT shared address space";
     if (b0 == 0 && policy.blockUnspecified)
         return "unspecified address";
-    // 192.88.99.0/24 is the deprecated 6to4 relay anycast prefix;
-    // reaching it hands traffic to a translation relay that can pivot
-    // toward otherwise-unreachable networks, so treat it as
-    // reserved/special-use.
     if (b0 == 192 && b1 == 88 && b[2] == 99 &&
         policy.blockMulticastReserved)
         return "6to4 relay anycast address";
@@ -160,17 +150,6 @@ const char *v6BlockReason(const std::array<std::uint8_t, 16> &b,
     {
         return v4BlockReason({b[12], b[13], b[14], b[15]}, policy);
     }
-    // Translation prefixes embed an IPv4 address that a gateway
-    // resolves on our behalf. Without decoding them, an attacker can
-    // reach a blocked v4 destination (cloud metadata, loopback,
-    // private) through an IPv6 literal that falls through to "allow"
-    // below:
-    //   - NAT64 well-known prefix 64:ff9b::/96 embeds the v4 address
-    //     in the low 32 bits (64:ff9b::a9fe:a9fe -> 169.254.169.254).
-    //   - 6to4 / Teredo 2002::/16 embeds the v4 address in bytes 2..5
-    //     (2002:7f00:0001:: -> 127.0.0.1).
-    // Decode and apply the v4 rules so the embedded destination is
-    // judged exactly like a direct v4 address.
     if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b &&
         b[4] == 0x00 && b[5] == 0x00 && b[6] == 0x00 && b[7] == 0x00 &&
         b[8] == 0x00 && b[9] == 0x00 && b[10] == 0x00 && b[11] == 0x00)
@@ -280,14 +259,6 @@ bool allowListBypasses(std::string_view ipToCheck,
         auto ipV6 = parseV6(ipToCheck);
         return ipV6 && *ipV6 == *hostV6;
     }
-    // configuredHost is an allowlisted *hostname* (not an IP literal).
-    // A hostname entry cannot pin resolutions, so DNS zone takeover or
-    // rebinding could point it at a dangerous address. Trust the
-    // hostname for ordinary destinations, but keep a hard floor:
-    // cloud-metadata and link-local resolutions are still blocked.
-    // Operators that genuinely need an allowlisted name to resolve to
-    // those ranges (e.g. a known internal metadata proxy) can opt that
-    // specific host in via SsrfPolicy::allowHostsTrustRebinding.
     if (trustsRebinding(configuredHost, policy))
         return true;
     const char *reason = reasonForIpString(ipToCheck, policy);

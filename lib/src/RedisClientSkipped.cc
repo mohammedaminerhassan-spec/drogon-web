@@ -21,7 +21,6 @@ void RedisClient::execCommandsBatch(
     RedisBatchResultCallback &&,
     RedisBatchExceptionCallback &&)
 {
-    // Redis support not compiled in; newRedisClient() aborts first.
 }
 }
 }

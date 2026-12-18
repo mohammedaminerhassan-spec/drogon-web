@@ -75,13 +75,6 @@ std::shared_ptr<const IdempotencyFilter::Config> &configSlot()
     return slot;
 }
 
-// Fail-closed option, parsed from the plugin config key
-// "fail_closed_unauthenticated" (the Config struct lives in a public
-// header, so this knob is kept as file-static state). When true,
-// requests without an authenticated principal (no JWT subject /
-// tenant attribute) are rejected with 401 instead of being scoped by
-// remote address. Default false: address-scoped unauthenticated
-// callers keep working.
 std::atomic<bool> &failClosedUnauthenticated()
 {
     static std::atomic<bool> flag{false};
@@ -140,12 +133,6 @@ CompletedRecord captureRecord(const HttpResponsePtr &resp,
 
 std::string principalScope(const HttpRequestPtr &req, bool *hasPrincipal)
 {
-    // Scope replay records to the authenticated principal and tenant when
-    // earlier filters established them. Without this, one caller's cached
-    // response body could be replayed to a different caller that guesses
-    // the same idempotency key. *hasPrincipal (when provided) reports
-    // whether any principal attribute was found; callers use it to fall
-    // back to remote-address scoping (or reject, in fail-closed mode).
     std::string out;
     if (hasPrincipal != nullptr)
         *hasPrincipal = false;
@@ -196,11 +183,6 @@ std::string scopedKey(const HttpRequestPtr &req,
     scoped.append(principalScope(req, hasPrincipal));
     if (hasPrincipal != nullptr && !*hasPrincipal)
     {
-        // No authenticated principal: isolate the keyspace by the
-        // caller's remote address so one unauthenticated caller cannot
-        // replay another's cached response by guessing the same key.
-        // IP only: the port changes across reconnects and must not
-        // split a client's own records.
         scoped.append(" ip:");
         scoped.append(req->getPeerAddr().toIp());
     }
@@ -422,8 +404,6 @@ Task<HttpResponsePtr> IdempotencyFilter::invoke(
     if (!hasPrincipal &&
         failClosedUnauthenticated().load(std::memory_order_relaxed))
     {
-        // Fail-closed mode: unauthenticated callers must not share an
-        // (address-scoped) keyspace at all.
         co_return makeJsonError(k401Unauthorized,
                                 "unauthenticated_idempotency",
                                 "Idempotency-Key requires an authenticated "
@@ -693,8 +673,6 @@ void Idempotency::initAndStart(const JsonValue &config)
     if (auto value = jsonString(cfg, "redis_client"))
         filterConfig.redisClientName = *value;
     IdempotencyFilter::setConfig(std::move(filterConfig));
-    // Fail-closed knob lives outside the Config struct (public header);
-    // see failClosedUnauthenticated() above.
     failClosedUnauthenticated().store(
         jsonBool(cfg, "fail_closed_unauthenticated", false),
         std::memory_order_relaxed);

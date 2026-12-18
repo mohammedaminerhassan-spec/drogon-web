@@ -67,8 +67,6 @@ void runSection(const char *name, Fn &&fn)
     }
 }
 
-// Throwaway RSA test fixtures generated for these tests only. They
-// protect nothing and must never be used outside tests.
 const char kRsa1PrivatePem[] = R"PEM(-----BEGIN PRIVATE KEY-----
 MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDbT8NUWZlY6xmw
 J8jV1qwCxQWr6Gv4XliAsyswzyTrnNJr70dL1QygVmXFzQWa4Nz5iBV3SehodXQv
@@ -99,7 +97,7 @@ c5b2kaMDlylNYXw1lsaHi72B
 -----END PRIVATE KEY-----
 )PEM";
 
-} // namespace
+}
 
 std::pair<int, int> runPhaseB42M9Tests();
 
@@ -229,7 +227,6 @@ rQIDAQAB
 
     const JwtKey pub = JwtKey::fromPemPublic(JwtAlgorithm::RS256, kPub1);
     CHECK(decodeAndVerify(enc.token, pub, expected).ok);
-    // Second verification exercises the cached parse.
     CHECK(decodeAndVerify(enc.token, pub, expected).ok);
 
     const char *kPub2 = R"PEM(-----BEGIN PUBLIC KEY-----
@@ -248,8 +245,6 @@ XwIDAQAB
 
     JwtKey mutablePub = pub;
     CHECK(decodeAndVerify(enc.token, mutablePub, expected).ok);
-    // Rotating the material of the same JwtKey value must not hit a
-    // stale cached parse of the previous public key.
     mutablePub.pem = kPub2;
     CHECK(!decodeAndVerify(enc.token, mutablePub, expected).ok);
 
@@ -320,8 +315,6 @@ void atomicSnapshotTests()
     CHECK(store.evaluate(adminReq).permitted());
     CHECK(!store.evaluate(userReq).permitted());
 
-    // An invalid reload (empty-condition Permit) must be rejected
-    // and must leave the live snapshot untouched.
     std::string error;
     AbacPolicy bad;
     AbacRule permitAll;
@@ -340,9 +333,6 @@ void atomicSnapshotTests()
     CHECK(store.reload(denyAll, error));
     CHECK(!store.evaluate(adminReq).permitted());
 
-    // Concurrent evaluate during reload flips: a permit decision is
-    // only ever legitimate for the admin request, and evaluation
-    // must never crash or tear.
     CHECK(store.reload(makePermitAdminPolicy(), error));
     std::atomic<bool> stop{false};
     std::atomic<bool> sawBadPermit{false};
@@ -368,8 +358,6 @@ void atomicSnapshotTests()
         thread.join();
     CHECK(!sawBadPermit.load());
 
-    // Filter config snapshots round-trip through the public API and
-    // are restored afterwards so global state is left as found.
     const auto savedTenant = drogon::TenantFilter::config();
     drogon::TenantFilter::Config tenantCfg;
     tenantCfg.allowHeader = false;
@@ -436,15 +424,12 @@ void samlFailureTests()
     CHECK(unsignedOk.ok);
     CHECK(unsignedOk.subjectNameId == "user1");
 
-    // Unsigned assertion with a signature requirement must fail.
     CHECK(!consumeSamlAssertion(samlDocument(""), expected).ok);
 
-    // Signed structure with no verifier configured must fail closed.
     CHECK(!consumeSamlAssertion(samlDocument(samlSignatureXml()),
                                 expected)
                .ok);
 
-    // A verifier that rejects must fail the assertion.
     SamlExpected rejecting = expected;
     rejecting.signatureVerifier =
         [](const SamlSignatureContext &) { return false; };
@@ -452,8 +437,6 @@ void samlFailureTests()
         samlDocument(samlSignatureXml()), rejecting);
     CHECK(!rejected.ok);
 
-    // A verifier that accepts proves the structural path; the real
-    // cryptographic verification stays inside the callback.
     SamlExpected accepting = expected;
     accepting.signatureVerifier =
         [](const SamlSignatureContext &) { return true; };
@@ -573,7 +556,6 @@ void wipeJwtKeyMaterialTests()
     CHECK(copy.pem.empty());
     CHECK(copy.der.empty());
     CHECK(!encode(claims, copy).ok);
-    // Wiping the copy leaves the original usable.
     CHECK(decodeAndVerify(enc.token, key, expected).ok);
 
     JwtKey priv =
@@ -583,8 +565,6 @@ void wipeJwtKeyMaterialTests()
     CHECK(priv.empty());
     CHECK(!encode(claims, priv).ok);
 
-    // The oct JWK path still produces a working key after the
-    // intermediate secret copies are wiped.
     JsonValue jwk(JsonValue::Type::Object);
     jwk["kty"] = JsonValue("oct");
     jwk["k"] = JsonValue(
@@ -625,7 +605,6 @@ void tenantGenerationTests()
 
     TenantContext::set("globex");
     const auto globexGen = TenantContext::currentGeneration();
-    // A token captured for the previous tenant fails closed.
     CHECK(TenantContext::currentId(acmeGen).empty());
     CHECK(TenantContext::currentId(globexGen) == "globex");
     CHECK(TenantContext::currentId() == "globex");
@@ -637,7 +616,6 @@ void tenantGenerationTests()
         CHECK(TenantContext::currentId(innerGen) == "inner");
         CHECK(TenantContext::currentId(globexGen).empty());
     }
-    // Scope exit restores the outer tenant under a fresh generation.
     CHECK(TenantContext::currentId() == "globex");
     CHECK(TenantContext::currentId(globexGen).empty());
     const auto restoredGen = TenantContext::currentGeneration();
@@ -698,21 +676,17 @@ void jwksCacheSnapshotTests()
     CHECK(!cache.resolve("kid1", JwtAlgorithm::RS256).has_value());
     CHECK(!cache.resolve("unknown", JwtAlgorithm::HS256).has_value());
 
-    // A malformed update leaves the live snapshot intact.
     JsonValue badDoc(JsonValue::Type::Object);
     CHECK(!cache.updateFromJwksJson(badDoc, 300, error));
     CHECK(cache.resolve("kid1", JwtAlgorithm::HS256).has_value());
     CHECK(cache.isFresh());
 
-    // A replacement snapshot drops the old kid entirely.
     const std::string secret2 = "wxyzwxyzwxyzwxyzwxyzwxyzwxyz1234";
     CHECK(cache.updateFromJwksJson(makeOctJwks("kid2", secret2), 300,
                                    error));
     CHECK(!cache.resolve("kid1", JwtAlgorithm::HS256).has_value());
     CHECK(cache.resolve("kid2", JwtAlgorithm::HS256).has_value());
 
-    // Concurrent resolves while snapshots flip: a returned key is
-    // always algorithm-coherent and resolution never crashes.
     std::atomic<bool> stop{false};
     std::atomic<bool> sawBadKey{false};
     std::vector<std::thread> readers;
@@ -765,9 +739,6 @@ void webAuthnCoseCacheTests()
     params.expectedChallengeBytes = challengeBytes;
     params.clientDataJson = clientDataJson;
     params.authenticatorData = authData;
-    // DER ECDSA signature over authData || sha256(clientDataJson),
-    // produced with OpenSSL over a P-256 fixture key; first verify
-    // goes through the COSE parse, the second through the cache.
     params.signature = hexDecodeRaw(
         "304502201352675e2a7ea86df0392d72b38b71027ec8e0d3cfa60aa4310d40c"
         "683b4d4de022100aea1de91c0cb30996a27b28c8b133656937c2a4d3c6ec535"
@@ -775,8 +746,6 @@ void webAuthnCoseCacheTests()
     params.publicKey.kty = 2;
     params.publicKey.algorithm = -7;
     params.publicKey.curve = 1;
-    // 32-byte coordinates (the B4-3 fixture originally split the
-    // concatenated X||Y one byte off: 31-byte x and 33-byte y).
     params.publicKey.x = hexDecodeRaw(
         "eb8470ed03c4a4633e6d2d211afede5b7c6128dc41c22170295252f99fcc746d");
     params.publicKey.y = hexDecodeRaw(
@@ -852,11 +821,6 @@ XwIDAQAB
     if (!pinned1 || !pinned2)
         return;
 
-    // Hand-canonicalized fixture: the digest is SHA-256 over the
-    // inclusive-C14N form of the assertion without its Signature
-    // element, and the signature is RSA PKCS#1 v1.5 with SHA-256
-    // over the inclusive-C14N form of SignedInfo (both produced
-    // with OpenSSL over the byte strings in the B4-3 report).
     const std::string doc =
         "<Assertion xmlns=\"urn:oasis:names:tc:SAML:2.0:assertion\" "
         "ID=\"_abc\" Version=\"2.0\">"
@@ -945,7 +909,7 @@ XwIDAQAB
     CHECK(!consumeSamlAssertion(xpath, expected).ok);
 }
 
-} // namespace
+}
 
 std::pair<int, int> runPhaseB42M9Tests()
 {

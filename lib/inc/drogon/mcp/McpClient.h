@@ -74,8 +74,6 @@ class DROGON_EXPORT McpException final : public std::exception
 struct McpResult
 {
     JsonValue result;
-    // Full response envelope with the "result" member moved out
-    // into `result` above (the member is not duplicated).
     JsonValue rawResponse;
     int httpStatus{0};
     bool ok{false};

@@ -11,18 +11,6 @@ namespace drogon
 {
 namespace security
 {
-// Thread-local current tenant. Every mutation (set, clear, scope
-// entry, scope exit) bumps a generation counter. Pull readers using
-// currentId() always see the tenant installed by the most recent
-// mutation on this thread. Code that suspends (for example across a
-// co_await point) and resumes later on a thread where another
-// tenant may have been installed in between must capture
-// currentGeneration() before suspending and read back through
-// currentId(generation): a mismatch means the tenant changed while
-// suspended and the token reads as empty instead of silently
-// adopting another tenant. There is no coroutine-local storage in
-// this framework, so the captured generation is the propagation
-// mechanism across suspension points on the same thread.
 class TenantContext
 {
   public:

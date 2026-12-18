@@ -41,11 +41,6 @@ class DROGON_EXPORT SseParser
 
     void reset();
 
-    // Resource caps for untrusted streams. A line longer than
-    // maxLineBytes is discarded up to its line ending. An event whose
-    // accumulated data would exceed maxEventBytes is dropped whole
-    // (fields are ignored until the blank line that ends it) and is
-    // never dispatched. A value of 0 disables the corresponding cap.
     void setMaxLineBytes(std::size_t bytes)
     {
         maxLineBytes_ = bytes;
@@ -114,23 +109,6 @@ class DROGON_EXPORT SseEmitter
     struct Options
     {
         std::size_t highWaterMarkBytes;
-        // Optional probe reporting bytes queued below this emitter
-        // (for example in the transport write queue). When set, the
-        // high water mark bounds buffered plus underlying bytes, and
-        // wouldBlock()/pendingBytes() include the underlying count.
-        // The probe runs under the emitter lock: it must be cheap and
-        // must not call back into this emitter. Exceptions thrown by
-        // the probe are treated as zero pending bytes.
-        //
-        // When no probe is set, bindStream() auto-installs one from
-        // the bound ResponseStream (SPEC-D). Capability rule: a
-        // stream proves it can report its queue only by reporting a
-        // non-zero count; until then the auto-probe contributes 0,
-        // which is exactly the legacy no-probe behavior and never
-        // claims the underlying queue is empty. Once proven, 0 is a
-        // trusted empty report. An explicitly set probe (here or via
-        // setPendingBytesProbe) always takes precedence and disables
-        // auto-installation for that bind.
         std::function<std::size_t()> pendingBytesProbe;
         Options(std::size_t highWaterMarkBytesValue = 64 * 1024)
             : highWaterMarkBytes(highWaterMarkBytesValue)

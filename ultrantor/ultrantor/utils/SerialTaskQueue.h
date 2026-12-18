@@ -44,9 +44,6 @@ class ULTRANTOR_EXPORT SerialTaskQueue : public TaskQueue
   protected:
     std::string queueName_;
     EventLoopThread loopThread_;
-    // Touched cross-thread (stop() from any thread, read by the
-    // destructor and by isStopped() on submitting threads), so it must
-    // be atomic rather than a plain bool.
     std::atomic_bool stop_{false};
 };
 }

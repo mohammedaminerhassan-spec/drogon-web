@@ -58,9 +58,6 @@ typedef struct blake2b_state
     size_t buflen;
     size_t outlen;
 } blake2b_state;
-// Outer parentheses are load-bearing: without them, an expression
-// like `ROTR64(a, b) ^ ROTR64(c, d)` would bind `^` tighter than the
-// `|` joining the two shift halves (precedence trap).
 #define ROTR64(w, c) ((((w) >> (c)) | ((w) << (64 - (c)))))
 #if defined(NATIVE_LITTLE_ENDIAN)
 #define LOAD64(dest, src) memcpy(&(dest), (src), sizeof(dest))

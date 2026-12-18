@@ -53,9 +53,6 @@ class SqlError : public Failure
                                     const std::string &Q,
                                     const int errcode,
                                     const int extendedErrcode);
-    // Error-code and SQLSTATE variant (MySQL/MariaDB report both): keeps
-    // sqlState() populated where the 4-argument constructor above would
-    // leave it empty.
     DROGON_EXPORT explicit SqlError(const std::string &msg,
                                     const std::string &Q,
                                     const int errcode,

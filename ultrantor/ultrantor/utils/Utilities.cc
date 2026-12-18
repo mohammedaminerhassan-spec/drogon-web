@@ -46,27 +46,6 @@
 #include <ultrantor/utils/Logger.h>
 
 #if __cplusplus < 201103L || __cplusplus >= 201703L
-// KNOWN LIMITATION (non-Windows builds; the Windows paths below use
-// WideCharToMultiByte/MultiByteToWideChar with CP_UTF8 and handle the
-// full Unicode range, surrogate pairs included):
-//
-//  * utf8Toutf16() accepts only well-formed 1- to 3-byte UTF-8
-//    sequences (BMP code points U+0000..U+FFFF). A 4-byte sequence
-//    (U+10000..U+10FFFF, e.g. emoji) or any malformed/truncated
-//    sequence makes the ENTIRE conversion return an empty string —
-//    fail-closed, never partial output, never replacement characters.
-//
-//  * utf16Toutf8() encodes each wchar_t as 1-3 UTF-8 bytes. On
-//    platforms where wchar_t is 32-bit, code points above U+FFFF are
-//    silently truncated to their low 16 bits, producing an incorrect
-//    3-byte sequence; callers must keep inputs within the BMP. Lone
-//    surrogate code points (0xD800..0xDFFF) are encoded as if they
-//    were ordinary BMP code points.
-//
-// Fixing this properly requires a validating UTF-8 codec with
-// surrogate-pair handling in both directions; until then, callers on
-// non-Windows platforms must restrict path/identifier text to BMP
-// code points (non-BMP input yields empty strings, not corruption).
 static std::wstring utf8Toutf16(const std::string &utf8Str)
 {
     std::wstring utf16Str;

@@ -290,11 +290,6 @@ HttpClientPtr S3Client::clientForBucket(const std::string &bucket)
         it->second.lastUsed = ++bucketClientClock_;
         return it->second.client;
     }
-    // Bound the cache: bucket names can be attacker/tenant controlled
-    // and each entry pins an HttpClient. Evict least-recently-used
-    // entries past the cap. Eviction only drops the cache's reference;
-    // an in-flight request holds its own shared_ptr, so a client in
-    // use is never torn out from under a request.
     const size_t cap =
         config_.maxBucketClients > 0 ? config_.maxBucketClients : 64;
     while (bucketClients_.size() >= cap)
@@ -349,8 +344,6 @@ HttpRequestPtr S3Client::buildSignedRequest(
         errorOut = "content type contains control characters";
         return nullptr;
     }
-    // Mirror the Gcs / Azure clients: bound a single buffered request
-    // body so a large put cannot blow up memory during signing/send.
     if ((method == Put || method == Post) &&
         body.size() > config_.maxBufferedBytes)
     {

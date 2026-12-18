@@ -8,7 +8,6 @@
 
 namespace drogonx::runtime
 {
-// Fixed-capacity SPSC queue. Exactly one producer and one consumer are permitted.
 template <typename T, std::size_t Capacity>
 class BoundedSpscQueue
 {
@@ -58,4 +57,4 @@ class BoundedSpscQueue
     alignas(64) std::uint64_t consumer_cached_head_{0};
     alignas(64) std::array<T, Capacity> slots_{};
 };
-} // namespace drogonx::runtime
+}

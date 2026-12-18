@@ -160,9 +160,6 @@ bool parsePortValue(std::string_view text, int &port)
     return true;
 }
 
-// Views into the caller's origin string. Patterns store lowercased
-// scheme/host, so matching compares case-insensitively on the fly
-// instead of allocating lowercased copies per request.
 struct ParsedOrigin
 {
     std::string_view scheme;

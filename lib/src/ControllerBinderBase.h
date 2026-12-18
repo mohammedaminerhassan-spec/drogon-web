@@ -29,14 +29,6 @@ struct ControllerBinderBase
         return false;
     }
 
-    // Routing consults this before dispatch. Binders whose backing
-    // controller is resolved asynchronously (simple/WS controllers:
-    // the registration lambda on the main loop attaches the controller
-    // instance) report false until resolved, or when the controller
-    // class was not found at all. Routing then treats the entry as
-    // absent instead of racing an erase from the main loop against
-    // the lock-free IO-loop map reads, and instead of dispatching to a
-    // binder with a null controller.
     virtual bool isHandlerReady() const
     {
         return true;

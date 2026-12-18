@@ -41,11 +41,6 @@ class ULTRANTOR_EXPORT EventLoopThreadPool : NonCopyable
 
   private:
     std::vector<std::shared_ptr<EventLoopThread>> loopThreadVector_;
-    // Raw loop pointers cached once at construction (each
-    // EventLoopThread ctor synchronizes until its loop exists), so
-    // getNextLoop()/getLoop() need no weak_ptr lock per call. The
-    // pool owns the threads for its whole lifetime, which is the
-    // same lifetime contract the returned raw pointers always had.
     std::vector<EventLoop *> loopsCache_;
     std::atomic<size_t> loopIndex_{0};
     std::atomic<bool> cpuAffinityEnabled_{false};

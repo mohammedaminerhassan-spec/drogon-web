@@ -197,12 +197,8 @@ struct Lhs
 
 #undef DROGON_TEST_DECOMPOSE_OP
 
-    // The four operators below are unsupported-operator traps: they
-    // exist only to produce a readable static_assert when a user
-    // writes && / || / | / & inside a DROGON_TEST comparison. The
-    // operand is therefore never consumed (parameter name omitted).
     template <typename RhsType>
-    ComparsionResult operator&&(const RhsType &/*rhs*/)
+    ComparsionResult operator&&(const RhsType & )
     {
         static_assert(!std::is_same_v<RhsType, void>,
                       " && is not supported in expression decomposition");
@@ -210,7 +206,7 @@ struct Lhs
     }
 
     template <typename RhsType>
-    ComparsionResult operator||(const RhsType &/*rhs*/)
+    ComparsionResult operator||(const RhsType & )
     {
         static_assert(!std::is_same_v<RhsType, void>,
                       " || is not supported in expression decomposition");
@@ -218,7 +214,7 @@ struct Lhs
     }
 
     template <typename RhsType>
-    ComparsionResult operator|(const RhsType &/*rhs*/)
+    ComparsionResult operator|(const RhsType & )
     {
         static_assert(!std::is_same_v<RhsType, void>,
                       " | is not supported in expression decomposition");
@@ -226,7 +222,7 @@ struct Lhs
     }
 
     template <typename RhsType>
-    ComparsionResult operator&(const RhsType &/*rhs*/)
+    ComparsionResult operator&(const RhsType & )
     {
         static_assert(!std::is_same_v<RhsType, void>,
                       " & is not supported in expression decomposition");

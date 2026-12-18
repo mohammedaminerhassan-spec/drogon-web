@@ -1,17 +1,3 @@
-// phase_ub12_jobqueue_tests.cc — standalone suite for the JobQueue
-// lifecycle fix (UB-12 batch, finding #21c).
-//
-// Previously running_ was latched true by start() and never cleared, so
-// JobQueue::running() reported true forever even after every worker had
-// exited. The fix tracks live workers and clears running_ when the last
-// one drains after stop(). This test exercises start() -> running(),
-// then stop() -> running() eventually false (the drain), using only the
-// public synchronous API.
-//
-// The in-memory dead-letter cap (#21a) and lease renewal (#21d) live
-// behind the coroutine JobStore API (Task-returning enqueue/deadLetter);
-// driving them needs a coroutine harness and is covered by the
-// implementation review rather than this synchronous lifecycle test.
 
 #include <drogon/jobs/JobQueue.h>
 #include <ultrantor/net/EventLoopThread.h>
@@ -58,15 +44,12 @@ void testRunningDrainsAfterStop()
 
     {
         JobQueue queue(store, cfg, loop);
-        // Not running before start().
         CHECK(!queue.running());
 
         queue.start();
         CHECK(queue.running());
 
         queue.stop();
-        // Workers exit on the loop within a poll interval or two; the
-        // last one to drain clears running_. Bounded poll, no hang.
         bool drained = false;
         for (int i = 0; i < 2000; ++i)
         {
@@ -78,13 +61,12 @@ void testRunningDrainsAfterStop()
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         CHECK(drained);
-        // queue destructs here (after drain), cleanly.
     }
     std::cout << "[ub12] jobqueue running() drains after stop: done"
               << std::endl;
 }
 
-}  // namespace
+}
 
 int main()
 {

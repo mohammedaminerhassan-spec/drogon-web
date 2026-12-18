@@ -153,9 +153,6 @@ std::chrono::milliseconds jitteredPollInterval(
     return std::chrono::milliseconds(value < 1 ? 1 : value);
 }
 }
-// Default no-op lease renewal for JobStore implementations that do not
-// override it (visibility leases are then not extended; long handlers
-// may be re-claimed). Memory and Redis stores override this.
 Task<void> JobStore::renew(const std::string &,
                            const std::string &,
                            std::chrono::seconds)
@@ -163,10 +160,6 @@ Task<void> JobStore::renew(const std::string &,
     co_return;
 }
 
-// Hard cap on the in-memory dead-letter queue. A persistently failing
-// job type would otherwise grow `dead` without bound, and deadLetters()
-// copies the whole queue on every call. Oldest entries are evicted
-// first past the cap.
 constexpr size_t kMaxMemoryDeadLetters = 1024;
 
 struct MemoryJobStore::Impl
@@ -359,8 +352,6 @@ Task<void> MemoryJobStore::deadLetter(const std::string &id,
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->inflight.erase(id);
     impl_->dead.push_back(job);
-    // Bound the queue: evict oldest entries past the cap so a failing
-    // job type cannot grow memory without limit.
     while (impl_->dead.size() > kMaxMemoryDeadLetters)
         impl_->dead.pop_front();
     co_return;
@@ -373,11 +364,9 @@ Task<void> MemoryJobStore::renew(const std::string &id,
     std::lock_guard<std::mutex> lock(impl_->mutex);
     auto it = impl_->inflight.find(id);
     if (it == impl_->inflight.end())
-        co_return;  // already acked/nacked/dead-lettered: nothing to do
+        co_return;
     const auto expiry = std::chrono::steady_clock::now() + ttl;
     it->second.expiry = expiry;
-    // Push a fresh expiry-heap entry; reapExpired skips the stale
-    // entry for the previous expiry via its expiry-equality check.
     impl_->expiryHeap.push(
         Impl::ExpiryEntry{expiry, impl_->expirySeq++, id});
     co_return;
@@ -385,8 +374,6 @@ Task<void> MemoryJobStore::renew(const std::string &id,
 
 std::chrono::seconds MemoryJobStore::visibilityTimeout() const
 {
-    // Set once at construction and never mutated; safe to read without
-    // the mutex.
     return impl_ ? impl_->visibility : std::chrono::seconds(60);
 }
 
@@ -532,9 +519,6 @@ constexpr const char *kDeadLetterScript =
     "redis.call('HDEL', KEYS[4], ARGV[1]) "
     "return 1";
 
-// Extends the visibility lease (score) of an in-flight job only if it
-// is still in-flight; a job already acked/reaped/dead-lettered is left
-// untouched (returns 0) so renewal can never resurrect it.
 constexpr const char *kRenewScript =
     "if redis.call('ZSCORE', KEYS[1], ARGV[1]) then "
     "redis.call('ZADD', KEYS[1], ARGV[2], ARGV[1]) "
@@ -852,11 +836,6 @@ struct JobQueue::Impl : std::enable_shared_from_this<JobQueue::Impl>
     std::atomic<std::shared_ptr<const Registry>> registry_{
         std::make_shared<const Registry>()};
     std::atomic<bool> running_{false};
-    // Number of worker coroutines currently alive. start() seeds this
-    // to the worker count; each worker decrements it on exit. When the
-    // last worker exits after stop(), running_ is cleared so
-    // JobQueue::running() reports false once the queue has truly
-    // drained (previously it stayed true forever after start()).
     std::atomic<size_t> activeWorkers_{0};
     alignas(64) std::atomic<bool> stopping_{false};
     alignas(64) std::atomic<uint64_t> enqueued_{0};
@@ -869,10 +848,6 @@ struct JobQueue::Impl : std::enable_shared_from_this<JobQueue::Impl>
     Task<void> failJob(Job &job, std::string reason);
     Task<void> deadLetterJob(Job &job, const std::string &reason);
     std::chrono::milliseconds backoffDelay(int attempts);
-    // Background lease renewal: keeps an in-flight job's visibility
-    // lease alive while its handler runs so a slow handler is not
-    // re-claimed (and executed twice) by reapExpired. Runs until `done`
-    // is set or the queue stops.
     Task<void> renewLease(std::string id,
                           std::string type,
                           std::chrono::seconds ttl,
@@ -930,8 +905,6 @@ void JobQueue::start()
     }
     const size_t workers =
         impl->config_.workerCount == 0 ? 1 : impl->config_.workerCount;
-    // Seed the live-worker count before launching so the last worker
-    // to exit can detect the drain and clear running_.
     impl->activeWorkers_.store(workers, std::memory_order_release);
     for (size_t i = 0; i < workers; ++i)
         async_run([impl]() { return impl->runWorker(); });
@@ -1005,10 +978,6 @@ Task<void> JobQueue::Impl::runWorker()
 {
     auto self = shared_from_this();
     (void)self;
-    // Decrement the live-worker count when this worker exits. The last
-    // worker to exit (after stop()) clears running_ so running()
-    // reports false once the queue has drained. Declared after `self`
-    // so it is destroyed while `self` still guarantees Impl is alive.
     struct WorkerDrainGuard
     {
         Impl *impl;
@@ -1091,10 +1060,6 @@ Task<void> JobQueue::Impl::processJob(Job &job)
         co_await failJob(job, "no handler registered for type " + job.type);
         co_return;
     }
-    // Keep the visibility lease alive while the handler runs: a handler
-    // that outlives the visibility timeout would otherwise be re-claimed
-    // by reapExpired and executed a second time, concurrently with the
-    // first. The renewal coroutine stops as soon as the handler returns.
     auto leaseRenewalDone = std::make_shared<std::atomic<bool>>(false);
     startLeaseRenewal(job.id, job.type, leaseRenewalDone);
     const JobContext context{job, std::chrono::steady_clock::now()};
@@ -1114,8 +1079,6 @@ Task<void> JobQueue::Impl::processJob(Job &job)
         handlerFailed = true;
         handlerError = "unknown handler exception";
     }
-    // Handler finished: stop renewing before ack/nack/dead-letter so a
-    // lease is never extended for a job about to be released.
     leaseRenewalDone->store(true, std::memory_order_release);
     if (handlerFailed)
     {
@@ -1146,9 +1109,6 @@ Task<void> JobQueue::Impl::renewLease(std::string id,
                                       long long intervalMs,
                                       std::shared_ptr<std::atomic<bool>> done)
 {
-    // Renew at half the visibility interval so the lease is refreshed
-    // before it can expire. Stop as soon as the handler is done or the
-    // queue is stopping; never renew a job that has been released.
     while (!done->load(std::memory_order_acquire) &&
            !stopping_.load(std::memory_order_acquire))
     {
@@ -1184,7 +1144,7 @@ void JobQueue::Impl::startLeaseRenewal(const std::string &id,
     const long long ttlMs =
         std::chrono::duration_cast<std::chrono::milliseconds>(ttl).count();
     if (ttlMs <= 0)
-        return;  // no positive visibility lease to renew
+        return;
     const long long intervalMs = ttlMs / 2;
     if (intervalMs <= 0)
         return;

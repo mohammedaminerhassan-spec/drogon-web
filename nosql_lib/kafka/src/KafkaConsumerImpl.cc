@@ -290,13 +290,6 @@ void KafkaConsumerImpl::handleRebalance(
         }
     }
     {
-        // Bump the assignment epoch under mutex_ together with the
-        // watermark erase so loop-delivered batches tagged with an older
-        // epoch skip watermark recording atomically with the erase: a
-        // recordHandled() racing an erase would re-insert a watermark for
-        // a revoked partition (stale commits / NOT_OWNER later). Bumping
-        // on every event (including kAssigned) also fences batches that
-        // were polled under a previous assignment cycle.
         std::lock_guard<std::mutex> lock(mutex_);
         assignmentEpoch_.fetch_add(1, std::memory_order_relaxed);
         if (event != KafkaRebalanceEvent::kAssigned)
@@ -448,12 +441,6 @@ bool KafkaConsumerImpl::pollOnce(int timeoutMs)
     bool delivered = callback != nullptr;
     if (callback && loop_)
     {
-        // Accumulate into the poll-thread batch; flushLoopBatch submits
-        // one loop task per burst. The message carries its own
-        // topic/partition/offset for watermark recording on the loop, plus
-        // the assignment epoch it was polled under (see EpochTaggedMessage:
-        // a rebalance between polling and delivery fences the watermark
-        // recording for revoked partitions).
         bool flushNow = false;
         {
             std::lock_guard<std::mutex> lock(loopBatchMutex_);
@@ -626,16 +613,6 @@ void KafkaConsumerImpl::flushLoopBatch()
             {
                 if (auto self = weakSelf.lock())
                 {
-                    // Fence watermark recording on the assignment epoch:
-                    // if a rebalance happened between polling this message
-                    // and delivering it, the partition may have been
-                    // revoked, and recording would re-insert a watermark
-                    // for a partition we no longer own (stale commits /
-                    // NOT_OWNER on a later commit()). The epoch is read
-                    // under mutex_ so the check is atomic with the erase
-                    // handleRebalance() performs. Delivery still happens
-                    // regardless (at-least-once); only the watermark is
-                    // skipped, which errs toward redelivery.
                     std::lock_guard<std::mutex> lock(self->mutex_);
                     if (entry.epoch ==
                         self->assignmentEpoch_.load(

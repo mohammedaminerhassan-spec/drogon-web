@@ -196,11 +196,6 @@ struct GrpcClientOptions
     GrpcChannelOptions channel;
     size_t completionQueueCount{2};
     size_t channelCount{1};
-    // Default per-call deadline. 0 (the default) means NO deadline: calls
-    // never time out on their own, and the synchronous APIs (callUnarySync
-    // etc.) then block until the server replies — which is refused on
-    // event-loop threads (see guardSyncCallOnLoopThread). Set a nonzero
-    // default for defense in depth.
     std::chrono::milliseconds defaultCallTimeout{0};
     int64_t maxRequestBytes{-1};
     int64_t maxResponseBytes{-1};
@@ -691,11 +686,6 @@ class DROGON_EXPORT GrpcClient
                     resultCallback(response, result);
                 }
             };
-        // startClientStreamCall takes the exception callback by rvalue
-        // reference; pass a copy so the handle below (and the lambda's
-        // captured userExceptionCallback) keep valid copies. The
-        // once-wrapper shares its delivered-state across copies, so
-        // exactly-once semantics are preserved.
         auto callException = onceException;
         auto inner = startClientStreamCall(method,
                                            options,
@@ -1036,14 +1026,6 @@ class DROGON_EXPORT GrpcClient
         deliverExceptionAsync(std::move(error), std::move(callback));
     }
 
-    // Synchronous calls block the calling thread on a future until the
-    // server replies. On a drogon event-loop thread that stalls the whole
-    // loop, and without an effective deadline (call timeout, Deadline, or
-    // the client's defaultCallTimeout) it can stall it FOREVER if the
-    // server never answers. Mirror the RedisClientImpl::newTransaction()
-    // guard: refuse unbounded sync calls on loop threads; bounded ones are
-    // allowed. GrpcClientImpl overrides this to also honor
-    // GrpcClientOptions::defaultCallTimeout.
     virtual void guardSyncCallOnLoopThread(const std::string &method,
                                            const GrpcCallOptions &options)
         const

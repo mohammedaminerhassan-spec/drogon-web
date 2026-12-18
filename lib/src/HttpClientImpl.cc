@@ -166,10 +166,6 @@ std::string HttpClientImpl::sslContextFingerprint() const
     return fingerprint;
 }
 
-// The fingerprint covers configuration identity, not the contents of
-// the files behind clientCertPath_ and clientKeyPath_. Replacing a
-// certificate file in place keeps the cached context until the
-// configuration changes or the client is recreated.
 ultrantor::SSLContextPtr HttpClientImpl::cachedSslContextFor(
     const ultrantor::TLSPolicyPtr &policy)
 {
@@ -1146,10 +1142,6 @@ RedirectUrl resolveRedirectLocation(const RedirectUrl &current,
 
 void injectTraceHeaders(const HttpRequestPtr &req)
 {
-    // findHeaderView avoids forcing header materialization (and its
-    // per-header string copies) just for this presence check; an
-    // empty view covers both absent and present-but-empty, as the
-    // previous getHeader().empty() test did.
     if (!req ||
         !static_cast<const HttpRequestImpl *>(req.get())
              ->findHeaderView("traceparent")
@@ -1361,9 +1353,6 @@ void HttpClientImpl::fireRequestDeadline(
     if (callbackParamsPtr->timeoutFlag)
         return;
     callbackParamsPtr->timeoutFlag = true;
-    // drainDeadlines() has already popped this entry from
-    // deadlines_; mark it erased so a later TimedRequestCallback
-    // invocation for the same params stays a no-op for the set.
     callbackParamsPtr->deadlineErased = true;
     callbackParamsPtr->deadline.reset();
     auto thisPtr = std::move(callbackParamsPtr->clientPtr);
@@ -1463,7 +1452,6 @@ void HttpClientImpl::sendRequestInLoopImpl(const drogon::HttpRequestPtr &req,
     {
         auto callbackParamsPtr = std::make_shared<RequestCallbackParams>(
             std::move(callback), shared_from_this());
-        // Clamp absurd timeouts so the microsecond cast stays in range.
         const double cappedTimeout = (std::min)(timeout, 31557600.0);
         DeadlineEntry entry;
         entry.deadline =
@@ -1499,10 +1487,6 @@ void HttpClientImpl::sendRequestInLoopImpl(const drogon::HttpRequestPtr &req,
         return;
     }
     outstandingRequests_.fetch_add(1, std::memory_order_relaxed);
-    // Materialize once and reuse the map for every presence check
-    // below instead of re-entering headers()/getHeader() (virtual
-    // dispatch + key copy + lowercase + materialize branch) per
-    // header. Keys are stored lowercased, matching getHeader().
     const auto &reqHeaders = req->headers();
     const auto headerMissingOrEmpty =
         [&reqHeaders](std::string_view name) {
@@ -2012,9 +1996,6 @@ void HttpClientImpl::dispatchRequests()
     loop_->assertInLoopThread();
     while (!requestsBuffer_.empty())
     {
-        // dynamic_cast is pure: short-circuiting on the HTTP/2 flag
-        // first skips the RTTI walk entirely when HTTP/2 is off
-        // (the default), with identical results.
         const bool preferHttp2 =
             http2Enabled_.load(std::memory_order_relaxed) &&
             dynamic_cast<HttpFileUploadRequest *>(
@@ -2212,8 +2193,6 @@ void HttpClientImpl::releaseConnection(const ConnectionPtr &conn)
     dropConnection(conn);
     conn->fromPool = false;
     conn->idleSince = std::chrono::steady_clock::now();
-    // retainedBytes only feeds the pooled-bytes cap; skip sampling
-    // when the cap is disabled (it is re-sampled on demand then).
     conn->retainedBytes =
         maxPooledBytes_.load(std::memory_order_relaxed) > 0
             ? samplePooledConnectionBytes(conn)
@@ -2884,7 +2863,7 @@ size_t cookieStoredBytes(const Cookie &cookie)
     total += cookie.path().size();
     return total;
 }
-}  // namespace
+}
 
 void HttpClientImpl::pruneExpiredCookies()
 {
@@ -3734,12 +3713,6 @@ void HttpClientImpl::rearmStreamIdleTimer(const ConnectionPtr &conn,
     const auto now = std::chrono::steady_clock::now();
     if (entry.streamIdleHeapIt)
     {
-        // Coalesce rearms: the idle deadline has seconds granularity,
-        // so refreshing it on every DATA chunk (set erase/insert +
-        // timer rearm) is wasted churn. Skip the refresh until at
-        // least idleLimit/8 (min 250 ms) has passed since the last
-        // rearm; the previously armed entry stays valid (same
-        // generation) and fires at most one interval late.
         auto minInterval = std::chrono::duration_cast<
             std::chrono::milliseconds>(
             std::chrono::seconds(static_cast<long long>(limit)) / 8);
@@ -4259,8 +4232,6 @@ void HttpClientImpl::handleRedirectCompletion(
         hopClient =
             std::make_shared<HttpClientImpl>(loop_, originUrl, validateCert_);
         copySettingsToRedirectClient(*hopClient, true);
-        // Lazy prune on insert only (not per request): drop expired
-        // entries, then arbitrary entries past the bound.
         constexpr size_t kMaxRedirectClients = 16;
         if (redirectClientCache_.size() >= kMaxRedirectClients)
         {
@@ -4357,9 +4328,6 @@ size_t HttpClientImpl::samplePooledConnectionBytes(
 
 size_t HttpClientImpl::idlePooledBytesEstimate() const
 {
-    // Client-global send scratches are counted once here (not per
-    // pooled connection) so evictIdleByBytes() sees their retained
-    // capacity without multiplying it by the idle-conn count.
     size_t total = sendScratch_.capacityBytes() +
                    sendSlices_.capacity() * sizeof(ultrantor::IoSlice);
     for (const auto &conn : idleConns_)
@@ -4596,10 +4564,6 @@ void HttpClientImpl::setPipeliningDepth(size_t depth)
     if (!loop_ || loop_->isInLoopThread())
     {
         pipeliningDepth_ = depth;
-        // Wake buffered requests a deeper pipeline can now absorb
-        // instead of waiting for the next completion event. Queued
-        // (not run in place) so a setter called from a callback
-        // synchronously inside dispatch cannot re-enter it.
         if (loop_)
         {
             loop_->queueInLoop([weakPtr = weak_from_this()]() {

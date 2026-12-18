@@ -173,14 +173,6 @@ std::atomic<size_t> &rejectedPeersCount()
     static std::atomic<size_t> count{0};
     return count;
 }
-// Bound on the rejected-peer backstop table. Entries only cover the
-// window between accept-time rejection and the connection callback;
-// peers whose connection never reaches onConnection (or whose entry
-// is never consumed on the disconnect path) would otherwise grow the
-// table without limit under a per-IP connection flood. HttpConnectionLimit
-// keeps enforcing the same limits at onConnection regardless, so
-// dropping the table under sustained flood is safe: it repopulates as
-// new rejections arrive and the early-close backstop merely lags.
 static constexpr size_t kMaxRejectedPeers = 1024;
 void markRejectedPeer(const std::string &key)
 {
@@ -620,8 +612,6 @@ struct ThreadLocalPoolAllocator
     ThreadLocalPoolAllocator(const ThreadLocalPoolAllocator<U> &) noexcept
     {
     }
-    // Objects above this size never enter the pool (bounds the
-    // per-thread pooled footprint regardless of T).
     static constexpr std::size_t kMaxPooledObjectBytes = 4096;
     static constexpr std::size_t kMaxPooledObjects = 8;
     struct PoolSlots
@@ -631,14 +621,6 @@ struct ThreadLocalPoolAllocator
     };
     static PoolSlots &pool()
     {
-        // Trivially-destructible POD storage: no thread-exit
-        // destructor is registered, so a block deallocated after (or
-        // on a foreign thread relative to) the allocating thread's
-        // exit sequence can never touch a destroyed thread_local
-        // (the old std::vector pool made that UB). Blocks freed on a
-        // foreign thread migrate into that thread's pool; each
-        // thread's pool is bounded by the count/size caps above, so
-        // the migration is benign.
         thread_local PoolSlots slots{};
         return slots;
     }
@@ -740,9 +722,6 @@ void HttpServer::onRequests(
                         HttpResponsePtr resp = resp0;
                         if (!resp)
                         {
-                            // A handler answered with null: complete the
-                            // upgrade request with 500 instead of
-                            // dereferencing it below.
                             LOG_ERROR << "Null response for websocket "
                                          "upgrade request; answering 500";
                             resp = HttpResponse::newHttpResponse(
@@ -751,11 +730,6 @@ void HttpServer::onRequests(
                         resp = HttpAppFrameworkImpl::instance()
                                    .handleSessionForResponse(req, resp);
                         AopAdvice::instance().passPreSendingAdvices(req, resp);
-                        // The upgrade path bypasses sendResponse(): apply
-                        // the same version/close-connection adaptation the
-                        // normal path performs (an HTTP/1.0 client must
-                        // not see an HTTP/1.1 status line, and rejected
-                        // upgrades must actually close the connection).
                         applyConnectionDecision(req, resp);
                         const bool switching =
                             resp->statusCode() == k101SwitchingProtocols;
@@ -1163,11 +1137,6 @@ void HttpServer::httpRequestHandling(
     binderRef.handleRequest(
         req,
         [state](const HttpResponsePtr &resp) {
-            // A handler that calls back with a null response must not
-            // crash here: pass it through to the callback (handleResponse
-            // turns it into a synthesized 500 so the request's
-            // pipelining slot completes instead of stalling the
-            // connection).
             if (resp && resp->expiredTime() >= 0 &&
                 resp->statusCode() != k404NotFound)
             {
@@ -1232,8 +1201,6 @@ void HttpServer::websocketRequestRouting(
         callback(resp);
         return;
     }
-    // RFC 6455: clients must announce Sec-WebSocket-Version: 13. A
-    // missing or wrong version is rejected before any routing happens.
     const auto wsVersion = req->findHeaderView("sec-websocket-version");
     if (wsVersion.empty() || !drogon::utils::ci_equals(wsVersion, "13"))
     {
@@ -1243,12 +1210,6 @@ void HttpServer::websocketRequestRouting(
         callback(resp);
         return;
     }
-    // CSWSH hardening: browsers always send Origin on upgrade requests.
-    // When present it must match the configured allowlist (an empty
-    // allowlist disables origin enforcement, preserving the legacy
-    // behavior); when absent it is accepted unless
-    // rejectMissingWebSocketOrigin is set, because non-browser clients
-    // typically send no Origin and must keep working.
     const auto origin = req->findHeaderView("origin");
     if (origin.empty())
     {
@@ -1398,11 +1359,6 @@ void HttpServer::finishResponseOnLoop(
 void HttpServer::sendPipeliningMismatchError(
     const TcpConnectionPtr &conn)
 {
-    // A response could not be matched to a pipelining slot (stale or
-    // foreign sequence): the slot would otherwise never complete and
-    // head-of-line block every later response on this keep-alive
-    // connection. Answer with 500 and close: the pipelining state is
-    // corrupted, so keep-alive is no longer safe.
     LOG_ERROR << "Response matched no pipelining slot; sending 500 and "
               << "closing the connection";
     auto resp = HttpResponse::newHttpResponse(k500InternalServerError,
@@ -1430,12 +1386,6 @@ void HttpServer::handleResponse(
     HttpResponsePtr finalResponse = response;
     if (!finalResponse)
     {
-        // A handler (or custom error handler) invoked the callback with
-        // a null response. Complete the slot with a synthesized 500
-        // instead of returning early: the request may already be queued
-        // into the pipelining deque, and an unresolved slot head-of-line
-        // blocks every later response on this keep-alive connection
-        // until the idle timeout.
         LOG_ERROR << "Null response for request " << req->methodString()
                   << " " << req->path() << "; answering 500";
         finalResponse =
@@ -1444,9 +1394,6 @@ void HttpServer::handleResponse(
     if (!conn->connected())
     {
         auto pending = std::move(paramPack->response_.request);
-        // Terminal: the connection is gone. Mark the pack so onRequests
-        // does not queue this request into the pipelining deque (its
-        // slot could never complete).
         paramPack->respondedSync_ = true;
         return;
     }
@@ -1510,9 +1457,6 @@ void HttpServer::handleResponse(
         }
         else
         {
-            // The response matched no pipelining slot: completing it
-            // with a 500 + close beats dropping it and stalling the
-            // connection behind a slot that can never resolve.
             sendPipeliningMismatchError(conn);
         }
     }
@@ -1641,11 +1585,6 @@ void HttpServer::sendResponse(const TcpConnectionPtr &conn,
         }
         if (!respImplPtr->contentLengthIsAllowed())
         {
-            // 1xx/204: nothing streams after the head. Still honor the
-            // close-connection decision: the shutdown at the end of this
-            // function would otherwise be skipped, holding the fd until
-            // the idle timeout for a 204/304-style answer to a
-            // Connection: close request.
             if (response->ifCloseConnection())
             {
                 conn->shutdown();
@@ -1753,10 +1692,6 @@ void HttpServer::sendResponses(
             respImplPtr->renderToBuffer(buffer);
             if (!respImplPtr->contentLengthIsAllowed())
             {
-                // Same close-connection hazard as sendResponse(): the
-                // ifCloseConnection() check below would be skipped by a
-                // bare continue, leaving the fd open after a
-                // Connection: close answer.
                 if (respImplPtr->ifCloseConnection())
                 {
                     if (buffer.readableBytes() > 0)
@@ -2166,8 +2101,6 @@ void HttpServer::onHttp2Request(
             HttpResponsePtr finalResponse = response;
             if (!finalResponse)
             {
-                // Never leave the stream unresolved: a null response
-                // would hang the HTTP/2 stream until client timeout.
                 LOG_ERROR << "Null response for HTTP/2 request; "
                           << "answering 500";
                 finalResponse = HttpResponse::newHttpResponse(

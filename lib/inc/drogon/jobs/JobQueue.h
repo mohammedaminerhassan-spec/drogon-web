@@ -70,16 +70,9 @@ class JobStore
     virtual Task<void> deadLetter(const std::string &id,
                                   const std::string &type,
                                   const Job &job) = 0;
-    // Extend the visibility lease on an in-flight job so a handler that
-    // runs longer than the visibility timeout is not re-claimed (and
-    // executed twice) by the store's reap logic. Non-pure with a no-op
-    // default so existing JobStore implementations keep compiling; the
-    // worker calls this periodically while a handler runs.
     virtual Task<void> renew(const std::string &id,
                              const std::string &type,
                              std::chrono::seconds ttl);
-    // The store's visibility-lease duration. The worker renews at half
-    // this interval so a live handler keeps its lease. Defaults to 60s.
     virtual std::chrono::seconds visibilityTimeout() const
     {
         return std::chrono::seconds(60);

@@ -11,9 +11,6 @@ using namespace drogon::plugin;
 
 namespace
 {
-// Characters that make a configured exempt pattern a real regex
-// rather than a plain path. Patterns without any of these are
-// matched as boundary-aware prefixes without std::regex.
 bool hasRegexMetaChars(std::string_view pattern) noexcept
 {
     for (const char c : pattern)
@@ -42,10 +39,6 @@ bool hasRegexMetaChars(std::string_view pattern) noexcept
     return false;
 }
 
-// Boundary-aware prefix match: exact match, or the path continues
-// past the prefix at a '/' boundary (pattern ending in '/' also
-// matches everything below it). "/health" matches "/health" and
-// "/health/x" but not "/healthcare".
 bool prefixExemptMatch(std::string_view path,
                        std::string_view pattern) noexcept
 {
@@ -123,9 +116,6 @@ void SecureSSLRedirector::initAndStart(const JsonValue &config)
 {
     if (config.isMember("ssl_redirect_exempt"))
     {
-        // Plain patterns (no regex meta-characters) become
-        // boundary-aware prefixes; real regex patterns keep the
-        // compiled-regex full-match fallback individually.
         auto addExempt = [this](const std::string &pattern) {
             if (pattern.empty())
                 return;

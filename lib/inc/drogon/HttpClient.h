@@ -168,9 +168,6 @@ class DROGON_EXPORT HttpClient : public ultrantor::NonCopyable
     virtual void setMaxPooledBytes(size_t maxBytes) = 0;
     virtual void setMaxRetries(size_t maxRetries) = 0;
     virtual void setRetryNonIdempotent(bool allow) = 0;
-    // Bound each TCP connect attempt (Happy Eyeballs candidates race
-    // individually). 0 waits for the OS timeout. Default implementation
-    // keeps a 10 second bound in HttpClientImpl.
     virtual void setConnectTimeout(double seconds)
     {
         (void)seconds;
@@ -230,25 +227,6 @@ class DROGON_EXPORT HttpClient : public ultrantor::NonCopyable
     {
         (void)config;
     }
-    // Follow redirect responses (301/302/303/307/308) when enabled.
-    // Disabled by default: when off, redirect responses are delivered
-    // unchanged, exactly as before this API existed. When enabled, each
-    // hop is a fresh request: through this client for a same-origin
-    // target, or through an ephemeral client configured like this one
-    // for a cross-origin target. The caller timeout applies per hop.
-    // 301/302 turn POST into GET and preserve other methods, 303 turns
-    // every method except HEAD into GET, and 307/308 preserve method
-    // and body; a downgrade to GET drops the body. A relative Location
-    // resolves against the current hop URL. Authorization and Cookie
-    // values are stripped on cross-origin hops, and the SSRF policy is
-    // inherited and rechecked per hop. Requests that cannot be
-    // replayed (streaming bodies, file uploads, pass-through requests,
-    // clients with a stream callback, and cross-origin targets of
-    // proxy clients) are never followed: the redirect response is
-    // delivered as-is, as are responses with a missing, empty, or
-    // unparseable Location. Redirect loops and chains longer than
-    // maxHops fail the request with ReqResult::NetworkFailure instead
-    // of delivering the redirect response.
     virtual void setFollowRedirects(bool enabled = false, size_t maxHops = 5)
     {
         (void)enabled;

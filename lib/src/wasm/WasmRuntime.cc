@@ -35,8 +35,6 @@ WasmStatus notSupported(const char *runtimeName, const char *operation)
     return status;
 }
 
-// Used by the Wasmtime-backed runtime; the NullWasmRuntime-only build
-// (DROGON_USE_WASMTIME=OFF, what CI compiles) never calls it.
 [[maybe_unused]] WasmStatus makeStatus(WasmError error, std::string message)
 {
     WasmStatus status;
@@ -152,16 +150,8 @@ struct WasmtimeModuleState
     WasmHostCallbacks callbacks;
     WasmCapability capabilities{WasmCapability::None};
     WasmLimits limits;
-    // Base offset of the host string-argument scratch region in guest
-    // memory (recorded on first use, reused every invoke so string
-    // arguments stop growing guest memory monotonically).
     uint64_t scratchBase{0};
     bool scratchBaseSet{false};
-    // Set when the guest grows its linear memory during an invoke. The
-    // scratch region is anchored to the memory size at the first
-    // invoke; once the guest grows, memory at/above that anchor can
-    // hold guest data, so later host string writes fail closed instead
-    // of corrupting guest state across invokes. See MemoryScratch.
     bool guestGrewMemory{false};
 };
 
@@ -268,10 +258,6 @@ bool callerMemory(wasmtime_caller_t *caller,
     return validateMemory32(contextOut, &memoryOut, errorOut);
 }
 
-// Current size (bytes) of the instance's exported linear memory, or
-// false if the instance has no usable 32-bit memory export. Used to
-// attribute memory growth to the guest (the size can only change while
-// guest code runs, i.e. between the pre-call and post-call samples).
 bool currentGuestMemorySize(wasmtime_context_t *context,
                             wasmtime_instance_t *instance,
                             size_t &sizeOut)
@@ -628,18 +614,6 @@ WasmStatus defineHostFunc(wasmtime_linker_t *linker,
     WasmStatus status;
     return status;
 }
-// Default resource bounds applied when WasmLimits leaves a field at 0.
-// Previously maxInstructions defaulted to 1e12 (minutes of CPU per
-// invoke) and timeoutMs defaulted to "no epoch timeout", so a single
-// hostile module could pin the calling thread for a very long time.
-// These defaults bound each invoke to a sane amount of work; callers
-// that need more (or unbounded) set WasmLimits explicitly.
-//
-// kDefaultMaxInstructions: ~1e8 wasm instructions (~0.1s of typical
-// wasmtime throughput). kDefaultTimeoutMs: wall-clock backstop per
-// invoke. kEpochTickMs: granularity of the shared epoch ticker that
-// drives the timeout (the effective timeout is rounded up to the next
-// tick).
 constexpr uint64_t kDefaultMaxInstructions = 100000000ULL;
 constexpr uint32_t kDefaultTimeoutMs = 50;
 constexpr uint64_t kEpochTickMs = 10;
@@ -713,13 +687,6 @@ struct MemoryScratch
             return false;
         if (!cursorReady)
         {
-            // The scratch region is anchored to a fixed offset in
-            // guest memory. If the guest grew its linear memory since
-            // the anchor was taken (invoke() samples the size around
-            // the call and sets this flag), the anchored region can
-            // now hold guest data, so re-anchor above the current end
-            // of memory instead of writing over it. The post-call
-            // sample re-arms the flag if the guest grows again.
             if (state->guestGrewMemory)
             {
                 state->scratchBase =
@@ -816,15 +783,6 @@ struct WasmtimeWasmRuntime::Impl
     std::unordered_map<uint64_t, std::unique_ptr<WasmtimeModuleState>>
         modules;
 
-    // Shared epoch ticker. A single reusable thread advances the
-    // engine epoch every kEpochTickMs for the runtime's lifetime, so
-    // each invoke can set an epoch deadline *relative* to the current
-    // tick count. This replaces the old per-invoke EpochWatchdog
-    // thread (one std::thread per invoke) and fixes the absolute
-    // deadline accumulating across invokes (which made every invoke
-    // after the first timed-out one trap immediately). epochTicks
-    // mirrors the engine epoch, which wasmtime starts at 0; the
-    // relative deadlines below rely on that alignment.
     std::atomic<uint64_t> epochTicks{0};
     std::atomic<bool> tickerStop{false};
     std::thread epochTicker;
@@ -882,8 +840,6 @@ struct WasmtimeWasmRuntime::Impl
 
     ~Impl()
     {
-        // Stop the ticker before tearing the engine down: it touches
-        // engine on every tick.
         tickerStop.store(true, std::memory_order_release);
         if (epochTicker.joinable())
             epochTicker.join();
@@ -1314,9 +1270,6 @@ WasmStatus WasmtimeWasmRuntime::invoke(ModuleId moduleId,
     wasmtime_store_limiter(impl_->store,
                            limiterMemoryBytes(state->limits), -1, -1, -1,
                            -1);
-    // Sane non-zero default: previously maxInstructions==0 fell back
-    // to 1e12 instructions (minutes of CPU), letting a hostile module
-    // pin the calling thread. Callers that need more set the field.
     const uint64_t fuel = state->limits.maxInstructions > 0
                               ? state->limits.maxInstructions
                               : kDefaultMaxInstructions;
@@ -1329,12 +1282,6 @@ WasmStatus WasmtimeWasmRuntime::invoke(ModuleId moduleId,
         return makeStatus(WasmError::HostError,
                           "failed to set wasmtime fuel: " + message);
     }
-    // Epoch interruption bounds wall-clock time. timeoutMs==0 now means
-    // the sane kDefaultTimeoutMs backstop (not "unbounded"). The
-    // deadline is set *relative* to the shared ticker's current tick so
-    // it does not accumulate across invokes (the old absolute deadline
-    // of 1 trapped every invoke after the first timed-out one). The
-    // effective timeout rounds up to the next kEpochTickMs tick.
     const uint32_t effectiveTimeoutMs =
         state->limits.timeoutMs > 0 ? state->limits.timeoutMs
                                     : kDefaultTimeoutMs;
@@ -1346,12 +1293,6 @@ WasmStatus WasmtimeWasmRuntime::invoke(ModuleId moduleId,
     wasmtime_context_set_epoch_deadline(impl_->context,
                                         epochBase + epochTicksNeeded);
 
-    // Sample the guest memory size immediately before the call. The
-    // host only grows memory during argument marshaling (above), so
-    // any increase observed after the call is attributable to the
-    // guest. This lets a later invoke re-anchor the string-argument
-    // scratch region instead of writing over guest data the guest
-    // placed via memory.grow (which would corrupt guest state).
     size_t memorySizeBeforeCall = 0;
     const bool haveMemorySampleBeforeCall =
         currentGuestMemorySize(impl_->context, &state->instance,
@@ -1536,17 +1477,6 @@ WasmStatus WasmtimeWasmRuntime::unload(ModuleId moduleId)
                           "unknown wasmtime module id " +
                               std::to_string(moduleId));
     }
-    // KNOWN LIMITATION (store-memory retention): every module is
-    // instantiated into one shared wasmtime store/context. unload()
-    // releases the module + linker, but wasmtime keeps the instance's
-    // guest-memory allocations attached to the shared store until the
-    // store itself is destroyed (runtime teardown). Heavy load/unload
-    // churn therefore retains store memory. The clean fix is a
-    // per-module wasmtime_store_t (deleted here, freeing the instance),
-    // which is a larger refactor of the invoke/load path; it is
-    // intentionally not done here to avoid an untested rewrite of the
-    // engine-interaction path. Until then, prefer unloading modules
-    // sparingly, or recreate the runtime to reclaim store memory.
     deleteModuleStateResources(found->second.get());
     impl_->modules.erase(found);
     WasmStatus status;

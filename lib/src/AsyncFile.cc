@@ -29,9 +29,6 @@ struct AsyncFile::Impl
     bool stopping{false};
     std::vector<std::thread> workers;
 
-    // Returns false (leaving `job` intact for the caller) when the
-    // pool is stopping, so callers can deliver an error to the
-    // callback instead of silently dropping it.
     bool enqueue(std::function<void()> &job)
     {
         {

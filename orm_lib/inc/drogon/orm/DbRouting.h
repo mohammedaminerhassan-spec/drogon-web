@@ -77,7 +77,6 @@ class DROGON_EXPORT DbRouting : public ultrantor::NonCopyable
     mutable std::shared_mutex mutex_;
     std::unordered_map<std::string, DbClientPtr> primaries_;
     std::unordered_map<std::string, std::vector<DbClientPtr>> replicas_;
-    // Reverse index so readClientFor(primary) is O(1) instead of a scan.
     std::unordered_map<DbClient *, std::string> primaryNameByClient_;
     mutable std::unordered_map<std::string,
                                std::shared_ptr<std::atomic<size_t>>>

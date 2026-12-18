@@ -161,11 +161,10 @@ struct JsonDeserializeTraits<BindingLine>
         return true;
     }
 };
-}  // namespace drogon::detail
+}
 
 static void depthHistoryTests()
 {
-    // Fresh thread: thread-local parser history starts empty here.
     std::thread worker([]() {
         const std::string shallow =
             "\"" + std::string(200, 'a') + "\"";

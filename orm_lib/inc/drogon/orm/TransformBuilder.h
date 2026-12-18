@@ -38,8 +38,6 @@ class TransformBuilder : public BaseBuilder<T, SelectAll, Single>
     {
         if (to < from)
         {
-            // to - from + 1 would underflow to ~SIZE_MAX and emit a
-            // nonsensical LIMIT; reject the inverted range instead.
             throw UsageError(
                 "TransformBuilder::range(): 'to' must be >= 'from'");
         }

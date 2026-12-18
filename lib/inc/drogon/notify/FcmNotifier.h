@@ -25,13 +25,6 @@ struct FcmConfig
     std::string apiEndpoint{"https://fcm.googleapis.com"};
     double timeoutSeconds{10.0};
 };
-// enable_shared_from_this: the token-exchange and send callbacks are
-// asynchronous and outlive the calling scope, so they capture a
-// shared_ptr (via shared_from_this) to keep the notifier alive instead
-// of a raw `this` that would dangle if the provider is destroyed mid
-// fetch. Providers are held by shared_ptr (NotificationProviderPtr), so
-// this is safe; a stack/raw-pointer FcmNotifier calling send() would
-// misuse the async contract.
 class DROGON_EXPORT FcmNotifier : public INotificationProvider,
                                   public std::enable_shared_from_this<FcmNotifier>
 {

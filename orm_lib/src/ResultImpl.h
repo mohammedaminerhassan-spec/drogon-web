@@ -13,8 +13,6 @@ namespace orm
 {
 namespace detail
 {
-// Case-insensitive hash/eq with transparent heterogeneous lookup, so
-// columnNumber(string_view) needs no lowercase copy/allocation.
 struct CaseInsensitiveHash
 {
     using is_transparent = void;
@@ -67,7 +65,7 @@ using ColumnIndexMap =
                        size_t,
                        CaseInsensitiveHash,
                        CaseInsensitiveEq>;
-}  // namespace detail
+}
 
 class ResultImpl : public ultrantor::NonCopyable
 {

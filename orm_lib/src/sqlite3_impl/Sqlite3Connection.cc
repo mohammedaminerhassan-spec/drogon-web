@@ -18,12 +18,9 @@ using namespace drogon::orm;
 namespace
 {
 
-// Default busy timeout: SQLite's own default is 0, which turns any lock
-// contention into an instant SQLITE_BUSY. Override (or disable with 0)
-// via the "busy_timeout" connection-string parameter (milliseconds).
 constexpr long kDefaultSqliteBusyTimeoutMs = 5000;
 
-}  // namespace
+}
 
 std::once_flag Sqlite3Connection::once_;
 
@@ -120,9 +117,6 @@ void Sqlite3Connection::init()
         }
         else if (key == "journal_mode")
         {
-            // Only alphabetic mode names (wal/delete/truncate/persist/
-            // memory/off) are accepted: the PRAGMA is not parameterizable
-            // and the value ends up in SQL text.
             bool alphabetic = !value.empty();
             for (char c : value)
             {
@@ -159,19 +153,11 @@ void Sqlite3Connection::init()
         else
         {
             sqlite3_extended_result_codes(tmp, true);
-            // Wait (bounded) for a locked database instead of failing
-            // instantly with SQLITE_BUSY.
             if (busyTimeoutMs > 0)
             {
                 sqlite3_busy_timeout(
                     tmp, static_cast<int>(busyTimeoutMs));
             }
-            // WAL by default (documented, overridable via the
-            // journal_mode connection-string parameter): readers do not
-            // block the writer and the writer does not block readers.
-            // In-memory databases stay in memory mode (the PRAGMA is a
-            // no-op there). A failure here is not fatal: SQLite keeps
-            // its default journal mode.
             const std::string journalPragma =
                 journalMode.empty()
                     ? std::string("PRAGMA journal_mode=WAL")
@@ -560,9 +546,6 @@ void Sqlite3Connection::execSqlInQueue(
     }
     catch (const std::exception &e)
     {
-        // A throwing user callback must not skip the idle transition
-        // below, or the connection stays stuck in the working state and
-        // the pool slot leaks.
         LOG_ERROR << "SQLite result callback threw: " << e.what();
     }
     catch (...)

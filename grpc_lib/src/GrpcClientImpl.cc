@@ -599,12 +599,6 @@ void enqueueGrpcDelivery(const std::shared_ptr<GrpcDeliveryCore> &core,
         core->cv.notify_one();
         return;
     }
-    // Late delivery after shutdown: the delivery thread is gone. Spawn a
-    // detached thread only while the budget lasts; beyond it, run the work
-    // INLINE on the calling thread — typically a gRPC poll thread finishing
-    // a cancelled call. That is safe: the deliver* helpers swallow callback
-    // exceptions, and a hot loop during shutdown no longer spawns unbounded
-    // threads.
     constexpr size_t kMaxDetachedShutdownDeliveries = 64;
     if (core->detachedInFlight.fetch_add(1, std::memory_order_relaxed) <
         kMaxDetachedShutdownDeliveries)
@@ -647,14 +641,10 @@ void enqueueGrpcDelivery(const std::shared_ptr<GrpcDeliveryCore> &core,
             spawned.detach();
             return;
         }
-        // Spawn failed: `work` was moved into the failed thread's lambda
-        // and is gone (same loss the previous unconditional-spawn code had
-        // on thread-creation failure). Surface it once.
         LOG_ERROR << "gRPC: failed to deliver callback during shutdown";
         return;
     }
     core->detachedInFlight.fetch_sub(1, std::memory_order_relaxed);
-    // Budget exhausted: inline fallback (work is intact on this path).
     try
     {
         work();
@@ -1915,16 +1905,12 @@ void GrpcClientImpl::guardSyncCallOnLoopThread(
     const std::string &method,
     const GrpcCallOptions &options) const
 {
-    // A configured defaultCallTimeout bounds the call (makeGrpcClientContext
-    // applies it when the per-call options carry no deadline), so sync
-    // calls are allowed on loop threads in that case.
     if (ultrantor::EventLoop::getEventLoopOfCurrentThread() == nullptr ||
         options.effectiveDeadline().has_value() ||
         options_.defaultCallTimeout.count() > 0)
     {
         return;
     }
-    // Fall through to the base guard (throws on loop threads).
     GrpcClient::guardSyncCallOnLoopThread(method, options);
 }
 

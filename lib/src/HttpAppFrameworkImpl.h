@@ -835,8 +835,6 @@ class HttpAppFrameworkImpl final : public HttpAppFramework
     size_t http2MaxConcurrentStreams_{100};
     size_t http2MaxRetainedBytes_{0};
     bool webSocketPermessageDeflateEnabled_{false};
-    // CSWSH hardening: empty allowlist = no origin enforcement
-    // (legacy behavior); see setWebSocketAllowedOrigins.
     std::vector<std::string> webSocketAllowedOrigins_;
     bool rejectMissingWebSocketOrigin_{false};
 };

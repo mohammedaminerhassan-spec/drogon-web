@@ -93,11 +93,6 @@ void AresResolver::init()
         int status = ares_init_options(&ctx_, &options, optmask);
         if (status != ARES_SUCCESS)
         {
-            // Do not assert(0) only: in release builds execution
-            // would continue with a null channel and crash on the
-            // first query. Report the failure, drop any partially
-            // initialized channel, and leave ctx_ null so
-            // resolveInLoop() can fail the query cleanly.
             LOG_ERROR << "ares_init_options failed: "
                       << ares_strerror(status);
             if (ctx_ != nullptr)
@@ -134,10 +129,6 @@ void AresResolver::resolveInLoop(const std::string& hostname,
     init();
     if (ctx_ == nullptr)
     {
-        // c-ares could not be initialized (see init()): fail the
-        // query with an empty result instead of dereferencing a null
-        // channel. Callers already treat an empty result as "no
-        // addresses found".
         LOG_ERROR << "DNS resolution unavailable; failing query for "
                   << hostname;
         cb({});

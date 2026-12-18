@@ -313,9 +313,6 @@ inline int Field::as<int>() const
     {
         return fast;
     }
-    // Historical contract for int: garbled or out-of-range text
-    // throws via std::stoi (invalid_argument / out_of_range),
-    // unlike the clamping narrower/wider specializations.
     return std::stoi(
         std::string(data, result_.getLength(row_, column_)));
 }
@@ -382,7 +379,6 @@ inline unsigned int Field::as<unsigned int>() const
     {
         return fast;
     }
-    // Same throwing contract as as<int>().
     const unsigned long parsed = std::stoul(
         std::string(data, result_.getLength(row_, column_)));
     if (parsed >

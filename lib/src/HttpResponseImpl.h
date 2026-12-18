@@ -581,9 +581,6 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
         }
         if (messageLength != 0)
         {
-            // Own the message: callers routinely pass temporary
-            // buffers and the response outlives this call, so a plain
-            // view into `message` would dangle by render time.
             ownedStatusMessage_ =
                 std::make_shared<std::string>(message, messageLength);
             statusMessage_ = *ownedStatusMessage_;
@@ -609,10 +606,6 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
     int customStatusCode_{-1};
     HttpStatusCode statusCode_{kUnknown};
     std::string_view statusMessage_;
-    // Owns the custom status message when setCustomStatusCode() was
-    // called with a transient buffer; statusMessage_ views into it.
-    // Null for the common case (statusMessage_ views the static
-    // string returned by statusCodeToString()).
     std::shared_ptr<std::string> ownedStatusMessage_;
 
     ultrantor::Date creationDate_;

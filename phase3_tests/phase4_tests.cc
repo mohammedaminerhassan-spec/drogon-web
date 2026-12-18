@@ -1,14 +1,3 @@
-// Phase 4 verification suite for web-drogon.
-//
-// Covers the hardening repairs: bounded decompression (client-side
-// decompression bombs), SSRF guard ranges, JWT minimum-secret policy,
-// header/cookie injection rejection, Range header arithmetic, rate
-// limiters, circuit breaker, LRU/CacheMap bounds, multipart parsing and
-// upload path traversal, schema validation, password hashing and
-// SQLite ORM behavior (parameter binding, bad SQL, transaction
-// rollback). Runs before the loopback integration section in
-// phase3_tests.cc; the integration-only checks (throwing handlers,
-// throwing middleware, live gzip bomb through HttpClient) live there.
 
 #include <drogon/CacheMap.h>
 #include <drogon/Cookie.h>
@@ -118,7 +107,6 @@ void decompressLimitedTests()
                                                raw.size(),
                                                out));
     CHECK(out == raw);
-    // One byte under the true size must fail, not truncate late.
     CHECK(!drogon::utils::gzipDecompressLimited(gz.data(),
                                                 gz.size(),
                                                 raw.size() - 1,
@@ -167,7 +155,6 @@ void decompressLimitedTests()
     CHECK(out.empty());
 #endif
 
-    // Impl-level bounded gunzip keeps the body untouched on failure.
     auto resp = drogon::HttpResponse::newHttpResponse();
     resp->addHeader("content-encoding", "gzip");
     resp->setBody(gz);
@@ -208,14 +195,10 @@ void ssrfTests()
     CHECK(!SsrfGuard::isBlockedIpString("127.0.0.1",
                                        allowLocal,
                                        "127.0.0.1"));
-    // Allowlisting is an exact configured-host match, not a range.
     CHECK(SsrfGuard::isBlockedIpString("127.0.0.2",
                                        allowLocal,
                                        "127.0.0.1"));
 
-    // Default policy (HttpClient default): fail-closed strict baseline
-    // (Phase-1) — loopback/private are blocked too; local/internal
-    // clients must opt into a permissive SsrfPolicy explicitly.
     const SsrfPolicy tiered = SsrfGuard::tieredDefaultPolicy();
     CHECK(SsrfGuard::isBlockedIpString("169.254.169.254", tiered));
     CHECK(SsrfGuard::isBlockedIpString("169.254.1.1", tiered));
@@ -225,15 +208,11 @@ void ssrfTests()
     CHECK(SsrfGuard::isBlockedIpString("192.168.1.1", tiered));
     CHECK(!SsrfGuard::isBlockedIpString("8.8.8.8", tiered));
 
-    // Encoded IPv4 forms that inet_aton/getaddrinfo accept must not slip
-    // past the literal check: single-integer, short, octal and hex forms.
     CHECK(SsrfGuard::isBlockedIpString("2130706433", policy));
     CHECK(SsrfGuard::isBlockedIpString("127.1", policy));
     CHECK(SsrfGuard::isBlockedIpString("0177.0.0.1", policy));
     CHECK(SsrfGuard::isBlockedIpString("0x7f000001", policy));
     CHECK(SsrfGuard::isBlockedIpString("2852039166", policy));
-    // Ordinary hostnames are not literal IPs: they are judged on their
-    // resolved addresses, so the literal check must not block them.
     CHECK(!SsrfGuard::isBlockedIpString("example.com", policy));
     CHECK(!SsrfGuard::isBlockedIpString("api.internal.example", policy));
 }
@@ -269,8 +248,6 @@ drogon::HttpRequestPtr makeRequest(drogon::HttpMethod method,
 
 void filterFailClosedTests()
 {
-    // RBAC: no claims at all is unauthenticated, and a verified identity
-    // with no configured role policy must be rejected, not waved through.
     {
         drogon::RbacFilter filter;
         auto noClaims = makeRequest(drogon::Get, "/admin");
@@ -310,8 +287,6 @@ void filterFailClosedTests()
         CHECK(out4.status == 403);
     }
 
-    // Tenant: by default a plain header must not select a tenant. The
-    // header source only works when the application explicitly opts in.
     {
         auto req = makeRequest(drogon::Get, "/");
         req->addHeader("X-Tenant-Id", "tenant1");
@@ -327,8 +302,6 @@ void filterFailClosedTests()
               "tenant1");
     }
 
-    // CSRF: a bare Bearer scheme word grants no exemption; a real token
-    // does (browser cross-site requests cannot attach it).
     {
         drogon::CsrfFilter filter;
         auto bare = makeRequest(drogon::Post, "/transfer");
@@ -343,8 +316,6 @@ void filterFailClosedTests()
         CHECK(out2.passed);
     }
 
-    // JwtAuth exempt prefixes must end at a path boundary: exempting
-    // "/public" must not exempt "/public-admin".
     {
         drogon::JwtAuthFilter::Config cfg;
         cfg.exemptPathPrefixes = {"/public"};
@@ -360,8 +331,6 @@ void filterFailClosedTests()
         CHECK(sneaky.status == 401);
     }
 
-    // GlobalFilters: an unknown filter name must fail startup loudly
-    // instead of silently running without that security filter.
     {
         auto plugin = std::make_shared<drogon::plugin::GlobalFilters>();
         JsonValue config(JsonValue::Type::Object);
@@ -386,8 +355,6 @@ void abacValidationTests()
     using namespace drogon::security;
     std::string error;
 
-    // Permit with zero conditions matches everyone: invalid policy, and
-    // the evaluator itself must never permit on it.
     AbacPolicy emptyPermit;
     AbacRule permitAll;
     permitAll.id = "permit-all";
@@ -398,7 +365,6 @@ void abacValidationTests()
     req.subject = JsonValue(JsonValue::Type::Object);
     CHECK(!evaluateAbacPolicy(emptyPermit, req).permitted());
 
-    // Unconditional Deny stays valid as a kill-switch and denies.
     AbacPolicy denyAll;
     AbacRule denyRule;
     denyRule.id = "deny-all";
@@ -420,8 +386,6 @@ void jwtPolicyTests()
     const auto encShort = encode(claims, shortKey);
     CHECK(!encShort.ok);
 
-    // Even a correctly signed token must be rejected when the
-    // configured HS256 secret is below 256 bits.
     const std::string header = base64UrlEncode("{\"alg\":\"HS256\"}");
     const std::string payload = base64UrlEncode(
         "{\"sub\":\"user1\",\"exp\":" + std::to_string(now + 3600) + "}");
@@ -432,16 +396,12 @@ void jwtPolicyTests()
     expected.nowUnixSeconds = now;
     CHECK(!decodeAndVerify(token, shortKey, expected).ok);
 
-    // A 32-byte secret works end to end.
     const auto key =
         JwtKey::symmetricSecret("0123456789abcdefghijklmnopqrstuv");
     const auto enc = encode(claims, key);
     CHECK(enc.ok);
     CHECK(decodeAndVerify(enc.token, key, expected).ok);
 
-    // Clock-skew tolerance is clamped to 300s: a token expired 4000s ago
-    // stays expired even with a generous configured skew, while one
-    // expired 120s ago remains inside tolerance.
     JwtExpected generousSkew = expected;
     generousSkew.clockSkewSeconds = 3600;
     JsonValue staleClaims(JsonValue::Type::Object);
@@ -552,16 +512,12 @@ void cacheTests()
     drogon::utils::LruCache<std::string, int> lru(2, 0);
     CHECK(lru.put(std::string("a"), 1));
     CHECK(lru.put(std::string("b"), 2));
-    CHECK(lru.get("a").value_or(-1) == 1);  // promote a
-    CHECK(lru.put(std::string("c"), 3));    // evicts b (LRU)
+    CHECK(lru.get("a").value_or(-1) == 1);
+    CHECK(lru.put(std::string("c"), 3));
     CHECK(!lru.get("b").has_value());
     CHECK(lru.get("a").value_or(-1) == 1);
     CHECK(lru.get("c").value_or(-1) == 3);
 
-    // CacheMap needs an EventLoop. The main test thread may already own
-    // the framework main loop (earlier sections call app()), and two
-    // loops in one thread are forbidden, so run this part on a dedicated
-    // thread like ultrantorTests does.
     std::thread cacheThread([]() {
         ultrantor::EventLoop loop;
         drogon::CacheMap<std::string, int> cache(&loop);
@@ -612,7 +568,6 @@ void schemaTests()
 void passwordAndEncodingTests()
 {
     drogon::utils::PasswordHashOptions fast;
-    // 8192 KiB is the minimum the options validator accepts for new hashes.
     fast.memoryKiB = 8192;
     fast.iterations = 1;
     fast.parallelism = 1;
@@ -717,8 +672,6 @@ void jsonDepthTests()
     shallow.append(50, ']');
     CHECK(JsonValue::tryParse(shallow, out));
 
-    // Integers outside int64/uint64 range degrade to double instead of
-    // failing the whole document (both parse paths).
     JsonValue bigDom;
     std::string bigError;
     const bool bigDomOk =
@@ -739,7 +692,6 @@ void jsonDepthTests()
     CHECK(bigOdOk);
     CHECK(bigOd.type() == JsonValue::Type::Double);
 
-    // Input byte cap is enforced before parsing.
     drogon::JsonValueParseOptions tiny;
     tiny.maxBytes = 16;
     JsonValue capped;
@@ -747,8 +699,6 @@ void jsonDepthTests()
                                tiny));
     CHECK(JsonValue::tryParse("{\"a\":1}", capped, nullptr, tiny));
 
-    // Float type preservation across a serialize/parse round trip, and
-    // JsonSerialize writes char as a one-character string.
     JsonValue roundTrip;
     CHECK(JsonValue::tryParse(JsonValue(1.0).toJsonString(), roundTrip));
     CHECK(roundTrip.type() == JsonValue::Type::Double);
@@ -788,8 +738,6 @@ void ultrantorTests()
     std::atomic<bool> inLoopRan{false};
     std::thread th([&]() {
         ultrantor::EventLoop loop;
-        // Cancel before the loop starts running: the erase is queued
-        // and must still win over the 50ms timer below.
         const auto cancelId =
             loop.runAfter(0.05, [&]() { cancelledFired++; });
         loop.invalidateTimer(cancelId);
@@ -811,7 +759,6 @@ void ormSqliteTests()
     auto client = DbClient::newSqlite3Client(":memory:", 1);
     client->execSqlSync(
         "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT)");
-    // Bound parameters: the payload must be stored as data, never run.
     const std::string payload = "x'); DROP TABLE t;--";
     client->execSqlSync("INSERT INTO t(name) VALUES(?)", payload);
     const auto rows = client->execSqlSync("SELECT name FROM t");
@@ -838,8 +785,6 @@ void ormSqliteTests()
     const auto after = client->execSqlSync("SELECT name FROM t");
     CHECK(after.size() == 1);
 
-    // Destroying a transaction without commit must roll back, never
-    // silently commit the partial work.
     {
         auto abandoned = client->newTransaction();
         abandoned->execSqlSync("INSERT INTO t(name) VALUES(?)",
@@ -848,7 +793,6 @@ void ormSqliteTests()
     const auto afterAbandoned = client->execSqlSync("SELECT name FROM t");
     CHECK(afterAbandoned.size() == 1);
 
-    // Explicit commit persists the work.
     {
         auto committed = client->newTransaction();
         committed->execSqlSync("INSERT INTO t(name) VALUES(?)",
@@ -859,8 +803,6 @@ void ormSqliteTests()
     const auto afterCommit = client->execSqlSync("SELECT name FROM t");
     CHECK(afterCommit.size() == 2);
 
-    // commit() requested while an async insert is still queued/in
-    // flight must commit after it, not race ahead of it.
     {
         auto asyncTrans = client->newTransaction();
         asyncTrans->execSqlAsync(
@@ -875,8 +817,6 @@ void ormSqliteTests()
         "SELECT name FROM t WHERE name='async-committed'");
     CHECK(asyncRows.size() == 1);
 
-    // REAL columns round-trip at full double precision (the old %f
-    // conversion truncated to 6 decimals).
     client->execSqlSync("CREATE TABLE tf(v REAL)");
     client->execSqlSync("INSERT INTO tf(v) VALUES(?)", 1.123456789);
     const auto floatRows = client->execSqlSync("SELECT v FROM tf");
@@ -889,7 +829,7 @@ void ormSqliteTests()
 }
 #endif
 
-}  // namespace
+}
 
 std::pair<int, int> runPhase4Tests()
 {

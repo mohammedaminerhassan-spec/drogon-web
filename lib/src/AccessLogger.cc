@@ -51,16 +51,12 @@ using namespace drogon::plugin;
 
 namespace
 {
-// One clock reading per log line, shared by the date and
-// processing-time formatters (saved/restored around nested calls).
 thread_local ultrantor::Date logNowStorage;
 thread_local bool logNowValidStorage{false};
 ultrantor::Date currentLogNow()
 {
     return logNowValidStorage ? logNowStorage : ultrantor::Date::now();
 }
-// Formats "ip:port" exactly like InetAddress::toIpPort() without
-// allocating a std::string. Returns a view into buf.
 std::string_view formatIpPort(const ultrantor::InetAddress &addr,
                               char *buf,
                               std::size_t cap)
@@ -119,7 +115,7 @@ bool isLiteralExemptPattern(std::string_view pattern)
     return pattern.find_first_of(".^$|()[]{}\\*+?") ==
            std::string_view::npos;
 }
-}  // namespace
+}
 
 bool AccessLogger::useRealIp_ = false;
 
@@ -182,10 +178,6 @@ void AccessLogger::initAndStart(const JsonValue &config)
 
     if (config.isMember("path_exempt"))
     {
-        // Partition patterns: metacharacter-free patterns are matched
-        // exactly (regex_match is a full match, so exact equality is
-        // equivalent); only patterns with regex metacharacters go
-        // through std::regex.
         const auto addPattern = [this](const std::string &pattern,
                                        std::vector<std::string> &regexParts) {
             if (isLiteralExemptPattern(pattern))
@@ -342,8 +334,6 @@ void AccessLogger::logging(ultrantor::LogStream &stream,
                            const drogon::HttpRequestPtr &req,
                            const drogon::HttpResponsePtr &resp)
 {
-    // Single clock reading for the whole line; formatters consult
-    // currentLogNow() instead of calling Date::now() themselves.
     const auto savedNow = logNowStorage;
     const auto savedValid = logNowValidStorage;
     logNowStorage = ultrantor::Date::now();
@@ -354,9 +344,6 @@ void AccessLogger::logging(ultrantor::LogStream &stream,
     };
     if (jsonAuditMode_)
     {
-        // Stream the audit object into a reused buffer (no DOM).
-        // Member order matches the previous std::map-backed
-        // JsonValue serialization (alphabetical by key).
         thread_local std::string auditBuf;
         auditBuf.clear();
         const auto start = req->creationDate();

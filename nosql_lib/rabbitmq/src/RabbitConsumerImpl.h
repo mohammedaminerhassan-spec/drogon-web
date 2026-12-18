@@ -157,7 +157,6 @@ class RabbitConsumerImpl final
     std::shared_ptr<std::atomic<bool>> stopFlag_{
         std::make_shared<std::atomic<bool>>(false)};
     std::atomic<bool> reconnecting_{false};
-    // Reconnect scheduling state, touched only by the poll thread.
     std::chrono::steady_clock::time_point nextRetryAt_{};
     int64_t reconnectBackoffMs_{100};
     std::atomic<bool> consuming_{false};

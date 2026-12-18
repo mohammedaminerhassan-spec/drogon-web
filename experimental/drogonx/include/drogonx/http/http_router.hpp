@@ -11,9 +11,6 @@
 
 namespace drogonx::http {
 
-// Exact method/path HTTP router. Query strings are excluded from path matching.
-// Routes are registered before the server starts; lookup is allocation-free.
-// Route storage uses deque so route context pointers remain stable as routes grow.
 template <std::size_t MaxHeaders = 64,
           std::size_t MaxHeaderBytes = 16 * 1024,
           std::size_t MaxBodyBytes = 48 * 1024>
@@ -111,4 +108,4 @@ private:
     std::deque<RouteEntry> routes_;
 };
 
-} // namespace drogonx::http
+}

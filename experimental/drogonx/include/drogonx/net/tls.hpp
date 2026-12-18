@@ -27,8 +27,6 @@ struct TlsIoResult {
 
 class TlsSession;
 
-// TLS context owns protocol configuration and credential references. Each active
-// SSL session retains its OpenSSL context reference. The caller owns the socket.
 class TlsContext final {
 public:
     explicit TlsContext(TlsRole role, bool verify_peer = true)
@@ -55,10 +53,6 @@ public:
                 throw_ssl_error("SSL_CTX_set_default_verify_paths");
             }
         } else if (role_ == TlsRole::server && verify_peer_) {
-            // mTLS: require a client certificate and fail the
-            // handshake when none (or an unverifiable one) arrives.
-            // Previously the server role fell through to
-            // SSL_VERIFY_NONE regardless of verify_peer_.
             SSL_CTX_set_verify(context_,
                                SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
                                nullptr);
@@ -133,8 +127,6 @@ private:
     friend class TlsSession;
 };
 
-// Non-blocking TLS transport adapter. Retry operations after polling the socket
-// for the readiness indicated by WANT_READ/WANT_WRITE. All methods are single-owner.
 class TlsSession final {
 public:
     TlsSession(const TlsContext &context, int socket_fd,
@@ -164,8 +156,6 @@ public:
                     throw std::invalid_argument("TLS peer name contains NUL");
                 }
                 const std::string host{peer_name};
-                // IP literals must be checked against iPAddress SAN entries and
-                // must not be sent as DNS SNI host names.
                 ASN1_OCTET_STRING *ip_address = a2i_IPADDRESS(host.c_str());
                 if (ip_address != nullptr) {
                     if (verify_peer_ &&
@@ -292,5 +282,5 @@ private:
     SSL *ssl_{nullptr};
 };
 
-} // namespace drogonx::net
-#endif // DROGONX_HAS_OPENSSL
+}
+#endif

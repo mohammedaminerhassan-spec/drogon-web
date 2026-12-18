@@ -164,9 +164,6 @@ TimerQueue::~TimerQueue()
 #ifdef __linux__
     if (loop_->isRunning())
     {
-        // Loop still active: tear down on the loop thread. The
-        // captured channel keeps the Channel alive until the closure
-        // runs (disableAll/remove must run there).
         auto chlPtr = timerfdChannelPtr_;
         auto fd = timerfd_;
         loop_->runInLoop([chlPtr, fd]() {
@@ -177,13 +174,6 @@ TimerQueue::~TimerQueue()
     }
     else
     {
-        // Loop stopped (the only caller is ~EventLoop, which waits
-        // for loop() to exit): the queued closure would never run,
-        // leaking the timerfd and pinning the channel forever. Close
-        // directly; ~Channel drops the poller registry entry
-        // (list-only, safe off-thread) and closing the fd drops any
-        // kernel registration; no events can fire because the poller
-        // is not running.
         timerfdChannelPtr_.reset();
         ::close(timerfd_);
     }

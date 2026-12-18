@@ -123,11 +123,6 @@ static void validateCertificateAndKey(
             "The private key does not match the leaf certificate");
 }
 
-// Parse-once cache for SNI-provider server certificates, owned
-// by the SSLContext and shared (by pointer) into each
-// connection's Credentials. Single entry keyed by SNI plus the
-// exact PEM strings the provider returned, mirroring the OpenSSL
-// provider cache.
 struct BotanServerCertCache
 {
     std::mutex mutex;

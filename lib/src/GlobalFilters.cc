@@ -10,11 +10,6 @@ using namespace drogon::plugin;
 
 namespace
 {
-// Characters that make an exempt pattern a real regex rather than a
-// plain path. Patterns without any of these match exactly their own
-// literal text under regex_match(), so they can be answered with a
-// plain string comparison instead of running std::regex per request
-// (the SecureSSLRedirector fast-path pattern).
 bool hasRegexMetaChars(std::string_view pattern) noexcept
 {
     for (const char c : pattern)
@@ -69,12 +64,6 @@ void GlobalFilters::initAndStart(const JsonValue &config)
             }
         }
     }
-    // Plain (meta-char-free) exempt patterns are answered with exact
-    // string comparisons captured by the advice closure below, so the
-    // common configuration never runs std::regex per request. The
-    // compiled alternation keeps every pattern, so semantics are
-    // unchanged: the fast path can only answer earlier, never
-    // differently.
     std::vector<std::string> plainExempts;
     if (config.isMember("exempt"))
     {

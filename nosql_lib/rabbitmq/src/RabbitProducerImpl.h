@@ -83,15 +83,6 @@ class RabbitProducerImpl final
     bool drainJobQueue();
     bool writeJob(const PublishJobPtr &job);
     bool pollConfirmFrame();
-    // Idle-connection heartbeat maintenance for the publish-only mode
-    // (publisherConfirms and mandatory both off): librabbitmq exchanges
-    // AMQP heartbeat frames only from inside its frame-wait path, so a
-    // connection that never reads is silently killed by the broker after
-    // 2x heartbeatSeconds. Drives a zero-timeout frame wait each IO tick:
-    // sends our heartbeat when due, consumes the broker's, and surfaces
-    // broker-side channel/connection closes without waiting for the next
-    // publish. Returns false only on connection loss (markConnectionLost()
-    // already ran); AMQP_STATUS_HEARTBEAT_TIMEOUT is treated as loss.
     bool pollIdleHeartbeat();
     void handleAckFrame(const amqp_basic_ack_t *ack);
     void handleNackFrame(const amqp_basic_nack_t *nack);

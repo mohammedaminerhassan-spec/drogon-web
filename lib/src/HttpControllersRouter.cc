@@ -170,13 +170,6 @@ struct RadixVisitedSet
     uint32_t epoch{0};
 };
 
-// Per-IO-thread, generation-stamped visited set for radixLookup(): the
-// old bool[1024] array cost a 1 KB memset on every parameterized-route
-// lookup. A slot counts as used only when its stamp equals the current
-// epoch, so no clearing is needed between lookups (the epoch wraparound
-// clears the stamps once per 2^32 lookups). POD storage => no
-// thread-exit destructor; route() is never re-entrant, so a single set
-// per thread is safe.
 RadixVisitedSet &radixVisitedSet()
 {
     thread_local RadixVisitedSet set{};
@@ -462,11 +455,6 @@ void HttpControllersRouter::registerHttpSimpleController(
     auto binder = std::make_shared<HttpSimpleControllerBinder>();
     binder->handlerName_ = ctrlName;
     binder->middlewareNames_ = result.middlewares;
-    // On failure the entry is NOT erased: the IO loops read
-    // simpleCtrlMap_ lock-free in route(), so erasing from the main
-    // loop here is a data race (and matchedPathPattern_ views could
-    // dangle into the erased key). The binder stays not-ready instead,
-    // and routing treats a not-ready entry as absent.
     drogon::app().getLoop()->queueInLoop([binder, ctrlName]() {
         auto &object_ = DrClassMap::getSingleInstance(ctrlName);
         auto controller =
@@ -498,7 +486,6 @@ void HttpControllersRouter::registerWebSocketController(
     auto binder = std::make_shared<WebsocketControllerBinder>();
     binder->handlerName_ = ctrlName;
     binder->middlewareNames_ = result.middlewares;
-    // Not-ready marking instead of erase: see registerHttpSimpleController.
     drogon::app().getLoop()->queueInLoop([binder, ctrlName]() {
         auto &object_ = DrClassMap::getSingleInstance(ctrlName);
         auto controller =
@@ -541,10 +528,6 @@ void HttpControllersRouter::registerWebSocketControllerRegex(
     });
     struct RegExWebSocketControllerRouterItem router;
     router.pathPattern_ = regExp;
-    // Case-insensitive, matching the HTTP regex routes (compiled with
-    // icase in init()) and the case-insensitive wsCtrlMap_ lookups:
-    // uppercase in a WS regex pattern must still match lowercase
-    // request paths.
     router.regex_ = std::regex(regExp, std::regex_constants::icase);
     router.literalPrefix_ = regexLiteralPrefix(regExp);
     router.literalPrefixReady_ = true;
@@ -1179,15 +1162,10 @@ bool HttpControllersRouter::radixLookup(std::string_view path,
     };
     Frame stack[256];
     size_t stackSize = 0;
-    // Open-address visited set (1024 slots): duplicate detection is
-    // O(1) amortized instead of a linear scan, with the same capacity
-    // and overflow (fall back to the regex scan) behavior as before.
-    // Generation-stamped: no per-lookup memset (see radixVisitedSet).
     auto &visited = radixVisitedSet();
     uint32_t epoch = ++visited.epoch;
     if (epoch == 0)
     {
-        // Wrapped around: clear the stale stamps and restart counting.
         std::memset(visited.stamps, 0, sizeof(visited.stamps));
         epoch = visited.epoch = 1;
     }
@@ -1303,9 +1281,6 @@ RouteResult HttpControllersRouter::route(const HttpRequestImplPtr &req)
         auto &binder = ctrlInfo.binders_[req->method()];
         if (binder && !binder->isHandlerReady()) [[unlikely]]
         {
-            // Controller class not found (or not resolved yet): treat
-            // the entry as absent instead of dispatching a null
-            // controller or racing an erase from the main loop.
             return false;
         }
         req->setMatchedPathPattern(it->first);
@@ -1529,8 +1504,6 @@ RouteResult HttpControllersRouter::routeWs(const HttpRequestImplPtr &req)
             auto &binder = ctrlInfo.binders_[req->method()];
             if (binder && !binder->isHandlerReady()) [[unlikely]]
             {
-                // See checkSimpleMap in route(): not-ready entries are
-                // treated as absent.
                 return false;
             }
             req->setMatchedPathPattern(iter->first);
@@ -1561,11 +1534,6 @@ RouteResult HttpControllersRouter::routeWs(const HttpRequestImplPtr &req)
         {
             for (auto &ctrlInfo : wsCtrlVector_)
             {
-                // The WS regexes are compiled icase (and the wsCtrlMap_
-                // lookups are case-insensitive), so the literal-prefix
-                // gate must ignore case too: a case-sensitive gate
-                // rejects lowercase request paths before the icase
-                // regex ever runs (mirrors route(), which passes true).
                 if (ctrlInfo.literalPrefixReady_ &&
                     !ctrlInfo.literalPrefix_.empty() &&
                     !literalPrefixMatches(ctrlInfo.literalPrefix_,
@@ -1579,8 +1547,6 @@ RouteResult HttpControllersRouter::routeWs(const HttpRequestImplPtr &req)
                     auto &binder = ctrlInfo.binders_[req->method()];
                     if (binder && !binder->isHandlerReady()) [[unlikely]]
                     {
-                        // Controller class not found: keep scanning
-                        // (the entry is treated as absent).
                         continue;
                     }
                     req->setMatchedPathPattern(ctrlInfo.pathPattern_);

@@ -61,7 +61,7 @@ void invokeTransportResponse(const McpTransport::ResponseCallback &cb,
         LOG_ERROR << "MCP transport callback threw unknown exception";
     }
 }
-}  // namespace
+}
 
 #if !defined(_WIN32)
 
@@ -128,8 +128,6 @@ std::string serializeRequest(const JsonValue &request)
     return request.toJsonString(options);
 }
 
-// Resolves the executable path in the parent (before fork) so the child only
-// ever calls execv() with a ready path and never allocates.
 std::string resolveExecutable(const std::string &command)
 {
     if (command.empty())
@@ -230,7 +228,7 @@ struct McpPendingEntry
     McpTransport::ResponseCallback onResponse;
     McpTransport::ErrorCallback onError;
 };
-}  // namespace
+}
 
 struct McpProcessTransport::Impl
 {
@@ -251,7 +249,6 @@ struct McpProcessTransport::Impl
     int writeFd{-1};
     int readFd{-1};
 
-    // Touched only by readLine() callers (the reader thread in practice).
     std::string lineBuf;
     std::thread readerThread;
 
@@ -282,7 +279,7 @@ struct McpProcessTransport::Impl
             }
             if (bytesRead == 0)
             {
-                return false;  // EOF
+                return false;
             }
             lineBuf.append(chunk, static_cast<std::size_t>(bytesRead));
             if (lineBuf.size() > options.maxLineBytes)
@@ -322,7 +319,7 @@ void handleServerLine(const std::shared_ptr<McpProcessTransport::Impl> &impl,
     }
     if (line.find_first_not_of(" \t") == std::string::npos)
     {
-        return;  // blank or whitespace-only line
+        return;
     }
     JsonValue value;
     std::string parseError;
@@ -357,8 +354,6 @@ void handleServerLine(const std::shared_ptr<McpProcessTransport::Impl> &impl,
         }
         if (callback)
         {
-            // User code runs outside stateMutex on purpose: a callback may
-            // call send() again, which re-enters stateMutex.
             callback(value);
             return;
         }
@@ -476,8 +471,6 @@ void terminateChild(McpProcessTransport::Impl &impl)
         {
             ::kill(pid, SIGKILL);
             int status = 0;
-            // SIGKILL always terminates the child, so the blocking waitpid
-            // below returns promptly.
             while (::waitpid(pid, &status, 0) < 0 && errno == EINTR)
             {
             }
@@ -485,7 +478,7 @@ void terminateChild(McpProcessTransport::Impl &impl)
         }
     }
 }
-}  // namespace
+}
 
 McpProcessTransport::McpProcessTransport(std::string command,
                                          std::vector<std::string> args,
@@ -544,8 +537,6 @@ McpProcessTransport::McpProcessTransport(std::string command,
     ::fcntl(outPipe[0], F_SETFD, FD_CLOEXEC);
     ::fcntl(outPipe[1], F_SETFD, FD_CLOEXEC);
 
-    // Consistent with Drogon's TCP servers: a write to a dead child must
-    // return EPIPE instead of raising SIGPIPE.
     if (::signal(SIGPIPE, SIG_IGN) == SIG_ERR)
     {
         const int savedErrno = errno;
@@ -558,7 +549,6 @@ McpProcessTransport::McpProcessTransport(std::string command,
                                std::strerror(savedErrno));
     }
 
-    // argv/envp are fully built before fork() so the child never allocates.
     std::vector<std::string> argStorage;
     argStorage.reserve(impl->args.size() + 1);
     argStorage.push_back(command);
@@ -589,9 +579,8 @@ McpProcessTransport::McpProcessTransport(std::string command,
     }
     if (pid == 0)
     {
-        // ---------- child ----------
         ::signal(SIGPIPE, SIG_DFL);
-        (void)::setsid();  // best effort: detach from the controlling terminal
+        (void)::setsid();
         if (!impl->options.workingDir.empty() &&
             ::chdir(impl->options.workingDir.c_str()) != 0)
         {
@@ -607,9 +596,8 @@ McpProcessTransport::McpProcessTransport(std::string command,
         ::close(outPipe[0]);
         ::close(outPipe[1]);
         ::execv(impl->resolvedCommand.c_str(), argv.data());
-        ::_exit(127);  // execv failed; the parent observes this via EOF
+        ::_exit(127);
     }
-    // ---------- parent ----------
     ::close(inPipe[0]);
     ::close(outPipe[1]);
     impl->writeFd = inPipe[1];
@@ -654,7 +642,7 @@ void McpProcessTransport::shutdown()
     bool expected = false;
     if (!impl->shutdownStarted.compare_exchange_strong(expected, true))
     {
-        return;  // already shut down (or shutting down)
+        return;
     }
     impl->running.store(false);
     {
@@ -771,8 +759,6 @@ void McpProcessTransport::send(const JsonValue &request,
     }
     if (!hasId)
     {
-        // Notification: acknowledge immediately with a null response, the
-        // same semantics the HTTP transport uses for a 202 Accepted.
         invokeTransportResponse(std::move(responseCallback), JsonValue());
     }
 }
@@ -835,7 +821,7 @@ std::string McpProcessTransport::protocolVersion() const
     return impl_->protocolVersion;
 }
 
-#else  // !_WIN32
+#else
 
 McpProcessTransport::McpProcessTransport(std::string command,
                                          std::vector<std::string> args,

@@ -340,8 +340,6 @@ class DROGON_EXPORT SqlBinder : public ultrantor::NonCopyable
     {
     }
 
-    // Borrowing constructor: sql buffer must outlive async completion.
-    // Prefer the std::string constructors, which take ownership.
     SqlBinder(const char *sql,
               size_t sqlLength,
               DbClient &client,

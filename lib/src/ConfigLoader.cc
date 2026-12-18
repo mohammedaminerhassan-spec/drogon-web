@@ -470,9 +470,6 @@ static void loadApp(const JsonValue &app)
         throw std::runtime_error(
             "Error format of client_max_websocket_message_size");
     }
-    // WebSocket upgrade security (CSWSH hardening): optional Origin
-    // allowlist (empty/unset = no enforcement) and the opt-in
-    // rejection of upgrades without an Origin header.
     auto wsAllowedOrigins = app["websocket_allowed_origins"];
     if (!wsAllowedOrigins.isNull())
     {

@@ -127,10 +127,6 @@ class RedisClientImpl final
     std::atomic<size_t> limitCommandBytes_{
         RedisConnection::kDefaultMaxCommandBytes};
 
-    // `attempts` carries the per-connection-generation consecutive-failure
-    // count used by the reconnect backoff (RedisReconnectBackoff.h): it is
-    // bumped on every disconnect, reset on a successful connect, and handed
-    // to the next generation. nullptr starts a fresh generation at 0.
     RedisConnectionPtr newConnection(ultrantor::EventLoop *loop,
                                      std::shared_ptr<std::atomic<int>>
                                          attempts = nullptr);

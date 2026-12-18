@@ -112,9 +112,6 @@ struct GraphQLField
     GraphQLTypeRef typeRef;
 };
 
-// Transparent string_view hash: libstdc++'s std::hash<string_view>
-// has no is_transparent typedef, so heterogeneous lookup needs
-// this wrapper (same content hash for string and string_view).
 struct GraphQLStringViewHash
 {
     using is_transparent = void;
@@ -128,11 +125,6 @@ struct GraphQLObjectType
 {
     std::string name;
     std::vector<GraphQLField> fields;
-    // Field-name -> index into fields, built by GraphQLSchema at
-    // registration time. Stores indices (not pointers) so copying
-    // or moving the schema/object keeps the index valid. Keys are
-    // owned strings; heterogeneous lookup by string_view allocates
-    // nothing.
     std::unordered_map<std::string,
                        std::size_t,
                        GraphQLStringViewHash,
@@ -144,7 +136,6 @@ struct GraphQLObjectType
         fieldIndex_.reserve(fields.size() * 2);
         for (std::size_t i = 0; i < fields.size(); ++i)
         {
-            // First occurrence wins (matches the former linear scan).
             fieldIndex_.emplace(fields[i].name, i);
         }
     }
@@ -157,7 +148,6 @@ struct GraphQLObjectType
         }
         if (fieldIndex_.empty())
         {
-            // Manually-constructed object without a built index.
             for (const GraphQLField &field : fields)
             {
                 if (std::string_view(field.name) == fieldName)

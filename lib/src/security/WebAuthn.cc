@@ -522,12 +522,6 @@ EvpPkeyPtr coseToEvp(const CosePublicKey &) noexcept
 }
 #endif
 
-// Bounded content-addressed cache of parsed COSE public keys,
-// mirroring the Jwt EVP cache pattern. The cache key is a SHA-256
-// fingerprint of the exact key fields, so a changed key can never
-// hit a stale parse. Distinct credentials are unbounded over the
-// lifetime of a process, so the cache is capped and cleared when
-// full; in-flight verifications keep their own shared reference.
 using EvpPkeySharedPtr = std::shared_ptr<EVP_PKEY>;
 constexpr std::size_t kMaxCachedCoseKeys = 128;
 
@@ -1261,8 +1255,6 @@ bool InMemoryWebAuthnCredentialStore::casSignCount(
     uint32_t expectedSignCount,
     uint32_t nextSignCount)
 {
-    // Single lock hold: compare and swap atomically, so two concurrent
-    // assertions carrying the same sign count cannot both persist.
     std::lock_guard<std::mutex> lock(mutex_);
     const auto found = entries_.find(std::string(credentialIdBytes));
     if (found == entries_.end() ||

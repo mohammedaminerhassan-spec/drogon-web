@@ -68,7 +68,7 @@ namespace
 {
 constexpr int64_t kReconnectInitialBackoffMs = 100;
 constexpr int64_t kReconnectMaxBackoffMs = 30000;
-} // namespace
+}
 
 void RabbitConsumerImpl::setupConsumeOnConnection()
 {
@@ -116,11 +116,6 @@ void RabbitConsumerImpl::setupConsumeOnConnection()
 
 void RabbitConsumerImpl::markConnectionLost(const RabbitException &error)
 {
-    // Poll thread only. Unacked deliveries are not settled here: their
-    // delivery tags belong to the dead channel, and the broker redelivers
-    // them on the new connection. Queued declares are failed (their
-    // callers must not hang through an outage); controlClosed_ is reset
-    // after a successful reconnect.
     reportError(error);
     consuming_.store(false, std::memory_order_relaxed);
     outstandingTags_.clear();
@@ -167,7 +162,6 @@ bool RabbitConsumerImpl::reconnectTick()
     const auto now = std::chrono::steady_clock::now();
     if (now < nextRetryAt_)
     {
-        // Bounded slices keep stop() responsive without busy-spinning.
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
         return true;
     }
@@ -627,11 +621,6 @@ bool RabbitConsumerImpl::pollTick()
         if (reply.reply_type == AMQP_RESPONSE_LIBRARY_EXCEPTION &&
             config_.autoReconnect)
         {
-            // Socket/connection loss: reconnect with bounded backoff
-            // instead of dying. Server exceptions (channel errors such as
-            // precondition failures) stay fatal below, since reconnecting
-            // would deterministically replay the same failure. With
-            // autoReconnect disabled this also falls through to fatal.
             markConnectionLost(error);
             return true;
         }

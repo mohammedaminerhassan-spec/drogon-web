@@ -44,9 +44,6 @@ class EpollPoller : public Poller
     int epollfd_;
 #endif
     EventList events_;
-    // Intrusive registry of channels known to this poller, so
-    // resetAfterFork() can re-register them on a fresh epoll fd
-    // (an inherited epoll instance is shared with the parent).
     Channel *registeredHead_{nullptr};
     void linkChannel(Channel *channel);
     void unlinkChannel(Channel *channel);

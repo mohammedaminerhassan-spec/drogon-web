@@ -35,10 +35,6 @@ std::string simdErrorString(jsonic::error_code error)
     message.append(text != nullptr ? text : "unknown");
     return message;
 }
-// jsonic has already validated the token syntax before reporting
-// BIGINT_ERROR, so a locale-independent from_chars on the view can
-// replace the old copy-to-NUL-terminated-string plus strtod. A token
-// too large for double saturates to infinity, matching strtod.
 bool parseBigIntToken(std::string_view token, double &out) noexcept
 {
     if (token.empty())
@@ -264,10 +260,6 @@ struct ParserTrimGuard
         }
     }
 };
-// jsonic permits depths up to JSONIC_MAX_DEPTH, but parser depth
-// arrays are allocated proportionally to this value and the bridge
-// converters recurse once per level, so the bridge keeps a bounded
-// cap well above the historical 1024 default.
 constexpr std::size_t kMaxParserDepth = 65536;
 std::size_t requiredParserDepth(const JsonicParseOptions &options)
 {
@@ -282,9 +274,6 @@ std::size_t requiredParserDepth(const JsonicParseOptions &options)
     }
     return depth < kMaxParserDepth ? depth : kMaxParserDepth;
 }
-// Geometric growth: round the needed capacity up to a power of two
-// so a sequence of slowly growing inputs does not reallocate the
-// thread-local parser buffers on every parse. Never shrinks.
 std::size_t geometricCapacity(std::size_t current, std::size_t needed)
 {
     if (current >= needed)
@@ -308,9 +297,6 @@ std::size_t resolvedRetainedCeiling(const JsonicParseOptions &options)
                ? defaultJsonMaxRetainedBytes()
                : options.maxRetainedBytes;
 }
-// Grow-only: capacity and allocated depth never shrink during reuse.
-// Shrinking allocated depth would make a later deeper parse fail inside
-// jsonic even when its options allow that depth.
 bool ensureDomParserCapacity(size_t viewSize,
                              const JsonicParseOptions &options,
                              std::string *errorOut)
@@ -364,8 +350,6 @@ bool parseDomToOwn(jsonic::padded_string_view view,
 {
     try
     {
-        // Declared first so the guard runs last, after the document
-        // produced below has been destroyed.
         [[maybe_unused]] const ParserTrimGuard trimGuard(trimDomParser,
                                                          options);
         auto &state = threadLocalDomParserState();
@@ -415,8 +399,6 @@ ThreadLocalOnDemandParserState &threadLocalOnDemandParserState()
     thread_local ThreadLocalOnDemandParserState state;
     return state;
 }
-// One open JsonReader per thread: a nested open would rewind the
-// shared thread-local parser underneath the outer document.
 thread_local bool onDemandReaderActive{false};
 bool ensureOnDemandParserCapacity(size_t viewSize,
                                   const JsonicParseOptions &options,
@@ -442,8 +424,6 @@ bool ensureOnDemandParserCapacity(size_t viewSize,
     state.allocatedDepth = newDepth;
     return true;
 }
-// On-Demand allocate() never shrinks an existing buffer, so trimming
-// replaces the parser object and warms it back up to the ceiling.
 void trimOnDemandParser(const JsonicParseOptions &options)
 {
     auto &state = threadLocalOnDemandParserState();
@@ -687,9 +667,6 @@ bool parseOnDemandToOwn(jsonic::padded_string_view view,
                         std::string *errorOut,
                         const JsonicParseOptions &options)
 {
-    // An open JsonReader on this thread shares the thread-local
-    // On-Demand parser; iterating here would rewind it underneath
-    // the reader document. Fail cleanly instead.
     if (onDemandReaderActive)
     {
         return failWith(
@@ -699,8 +676,6 @@ bool parseOnDemandToOwn(jsonic::padded_string_view view,
     }
     try
     {
-        // Declared first so the guard runs last, after the document
-        // produced below has been destroyed.
         [[maybe_unused]] const ParserTrimGuard trimGuard(
             trimOnDemandParser, options);
         auto &state = threadLocalOnDemandParserState();
@@ -1597,9 +1572,6 @@ bool JsonReader::findField(std::string_view name)
         impl_->lookupObject = object;
         impl_->lookupObjectValid = true;
     }
-    // Restart the scan: a previous find_field_unordered advanced the
-    // shared json_iterator past fields already visited. reset()
-    // repositions the cached object handle at its first field.
     bool resetOk = false;
     const auto resetError = impl_->lookupObject->reset().get(resetOk);
     if (resetError)
@@ -1902,10 +1874,6 @@ bool tryParseJsonFastToOwn(std::string_view utf8Json,
     {
         return failWith(errorOut, "jsonic bridge: input size limit exceeded");
     }
-    // Always materialize a padded copy. padded_input(string_view) may
-    // return a view into the caller buffer when its page-based padding
-    // heuristic passes; stage 1 then reads into the bytes after the
-    // input, which are an ASan redzone for heap strings.
     const jsonic::padded_string input(utf8Json.data(), utf8Json.size());
     return parseDomToOwn(static_cast<jsonic::padded_string_view>(input),
                          out,
@@ -1939,8 +1907,6 @@ bool tryParseJsonFastOnDemand(std::string_view utf8Json,
     {
         return failWith(errorOut, "jsonic bridge: input size limit exceeded");
     }
-    // See tryParseJsonFastToOwn: materialize so stage 1 never reads
-    // past the caller buffer (ASan redzone on heap strings).
     const jsonic::padded_string input(utf8Json.data(), utf8Json.size());
     return parseOnDemandToOwn(
         static_cast<jsonic::padded_string_view>(input),

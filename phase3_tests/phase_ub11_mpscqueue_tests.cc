@@ -1,15 +1,3 @@
-// phase_ub11_mpscqueue_tests.cc — standalone suite for the MpscQueue
-// node-storage rework (phase UB-11, audit finding 10).
-//
-// MpscQueue nodes now come from SlabAllocator size-class free lists
-// instead of the global heap. Nodes are allocated by producers and
-// reclaimed by the single consumer, so blocks migrate across threads'
-// free lists (harmless by SlabAllocator's design). The memory orders
-// in the queue are unchanged; this suite verifies the functional
-// contract under multi-producer/single-consumer stress: every item is
-// delivered exactly once (unique value encoding + per-slot occurrence
-// counting on the consumer side), and move-only payloads work through
-// the placement-new/destroy node path. Runs under ASan in CI.
 
 #include <ultrantor/utils/LockFreeQueue.h>
 
@@ -51,9 +39,6 @@ void testBasicRoundTrip()
     CHECK(q.dequeue(b));
     CHECK(q.dequeue(c));
     CHECK(q.empty());
-    // Set membership (MPSC ordering is not guaranteed in general, but
-    // with a single producer and no consumer contention the order is
-    // FIFO in practice; still, check as a set to stay contract-true).
     const bool allThree =
         ((a == 1 || a == 2 || a == 3) && (b == 1 || b == 2 || b == 3) &&
          (c == 1 || c == 2 || c == 3)) &&
@@ -66,8 +51,6 @@ void testBasicRoundTrip()
 
 void testMoveOnlyPayloads()
 {
-    // Non-copyable payload exercises the move-construction node path
-    // (placement new with T&&, destroy + slab reclaim on dequeue).
     ultrantor::MpscQueue<std::unique_ptr<int>> q;
     q.enqueue(std::make_unique<int>(42));
     std::unique_ptr<int> out;
@@ -83,9 +66,6 @@ void testMoveOnlyPayloads()
 
 void testMpscStress()
 {
-    // Multi-producer / single-consumer: 4 producers x 20000 uniquely
-    // encoded items. The consumer verifies every value exactly once
-    // (loss or duplication fails the occurrence count).
     ultrantor::MpscQueue<int> q;
     constexpr int kProducers = 4;
     constexpr int kItemsPerProducer = 20000;
@@ -98,7 +78,6 @@ void testMpscStress()
         producers.emplace_back([&q, p, &producersFinished]() {
             for (int i = 0; i < kItemsPerProducer; ++i)
             {
-                // Unique encoding: producer p owns [p*kItems, ...).
                 q.enqueue(p * kItemsPerProducer + i);
             }
             producersFinished.fetch_add(1, std::memory_order_release);
@@ -108,8 +87,6 @@ void testMpscStress()
     std::vector<int> occurrences(kTotal, 0);
     int item = 0;
     int64_t received = 0;
-    // Single consumer (this thread): exit only when every producer is
-    // done AND the queue is fully drained.
     for (;;)
     {
         if (q.dequeue(item))
@@ -120,7 +97,7 @@ void testMpscStress()
             }
             else
             {
-                ++g_failures;  // out-of-range value: corruption
+                ++g_failures;
                 std::cerr << "FAIL " << __FILE__ << ": out-of-range item "
                           << item << std::endl;
                 break;
@@ -157,7 +134,7 @@ void testMpscStress()
               << " items, each delivered exactly once): done" << std::endl;
 }
 
-}  // namespace
+}
 
 int main()
 {

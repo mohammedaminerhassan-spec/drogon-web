@@ -65,8 +65,6 @@ struct QdrantOptions
     double timeout{30.0};
     size_t maxResponseBytes{64 * 1024 * 1024};
     size_t poolSize{8};
-    // Per-client in-flight operation bound; 0 = only the shared bounded
-    // executor queue bounds this client (the B4-2 behavior).
     size_t maxInFlight{0};
     bool validateCert{true};
     ultrantor::EventLoop *loop{nullptr};

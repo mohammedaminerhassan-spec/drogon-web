@@ -38,8 +38,6 @@ class DROGON_EXPORT SqlTimingHookRegistry
     void setSink(std::shared_ptr<SqlTimingSink> sink);
     void clearSink();
     std::shared_ptr<SqlTimingSink> sink() const;
-    // Lock-free fast-path check for hot callers (e.g. DbClientImpl):
-    // advisory only, record() re-validates under the mutex.
     bool hasSink() const noexcept
     {
         return hasSink_.load(std::memory_order_relaxed);

@@ -569,11 +569,6 @@ class ProviderBase : public LlmClient,
                 if (body.empty() ||
                     !JsonValue::tryParse(body, root, &errs))
                 {
-                    // A consistently malformed backend (200 OK with
-                    // unparseable body) must trip the breaker like any
-                    // other failing backend; otherwise the circuit
-                    // never opens and every caller keeps paying the
-                    // round trip.
                     breakerFailure();
                     throw llmError(
                         LlmErrorCode::kConversionError, provider_,
@@ -625,13 +620,6 @@ class ProviderBase : public LlmClient,
         }
         BuiltRequest built = buildRequest(request, true);
         const std::string serializedBody = jsonText(built.body);
-        // Per-call streaming HTTP client. A single shared client
-        // guarded by a mutex serialized every stream through one
-        // LlmClient, so only one SSE stream could run at a time (and
-        // the mutex was held across the whole blocking stream).
-        // Building the client per call lets concurrent streams run in
-        // parallel; the trade-off is losing keep-alive reuse between
-        // streams, which concurrency is worth here.
         HttpClientPtr client;
         try
         {
@@ -1759,14 +1747,6 @@ void LlmGateway::addClient(LlmProvider provider,
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (client)
     {
-        // Per-provider worker queue. Retry backoff sleeps on the worker
-        // thread (see sleepBackoff), so a shared queue lets one
-        // provider's retrying calls occupy every worker and head-of-line
-        // block ALL providers' LLM calls. A dedicated queue per provider
-        // bounds that blast radius to a single provider. (Eliminating
-        // the worker sleep entirely via scheduled re-queue / runAfter is
-        // the more complete fix but a larger refactor of the sync retry
-        // loop; per-provider queues are the low-risk containment.)
         client->setTaskQueue(std::make_shared<
                              ultrantor::ConcurrentTaskQueue>(
                 4, "llm-gateway"));

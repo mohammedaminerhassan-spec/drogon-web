@@ -12,8 +12,6 @@ struct RouteMatch {
     [[nodiscard]] explicit operator bool() const noexcept { return handler != nullptr; }
 };
 
-// Character trie for exact method + path routing. Registration allocates;
-// lookup is allocation-free and does not mutate the router.
 class RadixRouter final {
     struct Node {
         struct Edge { char label; std::unique_ptr<Node> child; };
@@ -76,4 +74,4 @@ private:
     Node root_;
     std::size_t route_count_{0};
 };
-} // namespace drogonx::net
+}

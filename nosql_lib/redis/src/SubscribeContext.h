@@ -49,13 +49,6 @@ class SubscribeContext
         markUnsubscribed();
     }
 
-    // Subscription dedup state (Phase-1 F18). subscribeSent_ is set when a
-    // SUBSCRIBE command has been handed to the current connection, so
-    // additional callback registrations for the same channel do not emit
-    // duplicate SUBSCRIBE commands. It is reset on unsubscribe and on
-    // connection loss (clearConnection via resetSubscriptionState), which
-    // is what makes pipelined resubscribe on reconnect send exactly once
-    // per channel. subscribed_ tracks the server ack.
     bool tryBeginSubscribe()
     {
         return !subscribeSent_.exchange(true, std::memory_order_acq_rel);

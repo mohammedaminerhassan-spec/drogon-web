@@ -1,16 +1,3 @@
-// phase_ub11_crypto_tests.cc — known-answer vectors for the hash
-// wrappers used by ultrantor (phase UB-11, audit finding 6).
-//
-// The md5/sha256 word-assembly shifts used to run on promoted ints
-// (undefined behavior for bytes >= 0x80); the vectors below include
-// inputs whose every byte has the high bit set or is otherwise >=
-// 0x80, so the fixed uint32_t arithmetic is exercised end to end.
-//
-// Note: ultrantor::utils::md5()/sha256() resolve to the OpenSSL-
-// backed implementations when the library is built with a TLS
-// provider and to the internal crypto/ sources otherwise; both must
-// produce the same standard digests, so these vectors validate the
-// public contract in either configuration.
 
 #include <ultrantor/utils/Utilities.h>
 
@@ -35,16 +22,12 @@ int g_failures = 0;
         }                                                                      \
     } while (false)
 
-// Single byte 0x80 — the minimal high-bit case for both the
-// little-endian (md5) and big-endian (sha256) shift paths.
 const std::vector<uint8_t> kHighBitSingle{0x80};
 const char *kHighBitSingleMd5 =
     "8D39DD7EEF115EA6975446EF4082951F";
 const char *kHighBitSingleSha256 =
     "76BE8B528D0075F7AAE98D6FA57A6D3C83AE480A8469E668D7B0AF968995AC71";
 
-// 64-byte block starting with high-bit bytes (single-block transform
-// plus padding path).
 const std::vector<uint8_t> kHighBitBlock = {
     0xff, 0x80, 0x7f, 0x80, 0xc0, 0xde, 0x81, 0x00, 0x07, 0x0e,
     0x15, 0x1c, 0x23, 0x2a, 0x31, 0x38, 0x3f, 0x46, 0x4d, 0x54,
@@ -57,7 +40,6 @@ const char *kHighBitBlockMd5 = "3778145B1509B65AA3B2A066C83F35DF";
 const char *kHighBitBlockSha256 =
     "7CEEDC07BDD8D2B67224F1F5FC7EF3B1FBC9685760362955B671A85C5FCC9A53";
 
-// 200 bytes (multi-block), every byte >= 0x80.
 const std::vector<uint8_t> kHighBitMultiBlock = {
     0xd5, 0x92, 0x90, 0xc2, 0x95, 0xa1, 0xdc, 0xc1, 0x96, 0xe1,
     0x9e, 0xa0, 0xc0, 0xa8, 0xb0, 0xa1, 0xc2, 0x84, 0xe8, 0xc9,
@@ -88,8 +70,6 @@ void checkHashes(const std::vector<uint8_t> &data,
                  const std::string &expectedSha256,
                  const char *label)
 {
-    // Never pass a null pointer, even with len 0 (vector::data() on
-    // an empty vector may be null; some backends inspect it).
     static const uint8_t emptyDummy = 0;
     const void *ptr = data.empty() ? static_cast<const void *>(&emptyDummy)
                                    : static_cast<const void *>(data.data());
@@ -112,11 +92,10 @@ void checkHashes(const std::vector<uint8_t> &data,
     }
 }
 
-}  // namespace
+}
 
 int main()
 {
-    // Sanity anchors (well-known digests).
     checkHashes({}, "D41D8CD98F00B204E9800998ECF8427E",
                 "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855",
                 "empty input");
@@ -125,7 +104,6 @@ int main()
                 "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD",
                 "\"abc\"");
 
-    // High-bit vectors (the finding-6 regression cases).
     checkHashes(kHighBitSingle, kHighBitSingleMd5, kHighBitSingleSha256,
                 "single 0x80 byte");
     checkHashes(kHighBitBlock, kHighBitBlockMd5, kHighBitBlockSha256,

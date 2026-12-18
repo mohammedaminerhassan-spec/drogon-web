@@ -13,8 +13,6 @@ enum class RequestWriteStatus {
     invalid_header, unsupported_framing, output_too_small
 };
 
-// Fixed-buffer HTTP/1.1 request serializer. Host and Content-Length are generated
-// by this class, so callers cannot accidentally create conflicting framing fields.
 class RequestWriter final {
 public:
     explicit RequestWriter(std::span<char> output) noexcept : output_(output) {}
@@ -94,4 +92,4 @@ private:
     std::span<char> output_;
     std::size_t size_{0};
 };
-} // namespace drogonx::http
+}

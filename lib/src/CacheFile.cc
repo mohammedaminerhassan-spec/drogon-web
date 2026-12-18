@@ -81,10 +81,6 @@ bool CacheFile::append(const char *data, size_t length)
     {
         return false;
     }
-    // Appending after data() mapped the file invalidates the cached
-    // mapping length; drop it so the next data() remaps freshly.
-    // Buffering is left to stdio: flushing happens in data() (before
-    // mmap) and in the destructor (fclose), not per append.
     if (data_)
     {
         if (dataLength_ > 0)
@@ -149,8 +145,6 @@ char *CacheFile::data()
         dataLength_ = static_cast<size_t>(rawLen);
         if (dataLength_ == 0)
         {
-            // Zero-length file: an empty view, not a failure. The
-            // sentinel pointer is never munmapped (length is 0).
             data_ = const_cast<char *>("");
             return data_;
         }

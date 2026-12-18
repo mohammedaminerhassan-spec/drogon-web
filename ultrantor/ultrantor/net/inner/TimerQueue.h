@@ -49,10 +49,6 @@ class TimerQueue : NonCopyable
     std::shared_ptr<Channel> timerfdChannelPtr_;
     void handleRead();
 #endif
-    // Heap holds raw pointers to slab-owned Timers. Slab element
-    // addresses are stable (std::deque growth never moves existing
-    // elements), and a slot is only recycled after its timer has
-    // been popped from the heap, so raw pointers stay valid.
     std::priority_queue<Timer *, std::vector<Timer *>, TimerHeapComparer>
         timers_;
 
@@ -70,12 +66,6 @@ class TimerQueue : NonCopyable
     size_t timerIdUsed_{0};
     size_t timerIdTombstones_{0};
     std::vector<Timer *> expiredScratch_;
-    // Slab of Timer objects owned by this queue (loop thread only).
-    // Expired one-shot slots return to freeSlots_ (callback cleared,
-    // id already erased from timerIdSlots_) and are reused by
-    // acquireSlab, so steady-state in-loop timer creation performs
-    // no heap allocation and no shared_ptr refcount traffic. The
-    // slab retains at most the peak number of concurrent timers.
     std::deque<Timer> slab_;
     std::vector<std::uint32_t> freeSlots_;
     Timer *acquireSlab(const TimerCallback &cb,

@@ -59,11 +59,6 @@ struct AbacRule
 struct AbacPolicy
 {
     AbacPolicy() = default;
-    // Copy operations rebuild compiledConditionPaths against this
-    // object's own condition path strings (the views would
-    // otherwise dangle into the source). Move operations transfer
-    // the underlying rule/condition buffers, keeping the views
-    // valid.
     DROGON_EXPORT AbacPolicy(const AbacPolicy &other);
     DROGON_EXPORT AbacPolicy &operator=(const AbacPolicy &other);
     AbacPolicy(AbacPolicy &&) = default;
@@ -73,15 +68,6 @@ struct AbacPolicy
     AbacCombiningAlgorithm combining{AbacCombiningAlgorithm::DenyOverrides};
     std::vector<AbacRule> rules;
 
-    // Precompiled split condition paths, parallel to
-    // rules[i].conditions[j], built at parse/load/reload time as
-    // string_views into the stored AbacCondition::path strings so
-    // evaluation allocates nothing per request. Empty (or
-    // size-mismatched) for programmatically built policies that
-    // were never compiled; evaluation then falls back to splitting
-    // paths per request. Mutating rules or condition paths after
-    // compilation requires recompiling (via AbacPolicyStore reload
-    // or a fresh copy).
     std::vector<std::vector<std::vector<std::string_view>>>
         compiledConditionPaths;
 };

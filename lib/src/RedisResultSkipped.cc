@@ -7,9 +7,6 @@ namespace nosql
 {
 namespace
 {
-// The noexcept accessors below must not abort; log the missing-backend
-// condition once and fall back to empty-result values. The non-noexcept
-// accessors (asString/asArray/asInteger) keep the fail-fast abort.
 void logRedisUnsupportedOnce()
 {
     static const bool logged = [] {
@@ -19,7 +16,7 @@ void logRedisUnsupportedOnce()
     }();
     (void)logged;
 }
-}  // namespace
+}
 
 std::string RedisResult::getStringForDisplaying() const noexcept
 {

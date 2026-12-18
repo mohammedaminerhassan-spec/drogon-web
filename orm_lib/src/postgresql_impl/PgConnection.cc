@@ -237,9 +237,6 @@ void PgConnection::execSqlInLoop(
     if (paraNum == 0)
     {
         isPreparingStatement_ = false;
-        // No prepared statement involved: clear the saved-execution state
-        // so a stale parametersNumber_ can never trigger the
-        // lost-prepared-statement retry path.
         parametersNumber_ = 0;
         parameters_.clear();
         lengths_.clear();
@@ -277,9 +274,6 @@ void PgConnection::execSqlInLoop(
         {
             isPreparingStatement_ = false;
             touchPreparedStatement(iter->second);
-            // Keep the arguments so a lost-prepared-statement error
-            // (SQLSTATE 26000) can be retried transparently after a
-            // re-PREPARE (see handleRead()).
             parametersNumber_ = static_cast<int>(paraNum);
             parameters_ = std::move(parameters);
             lengths_ = std::move(length);
@@ -385,11 +379,6 @@ void PgConnection::handleRead()
                     detail::pgResultIsMissingPreparedStatement(res.get()) &&
                     !retriedMissingStatement_ && parametersNumber_ > 0)
                 {
-                    // The server lost our prepared statement (session
-                    // reset, pgbouncer, ...). Evict the stale cache entry,
-                    // re-PREPARE once and re-execute transparently before
-                    // surfacing an error to the user; otherwise the first
-                    // query after each reset always fails.
                     evictPreparedStatement(sql_);
                     retriedMissingStatement_ = true;
                     isPreparingStatement_ = true;
@@ -432,9 +421,6 @@ void PgConnection::handleRead()
                     }
                     catch (const std::exception &e)
                     {
-                        // A throwing user callback must not skip the
-                        // cleanup below, or the connection stays stuck in
-                        // the working state and the pool slot leaks.
                         LOG_ERROR << "PG result callback threw: " << e.what();
                     }
                     catch (...)
@@ -497,9 +483,6 @@ void PgConnection::handleRead()
         (notify = std::shared_ptr<PGnotify>(PQnotifies(connectionPtr_.get()),
                                             [](PGnotify *p) { PQfreemem(p); })))
     {
-        // Plain ORM connections never install a message callback (only
-        // PgListener does); an unguarded call would throw
-        // std::bad_function_call on LISTEN+NOTIFY traffic.
         if (messageCallback_)
         {
             messageCallback_({notify->relname}, {notify->extra});

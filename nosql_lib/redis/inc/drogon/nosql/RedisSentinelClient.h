@@ -45,19 +45,9 @@ class RedisSentinelClient
         double discoveryTimeoutSeconds;
         double commandTimeoutSeconds;
         double rediscoveryPeriodSeconds;
-        // Caps forwarded to master/sentinel clients (per-connection
-        // defaults; see RedisClient::setPendingLimits). 0 selects the
-        // library hard cap for that limit; larger values clamp down.
         size_t maxPendingCommands{10000};
         size_t maxQueuedBytes{16 * 1024 * 1024};
         size_t maxCommandBytes{64 * 1024 * 1024};
-        // Byte budget for the sentinel-level pending queue (commands queued
-        // while master discovery is in flight / down). The count bound alone
-        // retained up to kMaxPendingCommands * maxCommandBytes (each queued
-        // command may be up to maxCommandBytes) — terabytes in the worst
-        // case. 0 disables the byte budget (count bound only); the first
-        // command is always accepted so a single oversized command is not
-        // rejected before the queue has anything in it.
         size_t maxPendingBytes{64 * 1024 * 1024};
         bool enableSwitchMasterWatch{true};
     };
@@ -488,11 +478,6 @@ class RedisSentinelClient
         Deadline deadline;
         bool refreshKicked{false};
 
-        // Rough serialized size used for the pending-queue byte budget:
-        // format text + one byte per string argument (NUL-terminated worst
-        // case) + sizeof() per arithmetic argument, plus a small per-command
-        // framing allowance. Estimate only — the authoritative per-command
-        // cap is still enforced at send time. (Mirrors RedisClusterClient.)
         size_t estimatedBytes() const
         {
             size_t total = format.size() + 16;
@@ -536,8 +521,6 @@ class RedisSentinelClient
 
     std::mutex stateMutex_;
     std::vector<PendingItem> pending_;
-    // Estimated bytes held by pending_ (see Options::maxPendingBytes);
-    // guarded by stateMutex_ together with pending_.
     size_t pendingBytes_{0};
     std::vector<RefreshCallback> refreshWaiters_;
     bool discoveryInFlight_{false};
@@ -656,11 +639,6 @@ class RedisSentinelClient
         bool rejected = false;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
-            // Count bound PLUS a byte budget (see Options::maxPendingBytes):
-            // a queued command can be up to maxCommandBytes, so a count-only
-            // bound retained up to kMaxPendingCommands * maxCommandBytes
-            // while discovery was down. The first command is always accepted;
-            // the budget bounds the total.
             if (pending_.size() >= kMaxPendingCommands ||
                 (options_.maxPendingBytes > 0 && !pending_.empty() &&
                  pendingBytes_ + estimated > options_.maxPendingBytes))
@@ -1151,7 +1129,6 @@ class RedisSentinelClient
             discoveryInFlight_ = false;
             waiters.swap(refreshWaiters_);
             pending.swap(pending_);
-            // pending_ was swapped out; the byte accounting travels with it.
             pendingBytes_ = 0;
         }
         for (auto &waiter : waiters)

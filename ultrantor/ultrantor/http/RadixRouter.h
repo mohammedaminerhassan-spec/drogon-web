@@ -18,11 +18,6 @@ namespace http
 
 class HttpResponseWriter;
 
-/**
- * @brief Zero-allocation HTTP Radix/Static Router adapted from Cinatra's
- *        coro_radix_tree pattern: O(1) heterogeneous lookup for static routes
- *        and segment-radix matching for :param and * wildcard routes.
- */
 class RadixRouter
 {
   public:
@@ -305,5 +300,5 @@ class RadixRouter
     bool hasRoutes_{false};
 };
 
-}  // namespace http
-}  // namespace ultrantor
+}
+}

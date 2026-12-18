@@ -1,9 +1,3 @@
-// Batch B4-2 M8 (NoSQL) tests: BoundedExecutor, Redis formatter/caps,
-// Kafka offset watermark, Rabbit/Cluster/Sentinel defaults and lifecycle.
-//
-// Server-dependent sections are guarded by the same macros the library
-// build defines (USE_REDIS / USE_KAFKA / USE_RABBITMQ) and use closed
-// loopback ports, so no live server is required.
 
 #include "../nosql_lib/BoundedExecutor.h"
 #include <ultrantor/net/EventLoopThread.h>
@@ -64,7 +58,6 @@ static bool waitFor(Pred &&pred, int timeoutMs)
 
 static void executorTests()
 {
-    // Basic execution.
     {
         BoundedExecutor executor(2, 16);
         std::atomic<int> counter{0};
@@ -78,7 +71,6 @@ static void executorTests()
         CHECK(executor.maxQueued() == 16);
     }
 
-    // Overload: a full queue rejects instead of dropping silently.
     {
         BoundedExecutor executor(1, 2);
         std::atomic<bool> started{false};
@@ -98,7 +90,6 @@ static void executorTests()
         CHECK(waitFor([&]() { return ran.load() == 3; }, 5000));
     }
 
-    // A throwing task does not kill the worker.
     {
         BoundedExecutor executor(1, 4);
         std::atomic<int> counter{0};
@@ -108,7 +99,6 @@ static void executorTests()
         CHECK(waitFor([&]() { return counter.load() == 1; }, 5000));
     }
 
-    // Concurrent producers: no accepted task is lost.
     {
         BoundedExecutor executor(4, 100000);
         std::atomic<int> counter{0};
@@ -130,7 +120,6 @@ static void executorTests()
         CHECK(waitFor([&]() { return counter.load() == 8000; }, 10000));
     }
 
-    // Shutdown discards still-queued work and rejects new submissions.
     {
         auto executor = std::make_shared<BoundedExecutor>(1, 4);
         std::atomic<bool> started{false};
@@ -152,7 +141,6 @@ static void executorTests()
         CHECK(!executor->trySubmit([&]() { queuedRan.fetch_add(1); }));
     }
 
-    // Shared process-wide executor contract.
     {
         auto &shared = drogon::nosql::sharedBoundedExecutor();
         CHECK(shared.workerCount() >= 4 && shared.workerCount() <= 32);
@@ -223,8 +211,6 @@ static void redisFormatterTests()
         CHECK(threw);
     }
     {
-        // Oversize formatted command: the measure pass counts the claimed
-        // bulk length without reading it, so a short buffer is safe here.
         const char small = 'x';
         bool threw = false;
         try
@@ -243,7 +229,7 @@ static void redisFormatterTests()
     CHECK(RedisConnection::kMaxFormattedCommandBytes == 512 * 1024 * 1024);
     CHECK(RedisConnection::kMaxBufferedTasks == 100000);
 }
-#endif // USE_REDIS
+#endif
 
 #if defined(USE_REDIS)
 static void redisBufferedCapTests()
@@ -251,8 +237,6 @@ static void redisBufferedCapTests()
     using namespace drogon::nosql;
     auto client = RedisClient::newRedisClient(
         ultrantor::InetAddress("127.0.0.1", 6399), 1);
-    // Raise limits to the hard ceilings so the buffered-TASK count
-    // (not the Phase-1 sane byte defaults) is what rejects below.
     client->setPendingLimits(RedisConnection::kMaxBufferedTasks,
                              RedisConnection::kMaxBufferedBytes,
                              RedisConnection::kMaxFormattedCommandBytes);
@@ -275,10 +259,9 @@ static void redisBufferedCapTests()
         }
     }
     CHECK(fullCount->load() >= 1);
-    // First rejected submission is the one past the buffered-task cap.
     CHECK(submitted == RedisConnection::kMaxBufferedTasks);
 }
-#endif // USE_REDIS
+#endif
 
 #if defined(USE_KAFKA)
 #include "../nosql_lib/kafka/src/KafkaImplCommon.h"
@@ -289,25 +272,20 @@ static void kafkaWatermarkTests()
     OffsetWatermark wm;
     wm.recordHandled("t", 0, 5);
     CHECK(wm.committedNext("t", 0) == std::optional<int64_t>(6));
-    // Gap at 6: a later success must not advance the commit point.
     wm.recordHandled("t", 0, 7);
     CHECK(wm.committedNext("t", 0) == std::optional<int64_t>(6));
     wm.recordHandled("t", 0, 6);
     CHECK(wm.committedNext("t", 0) == std::optional<int64_t>(8));
-    // Duplicates / already-covered offsets are no-ops.
     wm.recordHandled("t", 0, 6);
     wm.recordHandled("t", 0, 5);
     CHECK(wm.committedNext("t", 0) == std::optional<int64_t>(8));
-    // Partition isolation.
     CHECK(!wm.committedNext("t", 1).has_value());
     wm.recordHandled("t", 1, 100);
     CHECK(wm.committedNext("t", 1) == std::optional<int64_t>(101));
-    // Revoke/seek prune.
     wm.eraseTopicPartition("t", 0);
     CHECK(!wm.committedNext("t", 0).has_value());
     wm.recordHandled("t", 0, 3);
     CHECK(wm.committedNext("t", 0) == std::optional<int64_t>(4));
-    // Bounded ahead set: overflow successes are forgotten, not committed.
     OffsetWatermark wm2;
     wm2.recordHandled("t", 0, 0);
     const int64_t cap =
@@ -316,11 +294,11 @@ static void kafkaWatermarkTests()
     {
         wm2.recordHandled("t", 0, o);
     }
-    wm2.recordHandled("t", 0, 2 + cap); // dropped: ahead set is full
+    wm2.recordHandled("t", 0, 2 + cap);
     wm2.recordHandled("t", 0, 1);
     CHECK(wm2.committedNext("t", 0) == std::optional<int64_t>(2 + cap));
 }
-#endif // USE_KAFKA
+#endif
 
 static void configDefaultTests()
 {
@@ -331,7 +309,6 @@ static void configDefaultTests()
     CHECK(drogon::nosql::KafkaProducerConfig{}.maxInFlight == 0);
     CHECK(drogon::nosql::RedisClusterClient::Options{}
                   .slotsRefreshPeriodSeconds == 30.0);
-    // Phase-1 sane defaults (were 0 = hard-cap ceilings).
     CHECK(drogon::nosql::RedisClusterClient::Options{}
                   .maxPendingCommands == 10000);
     CHECK(drogon::nosql::RedisClusterClient::Options{}.maxQueuedBytes ==
@@ -410,7 +387,7 @@ class FakeRedisClient : public drogon::nosql::RedisClient
     {
     }
 };
-} // namespace
+}
 
 static void redisBatchArgvTests()
 {
@@ -508,7 +485,7 @@ static void redisBatchDeadlineAndTunablesTests()
     CHECK(fullCount->load() >= 1);
     CHECK(submitted == 5);
 }
-#endif // USE_REDIS
+#endif
 
 #if defined(USE_KAFKA)
 static void kafkaFlushAsyncTests()
@@ -528,7 +505,7 @@ static void kafkaFlushAsyncTests()
         CHECK(fut.get() == 0);
     }
 }
-#endif // USE_KAFKA
+#endif
 
 namespace
 {
@@ -633,12 +610,12 @@ class FakeMongoClient : public drogon::nosql::MongoClient
             rcb(drogon::nosql::MongoResult{});
     }
 };
-} // namespace
+}
 
 static void mongoFindStreamDefaultTests()
 {
     FakeMongoClient client;
-    client.setMaxInFlight(4); // base no-op default must be harmless
+    client.setMaxInFlight(4);
     std::vector<int64_t> rows;
     bool gotResult = false;
     client.findStream("db",
@@ -688,8 +665,6 @@ static void clusterSentinelLifecycleTests()
         client.reset();
     }
     {
-        // Watcher-disabled variant: lifecycle (thread absent) must also
-        // construct and destruct cleanly against a closed sentinel port.
         RedisSentinelClient::Options options;
         options.discoveryTimeoutSeconds = 0.2;
         options.rediscoveryPeriodSeconds = 0.05;
@@ -704,13 +679,10 @@ static void clusterSentinelLifecycleTests()
         client.reset();
     }
 }
-#endif // USE_REDIS
+#endif
 
 static void httpClientOverloadTests()
 {
-    // Saturate the shared executor, then verify a client reports overload
-    // through its exception callback instead of spawning a thread. This
-    // section must run last: it borrows every shared worker.
     auto &executor = drogon::nosql::sharedBoundedExecutor();
     std::atomic<bool> release{false};
     std::atomic<int> started{0};

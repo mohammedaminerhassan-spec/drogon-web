@@ -1,10 +1,3 @@
-// Batch B4-2 / M2 regression tests: MSG_ZEROCOPY serialization,
-// io_uring send ownership, and explicit-offset sendfile.
-//
-// Registration (parent owns CMake): build as its own executable with
-// -DPHASE_B42_M2_STANDALONE_MAIN, or link into an existing test
-// executable and call phaseB42M2TestsMain() from its main.
-// Returns 0 on success, 1 on any failed check.
 
 #include <ultrantor/net/EventLoop.h>
 #include <ultrantor/net/InetAddress.h>
@@ -55,7 +48,7 @@ std::string patternedBytes(size_t n, char base)
             static_cast<char>(static_cast<unsigned char>(base) + (i % 23)));
     return out;
 }
-} // namespace
+}
 
 #define CHECK_PHASE_B42_M2(cond) \
     reportCheck(static_cast<bool>(cond), #cond, __FILE__, __LINE__)
@@ -63,10 +56,6 @@ std::string patternedBytes(size_t n, char base)
 namespace
 {
 
-// The file node must deliver exactly the requested
-// [offset, offset+length) window across successive getData/retrieve
-// steps. sendfile (explicit offset) and the read()/TLS fallbacks all
-// depend on this accounting staying in sync.
 void fileBufferNodeOffsetTest(const std::string &path,
                               const std::string &content)
 {
@@ -76,8 +65,6 @@ void fileBufferNodeOffsetTest(const std::string &path,
         ultrantor::BufferNode::newFileBufferNode(path.c_str(), offset, length);
     CHECK_PHASE_B42_M2(node->available());
     CHECK_PHASE_B42_M2(node->remainingBytes() == length);
-    // B4-3: the cached next-send offset starts at the window offset
-    // and advances exactly by the retrieved amounts.
     CHECK_PHASE_B42_M2(node->currentOffset() == offset);
 
     long long consumed = 0;
@@ -96,7 +83,6 @@ void fileBufferNodeOffsetTest(const std::string &path,
             0);
         if (step == 0)
         {
-            // The default getSlices() must expose the same span.
             auto slices = node->getSlices();
             CHECK_PHASE_B42_M2(slices.size() == 1);
             if (slices.size() == 1)
@@ -125,13 +111,6 @@ void loopbackTransferTest(const std::string &path,
         fileContent.substr(static_cast<size_t>(kFileOffset),
                            static_cast<size_t>(kFileLength));
 
-    // Three chunks above the 64 KiB zerocopy/io_uring threshold. The
-    // server pauses reading briefly so the client write queue stays
-    // non-empty across several write-callback turns (the window in
-    // which a second zerocopy or io_uring submission of an already
-    // outstanding buffer used to be possible). End-to-end byte
-    // equality is the assertion: any duplicate, dropped, or
-    // reordered chunk breaks it.
     const std::string chunkA = patternedBytes(200 * 1024, 'a');
     const std::string chunkB = patternedBytes(200 * 1024, 'A');
     const std::string chunkC = patternedBytes(200 * 1024, '0');
@@ -203,7 +182,6 @@ void loopbackTransferTest(const std::string &path,
             loop.quit();
         });
     };
-    // Watchdog: a hang must fail the test, not stall CI forever.
     loop.runAfter(15.0, finishLoop);
     loop.runEvery(0.05, [&state, &finishLoop, &expectedFileSlice]() {
         if (state.clientReceived.size() >= expectedFileSlice.size())
@@ -218,8 +196,6 @@ void loopbackTransferTest(const std::string &path,
     CHECK_PHASE_B42_M2(state.clientReceived == expectedFileSlice);
 }
 
-// B4-3 SPEC-B/SPEC-C signatures must exist with the exact agreed
-// spellings (SSLContextPtr = std::shared_ptr<SSLContext>).
 void specSignatureTest()
 {
     using StartEncryption4 =
@@ -246,10 +222,6 @@ std::string concatSlices(const std::vector<ultrantor::IoSlice> &slices)
     return out;
 }
 
-// B4-3 slab-backed memory node: appends must never move bytes
-// already handed out (the anti-realloc invariant zerocopy and
-// io_uring submissions rely on), slices must reassemble byte-exact,
-// and pool reuse must reset cleanly.
 void memBufferNodeSlabTest()
 {
     auto node = ultrantor::BufferNode::newMemBufferNode();
@@ -269,8 +241,6 @@ void memBufferNodeSlabTest()
     CHECK_PHASE_B42_M2(node->remainingBytes() ==
                        static_cast<long long>(expected.size()));
     CHECK_PHASE_B42_M2(node->capacityBytes() >= expected.size());
-    // Size-class slabs (4/16/64 KiB) since Phase-1: capacity is a
-    // whole number of 4 KiB pages, not necessarily 64 KiB multiples.
     CHECK_PHASE_B42_M2(node->capacityBytes() % (4 * 1024) == 0);
 
     auto slices = node->getSlices();
@@ -278,10 +248,8 @@ void memBufferNodeSlabTest()
     for (const auto &slice : slices)
         CHECK_PHASE_B42_M2(slice.size <= 64 * 1024);
     CHECK_PHASE_B42_M2(concatSlices(slices) == expected);
-    // The first slab address must be unchanged by later appends.
     CHECK_PHASE_B42_M2(!slices.empty() && slices[0].data == firstSliceAddr);
 
-    // Single-span view is bounded by one slab and matches prefix.
     const char *data = nullptr;
     size_t len = 0;
     node->getData(data, len);
@@ -299,22 +267,17 @@ void memBufferNodeSlabTest()
     CHECK_PHASE_B42_M2(node->remainingBytes() == 0);
     CHECK_PHASE_B42_M2(node->getSlices().empty());
 
-    // Append after full consumption (cursor at chain end, no
-    // prepareForReuse in between) must re-anchor correctly.
     const std::string tail = patternedBytes(9000, 'q');
     node->append(tail.data(), tail.size());
     CHECK_PHASE_B42_M2(concatSlices(node->getSlices()) == tail);
     node->retrieve((std::numeric_limits<size_t>::max)());
 
-    // Pool-reuse reset path.
     node->prepareForReuse();
     const std::string again = patternedBytes(5000, 'x');
     node->append(again.data(), again.size());
     CHECK_PHASE_B42_M2(concatSlices(node->getSlices()) == again);
 }
 
-// B4-3 SPEC-C: sendv(const IoSlice*, count) consumes synchronously
-// in-loop (buffers may be reused immediately) and copies off-loop.
 void sendvPtrCountTest()
 {
     const std::string inLoopA = patternedBytes(70000, 'a');
@@ -363,14 +326,9 @@ void sendvPtrCountTest()
                     {bufC.data(), bufC.size()}};
                 conn->sendv(slices, 3);
                 state.inLoopSent = true;
-                // Synchronous consumption: clobbering the buffers
-                // right after the call must not affect the bytes
-                // already handed to the connection.
                 std::fill(bufA.begin(), bufA.end(), 'X');
                 std::fill(bufB.begin(), bufB.end(), 'X');
                 std::fill(bufC.begin(), bufC.end(), 'X');
-                // Off-loop sender: the slice storage dies as soon
-                // as this thread's sendv() returns.
                 offLoopThread = std::thread([conn, offLoop]() {
                     std::this_thread::sleep_for(std::chrono::milliseconds(600));
                     std::string buf = offLoop;
@@ -405,8 +363,6 @@ void sendvPtrCountTest()
     CHECK_PHASE_B42_M2(state.serverReceived == expected);
 }
 
-// B4-3 SPEC-D: a TcpConnection-backed AsyncStream reports queued
-// bytes while the peer is not reading, and drains to zero after.
 void asyncStreamPendingTest()
 {
     const std::string expected = patternedBytes(8 * 1024 * 1024, 'a');
@@ -491,15 +447,13 @@ std::string writeTempFile(const std::string &content)
     out.close();
     return path.string();
 }
-} // namespace
+}
 
 int phaseB42M2TestsMain()
 {
     g_checks = 0;
     g_failures = 0;
 #ifndef _WIN32
-    // Exercise the io_uring send path when the poller supports it;
-    // harmless no-op on builds/rings without it.
     ::setenv("ULTRANTOR_IO_URING_SEND_ZC", "1", 1);
 #endif
     const std::string content = patternedBytes(300 * 1024, 'a');

@@ -323,11 +323,6 @@ static bool isValidTrailerLine(std::string_view line)
     return true;
 }
 
-// Strips an optional ":port" suffix from a host/authority value
-// (bracket-aware for IPv6 literals) so "host", "host:80" and
-// "[::1]:443" compare on the hostname alone. An explicit port on one
-// side only is tolerated: the hostname is what matters for the
-// host-confusion cross-check.
 static std::string_view stripHostPort(std::string_view host)
 {
     if (host.empty())
@@ -372,12 +367,6 @@ bool HttpRequestParser::processRequestLine(const char *begin, const char *end)
         const char *slash = std::find(start, space, '/');
         if (slash != start && slash + 1 < space && *(slash + 1) == '/')
         {
-            // Absolute-form request target ("GET http://host/path").
-            // Capture the authority so the post-header stage can
-            // cross-check it against Host; previously it was silently
-            // discarded, which allowed proxy-chain host-confusion
-            // (the authority pointed at one host while Host/path named
-            // another). The authority is owned by the request.
             const char *authorityBegin = slash + 2;
             const char *authorityEnd = std::find(authorityBegin, space, '/');
             request_->setAbsoluteFormAuthority(
@@ -661,13 +650,6 @@ int HttpRequestParser::parseRequestInternal(MsgBuffer *buf)
                 {
                     return -k400BadRequest;
                 }
-                // Absolute-form cross-check: the retained authority must
-                // agree with the Host header (case-insensitive,
-                // port-tolerant). A mismatch is host-confusion (or a
-                // broken proxy chain): reject instead of routing by path
-                // while ignoring the authority the client addressed.
-                // With no Host header there is nothing to conflict
-                // with (HTTP/1.0 absolute-form), so it is allowed.
                 const std::string &authority =
                     request_->absoluteFormAuthority();
                 if (!authority.empty())

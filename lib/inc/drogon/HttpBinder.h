@@ -529,17 +529,6 @@ class HttpBinder : public HttpBinderBase
         }
         else if constexpr (sizeof...(Values) == Boundary)
         {
-            // No binder-level exactly-once guard here: delivery is
-            // already exactly-once downstream (CallbackParamPack's
-            // response_.started guard in HttpServer::handleResponse, and
-            // the pending->started guard on the WebSocket path). The old
-            // per-request make_shared<atomic<bool>> plus capturing-lambda
-            // re-wrap cost two heap allocations on every single request.
-            // The fallback copy below preserves the exception-path
-            // behavior for handlers that move the callback out before
-            // throwing; a handler invoking the callback more than once
-            // is absorbed by the downstream guard (logged, second
-            // response dropped).
             if constexpr (!isCoroutine)
             {
                 std::function<void(const HttpResponsePtr &)>
@@ -581,9 +570,6 @@ class HttpBinder : public HttpBinderBase
             else
             {
                 static_assert(!isStreamHandler);
-                // The coroutine's own `callback` parameter is never
-                // moved out by the body below (handlers receive copies),
-                // so the exception paths can use it directly.
                 [this](HttpRequestPtr req,
                        std::function<void(const HttpResponsePtr &)> callback,
                        Values &&...values) -> AsyncTask {

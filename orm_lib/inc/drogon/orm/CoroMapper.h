@@ -464,10 +464,6 @@ class CoroMapper : public Mapper<T>
                                      : nullptr;
                         (void)innerDeadlineGuard;
                         auto tmp = Mapper<T>(client);
-                        // Read back from the primary: with replicas
-                        // configured the read-back could otherwise hit a
-                        // lagging replica and return 0 rows
-                        // (UnexpectedRows) or stale state.
                         DbRouting::ScopedReadFromPrimary primaryGuard;
                         tmp.findByPrimaryKey(
                             newObj.getPrimaryKey(),
@@ -822,9 +818,6 @@ class CoroMapper : public Mapper<T>
                           "No primary key in the table!");
             if (!criteria)
             {
-                // An empty Criteria would produce "DELETE FROM t" with no
-                // WHERE clause: an accidental full-table delete. Require
-                // an explicit condition instead.
                 errCallback(std::make_exception_ptr(UsageError(
                     "deleteBy() requires a non-empty Criteria; an empty "
                     "Criteria would delete every row of '" +

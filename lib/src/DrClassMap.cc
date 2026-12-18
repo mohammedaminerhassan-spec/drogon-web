@@ -31,8 +31,6 @@ static std::shared_mutex &getRegistryMutex()
 }
 
 using FactoryPair = std::pair<DrAllocFunc, DrSharedAllocFunc>;
-// Copies the factory pair under a shared lock so callers can invoke
-// it after releasing the lock (factories may register classes).
 static FactoryPair findFactories(
     const std::unordered_map<std::string, FactoryPair> &map,
     const std::string &className)
@@ -90,11 +88,6 @@ const std::shared_ptr<DrObjectBase> &DrClassMap::getSingleInstance(
             return iter->second;
     }
     auto factories = internal::findFactories(getMap(), className);
-    // Create inside the singleton lock so concurrent first callers
-    // cannot construct (and leak) duplicate instances. Factories are
-    // plain make_shared<T>() allocations; a factory recursively
-    // requesting a singleton would deadlock here, as it would have
-    // recursed forever before.
     std::lock_guard<std::mutex> lock(mtx);
     auto iter = singleInstanceMap.find(className);
     if (iter != singleInstanceMap.end())

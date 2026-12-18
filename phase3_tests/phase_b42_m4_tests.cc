@@ -37,10 +37,6 @@ namespace
 {
 constexpr uint16_t kPort = 18242;
 
-// Loopback test-server clients: the Phase-1 strict SSRF default
-// blocks loopback/private destinations, so tests opt into the old
-// tiered policy (metadata/link-local still blocked; the redir-ssrf
-// section still exercises BadServerAddress on the redirect hop).
 HttpClientPtr newLoopbackClient(const std::string &url,
                                 ultrantor::EventLoop *loop)
 {
@@ -239,8 +235,6 @@ void networkTests()
            std::function<void(const HttpResponsePtr &)> &&cb) {
             auto resp = HttpResponse::newHttpResponse(k200OK,
                                                       CT_TEXT_PLAIN);
-            // The Cookie header is parsed into the cookies map, never
-            // stored as a regular header (getHeader("cookie") is empty).
             std::string body;
             for (const auto &kv : req->getCookies())
             {
@@ -382,9 +376,6 @@ void networkTests()
             auto resp = HttpResponse::newAsyncStreamResponse(
                 [](ResponseStreamPtr stream) {
                     stream->send(std::string_view{"chunk1"});
-                    // ResponseStreamPtr is unique_ptr (move-only) and
-                    // cannot be captured into the std::function timer
-                    // callback; hold it in a shared_ptr holder instead.
                     auto holder = std::make_shared<ResponseStreamPtr>(
                         std::move(stream));
                     app().getLoop()->runAfter(
@@ -413,8 +404,6 @@ void networkTests()
         client->setConnectTimeout(0);
         CHECK(client->connectTimeout() == 0);
 
-        // 5s request timeout (was 0.5s): the first request after
-        // connect can exceed 0.5s on a loaded ASan runner.
         const auto outcome = doGet(client, "/m4/hello", 5.0, 5.0);
         CHECK(outcome.completed);
         CHECK(outcome.result == ReqResult::Ok);
@@ -756,9 +745,6 @@ void networkTests()
         const auto third = doGet(client, "/m4/hello", 5.0, 10.0);
         CHECK(third.completed);
         CHECK(third.calls == 1);
-        // Exact failure classification of a TLS handshake against a
-        // plain-HTTP port may vary after config changes; the cache
-        // invalidation contract is failure-class equivalence.
         CHECK(third.result != ReqResult::Ok);
         sleepMs(200);
         CHECK(client->outstandingRequests() == 0);
@@ -786,7 +772,7 @@ void networkTests()
     if (thread.joinable())
         thread.join();
 }
-}  // namespace
+}
 
 int main()
 {

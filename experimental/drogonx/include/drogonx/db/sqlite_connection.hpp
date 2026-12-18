@@ -26,8 +26,6 @@ private:
 
 enum class SqliteStep { row, done };
 
-// Move-only prepared statement. Text/blob column views are borrowed from SQLite
-// and remain valid only until the next step/reset/finalize on this statement.
 class SqliteStatement final {
 public:
     SqliteStatement() = default;
@@ -137,8 +135,6 @@ private:
     sqlite3_stmt *statement_{nullptr};
 };
 
-// One connection should be leased to one request/thread at a time. NOMUTEX is
-// intentional: cross-thread use of the same connection is outside this contract.
 class SqliteConnection final {
 public:
     explicit SqliteConnection(std::string_view filename,
@@ -230,5 +226,5 @@ private:
     sqlite3 *database_{nullptr};
 };
 
-} // namespace drogonx::db
-#endif // DROGONX_HAS_SQLITE3
+}
+#endif

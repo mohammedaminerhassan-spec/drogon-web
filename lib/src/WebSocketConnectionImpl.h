@@ -39,9 +39,6 @@ class WebSocketMessageParser
     }
 
   private:
-    // Decompresses message_ (compressed form) in place into message_.
-    // The parser runs on a single loop thread per connection, so the
-    // reused inflate stream needs no locking.
     bool decompressMessage(size_t maxOutput);
 
     std::string message_;
@@ -135,32 +132,14 @@ class WebSocketConnectionImpl final
     size_t pingCountInWindow_{0};
     std::chrono::steady_clock::time_point pingWindowStart_{};
     std::optional<std::chrono::steady_clock::time_point> awaitingPongSince_;
-    // Masking-key pool for client sends, guarded by maskMutex_. The
-    // previous spin-flag scheme fell back to one
-    // secureRandomBytes() syscall per contended message; batching
-    // under a mutex amortizes one syscall over the whole pool.
     std::mutex maskMutex_;
     std::vector<uint32_t> masks_;
     static constexpr size_t kMinCompressSize = 64;
     bool permessageDeflate_{false};
-    // Reused across messages instead of deflateInit2/deflateEnd per
-    // message. send() is callable from any thread, hence the mutex;
-    // it is held only for the duration of one compression.
     std::mutex deflateMutex_;
-    // Reused deflate output scratch, accessed only under
-    // deflateMutex_. Its capacity is grown to deflateBound() once
-    // and its size is kept equal to capacity, so per-message
-    // compression never memsets a fresh worst-case buffer.
     std::string deflateScratch_;
     z_stream deflateStream_{};
     bool deflateStreamReady_{false};
-    // Reused masked-payload scratch for large client frames sent
-    // through sendv gather. Recursive because the transport invokes
-    // its high-water callback inline during send (after slices are
-    // copied); a reentrant send must not deadlock on this lock.
-    // Its size is kept equal to its capacity (grown once, like
-    // deflateScratch_) so steady-state sends never pay a
-    // value-initializing resize() memset before masking.
     std::recursive_mutex maskedScratchMutex_;
     std::string maskedScratch_;
 

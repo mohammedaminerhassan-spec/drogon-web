@@ -29,8 +29,6 @@ class CallbackEntry
 
     ~CallbackEntry()
     {
-        // Guard: an empty registered std::function would throw
-        // std::bad_function_call from a destructor (terminate).
         if (cb_)
             cb_();
     }

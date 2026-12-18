@@ -12,16 +12,6 @@ namespace drogon
 {
 namespace nosql
 {
-// Exponential reconnect backoff with jitter for the built-in Redis clients.
-// The previous fixed 2.0s reconnect delay turned a down server plus many
-// connections into a constant retry storm (every connection retrying in
-// lockstep, forever). The schedule below doubles per consecutive failed
-// attempt, caps at kReconnectMaxDelaySeconds, and applies +/-25% jitter so
-// retries desynchronize.
-//
-// reconnectBackoffSeconds() is pure (deterministic for a given
-// (attempt, jitter) pair) so it is unit-testable; nextReconnectBackoffSeconds()
-// supplies the jitter from a thread-local RNG.
 inline constexpr double kReconnectBaseDelaySeconds = 2.0;
 inline constexpr double kReconnectMaxDelaySeconds = 60.0;
 inline constexpr int kReconnectMaxBackoffExponent = 5;
@@ -50,7 +40,6 @@ inline double reconnectBackoffSeconds(int attempt, double jitter) noexcept
     {
         jitter = 1.0;
     }
-    // Jitter window [0.75, 1.25] around the scheduled delay.
     return delay * (0.75 + 0.5 * jitter);
 }
 

@@ -118,7 +118,6 @@ void binderFloatTests()
     CHECK(fake.capturedTexts.size() == 3);
     if (fake.capturedTexts.size() == 3)
     {
-        // The old "%f" formatting rendered 1e-7f as "0.000000".
         CHECK(std::strtof(fake.capturedTexts[0].c_str(), nullptr) == 1e-7f);
         CHECK(std::strtof(fake.capturedTexts[1].c_str(), nullptr) == 0.1f);
         CHECK(std::strtod(fake.capturedTexts[2].c_str(), nullptr) == 0.1);
@@ -143,8 +142,6 @@ void binderArenaTests()
     CHECK(fake.capturedPtrs.size() == 202);
     if (fake.capturedTexts.size() == 202)
     {
-        // The first arena allocation must stay valid and unchanged after
-        // later allocations forced chunk growth (100000-byte param).
         CHECK(fake.capturedTexts[0] == "first-param");
         CHECK(fake.capturedTexts[1] == std::string(100000, 'x'));
         CHECK(fake.capturedTexts[2] == "p0");
@@ -385,12 +382,6 @@ struct M7TestModel
     using PrimaryKeyType = int;
     inline static const std::string primaryKeyName{"id"};
     inline static const std::string tableName{"tm3"};
-    // Mapper.h mentions T::primaryKeyName only in unevaluated contexts
-    // (decltype default template arguments), so nothing odr-uses the
-    // member (which tripped -Wunneeded-internal-declaration). This
-    // accessor odr-uses it; as an implicitly-inline member function it
-    // never warns as unused, and returning a reference avoids the gcc
-    // -Waddress "address will never be NULL" that an address-of hits.
     static const std::string &primaryKeyNameRef()
     {
         return primaryKeyName;
@@ -478,13 +469,10 @@ void transQueueBoundTests()
                 }
             });
     }
-    // The 10001st waiter is rejected synchronously with nullptr; the
-    // first 10000 are still queued behind the held transaction.
     CHECK(state->nulls.load() == 1);
     CHECK(state->total.load() == 1);
     held->rollback();
     held.reset();
-    // Drain: queued waiters fire (and discard) their transactions.
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds{30};
     while (state->total.load() < 10001 &&
@@ -513,7 +501,7 @@ void managerConfigTests()
 }
 #endif
 
-}  // namespace
+}
 
 int main()
 {

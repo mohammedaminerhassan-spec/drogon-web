@@ -33,10 +33,6 @@ std::vector<std::string_view> splitPath(std::string_view path)
     return segments;
 }
 
-// Builds compiledConditionPaths for a policy about to be published
-// (parse/load/reload) or copied. The string_views point into this
-// policy object's AbacCondition::path strings; callers must
-// compile after any mutation of rules/paths and before sharing.
 void compileAbacPolicyPaths(AbacPolicy &policy)
 {
     policy.compiledConditionPaths.clear();
@@ -317,8 +313,6 @@ bool ruleMatches(
     for (std::size_t i = 0; i < rule.conditions.size(); ++i)
     {
         const AbacCondition &condition = rule.conditions[i];
-        // Fallback for never-compiled policies: split per request
-        // (allocation confined to this condition's scope).
         const std::vector<std::string_view> fallback;
         const std::vector<std::string_view> &segments =
             useCompiled ? (*compiledSegments)[i]
@@ -391,7 +385,6 @@ AbacDecision deniedDecision(std::string reason)
 AbacPolicy::AbacPolicy(const AbacPolicy &other)
     : version(other.version), combining(other.combining), rules(other.rules)
 {
-    // Rebuild views against this object's own path strings.
     compileAbacPolicyPaths(*this);
 }
 
@@ -469,9 +462,6 @@ AbacDecision evaluateAbacPolicy(const AbacPolicy &policy,
     try
     {
         AbacDecision decision;
-        // Precompiled segments are used only when they line up
-        // exactly with the rules (published policies); otherwise
-        // ruleMatches falls back to per-request splitting.
         const bool hasCompiled =
             policy.compiledConditionPaths.size() == policy.rules.size();
         auto compiledFor = [&policy, hasCompiled](

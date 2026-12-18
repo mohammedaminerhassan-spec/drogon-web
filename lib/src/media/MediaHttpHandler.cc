@@ -279,8 +279,6 @@ void handleSegment(
     const bool isHead = req->method() == HttpMethod::Head;
     if (isHead)
     {
-        // HEAD keeps the buffered shape (body is discarded for HEAD
-        // by the server; avoids a chunked terminator on HEAD).
         if (rangeResult == SingleRangeResult::Ok)
         {
             response = HttpResponse::newHttpResponse(
@@ -296,8 +294,6 @@ void handleSegment(
     }
     else
     {
-        // Zero-copy GET: stream a view into the segment's shared
-        // string instead of copying the whole segment into a body.
         auto segmentData = segment->data;
         const std::size_t offset =
             rangeResult == SingleRangeResult::Ok ? range.offset : 0;
@@ -601,9 +597,6 @@ void pollLiveStream(const std::shared_ptr<LiveStreamState> &state)
     std::size_t sentSegments = 0;
     while (sentSegments < maxSegments)
     {
-        // Backpressure: do not queue more into the stream than the
-        // subscriber cap. Segments are committed below only after
-        // they were actually queued, so a gated tick loses nothing.
         if (subscriberCap > 0 &&
             state->stream->pendingBytes() >= subscriberCap)
         {
@@ -822,8 +815,6 @@ MediaCongestionController::tryAdmit(MediaPriority priority,
     activeByPriority_[priorityIndex(priority)].value.fetch_add(
         1, std::memory_order_acq_rel);
     admitted_.value.fetch_add(1, std::memory_order_relaxed);
-    // Requires the controller to be shared-owned (the normal case:
-    // enable_shared_from_this is part of the class contract).
     token.controller_ = shared_from_this();
     token.priority_ = priority;
     token.reservedBytes_ = reserveBytes;

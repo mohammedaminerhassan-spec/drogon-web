@@ -228,9 +228,6 @@ class PgConnection : public DbConnection,
     std::shared_ptr<PGconn> connectionPtr_;
     ultrantor::Channel channel_;
     bool isPreparingStatement_{false};
-    // Set when the current execution already paid for one transparent
-    // re-PREPARE after SQLSTATE 26000 (prepared statement lost server
-    // side); a second 26000 is surfaced to the user instead of looping.
     bool retriedMissingStatement_{false};
     size_t preparedStatementsID_{0};
 

@@ -59,9 +59,6 @@ class DROGON_EXPORT RedisResult
 using RedisResultCallback = std::function<void(const RedisResult &)>;
 using RedisMessageCallback =
     std::function<void(const std::string &channel, const std::string &message)>;
-// Per-index callbacks for RedisClient::execCommandsBatch. The index is the
-// command position in the submitted batch (0-based), delivered in
-// submission order on every supported execution path.
 using RedisBatchResultCallback =
     std::function<void(size_t index, const RedisResult &result)>;
 using RedisBatchExceptionCallback =

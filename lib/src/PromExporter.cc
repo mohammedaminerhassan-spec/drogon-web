@@ -155,9 +155,6 @@ void PromExporter::initAndStart(const JsonValue &config)
 
 static void appendEscapedPromValue(std::string &out, std::string_view value)
 {
-    // Prometheus exposition escaping for label values and HELP text:
-    // backslash, double-quote and newline must not break the format
-    // (an unescaped quote/newline in a label value injects fake series).
     for (const char ch : value)
     {
         if (ch == '\\')
@@ -228,9 +225,6 @@ static std::string exportCollector(
 
 std::string PromExporter::exportMetrics()
 {
-    // Snapshot collectors under the lock, then collect+render unlocked:
-    // holding mutex_ across user collect() calls would block
-    // registerCollector/getCollector for the whole scrape duration.
     std::vector<std::shared_ptr<CollectorBase>> snapshot;
     {
         std::lock_guard<std::mutex> guard(mutex_);

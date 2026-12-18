@@ -246,9 +246,6 @@ std::string_view MultipartStreamParser::Buffer::view() const
 
 void MultipartStreamParser::Buffer::append(const char *data, size_t length)
 {
-    // Invariant maintained here: when capacity() > 0 the string size
-    // equals capacity(), so writes through data() stay in bounds.
-    // clear() is the only place that shrinks size below capacity.
     if (buffer_.size() < buffer_.capacity())
         buffer_.resize(buffer_.capacity());
     const size_t remainSize = size();
@@ -256,10 +253,6 @@ void MultipartStreamParser::Buffer::append(const char *data, size_t length)
     {
         if (remainSize + length <= buffer_.capacity())
         {
-            // Tail room exhausted but the live range fits: compact
-            // in place. Compaction happens only here (when the
-            // head has advanced far enough that the tail hit the
-            // end), not on every append.
             if (remainSize > 0 && bufHead_ > 0)
                 std::memmove(buffer_.data(),
                              buffer_.data() + bufHead_,
@@ -267,9 +260,6 @@ void MultipartStreamParser::Buffer::append(const char *data, size_t length)
         }
         else
         {
-            // Doubling growth instead of exact-fit resize per
-            // append (which realloc-copied the live range on
-            // every incrementally growing line).
             size_t newCapacity = buffer_.capacity() != 0
                                      ? buffer_.capacity() * 2
                                      : remainSize + length;

@@ -166,13 +166,6 @@ struct ULTRANTOR_EXPORT HttpResponseView
     std::string_view findHeader(std::string_view name) const noexcept;
 };
 
-/**
- * @brief Zero-allocation HTTP/1.x request parser modeled on Seastar's strict
- *        RFC 9110/9112 state machine with anti-smuggling & DoS protections.
- *
- * Views inside HttpRequestView point directly into the input MsgBuffer until
- * the caller calls buffer->retrieve(consumedBytes).
- */
 class ULTRANTOR_EXPORT HttpRequestParser
 {
   public:
@@ -195,9 +188,6 @@ class ULTRANTOR_EXPORT HttpRequestParser
     std::string chunkDecoded_;
 };
 
-/**
- * @brief Zero-allocation HTTP/1.x response parser for Ulultrantor HttpClient.
- */
 class ULTRANTOR_EXPORT HttpResponseParser
 {
   public:
@@ -224,5 +214,5 @@ class ULTRANTOR_EXPORT HttpResponseParser
 ULTRANTOR_EXPORT bool iequalsAscii(std::string_view a,
                                  std::string_view b) noexcept;
 
-}  // namespace http
-}  // namespace ultrantor
+}
+}

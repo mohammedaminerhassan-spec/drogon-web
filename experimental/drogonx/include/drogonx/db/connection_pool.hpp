@@ -10,9 +10,6 @@
 #include <vector>
 
 namespace drogonx::db {
-// Bounded blocking pool. A mutex/CV is intentional: database operations may
-// block, so the pool does not advertise itself as lock-free. Leases keep shared
-// state alive if the pool owner closes while a connection is still checked out.
 template <typename Connection>
 class ConnectionPool final {
     struct State {
@@ -113,4 +110,4 @@ public:
 private:
     std::shared_ptr<State> state_;
 };
-} // namespace drogonx::db
+}

@@ -15,8 +15,6 @@ static HttpResponsePtr makeAdviceErrorResponse()
                                          CT_TEXT_HTML);
 }
 
-// Observer-style advices must never break request processing: log the
-// failure and continue with the remaining advices.
 template <typename Fn>
 static void runObserver(Fn &&fn, const char *adviceName)
 {
@@ -55,7 +53,6 @@ bool AopAdvice::passNewConnectionAdvices(
         }
         catch (const std::exception &e)
         {
-            // Fail closed: a throwing gate advice must not admit peers.
             LOG_ERROR << "Exception in new-connection advice: " << e.what();
             return false;
         }
@@ -237,8 +234,6 @@ static void doAdviceChain(
                     auto ioLoop = req->getLoop();
                     if (ioLoop && !ioLoop->isInLoopThread())
                     {
-                        // Own the chain for the queued continuation;
-                        // the copy only happens on this off-loop hop.
                         auto adviceChainCopy = std::make_shared<
                             const std::vector<std::function<void(
                                 const HttpRequestPtr &,

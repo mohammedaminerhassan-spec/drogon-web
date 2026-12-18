@@ -28,7 +28,7 @@ bool route_handler(void *, const Router::Request &,
     return true;
 }
 
-} // namespace
+}
 
 int main() {
     static_assert(sizeof(ServerGroup) > 0);

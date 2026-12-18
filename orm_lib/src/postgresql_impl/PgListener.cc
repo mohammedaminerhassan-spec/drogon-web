@@ -97,10 +97,6 @@ void PgListener::onMessage(const std::string &channel,
     {
         return;
     }
-    // Iterate over a copy: a callback may call listen()/unlisten() on the
-    // same channel, which erases the map entry or reallocates the callback
-    // vector while we iterate (iterator-invalidation UAF). Delivery uses
-    // the callback set as of message arrival.
     std::vector<MessageCallback> callbacks;
     try
     {
@@ -169,7 +165,7 @@ void PgListener::listenInLoop(const std::string &channel,
             {},
             {},
             {},
-            [listen, channel, sql](const Result &/*r*/) {
+            [listen, channel, sql](const Result & ) {
                 if (listen)
                 {
                     LOG_TRACE << "Listen channel " << channel;

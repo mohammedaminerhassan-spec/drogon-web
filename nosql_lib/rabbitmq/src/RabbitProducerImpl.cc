@@ -37,11 +37,6 @@ RabbitProducerImpl::RabbitProducerImpl(const RabbitProducerConfig &config)
     }
     if (config.mandatory && !config.publisherConfirms)
     {
-        // basic.return carries no sequence number, so an unroutable return
-        // cannot be attributed to a specific publish; without confirms the
-        // result callback already fired (returned=false) when the publish
-        // was written, before any return can arrive. Unroutable messages
-        // therefore report success (returned=false) in this mode.
         LOG_WARN << "rabbitmq producer: mandatory=true without "
                     "publisherConfirms: basic.return cannot be attributed "
                     "to a specific publish and unroutable messages report "
@@ -252,25 +247,11 @@ bool RabbitProducerImpl::ioTick()
     }
     if (alive && queueEmpty && pending_.empty() && !closeRequested)
     {
-        // Publish-only mode (confirms and mandatory both off):
-        // pollConfirmFrame() never reads in this mode, and librabbitmq
-        // exchanges AMQP heartbeat frames only from inside its frame-wait
-        // path — so without this the broker silently kills the idle
-        // connection after 2x heartbeatSeconds. A zero-timeout frame wait
-        // per tick sends our heartbeat when due, consumes the broker's,
-        // and surfaces broker-side closes without adding publish latency
-        // (it never blocks; new jobs still wake the cv below). Busy
-        // publishers keep the connection alive through publish traffic;
-        // a dead broker is then caught by amqp_basic_publish's own
-        // heartbeat check on the next write.
         if (!config_.publisherConfirms && !config_.mandatory)
         {
             const bool idleAlive = pollIdleHeartbeat();
             if (!idleAlive)
             {
-                // markConnectionLost() already ran: either reconnecting_
-                // is set (stay alive; the next tick reconnects) or dead_
-                // is set (terminal: let ioTick exit).
                 if (!reconnecting_.load(std::memory_order_relaxed))
                 {
                     return false;
@@ -535,18 +516,8 @@ bool RabbitProducerImpl::pollIdleHeartbeat()
     }
     if (config_.connection.heartbeatSeconds <= 0)
     {
-        // Heartbeats disabled: nothing to maintain. Broker-side closes in
-        // this mode are still caught on the next publish (existing
-        // behavior); do not poll (a zero-heartbeat connection would also
-        // make rabbitmq-c emit a heartbeat frame per frame-wait).
         return true;
     }
-    // Zero-timeout frame wait: wait_frame_inner sends our heartbeat when
-    // next_send_heartbeat is due, consumes HEARTBEAT frames internally,
-    // and returns immediately otherwise (AMQP_STATUS_TIMEOUT). A dead
-    // broker surfaces as AMQP_STATUS_HEARTBEAT_TIMEOUT (nothing received
-    // for 2x heartbeatSeconds; rabbitmq-c force-closes the socket) or
-    // AMQP_STATUS_CONNECTION_CLOSED (EOF).
     struct timeval zeroTv;
     zeroTv.tv_sec = 0;
     zeroTv.tv_usec = 0;
@@ -590,10 +561,6 @@ bool RabbitProducerImpl::pollIdleHeartbeat()
         failAllPending(error);
         return false;
     }
-    // Any other frame on a silent publish channel is unexpected but
-    // harmless (basic.return cannot arrive with mandatory off; ack/nack
-    // cannot arrive with confirms off). Heartbeat frames never reach here
-    // (consumed inside the wait).
     return true;
 }
 

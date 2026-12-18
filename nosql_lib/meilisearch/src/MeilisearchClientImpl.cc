@@ -17,9 +17,6 @@ namespace nosql
 namespace
 {
 constexpr size_t kMaxErrorExcerpt = 512;
-// Payload byte estimate for BoundedExecutor byte admission. Estimate
-// only: ~64 bytes per JsonValue node plus string/key bytes, explicit
-// stack (no recursion), saturated above the executor limit.
 size_t estimateJsonPayloadBytes(const JsonValue &value)
 {
     constexpr size_t kSaturation = 256 * 1024 * 1024;

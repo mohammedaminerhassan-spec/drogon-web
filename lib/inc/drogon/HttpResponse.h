@@ -69,10 +69,6 @@ class DROGON_EXPORT ResponseStream
         return raw_;
     }
 
-    // Queued bytes backing the underlying stream (AsyncStream
-    // pendingBytes passthrough). 0 means either an empty queue or a
-    // stream that cannot report one; 0 alone must not be treated as
-    // proof that the queue is empty.
     std::size_t pendingBytes() const
     {
         return asyncStream_ ? asyncStream_->pendingBytes() : 0;
@@ -231,8 +227,6 @@ class DROGON_EXPORT HttpResponse
     void setBody(const char (&body)[N])
     {
         assert(strnlen(body, N) == N - 1);
-        // Owning copy: a view body would dangle if the caller buffer
-        // dies before the (possibly asynchronous) send.
         setBody(std::string(body, static_cast<size_t>(N - 1)));
     }
     std::string_view body() const
@@ -329,10 +323,6 @@ class DROGON_EXPORT HttpResponse
         ContentType type = CT_NONE,
         const std::string &typeString = "",
         const HttpRequestPtr &req = HttpRequestPtr());
-    // Known-size variant for callers that already fstat()ed the fd
-    // (e.g. pinned-openat static serving): fileSize is trusted as the
-    // size of the regular file behind fd, saving a second fstat().
-    // Ownership of fd transfers to the response exactly as above.
     static HttpResponsePtr newFileResponseFromFd(
         int fd,
         size_t fileSize,

@@ -1,9 +1,3 @@
-// Phase UB-14 (NoSQL/Redis) tests: reconnect backoff schedule, reply-size
-// guard fast-path equivalence, execCommandSync loop-thread guard + bounded
-// wait, and the cluster/sentinel pending-queue byte budgets.
-//
-// No live servers: server-dependent sections use closed loopback ports and
-// the same USE_REDIS guard the library build defines (phase_b42_m8 pattern).
 
 #include "../nosql_lib/redis/src/RedisReconnectBackoff.h"
 
@@ -52,31 +46,21 @@ static bool waitFor(Pred &&pred, int timeoutMs)
     return pred();
 }
 
-// ---------------------------------------------------------------------------
-// Finding 16: exponential reconnect backoff with jitter (bounded).
-// ---------------------------------------------------------------------------
 static void reconnectBackoffTests()
 {
     using drogon::nosql::reconnectBackoffSeconds;
     using drogon::nosql::kReconnectBaseDelaySeconds;
     using drogon::nosql::kReconnectMaxDelaySeconds;
 
-    // Pure schedule at the jitter midpoint (factor 1.0): doubling per
-    // attempt, capped.
     CHECK(reconnectBackoffSeconds(0, 0.5) == kReconnectBaseDelaySeconds);
     CHECK(reconnectBackoffSeconds(1, 0.5) == 4.0);
     CHECK(reconnectBackoffSeconds(2, 0.5) == 8.0);
     CHECK(reconnectBackoffSeconds(3, 0.5) == 16.0);
     CHECK(reconnectBackoffSeconds(4, 0.5) == 32.0);
-    // 2 * 2^5 = 64 > cap -> capped at 60.
     CHECK(reconnectBackoffSeconds(5, 0.5) == kReconnectMaxDelaySeconds);
-    // Exponent clamps: beyond the cap attempt is indistinguishable.
     CHECK(reconnectBackoffSeconds(6, 0.5) == kReconnectMaxDelaySeconds);
     CHECK(reconnectBackoffSeconds(1000, 0.5) == kReconnectMaxDelaySeconds);
-    // Negative attempts behave as 0.
     CHECK(reconnectBackoffSeconds(-5, 0.5) == kReconnectBaseDelaySeconds);
-    // Jitter window [0.75, 1.25] around the scheduled delay; out-of-range
-    // jitter clamps into it.
     CHECK(reconnectBackoffSeconds(0, 0.0) == 1.5);
     CHECK(reconnectBackoffSeconds(0, 1.0) == 2.5);
     CHECK(reconnectBackoffSeconds(0, -3.0) == 1.5);
@@ -90,7 +74,6 @@ static void reconnectBackoffTests()
         CHECK(lo >= 1.5 - 1e-9);
         CHECK(hi <= kReconnectMaxDelaySeconds * 1.25 + 1e-9);
     }
-    // The jittered variant stays inside the pure window.
     for (int attempt = 0; attempt <= 8; ++attempt)
     {
         const double v = drogon::nosql::nextReconnectBackoffSeconds(attempt);
@@ -99,9 +82,6 @@ static void reconnectBackoffTests()
     }
 }
 
-// ---------------------------------------------------------------------------
-// Config defaults introduced by this phase.
-// ---------------------------------------------------------------------------
 static void configDefaultTests()
 {
     CHECK(drogon::nosql::RedisClient::kDefaultSyncWaitSeconds == 30.0);
@@ -114,18 +94,12 @@ static void configDefaultTests()
 #include <drogon/nosql/RedisSentinelClient.h>
 #include <hiredis/hiredis.h>
 
-// ---------------------------------------------------------------------------
-// Finding 19: reply-size guard scalar fast path — equivalence with the
-// pre-fast-path traversal semantics for scalar and nested replies.
-// ---------------------------------------------------------------------------
 static void replyWithinLimitsTests()
 {
     using drogon::nosql::RedisConnection;
 
-    // Null reply.
     CHECK(RedisConnection::replyWithinLimits(nullptr));
 
-    // Scalars take the fast path: no stack, same acceptance as before.
     {
         redisReply scalar{};
         scalar.type = REDIS_REPLY_STRING;
@@ -151,18 +125,15 @@ static void replyWithinLimitsTests()
         nil.type = REDIS_REPLY_NIL;
         CHECK(RedisConnection::replyWithinLimits(&nil));
     }
-    // Oversize scalar string: the byte bound still rejects on the fast
-    // path (len is checked before any content read; no allocation here).
     {
         static const char kOneByte = 'x';
         redisReply big{};
         big.type = REDIS_REPLY_STRING;
         big.str = const_cast<char *>(&kOneByte);
-        big.len = 600u * 1024u * 1024u; // > 512 MiB cap
+        big.len = 600u * 1024u * 1024u;
         CHECK(!RedisConnection::replyWithinLimits(&big));
     }
 
-    // Empty array: aggregate path, no children.
     {
         redisReply empty{};
         empty.type = REDIS_REPLY_ARRAY;
@@ -171,7 +142,6 @@ static void replyWithinLimitsTests()
         CHECK(RedisConnection::replyWithinLimits(&empty));
     }
 
-    // Small nested array: accepted (aggregate path walks children).
     {
         redisReply child{};
         child.type = REDIS_REPLY_STRING;
@@ -193,8 +163,6 @@ static void replyWithinLimitsTests()
         CHECK(RedisConnection::replyWithinLimits(&array));
     }
 
-    // Depth bounds: 120-deep chain accepted, 130-deep chain rejected
-    // (kMaxReplyDepth = 128; the guard trips past it).
     auto buildChain = [](int depth) {
         auto nodes = std::make_unique<redisReply[]>(depth);
         auto ptrs = std::make_unique<redisReply *[]>(depth);
@@ -223,7 +191,6 @@ static void replyWithinLimitsTests()
         CHECK(!RedisConnection::replyWithinLimits(deep.second[0]));
     }
 
-    // Repeated/interleaved calls (thread-local stack reuse) stay stable.
     {
         auto chain = buildChain(130);
         redisReply scalar{};
@@ -237,9 +204,6 @@ static void replyWithinLimitsTests()
     }
 }
 
-// ---------------------------------------------------------------------------
-// Finding 10: execCommandSync loop-thread guard + bounded wait.
-// ---------------------------------------------------------------------------
 namespace
 {
 class FakeSyncRedisClient : public drogon::nosql::RedisClient
@@ -254,9 +218,6 @@ class FakeSyncRedisClient : public drogon::nosql::RedisClient
                           std::string,
                           ...) noexcept override
     {
-        // Synchronous +OK reply for every command (the tests only need a
-        // well-behaved fast responder; the bounded-wait timeout path is
-        // covered by the kDefaultSyncWaitSeconds constant check).
         reply_.type = REDIS_REPLY_STATUS;
         reply_.str = const_cast<char *>("OK");
         reply_.len = 2;
@@ -298,18 +259,15 @@ class FakeSyncRedisClient : public drogon::nosql::RedisClient
     double timeoutSeconds_{-1.0};
     redisReply reply_{};
 };
-} // namespace
+}
 
 static void execCommandSyncGuardTests()
 {
     using namespace drogon::nosql;
 
-    // Default: no timeout configured.
     FakeSyncRedisClient noTimeout(-1.0);
     CHECK(noTimeout.commandTimeoutSeconds() <= 0.0);
 
-    // (a) On an event-loop thread without timeout/deadline: the guard
-    // throws instead of blocking the loop forever.
     ultrantor::EventLoopThread elt{"ub14-sync-guard"};
     elt.run();
     {
@@ -338,8 +296,6 @@ static void execCommandSyncGuardTests()
         CHECK(fut.get() == 1);
     }
 
-    // (b) On an event-loop thread WITH a configured timeout: allowed, and
-    // the synchronous reply path works.
     FakeSyncRedisClient withTimeout(0.5);
     {
         std::promise<int> prom;
@@ -362,7 +318,6 @@ static void execCommandSyncGuardTests()
         CHECK(fut.get() == 1);
     }
 
-    // (c) Off the loop thread: the normal path works (fake replies inline).
     {
         const std::string value = noTimeout.execCommandSync(
             [](const RedisResult &r) { return r.asString(); },
@@ -370,8 +325,6 @@ static void execCommandSyncGuardTests()
         CHECK(value == "OK");
     }
 
-    // (d) Deadline overload on the loop thread is allowed (bounded by the
-    // deadline): the fake replies inline, so it completes.
     {
         std::promise<int> prom;
         auto fut = prom.get_future();
@@ -395,13 +348,6 @@ static void execCommandSyncGuardTests()
     }
 }
 
-// ---------------------------------------------------------------------------
-// Findings 3/4 (cluster side) + 4 (sentinel side): pending-queue byte
-// budget rejects with kQueueFull while discovery is in flight against a
-// closed port. The discovery window (slotsRefreshTimeoutSeconds /
-// discoveryTimeoutSeconds) is ~0.5s; submissions happen in microseconds, so
-// the rejections are deterministic.
-// ---------------------------------------------------------------------------
 static void clusterPendingByteBudgetTests()
 {
     using namespace drogon::nosql;
@@ -437,11 +383,7 @@ static void clusterPendingByteBudgetTests()
                 key.c_str(),
                 value.c_str());
         }
-        // ~1.4 KiB per command vs a 4 KiB budget: the first few are
-        // accepted, the rest must be rejected inline with kQueueFull.
         CHECK(queueFull.load() >= 10);
-        // The accepted commands fail with the discovery error once the
-        // refresh window (~0.5s) expires; wait for the full accounting.
         CHECK(waitFor(
             [&]() { return queueFull.load() + other.load() == 20; }, 5000));
         client.reset();
@@ -480,17 +422,14 @@ static void clusterPendingByteBudgetTests()
                 value.c_str());
         }
         CHECK(queueFull.load() >= 10);
-        // Accepted commands fail with the discovery error once the
-        // discovery window (~0.5s) expires.
         CHECK(waitFor(
             [&]() { return queueFull.load() + other.load() == 20; }, 5000));
         client.reset();
     }
-    // Default budgets.
     CHECK(RedisClusterClient::Options{}.maxPendingBytes == 64 * 1024 * 1024);
     CHECK(RedisSentinelClient::Options{}.maxPendingBytes == 64 * 1024 * 1024);
 }
-#endif // USE_REDIS
+#endif
 
 int main()
 {

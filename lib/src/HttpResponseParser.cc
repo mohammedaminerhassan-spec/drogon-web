@@ -12,11 +12,6 @@
 
 using namespace ultrantor;
 using namespace drogon;
-/* Mirror the WebSocketConnectionImpl gate: GCC/Clang can emit the
- * AVX2 bodies via target attributes on portable builds, and the
- * runtime CPUID dispatch inside decides whether they run. MSVC
- * still requires an explicit /arch:AVX2 (__AVX2__) because it has
- * no target-attribute equivalent here. */
 #if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
      defined(_M_IX86)) && \
     (defined(__GNUC__) || defined(__clang__) || defined(__AVX2__))
@@ -579,9 +574,6 @@ bool HttpResponseParser::parseResponse(MsgBuffer *buf, bool forConnect)
                 {
                     return false;
                 }
-                // Reject a declared chunk that cannot fit the remaining
-                // body budget up front, instead of buffering it all in
-                // the socket buffer before appendBody ever sees it.
                 if (maxBodySize_ != 0 &&
                     currentChunkLength_ >
                         (bodySize_ <= maxBodySize_
@@ -611,10 +603,6 @@ bool HttpResponseParser::parseResponse(MsgBuffer *buf, bool forConnect)
         }
         else if (status_ == HttpResponseParseStatus::kExpectChunkBody)
         {
-            // Consume incrementally as bytes arrive instead of waiting
-            // for the whole chunk: a peer dripping a huge chunk slowly
-            // otherwise grows the socket buffer without bound while
-            // appendBody (and its cap check) never runs.
             if (buf->readableBytes() == 0)
             {
                 hasMore = false;

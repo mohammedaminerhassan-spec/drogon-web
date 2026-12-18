@@ -186,8 +186,6 @@ bool isAbsoluteHttpUrl(std::string_view url) noexcept
     return splitAbsoluteUrl(url, origin, path);
 }
 
-// Lowercased scheme ("http"/"https") of an absolute URL, or "" when the
-// URL has no usable scheme.
 std::string urlSchemeLower(std::string_view url) noexcept
 {
     const std::size_t sep = url.find("://");
@@ -199,8 +197,6 @@ std::string urlSchemeLower(std::string_view url) noexcept
     return scheme;
 }
 
-// Lowercased host of an absolute URL (port stripped, IPv6 literals kept
-// in their bracketed form), or "" when unparseable.
 std::string urlHostLower(std::string_view url) noexcept
 {
     const std::size_t sep = url.find("://");
@@ -236,9 +232,6 @@ std::string urlHostLower(std::string_view url) noexcept
     return lowered;
 }
 
-// True for hosts that are unambiguously this machine: the "localhost"
-// name, any 127.0.0.0/8 loopback address, or the ::1 IPv6 loopback.
-// Used to allow plaintext http only for local development issuers.
 bool isLocalhostHost(std::string_view host)
 {
     if (host.empty())
@@ -933,11 +926,6 @@ void OidcClient::fetchDiscoveryAsync(bool forceRefresh,
         finish(std::nullopt, "issuer URL is malformed");
         return;
     }
-    // The issuer must be https, or http on localhost for development.
-    // A plaintext (non-loopback) issuer would expose the discovery
-    // document, tokens and keys to on-path attackers, so reject it
-    // before any network traffic. This is checked before the fetch so
-    // a misconfigured issuer fails fast.
     {
         const std::string issuerScheme = urlSchemeLower(config_.issuer);
         const std::string issuerHost = urlHostLower(config_.issuer);
@@ -1019,20 +1007,13 @@ void OidcClient::fetchDiscoveryAsync(bool forceRefresh,
                 finish(std::nullopt, "discovery issuer mismatch");
                 return;
             }
-            // Pin every absolute endpoint's scheme to the issuer's. A
-            // compromised or downgraded issuer must not be able to
-            // point jwks_uri / token_endpoint at a different scheme —
-            // above all plaintext http for a TLS issuer — because key
-            // and token traffic redirected to an attacker endpoint
-            // yields forged id_tokens. Relative endpoints are left to
-            // the per-use absolute-URL validation.
             const std::string issuerScheme = urlSchemeLower(expectedIssuer);
             const auto endpointSchemePinned =
                 [&issuerScheme](const std::string &endpoint) {
                     if (endpoint.empty())
-                        return true;  // optional endpoint absent
+                        return true;
                     if (!isAbsoluteHttpUrl(endpoint))
-                        return true;  // relative/malformed: judged later
+                        return true;
                     return urlSchemeLower(endpoint) == issuerScheme;
                 };
             if (!endpointSchemePinned(discovery->jwksUri) ||

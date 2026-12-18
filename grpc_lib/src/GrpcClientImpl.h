@@ -76,10 +76,6 @@ struct GrpcDeliveryCore
     std::condition_variable cv;
     std::deque<std::function<void()>> queue;
     bool stop{false};
-    // Bound on detached threads spawned for deliveries that arrive AFTER
-    // shutdown (the delivery thread is gone): a hot loop calling during
-    // shutdown used to spawn one unbounded thread per late delivery.
-    // Beyond this bound, late deliveries run inline on the calling thread.
     std::atomic<size_t> detachedInFlight{0};
 };
 std::string normalizeGrpcMethod(const std::string &method);

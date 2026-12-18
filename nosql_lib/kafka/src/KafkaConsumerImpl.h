@@ -78,16 +78,6 @@ class KafkaConsumerImpl final
 
     std::mutex assignedMutex_;
     std::vector<KafkaTopicPartition> assignedPartitions_;
-    // Loop-delivery batch entries carry the assignment epoch they were
-    // polled under. handleRebalance() bumps assignmentEpoch_ (under
-    // mutex_, together with the watermark erase) on EVERY rebalance event;
-    // a queued batch whose epoch is stale must not record watermarks:
-    // recordHandled() would re-insert watermark entries for partitions
-    // revoked in the meantime, and a later commit() could then commit
-    // stale positions (or fail NOT_OWNER). Messages are still DELIVERED
-    // for stale-epoch batches (at-least-once: the user may process them);
-    // only the watermark recording is skipped, which errs toward
-    // redelivery rather than stale commits.
     struct EpochTaggedMessage
     {
         uint64_t epoch{0};

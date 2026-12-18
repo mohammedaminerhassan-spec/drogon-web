@@ -120,8 +120,6 @@ class Base64CharMap
 
     char getIndex(const char c) const noexcept
     {
-        // Index with unsigned char: a signed negative index for
-        // bytes >= 0x80 would read below the table (UB).
         return charMap_[static_cast<unsigned char>(c)];
     }
 
@@ -181,10 +179,6 @@ bool isValidUTF8(std::string_view str)
 {
     for (size_t i = 0; i < str.size();)
     {
-        // SWAR fast path: 8 ASCII bytes at a time. memcpy loads avoid
-        // unaligned-access UB; the high-bit test is exact (no false
-        // negatives), and the scalar loop below re-checks any word
-        // containing a non-ASCII byte plus the tail (<8 bytes).
         if (i + 8 <= str.size())
         {
             std::uint64_t word = 0;
@@ -268,9 +262,6 @@ std::string genRandomString(int length)
 
 namespace
 {
-// Returns -1 for a non-hex byte. Table-driven scalar conversion keeps
-// the original reject-on-invalid contract without duplicating the
-// two-digit decode logic in both public helpers.
 inline int hexDigitValue(unsigned char c) noexcept
 {
     if (c >= '0' && c <= '9')
@@ -281,13 +272,10 @@ inline int hexDigitValue(unsigned char c) noexcept
         return c - 'A' + 10;
     return -1;
 }
-}  // namespace
+}
 
 std::vector<char> hexToBinaryVector(const char *ptr, size_t length)
 {
-    // An odd length or null data with nonzero length cannot be
-    // decoded; the previous assert-only guard read one byte past
-    // the end in release builds for odd lengths.
     if (length % 2 != 0 || (ptr == nullptr && length != 0))
         return std::vector<char>();
     std::vector<char> ret(length / 2, '\0');
@@ -388,10 +376,6 @@ std::set<std::string> splitStringToSet(const std::string &str,
                                        const std::string &separator)
 {
     std::set<std::string> ret;
-    // An empty separator matches at every position and would spin
-    // forever below (pos never advances). Treat the whole input as
-    // the single token, mirroring splitStringView's empty-separator
-    // handling.
     if (separator.empty())
     {
         if (!str.empty())
@@ -420,10 +404,6 @@ std::set<std::string> splitStringToSet(const std::string &str,
 }
 
 inline std::string createUuidString(const char *str,
-                                    // len is consumed by the assert below
-                                    // (a contract check); with NDEBUG the
-                                    // assert compiles out, so the parameter
-                                    // must be marked maybe_unused.
                                     [[maybe_unused]] size_t len,
                                     bool lowercase)
 {

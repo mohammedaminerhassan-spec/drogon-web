@@ -159,14 +159,6 @@ TcpConnectionImpl::TcpConnectionImpl(EventLoop *loop,
 }
 TcpConnectionImpl::~TcpConnectionImpl()
 {
-    // DESTRUCTION CONTRACT (hard, see Channel.cc): destroy a
-    // connection on its loop thread or while the loop is stopped.
-    // The member teardown below closes the fd and drops the channel
-    // from the poller registry (list-only), but off-thread
-    // destruction while the loop runs races poller registries and
-    // any in-flight event delivery for this connection. No assertion
-    // is added here because legitimate patterns (destroying the last
-    // reference after the loop has stopped) must keep working.
     std::size_t readableTlsBytes = 0;
     if (tlsProviderPtr_)
     {
@@ -428,8 +420,6 @@ void TcpConnectionImpl::readCallback()
             return;
         }
 #ifndef _WIN32
-        // MsgBuffer::readFd always passes at least 8192 bytes (extBuffer);
-        // a short read means the socket receive buffer is already drained.
         if (n < 8192)
             break;
 #endif
@@ -1874,10 +1864,6 @@ void TcpConnectionImpl::onUringSendComplete(BufferNodePtr node,
                                              std::int64_t res)
 {
     loop_->assertInLoopThread();
-    // For SEND_ZC the poller delivers this completion only on the
-    // NOTIF CQE (the kernel's "done with the buffer" signal), so
-    // unpinning here is safe; for plain sends the single CQE is
-    // already terminal.
     for (std::size_t i = 0; i < uringSendPending_.size(); ++i)
     {
         auto &pending = (*(uringSendPending_.begin() +

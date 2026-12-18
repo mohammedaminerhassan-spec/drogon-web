@@ -67,19 +67,6 @@ AsyncFileLogger::~AsyncFileLogger()
 
 void AsyncFileLogger::output(const char *msg, const uint64_t len)
 {
-    // HOT-PATH DESIGN NOTE: the global mutex below serializes every
-    // log line from every thread, which is the hottest lock on the
-    // logging path. Per-thread staging buffers handed off in batches
-    // would remove the lock, but they were evaluated and rejected:
-    // they would (1) reorder lines across threads (a thread's earlier
-    // line could land after another thread's later line once its
-    // staging buffer is handed off), (2) weaken flush() durability —
-    // Logger flushes on kError+ lines, but staged lines would not
-    // reach the file until handoff, and (3) complicate the destructor
-    // drain, which would have to collect staging from every thread.
-    // The ordering/durability guarantees below are kept instead; the
-    // mutex is only held for buffer appends, never for file I/O (the
-    // writer thread does that outside the lock).
     std::lock_guard<std::mutex> guard_(mutex_);
     if (len > kMemBufferSize)
     {
@@ -201,11 +188,6 @@ void AsyncFileLogger::logThreadFunc()
 
 void AsyncFileLogger::startLogging()
 {
-    // Guard against double-start: overwriting a joinable threadPtr_
-    // destroys a joinable std::thread, which calls std::terminate().
-    // The writer thread is only stopped by the destructor, so a
-    // joinable thread here means logging is already running; reject
-    // the duplicate start instead of crashing.
     if (threadPtr_ && threadPtr_->joinable())
     {
         std::cerr << "AsyncFileLogger::startLogging: logging thread already "

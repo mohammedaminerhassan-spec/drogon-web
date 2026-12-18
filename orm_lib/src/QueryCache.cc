@@ -435,10 +435,6 @@ struct QueryCache::Impl
 {
     using CachedPtr = std::shared_ptr<const CachedQueryResult>;
 
-    // Issue-time snapshot of the invalidation epochs and the tenant
-    // binding (M9/S1). A store issued before an invalidation, a clear(),
-    // or a same-thread tenant change is dropped instead of resurrecting
-    // stale rows or caching under the wrong tenant.
     struct StoreSnapshot
     {
         uint64_t keyEpoch{0};
@@ -449,8 +445,6 @@ struct QueryCache::Impl
         std::thread::id issueThread;
     };
 
-    // Single-flight (O1): one in-flight DB query per cache key; concurrent
-    // misses whose tag set is a subset of the record's coalesce onto it.
     struct InFlightQuery
     {
         std::vector<std::string> tags;
@@ -467,11 +461,6 @@ struct QueryCache::Impl
               options.defaultTtl,
               true,
               [](const std::string &key, const CachedPtr &value) {
-                  // Account for container overhead as well as payloads:
-                  // the per-row vectors, the per-cell optional<string>
-                  // slots and the heap buffers behind the column/cell
-                  // strings. Counting only the string payloads let the L1
-                  // run slightly above maxBytes.
                   size_t bytes = key.size() + sizeof(CachedQueryResult);
                   bytes += value->columns.capacity() * sizeof(std::string);
                   for (const auto &column : value->columns)
@@ -495,9 +484,6 @@ struct QueryCache::Impl
                   return bytes == 0 ? size_t{1} : bytes;
               }})
     {
-        // Keep the tag index bounded by L1 membership: erase the reverse
-        // index when an entry leaves the cache. Lock order is L1 -> mutex;
-        // no path holds mutex while calling into L1.
         l1.setEvictionCallback(
             [this](const std::string &key, const CachedPtr &) {
                 std::lock_guard<std::mutex> lock(mutex);
@@ -528,11 +514,6 @@ struct QueryCache::Impl
     mutable std::mutex mutex;
     std::unordered_map<std::string, std::unordered_set<std::string>> tagToKeys;
     std::unordered_map<std::string, std::vector<std::string>> keyToTags;
-    // Invalidation epochs (M9), guarded by mutex: bumped per key/tag on
-    // invalidateKey()/invalidateTag(); stores captured before a bump are
-    // dropped. clearCounter is bumped by clear(). The epoch maps grow with
-    // the number of distinct invalidated keys/tags (small fixed-size
-    // entries; keys are fixed-length hex digests).
     uint64_t invalidationCounter{0};
     uint64_t clearCounter{0};
     std::unordered_map<std::string, uint64_t> keyInvalidationEpochs;
@@ -577,8 +558,6 @@ void recordEntryTags(const std::shared_ptr<QueryCache::Impl> &impl,
     }
 }
 
-// Captures the issue-time snapshot used by the store paths. Callers must
-// hold impl->mutex (the tenant reads are thread-local and lock-free).
 QueryCache::Impl::StoreSnapshot captureStoreSnapshotLocked(
     const QueryCache::Impl &impl,
     const std::string &key,
@@ -608,11 +587,6 @@ QueryCache::Impl::StoreSnapshot captureStoreSnapshotLocked(
     return snapshot;
 }
 
-// True when a store issued with `snapshot` may still write its key: no
-// clear(), no invalidation of the key or of any captured tag, and (S1) no
-// tenant-context change on the issuing thread since the query was issued.
-// Fail-closed: a mismatch means "treat as uncached", never "use whatever
-// tenant is installed now".
 bool snapshotStoreAllowed(const std::shared_ptr<QueryCache::Impl> &impl,
                           const std::string &key,
                           const QueryCache::Impl::StoreSnapshot &snapshot)
@@ -643,10 +617,6 @@ bool snapshotStoreAllowed(const std::shared_ptr<QueryCache::Impl> &impl,
         }
     }
 #if defined(DROGON_QUERYCACHE_HAS_TENANT_CONTEXT)
-    // The generation counter is thread-local: only compare it when the
-    // store runs on the thread that issued the query (the coroutine
-    // suspension hazard MultiTenancy.h documents). Cross-thread stores
-    // keep the issue-time tenant baked into the cache key.
     if (snapshot.hasTenant &&
         std::this_thread::get_id() == snapshot.issueThread &&
         drogon::security::TenantContext::currentGeneration() !=
@@ -676,11 +646,6 @@ void redisSetEntryAsync(const std::shared_ptr<QueryCache::Impl> &impl,
         redisKey.c_str(),
         payload.c_str(),
         ttlText.c_str());
-    // Tag sets need a TTL of their own: without one, members of expired
-    // entries accumulate forever (unbounded Redis memory). The set outlives
-    // its youngest member entry (2x TTL + margin) so invalidation can
-    // always DEL members that may still be alive, and it expires once
-    // stores to that tag stop. Every SADD refreshes it.
     const std::string tagTtlText =
         std::to_string(ttlSeconds * 2 + 60);
     for (const auto &tag : tags)
@@ -811,9 +776,6 @@ void storeEntry(const std::shared_ptr<QueryCache::Impl> &impl,
     }
     if (!snapshotStoreAllowed(impl, key, snapshot))
     {
-        // Invalidated, cleared, or tenant-changed while the query was in
-        // flight: the result is still delivered to the caller, but it is
-        // not cached (stale rows must not resurrect).
         return;
     }
     impl->l1.put(key, result, ttl);
@@ -847,10 +809,6 @@ std::chrono::milliseconds effectiveTtl(
     return impl->options.defaultTtl;
 }
 
-// Delivers `result` to every callback coalesced onto the in-flight record
-// for `key`, and removes the record (single-flight, O1). For the
-// initiating request the record's waiters include its own callbacks; for a
-// solo (non-coalesced) query the holder callbacks are used directly.
 void completeInFlightQuery(
     const std::shared_ptr<QueryCache::Impl> &impl,
     const std::string &key,
@@ -885,8 +843,6 @@ void completeInFlightQuery(
     }
 }
 
-// Error counterpart of completeInFlightQuery(): every coalesced waiter
-// receives the exception and the in-flight record is removed.
 void failInFlightQuery(
     const std::shared_ptr<QueryCache::Impl> &impl,
     const std::string &key,
@@ -1046,8 +1002,6 @@ void QueryCache::execSelectAsyncImpl(
     if (auto hit = impl->l1.get(key))
     {
         impl->l1Hits.fetch_add(1, std::memory_order_relaxed);
-        // Zero-copy hit: shared entry is immutable, so fromCache/source
-        // keep their store-time values on this path.
         invokeResultSafely(resultCallback, **hit);
         return;
     }
@@ -1057,11 +1011,6 @@ void QueryCache::execSelectAsyncImpl(
         std::make_shared<QueryCacheExceptionCallback>(
             std::move(exceptionCallback));
 
-    // Single-flight (O1): coalesce concurrent misses on the same key into
-    // one DB round trip. A joiner must carry a tag set that is a subset of
-    // the in-flight record's tags (the stored entry is indexed under the
-    // initiator's tags); otherwise the request runs its own independent
-    // query (pre-coalescing behavior for that corner case).
     bool isInitiator = false;
     bool isJoiner = false;
     QueryCache::Impl::StoreSnapshot snapshot;
@@ -1106,7 +1055,6 @@ void QueryCache::execSelectAsyncImpl(
     }
     if (isJoiner)
     {
-        // The record owner completes this query (store + delivery).
         return;
     }
     auto runDb = [impl,
@@ -1206,9 +1154,6 @@ void QueryCache::execSelectAsyncImpl(
                                               shared);
                         return;
                     }
-                    // The snapshot went stale while the Redis round trip
-                    // was in flight (invalidation/clear/tenant change):
-                    // treat the L2 payload as uncached and hit the DB.
                 }
             }
             runDb();
@@ -1284,9 +1229,6 @@ CachedQueryResult QueryCache::execSelectSync(
                         recordEntryTags(impl, key, tags);
                         return *shared;
                     }
-                    // Stale snapshot (invalidation/clear/tenant change
-                    // during the blocking round trip): treat the L2
-                    // payload as uncached and hit the database.
                 }
             }
         }
@@ -1353,9 +1295,6 @@ size_t QueryCache::invalidateTag(const std::string &tag)
                 }
             }
         }
-        // Bump the invalidation epochs (M9): stores captured before this
-        // invalidation (queries still in flight) are dropped instead of
-        // resurrecting the just-invalidated rows.
         ++impl->invalidationCounter;
         impl->tagInvalidationEpochs[tag] = impl->invalidationCounter;
         for (const auto &key : keys)
@@ -1410,8 +1349,6 @@ void QueryCache::invalidateKey(const std::string &cacheKey)
             }
             impl->keyToTags.erase(keyIt);
         }
-        // Bump the key's epoch (M9): an in-flight store captured for this
-        // key before the invalidation is dropped.
         ++impl->invalidationCounter;
         impl->keyInvalidationEpochs[cacheKey] = impl->invalidationCounter;
     }
@@ -1442,8 +1379,6 @@ void QueryCache::clear()
     std::vector<std::string> tags;
     {
         std::lock_guard<std::mutex> lock(impl->mutex);
-        // In-flight stores captured before this clear are dropped
-        // (M9): snapshotStoreAllowed() compares the clear epoch.
         ++impl->clearCounter;
         keys.reserve(impl->keyToTags.size());
         for (const auto &entry : impl->keyToTags)
@@ -1456,8 +1391,6 @@ void QueryCache::clear()
             tags.push_back(entry.first);
         }
     }
-    // l1.clear() invokes the eviction callback (which locks impl->mutex
-    // per entry), so it must run without the lock held.
     impl->l1.clear();
     {
         std::lock_guard<std::mutex> lock(impl->mutex);
@@ -1471,10 +1404,6 @@ void QueryCache::clear()
     }
     if (redis)
     {
-        // Also delete the L2 entries and tag sets: otherwise stale cached
-        // rows resurrect from Redis after "clear" (M8). Keys whose L1
-        // membership was already evicted before this call are not indexed
-        // anymore and expire via their own Redis TTL instead.
         for (const auto &key : keys)
         {
             const std::string redisKey =

@@ -33,8 +33,6 @@ bool allZero(const uint8_t *ptr, std::size_t len)
     }
     return true;
 }
-// Per-thread entropy pool: one getrandom syscall refills 256 bytes
-// and IDs are sliced from it, instead of a syscall per ID.
 struct EntropyPool
 {
     uint8_t bytes[256];

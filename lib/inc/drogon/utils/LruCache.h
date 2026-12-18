@@ -85,8 +85,6 @@ class LruCache
         if (bounds_.maxEntries != unlimitedBound() &&
             bounds_.maxEntries <= (std::size_t{1} << 20))
         {
-            // Seed growth only; reserving the full bound up front
-            // allocates a bucket array for entries never inserted.
             index_.reserve(bounds_.maxEntries < 1024 ? bounds_.maxEntries
                                                      : 1024);
         }
@@ -278,12 +276,6 @@ class LruCache
         bytesUsed_ = 0;
         earliestExpiryHint_.reset();
     }
-    // Invoked (under the cache lock) for every entry removed without
-    // being overwritten in place: LRU/byte eviction, expiry, erase(),
-    // clear(), and oversized rejection. The callback must not call
-    // back into this cache. Exceptions from it are swallowed so a
-    // faulty observer cannot corrupt cache operations. Unset (the
-    // default) costs one null check per removal.
     void setEvictionCallback(EvictionFn fn)
     {
         std::lock_guard<std::mutex> lock(mutex_);

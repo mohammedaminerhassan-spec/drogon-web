@@ -16,11 +16,6 @@ namespace
     std::abort();
 }
 
-// HashFunction::create (factory string lookup plus allocation) used
-// to run on every hash. Each algorithm below keeps one thread_local
-// object created lazily on first use and cleared before reuse; the
-// one-shot helpers here always hash exactly one buffer per call, so
-// no state is ever carried between calls.
 template <typename Hash>
 Hash runHash(const char *name,
              const void* data,
@@ -35,7 +30,7 @@ Hash runHash(const char *name,
     hashObj->final((unsigned char*)&hash);
     return hash;
 }
-}  // namespace
+}
 
 Hash128 md5(const void* data, size_t len)
 {
@@ -68,5 +63,5 @@ Hash256 blake2b(const void* data, size_t len)
     return runHash<Hash256>("BLAKE2b(256)", data, len, hashObj.get());
 }
 
-}  // namespace utils
-}  // namespace ultrantor
+}
+}

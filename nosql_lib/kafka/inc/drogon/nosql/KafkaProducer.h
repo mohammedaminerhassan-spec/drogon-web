@@ -105,13 +105,6 @@ class DROGON_EXPORT KafkaProducer
         return flush(static_cast<int>(remainingMs.count()));
     }
     virtual void setStatsCallback(KafkaStatsCallback callback) = 0;
-    // Asynchronous flush: the callback fires (on the producer's dedicated
-    // flush worker thread, NOT the shared NoSQL executor) with the
-    // remaining unflushed message count, or -1 if the flush could not be
-    // queued (producer shutting down / worker could not start). Requests
-    // are serviced in arrival order; each is bounded by the config's
-    // flushTimeoutMs. The default implementation (non-Impl subclasses)
-    // reports -1, the documented "could not be queued" result.
     virtual void flushAsync(KafkaFlushCallback callback);
 
     virtual ~KafkaProducer() = default;

@@ -4,11 +4,6 @@ using namespace ultrantor;
 
 namespace
 {
-// Deterministically assign thread i to cpus[i % cpus.size()], where
-// cpus is the configured mask (or all online cpus when no mask was
-// set). Called from setCpuAffinity/setCpuAffinityMask, which run
-// before start() releases the loop threads through their run()
-// barrier, so each assignment is visible to its loop thread.
 void assignCpusByIndex(
     const std::vector<std::shared_ptr<EventLoopThread>> &threads,
     const std::shared_ptr<const std::vector<int>> &mask)
@@ -40,7 +35,7 @@ void clearAssignedCpus(
         threads[i]->setAssignedCpu(-1);
     }
 }
-} // namespace
+}
 EventLoopThreadPool::EventLoopThreadPool(size_t threadNum,
                                          const std::string &name)
     : loopIndex_(0)

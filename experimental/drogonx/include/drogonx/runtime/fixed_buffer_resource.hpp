@@ -9,9 +9,6 @@
 namespace drogonx::runtime
 {
 
-// Bounded monotonic PMR resource over caller-owned storage.
-// Deallocation is intentionally a no-op; reset() is valid only after every object
-// allocated from this resource has been destroyed and is no longer referenced.
 class FixedBufferResource final : public std::pmr::memory_resource
 {
   public:
@@ -38,7 +35,6 @@ class FixedBufferResource final : public std::pmr::memory_resource
         return storage_.size() - offset_;
     }
 
-    // Caller must ensure no allocated object is alive and no pointer is retained.
     void reset() noexcept
     {
         offset_ = 0;
@@ -50,7 +46,6 @@ class FixedBufferResource final : public std::pmr::memory_resource
         if (offset_ > storage_.size() || storage_.data() == nullptr)
             throw std::bad_alloc();
 
-        // Give zero-byte requests a unique, non-overlapping byte like a normal allocation.
         const std::size_t requested = bytes == 0 ? 1 : bytes;
         void *candidate = storage_.data() + offset_;
         std::size_t space = storage_.size() - offset_;
@@ -70,7 +65,6 @@ class FixedBufferResource final : public std::pmr::memory_resource
 
     void do_deallocate(void *, std::size_t, std::size_t) override
     {
-        // Monotonic lifetime: storage is reclaimed only by reset().
     }
 
     [[nodiscard]] bool do_is_equal(
@@ -83,4 +77,4 @@ class FixedBufferResource final : public std::pmr::memory_resource
     std::size_t offset_{0};
 };
 
-}  // namespace drogonx::runtime
+}

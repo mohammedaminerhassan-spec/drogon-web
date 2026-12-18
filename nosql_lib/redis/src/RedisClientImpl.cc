@@ -93,8 +93,6 @@ RedisConnectionPtr RedisClientImpl::newConnection(
             auto thisPtr = thisWeakPtr.lock();
             if (thisPtr)
             {
-                // A successful connect ends the reconnect streak: reset the
-                // backoff for this connection generation.
                 attempts->store(0, std::memory_order_relaxed);
                 {
                     std::lock_guard<std::mutex> lock(thisPtr->connectionsMutex_);
@@ -122,9 +120,6 @@ RedisConnectionPtr RedisClientImpl::newConnection(
                 }
                 auto loop = ultrantor::EventLoop::getEventLoopOfCurrentThread();
                 assert(loop);
-                // Exponential backoff with jitter (bounded), instead of the
-                // previous fixed 2.0s: many connections against a down
-                // server used to retry in lockstep forever.
                 const int attempt =
                     attempts->fetch_add(1, std::memory_order_relaxed);
                 const double delaySeconds =
@@ -172,8 +167,6 @@ RedisConnectionPtr RedisClientImpl::newSubscribeConnection(
             if (!thisPtr)
                 return;
             auto subPtr = weakSub.lock();
-            // A successful connect ends the reconnect streak: reset the
-            // backoff for this connection generation.
             attempts->store(0, std::memory_order_relaxed);
 
             std::lock_guard<std::mutex> lock(thisPtr->connectionsMutex_);
@@ -201,7 +194,6 @@ RedisConnectionPtr RedisClientImpl::newSubscribeConnection(
 
             auto loop = ultrantor::EventLoop::getEventLoopOfCurrentThread();
             assert(loop);
-            // Exponential backoff with jitter (bounded); see newConnection.
             const int attempt =
                 attempts->fetch_add(1, std::memory_order_relaxed);
             const double delaySeconds = nextReconnectBackoffSeconds(attempt);
@@ -814,21 +806,6 @@ void RedisClient::execCommandsBatch(
     RedisBatchResultCallback &&resultCallback,
     RedisBatchExceptionCallback &&exceptionCallback)
 {
-    // Sequential fallback (external subclasses; the built-in Impl/LockFree/
-    // Transaction clients override with pipelined versions).
-    //
-    // LIFETIME CONTRACT (documented limitation): the chain below captures
-    // raw `this`. The per-index callbacks run asynchronously, so destroying
-    // the client between steps (e.g. dropping the last shared_ptr while a
-    // reply is in flight) would call execCommandAsync on a dangling client.
-    // Callers of this fallback MUST keep the client alive until every batch
-    // callback has fired. A weak_ptr-based fix is NOT viable here: giving
-    // RedisClient an enable_shared_from_this<RedisClient> base makes every
-    // built-in subclass (which already derives from
-    // enable_shared_from_this<Concrete>) ambiguous on shared_from_this()
-    // AND leaves both weak_ptrs uninitialized under libstdc++ (verified:
-    // make_shared throws bad_weak_ptr when two enable_shared_from_this
-    // bases exist at different depths), so the base class cannot own one.
     struct SeqState
     {
         std::vector<std::vector<std::string>> commands;

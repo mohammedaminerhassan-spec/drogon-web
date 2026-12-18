@@ -16,11 +16,6 @@ std::shared_ptr<KafkaProducer> KafkaProducer::newKafkaProducer(
 
 void KafkaProducer::flushAsync(KafkaFlushCallback callback)
 {
-    // Skipped build: the factory above aborts, so no KafkaProducerImpl
-    // exists to provide the shared-ownership bounded flush. KafkaProducer
-    // has no enable_shared_from_this, so submitting a task capturing raw
-    // this could outlive the producer. Report -1 (could not be queued),
-    // the documented flushAsync failure result, instead.
     if (callback)
     {
         callback(-1);

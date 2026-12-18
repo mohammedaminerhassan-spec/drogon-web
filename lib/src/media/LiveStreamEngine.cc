@@ -465,10 +465,6 @@ std::size_t LiveStreamEngine::subscriptionPendingBytes(
     }
     else if (subscription.capScanFrom < from)
     {
-        // Cursor advanced (delivered or resynced): subtract the
-        // skipped window. If a skipped segment was already
-        // overwritten in the ring, its bytes can no longer be
-        // subtracted exactly, so reset and rescan instead.
         bool reset = false;
         for (uint64_t seq = subscription.capScanFrom; seq < from; ++seq)
         {
@@ -496,7 +492,6 @@ std::size_t LiveStreamEngine::subscriptionPendingBytes(
             subscription.capScanFrom = from;
         }
     }
-    // Extend over newly published segments only.
     for (uint64_t seq = subscription.capScanSeq + 1; seq <= latest; ++seq)
     {
         subscription.capScanBytes += segmentBytes(seq);

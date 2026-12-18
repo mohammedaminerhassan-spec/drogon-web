@@ -131,9 +131,6 @@ class ULTRANTOR_EXPORT AsyncFileLogger : NonCopyable
         std::string filePath_;
         std::string fileBaseName_;
         std::string fileExtName_;
-        // Rotation sequence shared by every LoggerFile across all
-        // AsyncFileLogger instances; incremented from writer threads,
-        // so it must be atomic.
         static std::atomic<uint64_t> fileSeq_;
         bool switchOnLimitOnly_{false};
         size_t maxFiles_{0};

@@ -278,10 +278,6 @@ void WebhookNotifier::send(const NotificationMessage &message,
                     double backoff = state->config.initialBackoffSeconds;
                     for (size_t i = 1; i < state->attempt; ++i)
                         backoff *= 2.0;
-                    // Jitter +/-25% so many webhooks failing at once do
-                    // not retry in lockstep (a thundering herd on the
-                    // recovering endpoint). thread_local RNG keeps the
-                    // per-thread stream independent.
                     {
                         thread_local std::mt19937_64 rng(
                             std::random_device{}() ^

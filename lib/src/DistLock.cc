@@ -52,8 +52,6 @@ int64_t expiryFromNow(std::chrono::milliseconds ttl)
     return now + span;
 }
 
-// +-50% jitter so concurrent waiters on one key do not retry in
-// phase (thundering herd on the lock backend).
 std::chrono::milliseconds jitteredSleep(std::chrono::milliseconds base)
 {
     if (base.count() <= 0)
@@ -185,8 +183,6 @@ std::optional<LockToken> DistLock::acquire(
     const std::chrono::milliseconds kMaxBackoff{250};
     const auto deadline = std::chrono::steady_clock::now() + waitTimeout;
     std::chrono::milliseconds backoff = kInitialBackoff;
-    // One owner token for all attempts of this acquire call
-    // (previously a fresh secure-random token per retry).
     const std::string ownerToken = getSecureTokenHex(16);
     for (;;)
     {

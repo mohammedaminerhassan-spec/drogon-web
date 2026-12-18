@@ -100,7 +100,7 @@ bool benchmark_handler(void *, const Request &, std::span<char> output,
            result != 0;
 }
 
-} // namespace
+}
 
 int main(int argc, char **argv)
 {
@@ -230,9 +230,6 @@ int main(int argc, char **argv)
         });
     }
 
-    // Start timing only after every client thread exists and is parked at
-    // the barrier. Thread creation/scheduling setup is excluded; connect and
-    // request/response work remain inside the measured interval.
     for (;;) {
         const auto ready = ready_clients.load(std::memory_order_acquire);
         if (ready == thread_count)

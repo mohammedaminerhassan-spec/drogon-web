@@ -40,9 +40,6 @@ void RedisSubscriberImpl::subscribe(
         }
         subCtx->addMessageCallback(std::move(messageCallback));
         connPtr = conn_;
-        // Dedup: only the first registration on this connection sends
-        // SUBSCRIBE; later callbacks for the same channel just join the
-        // existing context (F18).
         shouldSend = connPtr && subCtx->tryBeginSubscribe();
     }
 
@@ -184,8 +181,6 @@ void RedisSubscriberImpl::clearConnection()
     {
         conn_ = nullptr;
         tasks_.clear();
-        // The new connection has none of these subscriptions; reset the
-        // dedup state so subscribeAll() resends each channel exactly once.
         for (auto &item : subContexts_)
         {
             item.second->resetSubscriptionState();
@@ -216,11 +211,6 @@ void RedisSubscriberImpl::subscribeNext()
 
 void RedisSubscriberImpl::subscribeAll()
 {
-    // Pipelined resubscribe (Phase-1 F18): send every SUBSCRIBE on the
-    // fresh connection immediately instead of trickling one per ack via
-    // tasks_/subscribeNext(). The subscribe connection is a single ordered
-    // hiredis context, so pipelining is safe; tryBeginSubscribe dedups
-    // against any subscribe() that raced this resubscribe.
     std::vector<std::shared_ptr<SubscribeContext>> contexts;
     RedisConnectionPtr connPtr;
     {

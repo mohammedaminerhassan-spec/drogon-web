@@ -97,9 +97,6 @@ DbClientImpl::DbClientImpl(
     ClientType type,
     const std::vector<std::string> &initializationQueries)
 #endif
-    // Initializer order matches the DbClientImpl member declaration
-    // order (numberOfConnections_ -> loops_ -> initializationQueries_
-    // -> autoBatch_); -Wreorder.
     : numberOfConnections_(connNum),
       loops_(type == ClientType::Sqlite3 || type == ClientType::Oracle ||
                      type == ClientType::Mssql
@@ -177,12 +174,6 @@ void DbClientImpl::closeAll()
         connections.swap(connections_);
         readyConnections.swap(readyConnections_);
         busyConnections.swap(busyConnections_);
-        // Drain the queued work as well: otherwise callbacks for queued
-        // commands and transaction waiters are silently dropped and their
-        // coroutine/promise waiters hang forever at shutdown. Invoking
-        // these callbacks also claims any pending per-command/per-
-        // transaction timeout flag (first-claim-wins), so no callback
-        // runs twice.
         commands.swap(sqlCmdBuffer_);
         queuedCmdBytes_ = 0;
         transactions.swap(transCallbacks_);
@@ -831,12 +822,6 @@ void DbClientImpl::execSqlWithTimeout(
 {
     DbConnectionPtr conn;
     assert(timeoutDuration.count() > 0.0);
-    // When the timeout comes from the client-level setTimeout() rather
-    // than an explicit Deadline, synthesize a deadline so the backend's
-    // cancel machinery (PQcancel / mariadb_cancel / ODBC QUERY_TIMEOUT /
-    // SQLite progress handler) is armed. Without it the user is told
-    // "timeout" while the query keeps running server-side and the
-    // connection stays busy until natural completion.
     if (deadline.isNone())
     {
         auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(

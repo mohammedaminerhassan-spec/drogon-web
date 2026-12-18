@@ -14,13 +14,6 @@
 
 namespace ultrantor
 {
-/**
- * @brief Lightweight Seastar-inspired zero-copy reference-counted buffer slice.
- *
- * Allows sharing sub-ranges (via share(pos, len)), trimming front/back in O(1),
- * and attaching custom deleters (e.g., returning memory to a thread-local pool)
- * without copying underlying bytes.
- */
 class TemporaryBuffer
 {
   public:
@@ -97,9 +90,6 @@ class TemporaryBuffer
     TemporaryBuffer(const TemporaryBuffer &) = delete;
     TemporaryBuffer &operator=(const TemporaryBuffer &) = delete;
 
-    /**
-     * @brief Create a zero-copy shared view of [pos, pos + len).
-     */
     TemporaryBuffer share(std::size_t pos, std::size_t len) const
     {
         assert(pos <= size_ && len <= size_ - pos);
@@ -202,12 +192,6 @@ class TemporaryBuffer
     ControlBlock *ctrl_{nullptr};
 };
 
-/**
- * @brief Lock-free thread-local object pool for EventLoop-affine allocations.
- *
- * Eliminates mutex contention on hot paths (HTTP requests, buffers, timers)
- * while bounding retained idle memory to avoid Seastar-style RAM bloat.
- */
 template <typename T, std::size_t MaxCached = 128>
 class ThreadLocalPool : NonCopyable
 {
@@ -255,4 +239,4 @@ class ThreadLocalPool : NonCopyable
     std::vector<T *> freeList_;
 };
 
-}  // namespace ultrantor
+}

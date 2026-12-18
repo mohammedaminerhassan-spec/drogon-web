@@ -71,9 +71,8 @@ bool isTrustedRedirectHost(const std::string &host)
 }
 }
 
-void Redirector::initAndStart(const JsonValue &/*config: the Plugin
-    hook signature; Redirector is wired through its legacy setXxx API
-    and needs no config document*/)
+void Redirector::initAndStart(const JsonValue &
+)
 {
     auto weakPtr = std::weak_ptr<Redirector>(shared_from_this());
     drogon::app().registerSyncAdvice(

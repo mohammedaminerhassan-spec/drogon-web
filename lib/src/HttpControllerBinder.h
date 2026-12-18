@@ -22,10 +22,6 @@ class HttpSimpleControllerBinder : public ControllerBinderBase
     }
 
     std::shared_ptr<HttpSimpleControllerBase> controller_;
-    // Set (release) by the registration lambda on the main loop once
-    // the controller instance is attached; read (acquire) by the IO
-    // loops in routing. False means "controller class not found or not
-    // resolved yet": routing treats the entry as absent.
     std::atomic<bool> handlerReady_{false};
 };
 
@@ -63,7 +59,6 @@ struct WebsocketControllerBinder : public ControllerBinderBase
     void handleNewConnection(const HttpRequestImplPtr &req,
                              const WebSocketConnectionImplPtr &wsConnPtr) const;
 
-    // See HttpSimpleControllerBinder::handlerReady_.
     std::atomic<bool> handlerReady_{false};
 };
 

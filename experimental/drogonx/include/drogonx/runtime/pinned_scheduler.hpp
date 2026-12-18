@@ -11,10 +11,6 @@
 namespace drogonx::runtime
 {
 
-// A fixed-topology scheduler built from one SPSC worker per selected CPU.
-// The public submit() path is intentionally single-producer: each worker queue
-// remains SPSC, avoiding hidden locks and preserving bounded submission memory.
-// Worker objects and their queues are allocated only during construction.
 template <std::size_t QueueCapacity = 1024>
 class PinnedScheduler final
 {
@@ -38,8 +34,6 @@ class PinnedScheduler final
     PinnedScheduler(PinnedScheduler &&) = delete;
     PinnedScheduler &operator=(PinnedScheduler &&) = delete;
 
-    // Exactly one producer may call submit(). False means every queue is full
-    // or the scheduler has been stopped. No allocation occurs in this method.
     [[nodiscard]] bool submit(Task task) noexcept
     {
         if (stopped_ || workers_.empty())
@@ -59,7 +53,6 @@ class PinnedScheduler final
         return false;
     }
 
-    // Call only after the sole submitter has stopped. All accepted work drains.
     void stop() noexcept
     {
         if (stopped_)
@@ -87,4 +80,4 @@ class PinnedScheduler final
     bool stopped_{false};
 };
 
-} // namespace drogonx::runtime
+}

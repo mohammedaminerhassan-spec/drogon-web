@@ -87,7 +87,6 @@ class DROGON_EXPORT CongestionControl
     std::atomic<std::int64_t> inFlight_{0};
     std::atomic<std::uint64_t> admittedCount_{0};
     std::atomic<std::uint64_t> rejectedCount_{0};
-    // Completion sampler for the EWMA update (see releaseToken).
     std::atomic<std::uint64_t> sampleCounter_{0};
     std::atomic<bool> metricsRegistered_{false};
     std::atomic<bool> promLookupDone_{false};

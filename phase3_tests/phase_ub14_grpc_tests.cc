@@ -1,10 +1,3 @@
-// Phase UB-14 (gRPC) tests: bounded default shutdown grace (finding 8) and
-// the synchronous-call event-loop-thread guard (finding 9).
-//
-// Everything gRPC is guarded by USE_GRPC (the headers require the grpc++ /
-// protobuf development packages; the skipped-shim build cannot even include
-// them). No server is required: the guard throws before any I/O, and the
-// server lifecycle test binds an ephemeral loopback port with no services.
 
 #include <atomic>
 #include <chrono>
@@ -13,10 +6,6 @@
 #include <memory>
 #include <string>
 
-// Minimal check harness: the phase_ub* suites are standalone
-// executables with their own main(); same pattern as
-// phase_ub16_sqlite_tests.cc. (This file referenced CHECK/g_checks/
-// g_failures without defining them.)
 static int g_checks = 0;
 static int g_failures = 0;
 
@@ -39,26 +28,15 @@ static int g_failures = 0;
 #include <ultrantor/net/EventLoopThread.h>
 #include <grpcpp/impl/codegen/service_type.h>
 
-// No-op (method-less) service: exercising this path matters - grpc++
-// refuses to start a server whose services have no sync/callback
-// methods ("At least one of the completion queues must be frequently
-// polled") unless the wrapper supplies its own listening CQ, which
-// GrpcServer::start() now does. The lifecycle test exercises no RPCs;
-// it only needs the server to bind, report its port, and shut down.
 class Ub14DummyService final : public ::grpc::Service
 {
 };
 
 static void grpcServerShutdownGraceTests()
 {
-    // The default grace is finite (finding 8): ~GrpcServer / shutdown()
-    // no longer block until EVERY RPC finishes.
     CHECK(drogon::grpc::GrpcServer::kDefaultShutdownGrace ==
           std::chrono::milliseconds(5000));
 
-    // Lifecycle against an ephemeral loopback port, no services, no RPCs:
-    // start() binds, shutdown() returns promptly within the default grace,
-    // and the destructor's implicit shutdown is a no-op that cannot hang.
     {
         Ub14DummyService dummy;
         drogon::grpc::GrpcServer server("127.0.0.1:0");
@@ -70,10 +48,8 @@ static void grpcServerShutdownGraceTests()
         server.shutdown();
         const auto elapsed = std::chrono::steady_clock::now() - t0;
         CHECK(!server.isRunning());
-        // No RPCs in flight: shutdown must not consume the whole grace.
         CHECK(elapsed < std::chrono::seconds(4));
     }
-    // Destructor path (implicit shutdown with the default grace).
     {
         Ub14DummyService dummy;
         auto server = std::make_unique<drogon::grpc::GrpcServer>(
@@ -81,16 +57,12 @@ static void grpcServerShutdownGraceTests()
         CHECK(server->addService(&dummy));
         CHECK(server->start());
         server.reset();
-        CHECK(true); // reached: destructor did not hang
+        CHECK(true);
     }
 }
 
 static void grpcSyncCallGuardTests()
 {
-    // A client with the default options (defaultCallTimeout == 0): sync
-    // calls on an event-loop thread without a deadline are refused instead
-    // of blocking the loop forever. The guard throws before any I/O, so no
-    // server is needed (the target port is irrelevant).
     auto client = drogon::grpc::GrpcClient::newGrpcClient("127.0.0.1:1", {});
     CHECK(client != nullptr);
 
@@ -124,10 +96,6 @@ static void grpcSyncCallGuardTests()
               std::future_status::ready);
         CHECK(fut.get() == 1);
     }
-    // With an explicit per-call deadline the guard allows the call (the
-    // call itself then fails fast against the closed loopback port; any
-    // GrpcException other than the guard's is acceptable — the point is
-    // that it terminated within the deadline instead of hanging).
     {
         std::promise<int> prom;
         auto fut = prom.get_future();
@@ -153,14 +121,9 @@ static void grpcSyncCallGuardTests()
         });
         CHECK(fut.wait_for(std::chrono::seconds(15)) ==
               std::future_status::ready);
-        // 0 = the RPC unexpectedly succeeded, 1 = failed as expected,
-        // 2 = non-Grpc exception. All but a hang are acceptable here; the
-        // guard must NOT have thrown kInvalidArgument (covered above).
         const int result = fut.get();
         CHECK(result == 0 || result == 1);
     }
-    // Server-stream and client-stream sync entry points carry the same
-    // guard (they throw before any I/O as well).
     {
         std::promise<int> prom;
         auto fut = prom.get_future();
@@ -220,7 +183,7 @@ static void grpcSyncCallGuardTests()
         CHECK(fut.get() == 1);
     }
 }
-#endif // USE_GRPC
+#endif
 
 int main()
 {

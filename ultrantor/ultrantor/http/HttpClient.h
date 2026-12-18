@@ -46,10 +46,6 @@ struct HttpClientRequest
 using HttpClientCallback =
     std::function<void(ClientError, const HttpResponseView *)>;
 
-/**
- * @brief Ultra-fast, EventLoop-affine non-blocking HTTP/1.1 Client with
- *        keep-alive connection reuse and zero-copy response parsing.
- */
 class ULTRANTOR_EXPORT HttpClient
     : public NonCopyable,
       public std::enable_shared_from_this<HttpClient>
@@ -151,5 +147,5 @@ class ULTRANTOR_EXPORT HttpClient
     std::string defaultHost_;
 };
 
-}  // namespace http
-}  // namespace ultrantor
+}
+}

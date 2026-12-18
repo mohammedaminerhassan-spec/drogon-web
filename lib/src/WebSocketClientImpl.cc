@@ -62,22 +62,11 @@ void WebSocketClientImpl::createTcpClient()
                 return;
             if (connPtr->connected())
             {
-                // Enable the queued-write hard cap (16 MiB force-close):
-                // it is only enforced once a high-water callback exists,
-                // and the client previously installed none, so sends to
-                // a slow server grew memory without bound.
                 connPtr->setHighWaterMarkCallback(
                     [](const TcpConnectionPtr &, size_t) {}, 1024 * 1024);
                 auto parser = std::make_shared<HttpResponseParser>(connPtr);
                 parser->setForHeadMethod();
                 parser->setMaxHeaderSize(64 * 1024);
-                // Bound handshake-response body buffering the same
-                // way HttpClientImpl does; without this the parser
-                // default (0 = unlimited) let a hostile server grow
-                // memory until connection close. A legitimate 101
-                // response completes at the headers, before any
-                // body state, so this changes nothing for valid
-                // handshakes.
                 parser->setMaxBodySize(
                     HttpAppFrameworkImpl::instance().getClientMaxBodySize());
                 connPtr->setContext(std::move(parser));
@@ -137,8 +126,6 @@ void WebSocketClientImpl::connectToServerInLoop()
     }
     catch (const std::exception &e)
     {
-        // genRandomString throws on entropy failure; never let it unwind
-        // through the loop thread as a terminate.
         LOG_ERROR << "WebSocketClient: failed to generate handshake key: "
                   << e.what();
         if (requestCallback_)
@@ -284,8 +271,6 @@ void WebSocketClientImpl::onRecvMessage(
             resp->parseJson();
         }
         auto &coding = resp->getHeaderBy("content-encoding");
-        // Bound expansion of the (untrusted) handshake response with the
-        // configured client body limit instead of allocating without cap.
         const auto decodeCap =
             HttpAppFrameworkImpl::instance().getClientMaxBodySize();
         bool decodedOk = true;

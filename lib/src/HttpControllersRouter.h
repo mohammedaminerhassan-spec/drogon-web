@@ -80,8 +80,6 @@ class HttpControllersRouter : public ultrantor::NonCopyable
         std::regex regex_;
         std::shared_ptr<HttpControllerBinder> binders_[Invalid]{nullptr};
         bool inRadix_{false};
-        // Mandatory literal prefix of pathParameterPattern_ (empty
-        // when no safe prefix exists); computed at init time.
         std::string literalPrefix_;
         bool literalPrefixReady_{false};
     };

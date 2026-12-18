@@ -36,8 +36,6 @@ struct RabbitConsumerConfig
     std::string routingKey;
     bool ackOnCallbackSuccess{false};
     bool requeueOnCallbackThrow{true};
-    // Reconnect with bounded backoff after connection loss (default).
-    // false restores the pre-reconnect terminal behavior on socket errors.
     bool autoReconnect{true};
 
     int pollTimeoutMs{100};

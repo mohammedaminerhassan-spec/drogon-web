@@ -68,9 +68,6 @@ std::string jwtTenantClaimValue(const HttpRequestPtr &req,
     }
 }
 
-// Attribute key carrying the tenant that was installed before
-// applyTenant ran, so the post-handling advice can restore it
-// (stack semantics) instead of blindly clearing.
 inline constexpr std::string_view kPreviousTenantAttribute =
     "drogon.tenant.previous";
 
@@ -188,11 +185,6 @@ void TenantFilter::invoke(const HttpRequestPtr &req,
     auto cfg = configSnapshot();
     static const Config kDefaultConfig;
     const Config &effective = cfg ? *cfg : kDefaultConfig;
-    // Stack semantics: save whatever tenant this thread currently
-    // carries (e.g. installed by an outer filter) and restore it on
-    // the way out, instead of blindly clearing. The defensive clear
-    // below still guarantees this request never inherits the saved
-    // tenant unless it sets its own.
     const std::string previousTenant(
         security::TenantContext::currentId());
     security::TenantContext::clear();
@@ -241,12 +233,6 @@ void TenantFilter::invoke(const HttpRequestPtr &req,
                  kTenantIdAttribute)
                  .has_value())
         {
-            // Fail closed: with requireTenant enabled this filter
-            // must never proceed under an unscoped (empty) tenant.
-            // scopedKey fallback semantics are unchanged; this
-            // filter simply refuses to run unscoped when tenant
-            // presence was required. Unreachable when set() above
-            // succeeded, kept as a defensive invariant check.
             restoreTenant(previousTenant);
             mcb(makeTextResponse(k403Forbidden, "Forbidden"));
             return;
@@ -257,11 +243,6 @@ void TenantFilter::invoke(const HttpRequestPtr &req,
     auto mcbPtr = std::make_shared<MiddlewareCallback>(std::move(mcb));
     nextCb([mcbPtr, previousTenant, generationAtSet](
                const HttpResponsePtr &resp) {
-        // Normally the generation is unchanged since set() and the
-        // saved previous tenant is restored. A changed generation
-        // means tenant state was mutated underneath us; restoring a
-        // non-empty previous tenant is still correct stack
-        // unwinding (nested filters), otherwise clear.
         if (security::TenantContext::currentGeneration() ==
                 generationAtSet ||
             !previousTenant.empty())

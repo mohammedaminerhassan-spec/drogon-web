@@ -53,11 +53,6 @@ class Collector : public CollectorBase
                 "label names!");
         }
         std::lock_guard<std::mutex> guard(mutex_);
-        // Single lookup: try_emplace finds or inserts the slot, so
-        // the hit path avoids a second tree traversal and the miss
-        // path avoids copying labelValues into the map twice. The
-        // mutex is held throughout, so the placeholder entry is
-        // never observable by another thread.
         auto [iter, inserted] = metrics_.try_emplace(labelValues, nullptr);
         if (!inserted)
         {

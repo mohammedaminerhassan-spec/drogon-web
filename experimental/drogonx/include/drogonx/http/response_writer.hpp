@@ -8,8 +8,6 @@ namespace drogonx::http {
 struct ResponseHeaderView { std::string_view name; std::string_view value; };
 enum class WriteStatus { complete, invalid_status, invalid_header, unsupported_framing, output_too_small };
 
-// Writes one complete HTTP/1.x response into caller-owned storage.
-// No heap allocation is performed. Content-Length is derived from body.size().
 class ResponseWriter final {
 public:
     explicit ResponseWriter(std::span<char> output) noexcept : output_(output) {}
@@ -92,4 +90,4 @@ private:
     std::span<char> output_;
     std::size_t size_{0};
 };
-} // namespace drogonx::http
+}

@@ -775,9 +775,6 @@ struct WhenAllAwaiter
     {
     }
 
-    // Returning false lets the framework resume the caller without
-    // suspending. Resuming inline here and then returning would
-    // suspend a frame that may already have run to completion.
     bool await_suspend(std::coroutine_handle<> handle)
     {
         if (counter_ == 0)
@@ -851,8 +848,6 @@ struct WhenAllAwaiter<std::vector<Task<T>>>
     {
     }
 
-    // See the variadic WhenAllAwaiter: return false instead of
-    // resuming inline when there is nothing to wait for.
     bool await_suspend(std::coroutine_handle<> handle)
     {
         if (tasks_.empty())
@@ -907,8 +902,6 @@ struct WhenAllAwaiter<std::vector<Task<void>>> : public CallbackAwaiter<void>
     {
     }
 
-    // See the variadic WhenAllAwaiter: return false instead of
-    // resuming inline when there is nothing to wait for.
     bool await_suspend(std::coroutine_handle<> handle)
     {
         if (tasks_.empty())

@@ -1,14 +1,3 @@
-// Phase UB16 SQLite/backend hardening tests.
-//
-// Covers the audit fixes that are testable deterministically on SQLite:
-//   M11 busy_timeout default + WAL journal mode default (file-backed DB)
-//   H5  client-level setTimeout() arms the backend cancel machinery
-//   M10 closeAll() drains queued commands instead of dropping callbacks
-//   M15 throwing user callbacks do not wedge the connection
-//   M2  NOTIFY message-callback guard (needs live PostgreSQL; skipped)
-//
-// Standalone executable: own int main(), auto-registered by the
-// phase_ub*_tests.cc glob in the top-level CMakeLists.txt.
 
 #include <drogon/config.h>
 #include <drogon/orm/DbClient.h>
@@ -46,8 +35,6 @@ static int g_ub16SqlFailures = 0;
 namespace
 {
 
-// parseConnString() treats '\' as an escape character, so Windows paths
-// must carry doubled backslashes inside the connection string.
 std::string sqliteConnInfo(const std::string &path,
                            const std::string &extra = {})
 {
@@ -80,8 +67,6 @@ void removeDbFiles(const std::string &path)
     std::filesystem::remove(path + "-journal", ec);
 }
 
-// M11: WAL is the default journal mode for file-backed databases
-// (overridable via journal_mode=..., documented behavior change).
 void walDefaultTests()
 {
     const std::string path =
@@ -99,7 +84,6 @@ void walDefaultTests()
             const std::string mode = rows[0][0].as<std::string>();
             CHECK(mode == "wal");
         }
-        // The override still works.
     }
     removeDbFiles(path);
     {
@@ -115,8 +99,6 @@ void walDefaultTests()
     removeDbFiles(path);
 }
 
-// M11: the busy timeout defaults to 5s (configurable via busy_timeout=).
-// Without it, lock contention surfaces as an instant SQLITE_BUSY.
 void busyTimeoutTests()
 {
     const std::string path =
@@ -159,16 +141,11 @@ void busyTimeoutTests()
         holder->execSqlSync("COMMIT");
 
         CHECK(busyError);
-        // The waiter must have blocked for the configured timeout
-        // instead of failing instantly with SQLITE_BUSY.
         CHECK(elapsedMs >= 200);
     }
     removeDbFiles(path);
 }
 
-// H5: a client-level setTimeout() must arm the backend cancel machinery
-// (the SQLite progress handler), not just report the timeout at the pool
-// level; the connection must be released so follow-up work proceeds.
 void clientTimeoutArmsBackendTests()
 {
     auto client = DbClient::newSqlite3Client(":memory:", 1);
@@ -187,8 +164,6 @@ void clientTimeoutArmsBackendTests()
     }
     CHECK(timedOut);
 
-    // The backend cancel freed the connection: a follow-up query
-    // completes promptly and the client stays usable.
     const auto start = std::chrono::steady_clock::now();
     auto fast = client->execSqlAsyncFuture("SELECT 1 AS v");
     bool fastOk = false;
@@ -204,7 +179,6 @@ void clientTimeoutArmsBackendTests()
     CHECK(fastOk);
     CHECK(elapsed < std::chrono::seconds{3});
 
-    // The client still works for regular queries afterwards.
     const auto rows = client->execSqlSync("SELECT 2 AS v");
     CHECK(rows.size() == 1);
     if (rows.size() == 1)
@@ -213,18 +187,13 @@ void clientTimeoutArmsBackendTests()
     }
 }
 
-// M10: closeAll() must resolve commands queued behind a busy connection
-// (BrokenConnection) instead of silently dropping their callbacks;
-// coroutine/promise waiters would otherwise hang forever at shutdown.
 void closeAllDrainTests()
 {
     auto client = DbClient::newSqlite3Client(":memory:", 1);
     client->execSqlSync("CREATE TABLE ub16_drain(v TEXT)");
-    // Occupy the single connection with a slow query...
     auto slow = client->execSqlAsyncFuture(
         "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c "
         "LIMIT 3000000) SELECT count(*) FROM c");
-    // ...and queue more commands behind it.
     std::vector<std::future<Result>> queued;
     for (int i = 0; i < 3; ++i)
     {
@@ -245,8 +214,6 @@ void closeAllDrainTests()
         }
     }
     CHECK(broken == 3);
-    // The in-flight slow query also terminates (the connection is torn
-    // down); it may complete successfully or fail, but must not hang.
     try
     {
         (void)slow.get();
@@ -256,9 +223,6 @@ void closeAllDrainTests()
     }
 }
 
-// M15: a throwing user result callback must not skip the idle transition
-// (the connection would stay stuck in the working state and the pool
-// slot would leak).
 void throwingCallbackTests()
 {
     auto client = DbClient::newSqlite3Client(":memory:", 1);
@@ -268,8 +232,6 @@ void throwingCallbackTests()
                              throw std::runtime_error("boom");
                          },
                          [](const std::exception_ptr &) { CHECK(false); });
-    // The follow-up query proves the connection returned to the pool
-    // (it queues behind the async query and runs once it is idle).
     const auto rows = client->execSqlSync("SELECT 2 AS v");
     CHECK(rows.size() == 1);
     if (rows.size() == 1)
@@ -278,17 +240,12 @@ void throwingCallbackTests()
     }
 }
 
-}  // namespace
+}
 
-#endif  // USE_SQLITE3
+#endif
 
 void notifyGuardTests()
 {
-    // M2 (NOTIFY message-callback guard on plain ORM connections) needs
-    // a live PostgreSQL server that delivers NOTIFY traffic on a
-    // connection that never installed a message callback; the ORM API
-    // exposes no LISTEN on plain clients, so this cannot be exercised
-    // deterministically here. Skipped.
     std::cout << "[ub16] SKIP NOTIFY guard: needs live PostgreSQL with "
                  "LISTEN+NOTIFY on a plain ORM connection\n";
 }

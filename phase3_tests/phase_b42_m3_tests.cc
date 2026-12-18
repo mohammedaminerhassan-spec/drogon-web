@@ -56,12 +56,10 @@ void headerViewTests()
           "some-long-value-over-15");
     CHECK(req->findHeaderView("missing").empty());
 
-    // Duplicates: first value wins for ordinary headers.
     CHECK(req->addHeader("X-Dup: first"));
     CHECK(req->addHeader("X-Dup: second"));
     CHECK(req->findHeaderView("x-dup") == "first");
 
-    // Duplicates of framing headers are rejected.
     CHECK(!req->addHeader("Host: other.example"));
     CHECK(req->findHeaderView("host") == "example.com");
     CHECK(req->addHeader("Content-Length: 42"));
@@ -71,25 +69,18 @@ void headerViewTests()
     CHECK(req->getContentLengthHeaderValue() ==
           std::optional<size_t>{42});
 
-    // Connection token side effect still applies on the view path.
     CHECK(req->keepAlive());
     CHECK(req->addHeader("Connection: close"));
     CHECK(!req->keepAlive());
 
-    // Cookies are parsed into the cookie map AND kept as a regular
-    // header view (the Cookie header is a real request header; filters
-    // and middleware must see it via getHeader/headers()/findHeaderView).
     CHECK(req->addHeader("Cookie: a=1; b=two words"));
     CHECK(req->getCookie("a") == "1");
     CHECK(req->getCookie("b") == "two words");
     CHECK(req->findHeaderView("cookie") == "a=1; b=two words");
 
-    // Invalid lines are rejected.
     CHECK(!req->addHeader("NoColonLine"));
     CHECK(!req->addHeader("Bad Header: v"));
 
-    // Materialization preserves values and flips later adds to the
-    // map path.
     CHECK(req->getHeaderBy("host") == "example.com");
     CHECK(req->headers().size() == 6);
     CHECK(req->headers().find("cookie") != req->headers().end());
@@ -102,7 +93,6 @@ void headerViewTests()
     req->removeHeaderBy("x-dup");
     CHECK(req->findHeaderView("x-dup").empty());
 
-    // Reset returns the object to the view path with no stale data.
     req->reset();
     CHECK(req->findHeaderView("host").empty());
     CHECK(req->headers().empty());
@@ -119,7 +109,6 @@ void cookieOnlyTests()
     CHECK(req->addHeader("Cookie: session=abc; theme=dark"));
     CHECK(req->getCookie("session") == "abc");
     CHECK(req->getCookie("theme") == "dark");
-    // The raw Cookie header is also visible as a regular header.
     CHECK(req->headers().size() == 1);
     CHECK(req->headers().find("cookie") != req->headers().end());
 }
@@ -165,8 +154,6 @@ void binderCursorTests()
     CHECK(basic->name == "hello");
     CHECK(basic->statusCode == 200);
 
-    // std::stoi-family semantics: leading space skipped, trailing
-    // suffix ignored, explicit plus accepted, INT_MIN in range.
     CHECK(runCase({"  -17x", "1", "n"})->id == -17);
     CHECK(runCase({"+9", "1", "n"})->id == 9);
     CHECK(runCase({"-2147483648", "1", "n"})->id ==
@@ -174,20 +161,16 @@ void binderCursorTests()
     CHECK(runCase({"2147483647", "1", "n"})->id ==
           (std::numeric_limits<int>::max)());
 
-    // Empty parameter yields the default-constructed value.
     auto emptyId = runCase({"", "2.5", "n"});
     CHECK(emptyId->id == 0);
     CHECK(std::fabs(emptyId->ratio - 2.5) < 1e-9);
 
-    // Invalid and overflowing numerics take the bad-parameter path
-    // (400) exactly as the std::stoi-based conversion did.
     CHECK(runCase({"abc", "1", "n"})->statusCode == 400);
     CHECK(runCase({"99999999999999999999999", "1", "n"})->statusCode ==
           400);
     CHECK(runCase({"2147483648", "1", "n"})->statusCode == 400);
     CHECK(runCase({"42", "notanumber", "n"})->statusCode == 400);
 
-    // Legacy deque entry point still works through the adapter.
     auto capture = std::make_shared<BinderCapture>();
     auto handler = [capture](
                        const HttpRequestPtr &,
@@ -233,8 +216,6 @@ void routerTests()
     auto &router = HttpControllersRouter::instance();
     router.reset();
 
-    // Registration order: the explicit regex route is index 0, the
-    // radix-eligible path route is index 1.
     router.addHttpRegex("^/items/([0-9]+)$",
                         makeIntBinder(),
                         {Get},
@@ -252,7 +233,6 @@ void routerTests()
                        "pathUsers");
     router.init({});
 
-    // Regex route wins over the later radix route when it matches.
     {
         auto req = makeRoutedRequest(Get, "/items/42");
         const auto result = router.route(req);
@@ -260,8 +240,6 @@ void routerTests()
         CHECK(req->getRoutingParameters() ==
               std::vector<std::string>{"42"});
     }
-    // Regex misses (prefix matches, pattern does not): the radix
-    // route still wins, proving the prefix skip is only a filter.
     {
         auto req = makeRoutedRequest(Get, "/items/abc");
         const auto result = router.route(req);
@@ -269,7 +247,6 @@ void routerTests()
         CHECK(req->getRoutingParameters() ==
               std::vector<std::string>{"abc"});
     }
-    // Prefix mismatch: provably no regex match, and no radix match.
     {
         auto req = makeRoutedRequest(Get, "/other/42");
         const auto result = router.route(req);
@@ -308,7 +285,6 @@ void rangeViewTests()
     CHECK(ranges.size() == 1 && ranges[0].start == 500 &&
           ranges[0].end == 1000);
 
-    // A non-NUL-terminated view must parse within its bounds only.
     const std::string backing = "bytes=0-99TRAILING";
     ranges.clear();
     CHECK(parseRangeHeader(std::string_view(backing).substr(0, 10),
@@ -339,17 +315,13 @@ void addHeaderViewTests()
     req->setVersion(Version::kHttp11);
     req->addHeaderView("Host", "view.example");
     CHECK(req->findHeaderView("host") == "view.example");
-    // Duplicate replaces in place, like the public addHeader.
     req->addHeaderView("X-Token", "first");
     req->addHeaderView("x-token", "second");
     CHECK(req->findHeaderView("x-token") == "second");
-    // Invalid field names are ignored.
     req->addHeaderView("Bad Header", "v");
     CHECK(req->findHeaderView("bad header").empty());
-    // Materialization keeps view-path values.
     CHECK(req->getHeaderBy("host") == "view.example");
     CHECK(req->getHeaderBy("x-token") == "second");
-    // Post-materialization adds go through the map.
     req->addHeaderView("X-After", "map");
     CHECK(req->getHeaderBy("x-after") == "map");
 }
@@ -373,7 +345,6 @@ void stackSlicesTests()
         CHECK((std::string_view{static_cast<const char *>(slices[1].data),
                                 slices[1].size} == "hello"));
     }
-    // Expired-cache responses signal the renderToBuffer fallback.
     resp->setExpiredTime(60);
     CHECK(impl->appendToIovecs(slices, 4) == 0);
 }
@@ -393,7 +364,6 @@ void fileResponseFromFdTests()
             std::fclose(file);
         }
     }
-    // Known-size overload: range slice with trusted size.
     {
         const int fd = ::open(path.string().c_str(), O_RDONLY);
         CHECK(fd >= 0);
@@ -410,7 +380,6 @@ void fileResponseFromFdTests()
         CHECK(resp->body() == "234");
         CHECK(resp->getHeader("Content-Range") == "bytes 2-4/10");
     }
-    // Known-size overload: out-of-range offset is a 416.
     {
         const int fd = ::open(path.string().c_str(), O_RDONLY);
         CHECK(fd >= 0);
@@ -426,7 +395,6 @@ void fileResponseFromFdTests()
         CHECK(resp->statusCode() == k416RequestedRangeNotSatisfiable);
         CHECK(resp->getHeader("Content-Range") == "bytes */10");
     }
-    // Legacy overload still fstats and behaves the same.
     {
         const int fd = ::open(path.string().c_str(), O_RDONLY);
         CHECK(fd >= 0);
@@ -445,7 +413,7 @@ void fileResponseFromFdTests()
 #endif
 }
 
-}  // namespace
+}
 
 int main()
 {

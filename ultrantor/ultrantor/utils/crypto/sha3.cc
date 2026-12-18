@@ -78,11 +78,6 @@ int ultrantor_sha3_init(sha3_ctx_t *c, int mdlen)
 {
     int i;
 
-    // rsiz = 200 - 2*mdlen is the Keccak rate in bytes: update() wraps
-    // at rsiz and final()/shake_xof() write st.b[rsiz-1]. An mdlen
-    // outside [1, 99] produced a negative rate (out-of-bounds write) or
-    // a degenerate zero rate. Internal callers pass 32 (SHA3-256);
-    // invalid input now returns 0 instead of corrupting memory.
     if (mdlen < 1 || mdlen > 99)
     {
         return 0;
@@ -135,8 +130,6 @@ void *ultrantor_sha3(const void *in, size_t inlen, void *md, int mdlen)
 
     if (!ultrantor_sha3_init(&sha3, mdlen))
     {
-        // Invalid mdlen: surface failure via the return value instead
-        // of hashing into an uninitialized/garbage state.
         return nullptr;
     }
     ultrantor_sha3_update(&sha3, in, inlen);

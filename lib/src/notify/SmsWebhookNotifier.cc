@@ -75,7 +75,6 @@ SmsWebhookNotifier::SmsWebhookNotifier(SmsWebhookConfig config,
 {
     if (!client_)
     {
-        // Create the pooled client once here, never per send.
         std::string clientHost;
         std::string path;
         if (parseEndpoint(config_.endpoint, clientHost, path))

@@ -153,9 +153,6 @@ class IoUringPoller : public Poller
     struct io_uring_buf_ring *bufRing_{nullptr};
     std::vector<unsigned char> bufRingStorage_;
     std::unordered_map<std::uint64_t, SendCompletion> pendingSends_;
-    // SEND_ZC two-phase completion: result recorded from the first
-    // CQE (F_MORE set) and delivered to the completion when the
-    // NOTIF CQE arrives (its own res is 0).
     std::unordered_map<std::uint64_t, int> pendingSendResults_;
     std::unordered_map<std::uint64_t, PendingSendKey> sendKeyById_;
     std::unordered_set<PendingSendKey, PendingSendKeyHash> pendingSendKeys_;

@@ -1,12 +1,3 @@
-// phase_ub11_msgbuffer_tests.cc — standalone suite for the MsgBuffer
-// hardening guards (phase UB-11, audit finding 3).
-//
-// Covers: the size_t overflow guard in ensureWritableBytes() (a
-// wrapping readable+len+kBufferOffset used to yield a tiny allocation
-// followed by a huge memcpy), read() on a never-allocated buffer
-// (std::string(nullptr, 0) is UB), addInFront() with len 0 on a
-// never-allocated buffer (nullptr arithmetic), and that buffers stay
-// fully usable after a rejected oversized request.
 
 #include <ultrantor/utils/MsgBuffer.h>
 
@@ -38,8 +29,6 @@ void testEnsureWritableBytesOverflowGuard()
 {
     const size_t max = (std::numeric_limits<size_t>::max)();
 
-    // Empty buffer: any len > max - kBufferOffset(8) wraps the
-    // "needed" computation and must be rejected.
     {
         MsgBuffer buf;
         bool threw = false;
@@ -54,8 +43,6 @@ void testEnsureWritableBytesOverflowGuard()
         CHECK(threw);
     }
 
-    // With readable bytes present the wrap boundary shifts: 10 +
-    // (max - 10) + 8 wraps, so max - 10 must be rejected.
     {
         MsgBuffer buf;
         buf.append("0123456789", 10);
@@ -70,15 +57,12 @@ void testEnsureWritableBytesOverflowGuard()
         }
         CHECK(threw);
 
-        // The buffer must remain fully usable after a rejected
-        // request (no corruption, indices intact).
         buf.append("abc", 3);
         CHECK(buf.readableBytes() == 13);
         CHECK(buf.read(13) == "0123456789abc");
         CHECK(buf.readableBytes() == 0);
     }
 
-    // append() rejects oversized lengths before any memcpy.
     {
         MsgBuffer buf;
         buf.append("hello", 5);
@@ -96,7 +80,6 @@ void testEnsureWritableBytesOverflowGuard()
         CHECK(buf.read(5) == "hello");
     }
 
-    // Legitimate growth still works (guard must not false-positive).
     {
         MsgBuffer buf;
         buf.ensureWritableBytes(100000);
@@ -112,12 +95,11 @@ void testEnsureWritableBytesOverflowGuard()
 
 void testReadOnNeverAllocatedBuffer()
 {
-    MsgBuffer buf;  // never allocated: peek() is nullptr
+    MsgBuffer buf;
     std::string s = buf.read(10);
     CHECK(s.empty());
     CHECK(buf.readableBytes() == 0);
 
-    // After allocation and a full drain, read() still returns empty.
     buf.append("hi", 2);
     CHECK(buf.read(2) == "hi");
     std::string s2 = buf.read(5);
@@ -129,13 +111,11 @@ void testReadOnNeverAllocatedBuffer()
 void testAddInFrontGuards()
 {
     MsgBuffer buf;
-    // len == 0 with a null buffer must be a no-op, not nullptr
-    // arithmetic + memcpy(nullptr, 0).
     buf.addInFront(nullptr, 0);
     CHECK(buf.readableBytes() == 0);
 
     buf.addInFront("ab", 2);
-    buf.addInFront(nullptr, 0);  // no-op even with null buf, live buffer
+    buf.addInFront(nullptr, 0);
     buf.addInFront("cd", 2);
     CHECK(buf.readableBytes() == 4);
     CHECK(buf.read(4) == "cdab");
@@ -143,7 +123,7 @@ void testAddInFrontGuards()
               << std::endl;
 }
 
-}  // namespace
+}
 
 int main()
 {

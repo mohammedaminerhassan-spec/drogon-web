@@ -89,14 +89,6 @@ class RedisConnection : public ultrantor::NonCopyable,
         return value == 0 ? hardCap : (value < hardCap ? value : hardCap);
     }
 
-    // Iterative reply-size guard (bounds: 512 MiB reply bytes, 4M elements,
-    // depth 128). A reply tree exceeding them is reported to the caller as
-    // kTooLarge instead of being handed to user code (which copies strings
-    // and recurses over arrays). hiredis allocates the reply itself before
-    // this check runs; the guard bounds everything the client does with the
-    // reply afterwards. Scalar (non-aggregate) replies take a fast path
-    // with no traversal stack. Public so the bounds — including the fast
-    // path — are unit-testable.
     static bool replyWithinLimits(const redisReply *reply);
 
     void setLimits(size_t maxPendingCommands,

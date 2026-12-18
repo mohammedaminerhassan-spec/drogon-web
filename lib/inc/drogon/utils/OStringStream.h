@@ -104,8 +104,6 @@ class OStringStream
 
     OStringStream &operator<<(std::string &&str)
     {
-        // std::string::append has no move overload; append the
-        // characters (the previous std::move here was a no-op).
         buffer_.append(str);
         return *this;
     }
@@ -155,10 +153,6 @@ class OStringStream
     }
 
   private:
-    // Stack buffer + to_chars: no allocation or iostream state per
-    // insertion. Integer output matches std::to_string (including
-    // bool as 1/0 and char as its numeric code, via the long long
-    // cast mirroring integer promotion in std::to_string calls).
     template <typename T>
     void appendInteger(T value)
     {
@@ -194,9 +188,6 @@ class OStringStream
         }
     }
 
-    // Precision 6 with general format matches the iostream default
-    // (6 significant digits) previously produced via stringstream,
-    // without constructing one per insertion.
     template <typename T>
     void appendFloating(T value)
     {

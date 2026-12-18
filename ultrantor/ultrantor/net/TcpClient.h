@@ -97,13 +97,7 @@ class ULTRANTOR_EXPORT TcpClient : NonCopyable,
         const std::string &certPath = "",
         const std::string &keyPath = "",
         const std::string &caPath = "");
-    // With a non-null context, the context is stored and reused
-    // without creating a new one. With a null context, a new
-    // context is created from the policy unless setSSLContext()
-    // previously installed an override context, which is kept.
     void enableSSL(TLSPolicyPtr policy, SSLContextPtr context);
-    // Install (or, with nullptr, clear) the context override used
-    // by later enableSSL() calls.
     void setSSLContext(SSLContextPtr context);
     void enableSSL(TLSPolicyPtr policy)
     {

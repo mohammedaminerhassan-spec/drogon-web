@@ -65,8 +65,6 @@ RedisConnectionPtr RedisClientLockFree::newConnection(
             auto thisPtr = thisWeakPtr.lock();
             if (thisPtr)
             {
-                // A successful connect ends the reconnect streak: reset the
-                // backoff for this connection generation.
                 attempts->store(0, std::memory_order_relaxed);
                 thisPtr->readyConnections_.push_back(conn);
                 thisPtr->handleNextTask(conn);
@@ -88,9 +86,6 @@ RedisConnectionPtr RedisClientLockFree::newConnection(
                         break;
                     }
                 }
-                // Exponential backoff with jitter (bounded), instead of the
-                // previous fixed 2.0s: many connections against a down
-                // server used to retry in lockstep forever.
                 const int attempt =
                     attempts->fetch_add(1, std::memory_order_relaxed);
                 const double delaySeconds =
@@ -138,8 +133,6 @@ RedisConnectionPtr RedisClientLockFree::newSubscribeConnection(
                 return;
             thisPtr->loop_->assertInLoopThread();
             auto subPtr = weakSub.lock();
-            // A successful connect ends the reconnect streak: reset the
-            // backoff for this connection generation.
             attempts->store(0, std::memory_order_relaxed);
             if (subPtr)
             {
@@ -162,7 +155,6 @@ RedisConnectionPtr RedisClientLockFree::newSubscribeConnection(
                 return;
             subPtr->clearConnection();
 
-            // Exponential backoff with jitter (bounded); see newConnection.
             const int attempt =
                 attempts->fetch_add(1, std::memory_order_relaxed);
             const double delaySeconds = nextReconnectBackoffSeconds(attempt);
@@ -174,7 +166,7 @@ RedisConnectionPtr RedisClientLockFree::newSubscribeConnection(
                 });
         });
     conn->setIdleCallback(
-        [weakThis, weakSub](const RedisConnectionPtr &/*connPtr*/) {
+        [weakThis, weakSub](const RedisConnectionPtr & ) {
             auto thisPtr = weakThis.lock();
             if (!thisPtr)
                 return;
@@ -318,16 +310,6 @@ void RedisClientLockFree::execCommandAsync(
 
 RedisClientLockFree::~RedisClientLockFree()
 {
-    // The mutex-free container state (connections_, readyConnections_,
-    // tasks_) may only be mutated on the loop thread — every other method
-    // asserts loop affinity, and direct user destruction off the loop
-    // thread used to race with loop-thread connect/disconnect callbacks.
-    // RedisClientManager routes its shutdown closeAll() through runInLoop;
-    // direct users must do the same (destroy the client on its loop
-    // thread). Destructing off-loop (e.g. the last shared_ptr dropped on
-    // an app thread — the normal RedisClientManager path) is therefore
-    // routed through the loop here and waited on, mirroring the manager's
-    // own shutdown pattern, instead of silently corrupting the containers.
     if (loop_->isInLoopThread())
     {
         closeAll();
@@ -344,7 +326,6 @@ RedisClientLockFree::~RedisClientLockFree()
 
 void RedisClientLockFree::closeAll()
 {
-    // Mutex-free container state: loop-thread only (see destructor).
     loop_->assertInLoopThread();
     for (auto &conn : connections_)
     {

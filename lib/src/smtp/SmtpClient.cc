@@ -87,11 +87,6 @@ std::string validateMessage(const MailMessage &message,
             return "invalid extra header";
         }
     }
-    // Bound the total message size before it is dot-stuffed into the
-    // transmit buffer (which otherwise doubles memory for a large body
-    // in a single allocation). The estimate covers headers + body plus
-    // framing slack; dot-stuffing adds at most one byte per body line,
-    // so this is a sound gate on the wire size.
     if (config.maxMessageBytes > 0)
     {
         std::size_t estimated = message.from.size() +

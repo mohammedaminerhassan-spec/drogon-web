@@ -164,10 +164,6 @@ class DROGON_EXPORT WamrWasmRuntime : public IWasmRuntime
 #endif
 
 #if defined(DROGON_WASM_WITH_WASMTIME)
-// Thread contract: WasmtimeWasmRuntime serializes all store/module
-// access on one internal mutex (single store/context). Calls from
-// multiple threads are safe but run one at a time. Host callbacks
-// must not re-enter the same runtime instance (that would deadlock).
 class DROGON_EXPORT WasmtimeWasmRuntime : public IWasmRuntime
 {
   public:

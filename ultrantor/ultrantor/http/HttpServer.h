@@ -61,10 +61,6 @@ class ULTRANTOR_EXPORT HttpResponseWriter : NonCopyable
     bool sent_{false};
 };
 
-/**
- * @brief Ultra-fast, zero-allocation Shared-Nothing HTTP/1.1 Server
- *        built on Ulultrantor's per-loop SO_REUSEPORT TcpServer.
- */
 class ULTRANTOR_EXPORT HttpServer : NonCopyable
 {
   public:
@@ -130,5 +126,5 @@ class ULTRANTOR_EXPORT HttpServer : NonCopyable
     bool includeDate_{false};
 };
 
-}  // namespace http
-}  // namespace ultrantor
+}
+}

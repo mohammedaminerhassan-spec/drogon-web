@@ -94,8 +94,6 @@ std::shared_ptr<DbClient> DbClient::newSqlite3Client(
 }
 
 std::shared_ptr<DbClient> DbClient::newOracleClient(
-    // connInfo/connNum are consumed under DROGON_USE_ODBC; CI builds
-    // without ODBC, so the parameters must be marked maybe_unused.
     [[maybe_unused]] const std::string &connInfo,
     [[maybe_unused]] size_t connNum)
 {

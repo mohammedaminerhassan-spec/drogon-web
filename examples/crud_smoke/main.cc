@@ -1,15 +1,3 @@
-// Minimal in-memory CRUD example over HTTP + JSON.
-//
-// Build with -DDROGON_BUILD_EXAMPLES=ON, run on 127.0.0.1:8080
-// (or the port given as argv[1]):
-//   POST   /items        {"name":"apple","qty":3}   -> 201 {"id":1,...}
-//   GET    /items                                  -> 200 [...]
-//   GET    /item?id=1                              -> 200 {...} | 404
-//   PUT    /item         {"id":1,"qty":5}            -> 200 {...} | 404
-//   DELETE /item?id=1                              -> 204 | 404
-//
-// Handlers only use public framework APIs. The store is process-local
-// and guarded by a mutex because handlers may run on IO threads.
 
 #include <drogon/HttpAppFramework.h>
 #include <drogon/HttpRequest.h>
@@ -70,7 +58,7 @@ drogon::JsonValue makeItem(std::int64_t id, const std::string &name,
     item["qty"] = drogon::JsonValue(qty);
     return item;
 }
-} // namespace
+}
 
 int main(int argc, char *argv[])
 {

@@ -516,5 +516,5 @@ void HttpClient::failAllPending(ClientError err)
     }
 }
 
-}  // namespace http
-}  // namespace ultrantor
+}
+}

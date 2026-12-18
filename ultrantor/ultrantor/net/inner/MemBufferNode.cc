@@ -6,25 +6,6 @@
 
 namespace ultrantor
 {
-// Slab-backed memory node. Appends only ever fill the tail slab or
-// link a fresh slab, so the storage (and therefore the address) of
-// bytes already handed to the kernel -- MSG_ZEROCOPY or io_uring --
-// never moves.
-//
-// Slab size classes keep small queued sends from pinning a 64KiB
-// slab: the tail slab is sized by the append that creates it
-// (4KiB for small appends, 16KiB medium, 64KiB only when at least
-// 32KiB remains to append in this call).
-//
-// Consumed prefix slabs are unlinked by retrieve() once their
-// in-flight count is zero. A slab's in-flight count is incremented
-// via pinSlices() before its bytes go to an asynchronous kernel
-// send (MSG_ZEROCOPY or io_uring SEND/SEND_ZC) and decremented via
-// unpinSlices() on completion; synchronous sends (write/writev/
-// SSL_write) copy out before returning and never pin. The tail
-// slab is always retained (even when fully consumed) so appends
-// can keep filling it; only slabs strictly before the read cursor
-// (or before the retained tail) are unlinked.
 class MemBufferNode : public BufferNode
 {
   public:
@@ -64,8 +45,6 @@ class MemBufferNode : public BufferNode
         }
         return count;
     }
-    // Compatibility override (allocating snapshot) for callers
-    // outside this partition; hot paths use fillSlices().
     std::vector<IoSlice> getSlices() override
     {
         std::vector<IoSlice> slices;
@@ -135,8 +114,6 @@ class MemBufferNode : public BufferNode
             }
             if (headSlab_ == nullptr)
             {
-                // Fully consumed chain: the read cursor sits at the
-                // fill end of the tail slab.
                 headSlab_ = tailSlab_;
                 headOffset_ = tailSlab_->used;
             }
@@ -184,8 +161,6 @@ class MemBufferNode : public BufferNode
         size_t capacity;
         std::unique_ptr<char[]> storage;
         size_t used{0};
-        // Outstanding asynchronous kernel sends referencing bytes
-        // in this slab; the slab may only be unlinked at zero.
         size_t inflight{0};
         std::shared_ptr<Slab> next;
     };
@@ -216,9 +191,6 @@ class MemBufferNode : public BufferNode
                 --slab->inflight;
         }
     }
-    // Iteratively detach and drop prefix slabs that are fully
-    // consumed and not in flight. One slab at a time so destruction
-    // never recurses down the shared_ptr chain.
     void unlinkConsumedPrefix()
     {
         while (firstSlab_ != nullptr && firstSlab_ != headSlab_ &&

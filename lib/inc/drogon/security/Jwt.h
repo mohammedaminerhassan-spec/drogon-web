@@ -50,18 +50,6 @@ struct DROGON_EXPORT JwtKey
         return secret.empty() && pem.empty() && der.empty();
     }
 
-    // Parsed EVP_PKEY caches (public parse / private parse), filled
-    // lazily on first use under evpCacheMutex_. Copies of a JwtKey
-    // share the same slots and mutex, so resolvers returning JwtKey
-    // by value still parse each distinct key object only once and
-    // steady-state verifies skip the PEM/DER fingerprint hash. The
-    // slots hold shared_ptr<void> (EVP_PKEY with its deleter
-    // attached in Jwt.cc) to keep OpenSSL types out of this header.
-    // Slots are validated against a fingerprint of the current
-    // material on every use (see loadEvpKeyForKey in Jwt.cc), so
-    // mutating material through a copy can never hit a stale parse;
-    // invalidateJwtKeyEvpCache() / wipeJwtKeyMaterial() remain the
-    // explicit invalidation paths.
     mutable std::shared_ptr<void> cachedEvpPublic_;
     mutable std::shared_ptr<void> cachedEvpPrivate_;
     mutable std::string cachedEvpPublicFingerprint_;
@@ -70,32 +58,9 @@ struct DROGON_EXPORT JwtKey
         std::make_shared<std::mutex>()};
 };
 
-// Parsed EVP_PKEY objects are cached across encode and decode calls
-// at two levels. Each JwtKey object carries its own lazy slot (see
-// JwtKey::cachedEvpPublic_), filled once via the process-wide
-// content cache, which is keyed by a SHA-256 fingerprint of the
-// exact key material so rotating to different material can never
-// produce a stale hit there. These functions make invalidation
-// explicit for operators that rotate or revoke a key and want the
-// parsed material released promptly rather than at cache eviction.
-// invalidateJwtKeyEvpCache drops the per-key slots of the supplied
-// object and the global entries parsed from its material (both
-// public and private parses). clearJwtEvpKeyCache drops only the
-// global entries; per-key slots on live JwtKey objects are released
-// by invalidateJwtKeyEvpCache/wipeJwtKeyMaterial. Both are safe to
-// call concurrently with encode and decode, and neither affects the
-// algorithm or minimum key size checks applied to cached keys.
 DROGON_EXPORT void invalidateJwtKeyEvpCache(const JwtKey &key) noexcept;
 DROGON_EXPORT void clearJwtEvpKeyCache() noexcept;
 
-// Zeroes the secret, pem, and der material of a key in place and
-// then clears the strings, and drops any cached EVP parses of that
-// material first. The key is left empty and unusable for signing or
-// verification. This is for discarding a key object the caller
-// exclusively owns, for example when a configuration reload retires
-// a credential. It must not be called on a JwtKey that other threads
-// may still be reading, for example a key still reachable from a
-// live resolver. Retained capacities are zeroed, not released.
 DROGON_EXPORT void wipeJwtKeyMaterial(JwtKey &key) noexcept;
 
 struct JwtExpected

@@ -121,9 +121,6 @@ class DROGON_EXPORT JwksCache
     std::size_t size() const noexcept;
 
   private:
-    // Immutable snapshot published atomically: readers load the
-    // pointer and scan without holding mutex_. The mutex guards only
-    // the refetch coalescing flags (and the C++17 fallback state).
     struct JwksState
     {
         std::vector<std::pair<std::string, JwtKey>> entries;
@@ -218,12 +215,6 @@ class DROGON_EXPORT OidcClient
 
     OidcClientConfig config_;
     std::shared_ptr<JwksCache> jwks_;
-    // Immutable discovery snapshot published atomically together
-    // with its expiry. discoveryMutex_ guards only the fetch
-    // coalescing state (in-flight flag, waiters, retry cooldown) and
-    // the C++17 fallback state. loadDiscoveryState() is lock-free on
-    // the atomic path; loadDiscoveryStateLocked() assumes the caller
-    // already holds discoveryMutex_.
     struct DiscoveryState
     {
         OidcDiscovery discovery;
@@ -246,10 +237,6 @@ class DROGON_EXPORT OidcClient
     std::chrono::steady_clock::time_point lastDiscoveryAttemptAt_{};
     std::vector<OidcDiscoveryCallback> discoveryWaiters_;
     mutable std::mutex keyWaitersMutex_;
-    // Waiters coalesced by (kid, algorithm): concurrent misses for the
-    // same key share one group entry. Total queued callbacks across
-    // all groups are capped (see OidcClient::resolveKeyAsync);
-    // excess callers fail fast.
     struct KeyWaiterGroup
     {
         std::string kid;

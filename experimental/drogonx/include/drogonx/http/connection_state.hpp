@@ -15,10 +15,6 @@ enum class ConnectionStatus {
     headers_too_large, too_many_headers, response_pending, response_complete
 };
 
-// Bounded HTTP/1 connection state. It owns fixed request/response buffers and
-// copies at most the configured capacity. It handles Content-Length requests,
-// pipelined request boundaries and partial non-blocking writes. Socket I/O,
-// timeouts, chunked decoding and connection policy remain transport responsibilities.
 template <std::size_t RxCapacity = 64 * 1024,
           std::size_t TxCapacity = 64 * 1024,
           std::size_t MaxHeaders = 64,
@@ -67,7 +63,6 @@ public:
         return tx_offset_ == tx_size_;
     }
 
-    // Call after every response byte has been accepted by the socket.
     [[nodiscard]] ConnectionStatus complete_response() noexcept {
         if (!response_pending_ || tx_offset_ != tx_size_)
             return ConnectionStatus::response_pending;
@@ -88,11 +83,6 @@ public:
         return response_pending_ ? tx_size_ - tx_offset_ : 0;
     }
     [[nodiscard]] bool response_pending() const noexcept { return response_pending_; }
-    // Light reset for slot reuse: clears sizes/flags and the parse
-    // result only. The fixed rx_/tx_/decoded_body_ arrays are left
-    // untouched (their stale bytes are never read beyond the sizes
-    // tracked here), avoiding a full-array zero-fill of up to
-    // ~180KB per accept/close that whole-object assignment caused.
     void reset() noexcept {
         rx_size_ = 0;
         tx_size_ = 0;
@@ -157,4 +147,4 @@ private:
     bool response_pending_{false};
     Parse parse_{};
 };
-} // namespace drogonx::http
+}

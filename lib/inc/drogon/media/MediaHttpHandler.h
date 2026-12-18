@@ -65,8 +65,6 @@ class DROGON_EXPORT MediaCongestionController
 
       private:
         friend class MediaCongestionController;
-        // Shared ownership: releasing a token can never dereference
-        // a destroyed controller.
         std::shared_ptr<MediaCongestionController> controller_;
         MediaPriority priority_{MediaPriority::Normal};
         std::size_t reservedBytes_{0};

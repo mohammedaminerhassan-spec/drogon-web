@@ -68,11 +68,6 @@ struct ElasticsearchOptions
     std::map<std::string, std::string> headers;
     double timeout{30.0};
     size_t maxResponseBytes{64 * 1024 * 1024};
-    // Maximum REQUEST body size (bulk/bulkRaw ndjson). 0 (the default)
-    // keeps the previous behavior of bounding the request with
-    // maxResponseBytes (request/response caps were conflated); set it to
-    // enforce an independent request cap (e.g. a large bulk body with a
-    // small response cap, or vice versa).
     size_t maxRequestBytes{0};
     size_t poolSize{8};
     size_t maxInFlight{0};

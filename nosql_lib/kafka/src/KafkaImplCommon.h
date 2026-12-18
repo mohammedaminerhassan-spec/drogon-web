@@ -171,17 +171,6 @@ inline void validateKafkaTopicName(const std::string &topic)
     }
 }
 
-// OffsetWatermark tracks, per topic-partition, the next offset that may be
-// committed: the first offset after the longest contiguous run of
-// successfully handled messages. Recording only the latest handled offset
-// (the previous behavior) lets a later success skip over an earlier failed
-// message when commit() runs. Successes ahead of a gap are remembered in a
-// bounded set; if the set fills, further ahead-successes are forgotten and
-// those messages are simply redelivered after the gap commits
-// (at-least-once is preserved, memory stays bounded).
-//
-// Not internally synchronized: KafkaConsumerImpl guards every call with its
-// mutex_, matching how the replaced stored-offset map was used.
 class OffsetWatermark
 {
   public:
@@ -246,8 +235,6 @@ class OffsetWatermark
         }
         catch (...)
         {
-            // Allocation failure: forget the record. The offset stays
-            // uncommitted and the message is redelivered later.
         }
     }
 

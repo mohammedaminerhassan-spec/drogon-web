@@ -58,16 +58,6 @@ class KafkaProducerImpl final
     void handleEvent(rd_kafka_event_t *event);
     void handleDelivery(const rd_kafka_message_t *message);
 
-    // flushAsync() must not occupy a shared BoundedExecutor worker: a flush
-    // can block for up to flushTimeoutMs and would starve every other NoSQL
-    // client that shares the process-wide pool (Mongo/ES/Meili/Milvus/
-    // Qdrant/ClickHouse) into kOverloaded. Instead each producer owns one
-    // dedicated flush worker that services flush requests off a queue; the
-    // shared executor is no longer involved. The worker blocks on a
-    // condition variable while idle and is woken by flushAsync() or by
-    // shutdown. Requests are serviced in arrival order; a request whose
-    // deadline passes while it waits behind an earlier flush reports the
-    // current unflushed count instead of waiting forever.
     struct FlushRequest
     {
         std::chrono::steady_clock::time_point deadline;
@@ -94,10 +84,6 @@ class KafkaProducerImpl final
     size_t maxInFlight_{0};
     std::atomic<int64_t> inFlight_{0};
 
-    // Dedicated flush worker state (see flushWorkerLoop). flushStopFlag_ is
-    // shared so the worker can be signaled without touching member state
-    // after the last reference may be gone (the destructor moves the thread
-    // handle out under flushMutex_ before joining).
     std::mutex flushMutex_;
     std::condition_variable flushCv_;
     std::deque<FlushRequest> flushQueue_;

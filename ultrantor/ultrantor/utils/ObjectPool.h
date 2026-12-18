@@ -13,8 +13,6 @@ class ObjectPool : public NonCopyable,
                    public std::enable_shared_from_this<ObjectPool<T>>
 {
   public:
-    // Pooled (idle) objects are owned by the pool; checked-out
-    // objects are deleted by their deleter once the pool is gone.
     ~ObjectPool()
     {
         for (T *ptr : objs_)

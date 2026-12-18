@@ -17,9 +17,6 @@ using drogon::JsonValue;
 constexpr std::size_t kMaxPropagatedHeaders = 64;
 constexpr std::size_t kMaxPropagatedValueSize = 4096;
 
-// Captured headers live behind a shared pointer so the thread-local
-// current set and the per-request attribute snapshot can share one
-// immutable map instead of copying it per hop.
 thread_local std::shared_ptr<const drogon::utils::PropagatedHeaders>
     currentHeadersPtr;
 thread_local uint64_t currentGeneration{0};
@@ -343,9 +340,6 @@ void HeaderPropagator::onRequest(const HttpRequestPtr &req)
     utils::clearCurrentPropagatedHeaders();
     if (!req)
         return;
-    // Capture directly into the final map: headerNames_ were
-    // trimmed and lowercased at init, and values are trimmed and
-    // validated below, so no second filtering pass is needed.
     utils::PropagatedHeaders captured;
     for (const auto &name : headerNames_)
     {
@@ -428,9 +422,6 @@ void HeaderPropagator::onRequest(const HttpRequestPtr &req)
         return;
     if (auto attrs = req->attributes())
     {
-        // Share the same immutable map with the request snapshot
-        // (refcount copy only); the generation travels in its own
-        // attribute for matched clearing.
         attrs->insert(propagatedHeadersAttributeKey(), std::move(shared));
         attrs->insert(propagatedGenerationAttributeKey(), generation);
     }

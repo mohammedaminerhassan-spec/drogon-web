@@ -19,12 +19,6 @@ TimingWheel::TimingWheel(ultrantor::EventLoop *loop,
     wheelsNum_ = 1;
     while (maxTickNum > ticksNum)
     {
-        // Overflow guard: if the next geometric step would wrap
-        // size_t, the requested range is unreachable and the loop
-        // would otherwise spin forever (ticksNum oscillating through
-        // wrapped values). Clamp to the largest representable tick
-        // count instead; absurd maxTimeout values are then covered by
-        // the outermost wheel rather than hanging the constructor.
         if (ticksNum >
             (std::numeric_limits<size_t>::max)() / bucketsNumPerWheel_)
         {
@@ -54,10 +48,6 @@ TimingWheel::TimingWheel(ultrantor::EventLoop *loop,
                     wheels_[i].push_back(EntryBucket());
                 }
             }
-            // Overflow guard: wheels above the last addressable one
-            // (pow would wrap size_t) can never be selected by
-            // (t % pow) anyway; stop before wrapping to keep the
-            // modulo arithmetic well-defined.
             if (pow >
                 (std::numeric_limits<size_t>::max)() / bucketsNumPerWheel_)
                 break;
@@ -89,14 +79,6 @@ void TimingWheel::insertEntry(size_t delay, EntryPtr entryPtr)
     }
     else
     {
-        // LIFETIME CONTRACT: the posted closure captures `this` as a
-        // raw pointer. The caller must keep the TimingWheel alive
-        // until every cross-thread insertEntry() post has executed on
-        // the loop thread; destroying the wheel before the posted
-        // closure runs is a use-after-free. Holders such as
-        // TcpConnectionImpl track the wheel via weak_ptr and destroy
-        // it on the loop thread, which satisfies this contract as long
-        // as pending posts drain before destruction.
         loop_->runInLoop(
             [this, delay, entryPtr]() { insertEntryInloop(delay, entryPtr); });
     }

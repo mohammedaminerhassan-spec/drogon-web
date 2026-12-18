@@ -16,10 +16,6 @@ using namespace ultrantor;
 namespace
 {
 #if defined(__linux__) && defined(ULTRANTOR_USE_IO_URING)
-// This poller is only compiled in when DROGON_USE_IO_URING is on, so
-// building with the option is the opt-in. The environment variable is
-// an emergency opt-out (ULTRANTOR_USE_IO_URING=0/false/off/no), and
-// newPoller() still falls back to epoll when the ring is invalid.
 bool ioUringDisabledByEnvironment()
 {
     const char *value = std::getenv("ULTRANTOR_USE_IO_URING");

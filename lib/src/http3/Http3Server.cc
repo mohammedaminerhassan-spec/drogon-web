@@ -150,16 +150,6 @@ struct Http3ResponseHolder
     std::string asyncPending;
     std::size_t asyncOffset{0};
     bool asyncClosed{false};
-    // One contiguous block holding every header name and value of
-    // this response, mirroring the HTTP/2 holder arena. nghttp3_nv
-    // entries point into it and are fixed up only after the block is
-    // fully built, so reallocation while appending cannot dangle
-    // them; nghttp3 copies the fields at submit time and the holder
-    // stays alive in the stream state until close regardless. This
-    // block is independent of retainedChunks below: data vec bases
-    // point into deque elements (stable across push_back) until the
-    // ACK callback retires them, and the arena is never touched
-    // after submit.
     std::string headerArena;
     std::vector<nghttp3_nv> nvs;
 };
@@ -312,11 +302,6 @@ struct Http3Server::QuicConnection
 
     std::unordered_map<int64_t, std::shared_ptr<Http3StreamState>> streams;
 
-    // Pooled response holders with retained arena/async capacity,
-    // mirroring the HTTP/2 session pools. Retention honors the same
-    // ceilings as the aggregate cap (16 MiB default, explicit
-    // retained budget when configured) so pooled bytes stay inside
-    // the per-connection budget instead of beside it.
     std::vector<Http3ResponseHolder *> holderPool;
     std::size_t pooledHolderBytes{0};
     bool holderPoolClosed{false};
@@ -745,8 +730,6 @@ void buildResponseHeaders(HttpResponseImpl *respPtr,
                     utils::getHttpFullDateStr(ultrantor::Date::date()));
     }
 
-    // Fix up nv pointers only now that the arena will not grow
-    // again for this response.
     holder.nvs.reserve(fields.size());
     for (const auto &field : fields)
     {
@@ -1259,13 +1242,6 @@ int http3RecvHeaderImpl(QuicConnection *qc,
             else
             {
                 state->authoritySeen = true;
-                // Ingest through the arena-backed view path like
-                // every other header on this stream, instead of the
-                // materializing overload (which forced the whole
-                // header map into existence on the first field).
-                // Duplicate or invalid host values return false and
-                // are rejected with 400, matching the HTTP/1 view
-                // path duplicate-host rule.
                 auto &line = state->headerScratch;
                 line.clear();
                 line.reserve(6 + valueSv.size());
@@ -2054,10 +2030,6 @@ void Http3Server::destroyConnection(
         return;
     }
     conn->destroyed = true;
-    // Close the holder pool first: holders still referenced by
-    // stream states are dropped by streams.clear() below and their
-    // deleters must delete them instead of pooling them into a
-    // dying connection.
     conn->closeHolderPool();
 
     if (loop_ != nullptr && conn->expiryArmed)
@@ -2370,10 +2342,6 @@ std::shared_ptr<Http3Server::QuicConnection> Http3Server::createConnection(
             ? (std::numeric_limits<std::size_t>::max)()
             : maxBody * maxStreams;
     {
-        // Same default ceiling rationale as HTTP/2: the derived
-        // aggregate (maxBody x maxStreams, ~100 MiB at stock defaults)
-        // per connection multiplies with connection count. Honor an
-        // explicit retained-bytes configuration when present.
         const size_t explicitBudget =
             HttpAppFrameworkImpl::instance().getHttp2MaxRetainedBytes();
         const size_t ceiling =

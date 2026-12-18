@@ -18,8 +18,6 @@ Result::RowSizeType MysqlResultImpl::columns() const noexcept
 const char *MysqlResultImpl::columnName(RowSizeType number) const
 {
     assert(number < fieldsNumber_);
-    // RowSizeType is unsigned: the >= 0 test is a tautology (removed;
-    // gcc -Wtype-limits). The upper-bound check below is the real guard.
     if (meta_ && static_cast<size_t>(number) < meta_->fieldNames.size())
         return meta_->fieldNames[number].c_str();
     return "";
@@ -91,9 +89,6 @@ const ColumnMeta &MysqlResultImpl::columnMeta(SizeType column) const
     {
         return dummy;
     }
-    // std::vector::at() would throw std::out_of_range, which is not a
-    // DrogonDbException and escapes the ORM error contract; report a bad
-    // column as RangeError like columnNumber() does.
     if (column >= meta_->columnMetas.size())
     {
         throw RangeError("No column at index " + std::to_string(column));

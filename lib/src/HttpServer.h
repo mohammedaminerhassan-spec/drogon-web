@@ -133,9 +133,6 @@ class HttpServer : ultrantor::NonCopyable
     static void finishResponseOnLoop(
         const std::shared_ptr<CallbackParamPack> &paramPack,
         HttpResponsePtr &&newResp);
-    // Safety net for a response that matched no pipelining slot: the
-    // slot would otherwise never complete and head-of-line block every
-    // later response on the connection. Answers 500 and closes.
     static void sendPipeliningMismatchError(
         const ultrantor::TcpConnectionPtr &);
     static bool tryDecompressRequestOffloop(

@@ -49,9 +49,6 @@ class Connector : public NonCopyable,
     void start();
     void restart();
     void stop();
-    // Bound a single connect attempt; 0 (default) waits for the OS.
-    // On expiry the attempt follows the normal handleError path
-    // (retry if enabled, then errorCallback).
     void setConnectTimeout(double seconds)
     {
         connectTimeoutSeconds_ = seconds;

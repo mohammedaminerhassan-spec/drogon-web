@@ -432,14 +432,12 @@ size_t walkFormat(const char *format, va_list ap, Handler &handler)
 
 namespace
 {
-// Traversal frame for RedisConnection::replyWithinLimits (file scope so
-// the thread-local reusable stack below can name it).
 struct ReplyFrame
 {
     const redisReply *node;
     size_t nextChild{0};
 };
-} // namespace
+}
 
 bool RedisConnection::replyWithinLimits(const redisReply *reply)
 {
@@ -493,11 +491,6 @@ bool RedisConnection::replyWithinLimits(const redisReply *reply)
     {
         return false;
     }
-    // Scalar fast path: a non-aggregate reply has no children to walk, so
-    // countReplyNode() above already applied every bound (bytes/nodes).
-    // Skipping the traversal stack entirely removes a ~2 KiB heap
-    // allocation + walk per scalar reply (the common SET/GET case, ~20k/s
-    // at benchmark rates).
     bool isAggregate = false;
     switch (reply->type)
     {
@@ -520,13 +513,6 @@ bool RedisConnection::replyWithinLimits(const redisReply *reply)
     {
         return true;
     }
-    // Index-based traversal: the explicit stack holds at most one frame
-    // per depth level (the path from the root to the current node), never
-    // all siblings of a wide array. Depth is therefore bounded by
-    // kMaxReplyDepth entries regardless of reply width. The stack is a
-    // thread-local reusable buffer (this function is not re-entrant: no
-    // recursion, no callbacks), so aggregate replies avoid per-reply
-    // allocation too.
     thread_local std::vector<ReplyFrame> stack;
     stack.clear();
     if (stack.capacity() < kMaxReplyDepth + 1)
@@ -1173,12 +1159,6 @@ void RedisConnection::handleResult(redisReply *result)
         }
         catch (const std::exception &e)
         {
-            // The result was ALREADY delivered (the callback ran, then
-            // threw partway). Converting the throw into an exception
-            // delivery here would hand the user BOTH a result and an
-            // exception for one command, violating the exactly-once
-            // contract. Log instead and keep the result delivery (matches
-            // the batch-path policy in RedisConnection.h invokeActions).
             LOG_ERROR << "Redis result callback threw: " << e.what();
         }
         catch (...)
@@ -1257,19 +1237,6 @@ void RedisConnection::disconnect()
     });
 }
 
-// SUBSCRIBE/UNSUBSCRIBE deliberately bypass the pendingCallbacks_ queue and
-// its queuedBytes_/maxPendingCommands accounting: subscribe connections run
-// ONLY subscribe-family commands (RedisClientImpl::newSubscribeConnection /
-// RedisClientLockFree are dedicated to a single RedisSubscriberImpl), their
-// replies are routed by private-data pointer to handleSubscribeResult()
-// instead of the FIFO pendingCallbacks_ queue, and subscription MODE changes
-// the connection's reply stream (push messages), so mixing them into the
-// command-accounting queue would mis-pair replies. Consequence (documented,
-// bounded): a subscriber that never unsubscribes keeps its SubscribeContext
-// in subContexts_ until disconnect — one context per distinct channel/pattern
-// the USER subscribed to (not server-driven growth), freed on disconnect /
-// unsubscribe. sendSubscribeInLoop additionally drops contexts whose
-// subscriber is gone (subCtx->alive()).
 void RedisConnection::sendSubscribe(
     const std::shared_ptr<SubscribeContext> &subCtx)
 {

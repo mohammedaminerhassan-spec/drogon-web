@@ -8,10 +8,6 @@
 
 namespace drogonx::runtime {
 
-// Bounded lock-free MPMC queue based on per-slot sequence numbers.
-// Capacity is fixed at construction and must be a power of two. try_push and
-// try_pop never allocate, block, or acquire a mutex. They can fail spuriously
-// under contention; callers should retry or apply explicit backpressure.
 template <typename T, std::size_t Capacity>
 class BoundedMpmcQueue final {
     static_assert(Capacity >= 2, "MPMC queue capacity must be at least two");
@@ -95,8 +91,6 @@ public:
         return Capacity;
     }
 
-    // Approximate under concurrent producers/consumers; intended for telemetry,
-    // never for correctness decisions.
     [[nodiscard]] std::size_t size_approx() const noexcept {
         const std::size_t enqueued =
             enqueue_position_.load(std::memory_order_relaxed);
@@ -113,4 +107,4 @@ private:
     std::array<Cell, Capacity> cells_{};
 };
 
-} // namespace drogonx::runtime
+}

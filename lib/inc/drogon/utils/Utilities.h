@@ -359,10 +359,6 @@ DROGON_EXPORT std::string brotliDecompress(const char *data,
                                            const size_t ndata);
 DROGON_EXPORT std::string zstdCompress(const char *data, const size_t ndata);
 DROGON_EXPORT std::string zstdDecompress(const char *data, const size_t ndata);
-// Bounded decompression for untrusted input. Returns false (leaving out
-// empty) when the input is invalid or decodes to more than maxOutputSize
-// bytes. Unlike the unbounded helpers above, a small compressed payload
-// cannot expand without limit (decompression bomb).
 DROGON_EXPORT bool gzipDecompressLimited(const char *data,
                                          const size_t ndata,
                                          const size_t maxOutputSize,
@@ -559,10 +555,6 @@ class SafeStringMap
 
   private:
     using Entry = value_type;
-    // Entries per allocation block. Pointer stability (the reason
-    // for blocks) is preserved at any size; 16 entries per block
-    // cuts block allocations fourfold vs. 4. Every use goes
-    // through this constant, so no layout assumption depends on it.
     static constexpr size_t kBlockSize = 16;
     static constexpr size_t kInlinePtrs = 16;
     static constexpr size_type npos = static_cast<size_type>(-1);
@@ -725,11 +717,6 @@ class SafeStringMap
     {
         return findIndex(key) == npos ? 0 : 1;
     }
-    // Heterogeneous lookup by string_view: no temporary std::string
-    // key is constructed. Constrained to string_view so that
-    // const char* / string-literal calls keep resolving to the
-    // const key_type& overloads above (a plain string_view
-    // overload would make those calls ambiguous).
     template <typename K,
               std::enable_if_t<std::is_same_v<std::decay_t<K>,
                                               std::string_view>,

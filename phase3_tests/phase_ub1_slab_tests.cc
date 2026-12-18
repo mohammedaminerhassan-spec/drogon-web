@@ -1,10 +1,3 @@
-// phase_ub1_slab_tests.cc — standalone suite for ultrantor::SlabAllocator
-// (ultrantor batch UB-1: size-class slab memory control).
-//
-// Covers: round-trips across every size class, 16-byte alignment,
-// intrusive LIFO free-list reuse, live-block non-overlap, passthrough
-// for blocks above the pooled ceiling, cross-thread free migration,
-// and a multithreaded allocate/free smoke under ASan in CI.
 
 #include <ultrantor/utils/SlabAllocator.h>
 
@@ -35,7 +28,6 @@ using ultrantor::SlabAllocator;
 
 void testRoundTripAllClasses()
 {
-    // Sizes straddling every class boundary plus passthrough sizes.
     const std::vector<std::size_t> sizes = {
         0,      1,      7,      15,     16,     17,     31,     32,
         33,     63,     64,     65,     127,    128,    255,    256,
@@ -49,10 +41,7 @@ void testRoundTripAllClasses()
         {
             continue;
         }
-        // All pooled blocks are 16-byte aligned; passthrough blocks
-        // come from ::operator new[], which honors max_align_t (>=16).
         CHECK((reinterpret_cast<std::uintptr_t>(p) % 16) == 0);
-        // Full-coverage write so ASan sees every byte used.
         std::memset(p, static_cast<int>((size % 251) + 1),
                     size != 0 ? size : 1);
         SlabAllocator::deallocate(p, size);
@@ -62,8 +51,6 @@ void testRoundTripAllClasses()
 
 void testLifoReuse()
 {
-    // Single-threaded intrusive LIFO: the last block freed in a class
-    // is the first handed back.
     void *a = SlabAllocator::allocate(64);
     void *b = SlabAllocator::allocate(64);
     CHECK(a != nullptr && b != nullptr);
@@ -118,15 +105,11 @@ void testNoOverlapLiveBlocks()
                yb < xb + static_cast<std::ptrdiff_t>(x.size);
     };
 
-    // Free every second block of alternating size classes, keeping
-    // the rest live as the survivor set.
     std::vector<Live> survivors;
     std::size_t base = 0;
     for (std::size_t classIdx = 0; classIdx < kClassCount; ++classIdx)
     {
         const bool dropEven = (classIdx % 2) == 0;
-        // (the per-class size is implicit: live blocks carry their own
-        // size in Live::size; the unused local tripped -Werror)
         for (int i = 0; i < kPerClass; ++i)
         {
             const Live &l = all[base + static_cast<std::size_t>(i)];
@@ -142,8 +125,6 @@ void testNoOverlapLiveBlocks()
         base += static_cast<std::size_t>(kPerClass);
     }
 
-    // Re-allocate the freed slots with the same sizes and verify no
-    // replacement overlaps any survivor.
     std::vector<Live> replacements;
     base = 0;
     for (std::size_t classIdx = 0; classIdx < kClassCount; ++classIdx)
@@ -190,7 +171,7 @@ void testNoOverlapLiveBlocks()
 
 void testPassthrough()
 {
-    const std::size_t big = 256 * 1024;  // > kMaxPooledBlockSize
+    const std::size_t big = 256 * 1024;
     char *p = static_cast<char *>(SlabAllocator::allocate(big));
     CHECK(p != nullptr);
     if (p != nullptr)
@@ -205,11 +186,6 @@ void testPassthrough()
 
 void testCrossThreadMigration()
 {
-    // Allocate on this thread, free on a worker, then allocate again:
-    // the migrated block lands in the worker's list (abandoned with
-    // the worker at exit — harmless by design), and the new
-    // allocation must be fully usable. Exercises the documented
-    // cross-thread free path.
     void *p = SlabAllocator::allocate(4096);
     CHECK(p != nullptr);
     std::memset(p, 0x11, 4096);
@@ -228,9 +204,6 @@ void testCrossThreadMigration()
 
 void testConcurrentSmoke()
 {
-    // Four threads hammering mixed classes plus occasional
-    // passthrough. No shared state exists by design; this smoke runs
-    // under ASan in CI to catch any heap corruption.
     constexpr int kThreads = 4;
     constexpr int kIters = 20000;
     std::vector<std::thread> threads;
@@ -250,10 +223,6 @@ void testConcurrentSmoke()
                 }
                 static_cast<char *>(p)[0] = static_cast<char>(i);
 #if defined(__GNUC__) && !defined(__clang__)
-                // GCC models the custom slab allocator's returned region
-                // as size 0 and false-positives -Wstringop-overflow on
-                // this in-bounds write (size >= 16 always, the class is
-                // rounded up). Scoped, documented ignore.
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wstringop-overflow"
 #endif
@@ -283,7 +252,7 @@ void testConcurrentSmoke()
               << " ops): done" << std::endl;
 }
 
-}  // namespace
+}
 
 int main()
 {

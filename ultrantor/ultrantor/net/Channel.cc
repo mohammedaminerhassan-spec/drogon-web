@@ -17,14 +17,6 @@ Channel::Channel(EventLoop *loop, int fd)
 
 Channel::~Channel()
 {
-    // DESTRUCTION CONTRACT (hard): a Channel must be destroyed on
-    // its loop thread, or while the loop is stopped. Off-thread
-    // destruction while the loop runs races the poller registries:
-    // onChannelDestroyed below is list-only bookkeeping (no syscall,
-    // no loop-thread assertion) and keeps the registry consistent,
-    // but a concurrent poller mutation or an in-flight event
-    // delivery for this channel is a data race. TcpServer/Acceptor
-    // teardown routes through the loop thread for this reason.
     if (loop_ != nullptr)
     {
         if (auto *poller = loop_->poller())

@@ -38,16 +38,7 @@ struct S3Config
     double timeoutSeconds{0};
     bool ssrfGuardEnabled{true};
     security::SsrfPolicy ssrfPolicy;
-    // Upper bound on a single buffered request body (matches the Gcs /
-    // Azure clients, same 64 MiB default). Bodies above this are
-    // rejected before signing/send so a large put cannot blow up
-    // memory; raise it for large uploads.
     size_t maxBufferedBytes{64 * 1024 * 1024};
-    // Cap on the number of cached per-bucket HTTP clients (virtual-host
-    // addressing). Bucket names can be attacker/tenant controlled, so
-    // an unbounded cache would grow without limit; past this cap the
-    // least-recently-used client is evicted. Raise it for workloads
-    // that legitimately touch many distinct buckets at once.
     size_t maxBucketClients{64};
 };
 
@@ -190,9 +181,6 @@ class DROGON_EXPORT S3Client
     bool endpointValid_{false};
 
     mutable std::mutex clientsMutex_;
-    // Per-bucket client cache with an LRU access stamp so it can be
-    // bounded (see S3Config::maxBucketClients). bucketClientClock_ is
-    // a monotonic counter guarded by clientsMutex_.
     struct BucketClientEntry
     {
         HttpClientPtr client;

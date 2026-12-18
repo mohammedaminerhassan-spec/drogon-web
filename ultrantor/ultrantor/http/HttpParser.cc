@@ -179,7 +179,6 @@ bool parseHeadersBlock(std::string_view headerBlock,
         pos = eol + 2;
         if (line.empty())
             continue;
-        // Reject bare '\n' or '\r' inside header line (request smuggling).
         const std::size_t colon = line.find(':');
         if (colon == std::string_view::npos || colon == 0)
             return false;
@@ -199,16 +198,14 @@ bool parseHeadersBlock(std::string_view headerBlock,
             if (!parseUint64Decimal(value, cl))
                 return false;
             if (out.hasContentLength && out.contentLength != cl)
-                return false;  // Conflicting Content-Length -> smuggling attempt
+                return false;
             out.hasContentLength = true;
             out.contentLength = cl;
         }
         else if (iequalsAscii(name, "Transfer-Encoding"))
         {
-            // Check if "chunked" token appears (case-insensitive)
             if (value.size() >= 7)
             {
-                // Simple case-insensitive substring check for "chunked"
                 for (std::size_t i = 0; i + 7 <= value.size(); ++i)
                 {
                     if (iequalsAscii(value.substr(i, 7), "chunked"))
@@ -232,7 +229,6 @@ bool parseHeadersBlock(std::string_view headerBlock,
         }
     }
 
-    // RFC 9112 Section 6.3: Reject messages with both Transfer-Encoding and Content-Length
     if (out.chunked && out.hasContentLength)
         return false;
 
@@ -264,7 +260,6 @@ ParseStatus decodeChunkedBody(std::string_view rest,
 
         if (chunkSize == 0)
         {
-            // Consume optional trailer headers until empty CRLF line
             if (pos + 2 <= rest.size() && rest[pos] == '\r' &&
                 rest[pos + 1] == '\n')
             {
@@ -310,7 +305,7 @@ std::string_view lookupHeader(const HeaderContainer &c,
     return {};
 }
 
-}  // namespace
+}
 
 bool iequalsAscii(std::string_view a, std::string_view b) noexcept
 {
@@ -378,7 +373,6 @@ ParseStatus HttpRequestParser::parse(const MsgBuffer &buf,
     out.method = matchMethod(out.methodStr);
     if (out.method == HttpMethod::kUnknown)
     {
-        // Still require uppercase tchar method token
         for (unsigned char c : out.methodStr)
         {
             if (c < 'A' || c > 'Z')
@@ -553,7 +547,6 @@ ParseStatus HttpResponseParser::parse(const MsgBuffer &buf,
             headerBlock, out, limits_.maxHeadersCount, isHttp11))
         return ParseStatus::kError;
 
-    // 1xx, 204, 304 and HEAD responses have no body per RFC 9112
     if (headRequest || (out.statusCode >= 100 && out.statusCode < 200) ||
         out.statusCode == 204 || out.statusCode == 304)
     {
@@ -588,5 +581,5 @@ ParseStatus HttpResponseParser::parse(const MsgBuffer &buf,
     return ParseStatus::kComplete;
 }
 
-}  // namespace http
-}  // namespace ultrantor
+}
+}

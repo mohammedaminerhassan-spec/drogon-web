@@ -22,9 +22,6 @@ struct FrameView {
 };
 struct FrameResult { FrameStatus status{FrameStatus::need_more}; FrameView frame{}; };
 
-// Parses one RFC 6455 frame. Server-side callers should require masking.
-// Fragmentation sequencing, UTF-8 validation and close-handshake state live
-// in the WebSocket connection state machine, not in this framing primitive.
 [[nodiscard]] inline FrameResult parse_frame(std::span<const std::byte> input,
     bool require_masked, std::size_t max_payload_bytes) noexcept {
     if (input.size() < 2) return {};
@@ -87,4 +84,4 @@ struct FrameResult { FrameStatus status{FrameStatus::need_more}; FrameView frame
     }
     return FrameStatus::complete;
 }
-} // namespace drogonx::ws
+}

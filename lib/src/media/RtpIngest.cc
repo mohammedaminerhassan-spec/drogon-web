@@ -31,14 +31,12 @@ uint32_t be32(std::string_view data, std::size_t offset)
            static_cast<uint32_t>(static_cast<uint8_t>(data[offset + 3]));
 }
 
-// Payload types 72-76 are reserved for RTCP when multiplexed with RTP
-// (RFC 5761) and 200-206 are the native RTCP types.
 bool isRtcpPayloadType(uint8_t payloadType)
 {
     return (payloadType >= 72 && payloadType <= 76) ||
            (payloadType >= 200 && payloadType <= 206);
 }
-}  // namespace
+}
 
 RtpIngestSource::RtpIngestSource(std::shared_ptr<FrameSink> sink)
     : sink_(std::move(sink))
@@ -226,7 +224,7 @@ void RtpIngestSource::setClockRateHz(uint32_t rateHz)
 {
     if (rateHz == 0)
     {
-        return;  // keep the current rate
+        return;
     }
     clockRateHz_.store(rateHz, std::memory_order_relaxed);
 }
@@ -301,8 +299,6 @@ void RtpIngestSource::feedRtpLocked(uint16_t sequence,
         if (static_cast<std::size_t>(distance) >=
             jitterSlots_.load(std::memory_order_relaxed))
         {
-            // The packet is further ahead than the whole reorder window;
-            // buffering it could never complete in time.
             latePackets_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
@@ -310,7 +306,6 @@ void RtpIngestSource::feedRtpLocked(uint16_t sequence,
         drainLocked();
         return;
     }
-    // distance < 0: this sequence number is already behind the window.
     if (slots_[index].used)
     {
         duplicatePackets_.fetch_add(1, std::memory_order_relaxed);
@@ -380,12 +375,10 @@ void RtpIngestSource::appendH264Locked(std::string_view payload,
     const uint8_t nalType = first & 0x1F;
     if (nalType >= 1 && nalType <= 23)
     {
-        // Single NAL unit packet (RFC 6184, section 5.6).
         appendNalLocked(payload, timestamp);
     }
     else if (nalType == 24)
     {
-        // STAP-A: one packet carries several complete NAL units.
         std::size_t offset = 1;
         while (offset + 2 <= payload.size())
         {
@@ -402,7 +395,6 @@ void RtpIngestSource::appendH264Locked(std::string_view payload,
     }
     else if (nalType == 28)
     {
-        // FU-A: fragmented NAL unit (RFC 6184, section 5.8).
         if (payload.size() < 2)
         {
             fragmentationDrops_.fetch_add(1, std::memory_order_relaxed);
@@ -446,7 +438,6 @@ void RtpIngestSource::appendH264Locked(std::string_view payload,
     }
     else
     {
-        // Reserved / unsupported NAL types (25-27, 29-31).
         malformedPackets_.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -476,8 +467,6 @@ void RtpIngestSource::appendNalLocked(std::string_view nal,
         frameCapBytes_.load(std::memory_order_relaxed);
     if (frameBuf_.size() + 4 + nal.size() > cap)
     {
-        // The access unit exceeds the cap: drop it instead of growing
-        // without bound; the next marker/overflow starts a fresh unit.
         frameOverflowDrops_.fetch_add(1, std::memory_order_relaxed);
         frameBuf_.clear();
         frameHasPts_ = false;
@@ -494,7 +483,7 @@ void RtpIngestSource::appendNalLocked(std::string_view nal,
     const uint8_t nalType = static_cast<uint8_t>(nal[0]) & 0x1F;
     if (nalType == 5 || nalType == 7)
     {
-        frameHasKey_ = true;  // IDR or SPS
+        frameHasKey_ = true;
     }
 }
 
@@ -528,8 +517,6 @@ void RtpIngestSource::emitFrameLocked()
     {
         keyFramesEmitted_.fetch_add(1, std::memory_order_relaxed);
     }
-    // The sink runs under mutex_: engine publishes are internally locked
-    // and never re-enter this source, so this cannot deadlock.
     if (sink_ && running())
     {
         sink_->onFrame(frame);
@@ -583,5 +570,5 @@ AdapterDescriptor rtpIngestAdapterDescriptor()
     return descriptor;
 }
 
-}  // namespace media
-}  // namespace drogon
+}
+}

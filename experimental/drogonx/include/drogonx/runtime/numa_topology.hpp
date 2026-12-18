@@ -33,7 +33,6 @@ struct NumaNodeInfo {
     std::vector<CpuId> cpus;
 };
 
-// Parses Linux cpulist syntax such as "0-3,8,10-11".
 [[nodiscard]] inline std::vector<CpuId> parse_cpu_list(std::string_view text) {
     std::vector<CpuId> cpus;
     std::size_t cursor = 0;
@@ -109,9 +108,6 @@ struct NumaNodeInfo {
 enum class NumaBindingStatus { not_requested, bound, best_effort_fallback };
 enum class NumaBindPolicy { best_effort, require_bound };
 
-// Fixed-size mmap-backed monotonic PMR arena. Optional MPOL_BIND is explicit:
-// best_effort reports fallback in binding_status(); require_bound fails rather
-// than pretending that the requested NUMA policy was applied.
 class NumaArena final : public std::pmr::memory_resource {
 public:
     explicit NumaArena(std::size_t capacity,
@@ -192,5 +188,5 @@ private:
     NumaBindingStatus binding_status_{NumaBindingStatus::not_requested};
     int binding_error_{0};
 };
-#endif // __linux__
-} // namespace drogonx::runtime
+#endif
+}

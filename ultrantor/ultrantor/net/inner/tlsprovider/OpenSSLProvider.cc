@@ -380,15 +380,6 @@ struct SSLContext
 #endif
         if (ctx_ == nullptr)
             throw std::runtime_error("Failed to create SSL context");
-        // Server default policy: ECDHE + AEAD only — every suite has
-        // forward secrecy (the previous "MEDIUM:HIGH" list admitted RSA
-        // key exchange: traffic captured today decrypts retroactively
-        // once the server key leaks) and no CBC/SHA1-era TLS 1.2 suites.
-        // TLS 1.3 suites are unaffected by this string (they are set via
-        // SSL_CTX_set_ciphersuites and are AEAD+PFS by specification).
-        // Operators can still override through sslConfCmds, applied
-        // below. The client policy stays permissive on purpose so the
-        // framework can still reach legacy peers.
         const char *cipherList =
             isServer ? "ECDHE+AESGCM:ECDHE+CHACHA20:!aNULL:!kRSA"
                      : "MEDIUM:HIGH:!aNULL:!MD5:!RC4:!3DES";

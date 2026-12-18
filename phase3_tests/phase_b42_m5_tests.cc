@@ -59,7 +59,6 @@ void runSection(const char *name, Fn &&fn)
     }
 }
 
-// ---------------- SSE parser caps ----------------
 
 std::vector<std::string> collectData(SseParser &parser,
                                      const std::string &chunk)
@@ -84,8 +83,6 @@ void sseParserTests()
     runSection("sse-line-cap-single-chunk", [] {
         SseParser parser;
         parser.setMaxLineBytes(10);
-        // First line is 16 bytes (over the cap) and must be dropped
-        // whole; the second event still parses.
         auto events =
             collectData(parser, "data: abcdefghij\ndata: ok\n\n");
         CHECK(events.size() == 1);
@@ -120,8 +117,6 @@ void sseParserTests()
         auto e1 = collectData(parser, "data: 12345678\n");
         CHECK(e1.empty());
         CHECK(parser.discarding());
-        // Remaining lines of the dropped event are ignored until the
-        // blank dispatch line.
         auto e2 = collectData(parser, "data: x\n\n");
         CHECK(e2.empty());
         CHECK(!parser.discarding());
@@ -133,7 +128,6 @@ void sseParserTests()
     runSection("sse-event-cap-exact-fit", [] {
         SseParser parser;
         parser.setMaxEventBytes(9);
-        // 8 value bytes plus the appended newline is exactly 9.
         auto events = collectData(parser, "data: 12345678\n\n");
         CHECK(events.size() == 1);
         CHECK(events[0] == "12345678");
@@ -176,7 +170,6 @@ void sseParserTests()
     });
 }
 
-// ---------------- SSE emitter backpressure ----------------
 
 void sseEmitterTests()
 {
@@ -261,7 +254,6 @@ void sseEmitterTests()
         CHECK(emitter.pendingBytes() == frameA.size());
         underlying = 1000;
         CHECK(!emitter.sendEvent("bb"));
-        // Second frame must not be appended while over the mark.
         CHECK(emitter.pendingBytes() == frameA.size() + underlying);
         accept = true;
         underlying = 0;
@@ -286,7 +278,6 @@ void sseEmitterTests()
     });
 }
 
-// ---------------- WebSocket parser / permessage-deflate ----------------
 
 std::string compressFresh(const std::string &in)
 {
@@ -430,9 +421,6 @@ void webSocketParserTests()
         CHECK(message == payload);
     });
 
-    // One parser instance, three consecutive compressed messages:
-    // exercises inflate stream reuse (reset per message) against
-    // independently produced fresh-stream compressed inputs.
     runSection("ws-permessage-deflate-reuse", [] {
         WebSocketMessageParser parser;
         parser.setPermessageDeflateEnabled(true);
@@ -471,7 +459,6 @@ void webSocketParserTests()
     });
 }
 
-// ---------------- B4-3: SPEC-D passthrough + SSE auto-probe ----------------
 
 class FakeAsyncStream : public ultrantor::AsyncStream
 {
@@ -525,13 +512,10 @@ void specDTests()
         resp->asyncStreamCallback()(makeStream(&raw, 1000));
         const std::string frame =
             SseEmitter::formatEvent({}, {}, "hello", {});
-        // First probe reads 1000 queued bytes: support proven, the
-        // frame is buffered instead of growing the queue.
         CHECK(!emitter->sendEvent("hello"));
         CHECK(raw->received.empty());
         CHECK(emitter->wouldBlock());
         CHECK(emitter->pendingBytes() == frame.size() + 1000);
-        // Queue drains: proven stream reporting 0 is trusted empty.
         raw->pending = 0;
         CHECK(emitter->flush());
         CHECK(raw->received == frame);
@@ -544,9 +528,6 @@ void specDTests()
             SseEmitter::newHttpResponse(SseEmitter::Options(64));
         FakeAsyncStream *raw = nullptr;
         resp->asyncStreamCallback()(makeStream(&raw, 0));
-        // A stream that only ever reports 0 is indistinguishable
-        // from a legacy one: auto-probe contributes nothing and the
-        // frame goes straight out (legacy semantics).
         CHECK(emitter->sendEvent("hello"));
         CHECK(raw->received ==
               SseEmitter::formatEvent({}, {}, "hello", {}));
@@ -561,8 +542,6 @@ void specDTests()
         });
         FakeAsyncStream *raw = nullptr;
         resp->asyncStreamCallback()(makeStream(&raw, 1000));
-        // Explicit probe (0) wins over the stream's 1000 queued
-        // bytes: auto-install must not happen.
         CHECK(emitter->sendEvent("hello"));
         CHECK(!raw->received.empty());
     });
@@ -584,7 +563,6 @@ void specDTests()
     });
 }
 
-// ---------------- B4-3: WS masked gather ----------------
 
 class FakeTcpConnection : public ultrantor::TcpConnection
 {
@@ -657,7 +635,7 @@ class FakeTcpConnection : public ultrantor::TcpConnection
     void sendFile(const wchar_t *, long long, long long) override
     {
     }
-    void sendStream(std::function<std::size_t(char *, std::size_t)> /*callback*/) override
+    void sendStream(std::function<std::size_t(char *, std::size_t)> ) override
     {
     }
     ultrantor::AsyncStreamPtr sendAsyncStream(bool) override
@@ -810,7 +788,6 @@ void webSocketSendTestsImpl()
         CHECK(out == payloadA);
         fake->wire.clear();
 
-        // Second large masked send reuses the scratch buffer.
         const std::string payloadB = binaryPattern(700, 2);
         impl->send(payloadB.data(), payloadB.size(),
                    WebSocketMessageType::Binary);
@@ -818,7 +795,6 @@ void webSocketSendTestsImpl()
         CHECK(out == payloadB);
         fake->wire.clear();
 
-        // Masked + permessage-deflate gather.
         impl->setPermessageDeflateEnabled(true);
         const std::string payloadC(4000, 'z');
         impl->send(payloadC.data(), payloadC.size(),
@@ -827,8 +803,6 @@ void webSocketSendTestsImpl()
         CHECK(out == payloadC);
         fake->wire.clear();
 
-        // Incompressible payload with deflate on: falls back to a
-        // plain masked frame, still through the gather path.
         const std::string payloadD = binaryPattern(3000, 3);
         impl->send(payloadD.data(), payloadD.size(),
                    WebSocketMessageType::Binary);
@@ -843,7 +817,6 @@ void webSocketSendTestsImpl()
         const std::string payload = binaryPattern(5000, 4);
         impl->send(payload.data(), payload.size(),
                    WebSocketMessageType::Binary);
-        // TLS connections keep the contiguous frame path (no sendv).
         CHECK(fake->sendvCalls == 0);
         std::string out;
         WebSocketMessageType type = WebSocketMessageType::Unknown;
@@ -868,14 +841,11 @@ void webSocketSendTestsImpl()
 
 void webSocketSendTests()
 {
-    // Earlier sections may have lazily created an EventLoop in the
-    // main thread (drogon internals); ultrantor allows one EventLoop
-    // per thread, so these sections run on a fresh thread.
     std::thread worker([]() { webSocketSendTestsImpl(); });
     worker.join();
 }
 
-}  // namespace
+}
 
 int main()
 {

@@ -30,21 +30,6 @@ constexpr uint32_t kMaxSaltLength = 64;
 constexpr uint32_t kMinHashLength = 16;
 constexpr uint32_t kMaxHashLength = 64;
 constexpr uint64_t kMaxWorkKiB = 1048576;
-// Verify-path ceilings, independent of the hash-path ceilings above.
-// A stored PHC string may come from a compromised or
-// attacker-influenced row, so a single verify attempt must stay
-// bounded no matter what parameters the stored string claims:
-// at most 128 MiB of memory and 256 MiB of memory-times-iterations
-// work per attempt. 128 MiB is ~6.7x the current default policy
-// (19 MiB), leaving headroom for stronger operator policies while
-// capping worst-case allocation per verify. Hashes created with
-// parameters above this ceiling will fail verification (fail
-// closed) and report needsRehash() == true.
-// Process-wide Argon2 memory budget: the sum of memoryKiB over all
-// concurrently running hash/verify/dummy operations is capped at
-// 512 MiB. Excess callers block on a condition variable (see
-// Argon2Ticket) instead of multiplying Argon2 memory allocations
-// without bound under a login flood.
 constexpr uint32_t kVerifyMaxMemoryKiB = 131072;
 constexpr uint64_t kVerifyMaxWorkKiB = 262144;
 constexpr uint64_t kArgon2MemoryBudgetKiB = 524288;
@@ -54,11 +39,6 @@ constexpr size_t kMaxStoredSaltLength = 256;
 constexpr size_t kMinStoredHashLength = 4;
 constexpr size_t kMaxStoredHashLength = 128;
 
-// RAII ticket against the process-wide Argon2 memory budget.
-// Construction blocks until memoryKiB fits within the remaining
-// budget (or the budget is completely idle, so a single request
-// larger than the budget can still proceed alone rather than
-// deadlock); destruction returns the ticket and wakes waiters.
 class Argon2Ticket
 {
   public:
@@ -447,8 +427,6 @@ bool parsePhc(std::string_view phc, ParsedPhc &parsed)
 
 bool withinArgon2Limits(const ParsedPhc &parsed)
 {
-    // Verify-path ceilings (see kVerifyMaxMemoryKiB rationale), not
-    // the hash-path kMaxMemoryKiB/kMaxWorkKiB ceilings.
     if (parsed.memoryKiB > kVerifyMaxMemoryKiB)
         return false;
     if (parsed.iterations > kMaxIterations)
@@ -462,9 +440,6 @@ bool withinArgon2Limits(const ParsedPhc &parsed)
 }
 void runDummyArgon2(const PasswordHashOptions &dummyOptions) noexcept
 {
-    // Dummy work runs at the current policy parameters so a failed
-    // parse is timing-indistinguishable from a real verify under the
-    // same policy. The ticket bounds concurrent dummy memory too.
     try
     {
         const Argon2Ticket ticket(dummyOptions.memoryKiB);
@@ -487,8 +462,6 @@ void runDummyArgon2(const PasswordHashOptions &dummyOptions) noexcept
     }
     catch (...)
     {
-        // Dummy timing work must never propagate; a ticket failure
-        // here only weakens the timing bound, never correctness.
     }
 }
 
@@ -497,13 +470,6 @@ const char *nonNullData(std::string_view password)
     return password.empty() ? "" : password.data();
 }
 
-// Shared verify core. dummyPolicy supplies the parameters for the
-// dummy Argon2 run on parse/limit failure (the current policy, so
-// failure timing matches a real verify under that policy); an
-// invalid dummyPolicy falls back to the compiled-in defaults rather
-// than throwing, because verifyPassword is noexcept. Callers that
-// validate the policy themselves (verifyPasswordAndRehash via
-// needsRehash) still surface policy errors from that check.
 bool verifyPasswordImpl(std::string_view password,
                         std::string_view phcString,
                         const PasswordHashOptions &dummyPolicy) noexcept
@@ -566,8 +532,6 @@ std::string hashPassword(std::string_view password,
     ScrubbedBytes hash(options.hashLength);
     int rc = ARGON2_OK;
     {
-        // Hold a budget ticket only for the Argon2 computation
-        // itself; PHC formatting below needs no ticket.
         const Argon2Ticket ticket(options.memoryKiB);
         rc = argon2id_hash_raw(options.iterations,
                                options.memoryKiB,
@@ -607,8 +571,6 @@ std::string hashPassword(std::string_view password,
 bool verifyPassword(std::string_view password,
                     std::string_view phcString) noexcept
 {
-    // No caller policy is available here, so dummy timing work runs
-    // at the compiled-in default policy parameters.
     return verifyPasswordImpl(password, phcString,
                                 PasswordHashOptions{});
 }
@@ -640,7 +602,6 @@ bool verifyPasswordAndRehash(std::string_view password,
                              const PasswordHashOptions &policy)
 {
     rehashOut.clear();
-    // Dummy timing work uses the caller's current policy.
     if (!verifyPasswordImpl(password, phcString, policy))
     {
         return false;

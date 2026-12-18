@@ -73,12 +73,6 @@ inline constexpr size_t kMaxQueuedTransactions = 10000;
 inline size_t sqlCmdApproxBytes(std::string_view sql,
                                 const std::vector<int> &lengths) noexcept
 {
-    // Fixed per-command cost: SqlCmd object, two std::function callbacks
-    // and vector bookkeeping. Per parameter: 32B slack covers typed
-    // numeric payloads whose length is recorded as 0 (MySQL/SQLite/ODBC
-    // binders) plus per-parameter bookkeeping; format tags in SqlCmd are
-    // backend-specific, so a flat allowance is used instead of decoding
-    // them. Positive lengths are the actual text/blob payload sizes.
     size_t bytes = sql.size() + 512 + lengths.size() * 32;
     for (const int len : lengths)
     {

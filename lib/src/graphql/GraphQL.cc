@@ -2347,14 +2347,6 @@ class Executor
     {
         for (Iterator it = begin; it != end; ++it)
         {
-            // Bound the flattened field count *during* expansion. The
-            // executed-fields budget is only applied later, while the
-            // result object is built; without this cap a small query
-            // whose fragments expand repeatedly could materialize an
-            // unbounded flatFields vector first (quadratic memory
-            // amplification from a maxQueryBytes-sized input). Once the
-            // cap is reached, stop expanding and report the budget
-            // error once (same message/flag the execution phase uses).
             if (outFields.size() >= params_.options.maxExecutedFields)
             {
                 if (!budgetReported_)
@@ -2463,11 +2455,6 @@ class Executor
             std::vector<const SelectionNode *> subSelections;
         };
         std::vector<MergedField> merged;
-        // responseName -> index into `merged`. The previous linear scan
-        // per field made merging O(n^2) in the (already capped) flat
-        // field count (up to ~1e8 comparisons at the default budget);
-        // a hash map makes it O(n). Indices (not pointers) are stored
-        // so merged's reallocation on push_back cannot invalidate them.
         std::unordered_map<std::string_view, std::size_t> mergedIndex;
         mergedIndex.reserve(flatFields.size());
         for (const SelectionNode *field : flatFields)

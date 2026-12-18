@@ -23,11 +23,6 @@ class ULTRANTOR_EXPORT EventLoopThread : NonCopyable
         return loop_.lock().get();
     }
     void run();
-    // Pin this thread to cpu when the loop starts (or clear a
-    // previously assigned cpu with -1). Intended to be called by
-    // EventLoopThreadPool before run(), so the assignment is
-    // published to the loop thread through the run() barrier.
-    // Changes after the loop has started do not re-pin the thread.
     void setAssignedCpu(int cpu);
 
   private:

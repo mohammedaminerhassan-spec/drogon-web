@@ -165,13 +165,8 @@ namespace detail
     result = parsed;
     return true;
 }
-} // namespace detail
+}
 
-// Parses one complete HTTP/1.x request from a caller-owned input buffer.
-// All returned fields are string_views into that buffer: no heap allocation,
-// copying, or mutation occurs. The caller must retain the input storage while
-// using the returned RequestView. Chunked requests are returned with status
-// chunked_body so the bounded per-connection decoder can consume their body.
 template <std::size_t MaxHeaders = 64,
           std::size_t MaxHeaderBytes = 32 * 1024,
           std::size_t MaxBodyBytes = 8 * 1024 * 1024>
@@ -339,4 +334,4 @@ parse_request(std::string_view input) noexcept
     return result;
 }
 
-} // namespace drogonx::http
+}

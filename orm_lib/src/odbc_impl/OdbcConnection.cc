@@ -80,11 +80,6 @@ OdbcConnection::classifyTransactionControl(std::string_view sql)
             (text.size() == 5 || text[5] == ' ' || text[5] == '\t' ||
              text[5] == '\r' || text[5] == '\n'))
         {
-            // Only the exact transaction-start statements are intercepted.
-            // Anything else starting with "begin" (e.g. an Oracle PL/SQL
-            // anonymous block "BEGIN my_proc; END;") must be executed as
-            // regular SQL, otherwise it is silently swallowed and the
-            // connection is left with AUTOCOMMIT off.
             const auto rest = trimView(text.substr(5));
             if (rest.empty() ||
                 (rest.size() == 11 && lowerCopy(rest) == "transaction") ||
@@ -565,10 +560,6 @@ bool OdbcConnection::handleTransactionControl(
         const auto completion =
             kind == TransactionControl::Commit ? SQL_COMMIT : SQL_ROLLBACK;
         ret = SQLEndTran(SQL_HANDLE_DBC, dbc, completion);
-        // Restore AUTOCOMMIT unconditionally, even when the end-of-
-        // transaction call failed: otherwise the connection returns to
-        // the pool with autocommit OFF and later queries silently
-        // accumulate in an open transaction.
         auto restore = SQLSetConnectAttr(
             dbc,
             SQL_ATTR_AUTOCOMMIT,
@@ -754,10 +745,6 @@ void OdbcConnection::execSqlInQueue(
     }
     else
     {
-        // Cached statements keep whatever SQL_ATTR_QUERY_TIMEOUT a
-        // previous deadline-bearing execution left on them; reset to 0
-        // (driver default, no timeout) so a deadline-less execution of
-        // the same SQL is not silently cancelled at a stale timeout.
         SQLSetStmtAttr(stmt,
                        SQL_ATTR_QUERY_TIMEOUT,
                        reinterpret_cast<SQLPOINTER>(static_cast<uintptr_t>(0)),
@@ -1124,8 +1111,6 @@ void OdbcConnection::execSqlInQueue(
                         resultPtr->beginCell();
                         cellStarted = true;
                     }
-                    // Append straight into the result arena instead of
-                    // building an intermediate std::string per cell.
                     resultPtr->appendCellChunk(fetchBuf, chunk);
                 }
                 if (dataRet == SQL_SUCCESS)
@@ -1149,9 +1134,6 @@ void OdbcConnection::execSqlInQueue(
             }
             if (isNull)
             {
-                // A NULL indicator only arrives on the first SQLGetData
-                // call, so a started cell should be impossible here; drop
-                // it defensively to keep the cell count exact.
                 if (cellStarted)
                 {
                     resultPtr->discardCell();
@@ -1160,7 +1142,6 @@ void OdbcConnection::execSqlInQueue(
             }
             else if (!cellStarted)
             {
-                // Zero-length non-null value (empty string/blob).
                 resultPtr->beginCell();
                 resultPtr->endCell(false);
             }

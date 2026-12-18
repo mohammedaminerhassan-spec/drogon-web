@@ -111,7 +111,6 @@ static bool existingPathEscapesRoot(const std::filesystem::path &root,
     return !isUnderCanonicalRoot(root, fsPath);
 }
 #ifdef _WIN32
-// Only referenced by the Windows canonical escape checks in route().
 static bool existingPathEscapesCanonicalRoot(
     const std::filesystem::path &canonicalRoot,
     const std::string &candidate)
@@ -220,10 +219,6 @@ static bool getFileStat(const std::string &filePath, FileStat &myStat)
     return false;
 }
 
-// Single stat for route(): fills the FileStat that is threaded into
-// sendStaticFileResponse so lower layers do not re-probe existence.
-// Returns false for missing paths and non-regular/non-directory
-// targets; isDirectory distinguishes the implicit-page case.
 static bool statPathForRoute(const std::string &filePath,
                              FileStat &out,
                              bool &isDirectory)
@@ -317,8 +312,6 @@ void StaticFileRouter::init(const std::vector<ultrantor::EventLoop *> &ioLoops)
         });
     staticFilesCache_ = std::make_unique<IOThreadStorage<
         std::unordered_map<std::string, CachedStaticResponse>>>();
-    // Resolve every Location's real/canonical roots and root fd once
-    // here, so per-thread copies (and route()) never pay for it.
     for (auto &location : locations_)
         ensureLocationResolved(location);
     ioLocationsPtr_ =
@@ -369,10 +362,6 @@ void StaticFileRouter::route(
         return lPath;
     };
 #ifdef _WIN32
-    // Windows has no pinned-open proof, so it keeps the canonical
-    // escape check. On POSIX the openat2 RESOLVE_BENEATH / O_NOFOLLOW
-    // walk in sendStaticFileResponse is the authoritative proof and
-    // the per-request canonical() calls are skipped.
     const auto escapesStoredRoot =
         [](const std::filesystem::path &canonicalRoot,
            const std::filesystem::path &lexicalRoot,
@@ -387,8 +376,6 @@ void StaticFileRouter::route(
     for (auto &location : **ioLocationsPtr_)
     {
         auto &URI = location.uriPrefix_;
-        // No-op after init-time resolution; retained for locations
-        // registered after init().
         ensureLocationResolved(location);
         auto &tmpPath = location.isCaseSensitive_ ? path : ensureLPath();
         if (tmpPath.length() >= URI.length() &&
@@ -412,9 +399,6 @@ void StaticFileRouter::route(
                 callback(app().getCustomErrorHandler()(k403Forbidden, req));
                 return;
             }
-            // One stat for the whole request: its FileStat is threaded
-            // into sendStaticFileResponse instead of re-probing here,
-            // in the escape checks, and at cache validation.
             FileStat routeStat;
             bool routeIsDirectory = false;
             if (!statPathForRoute(filePath, routeStat, routeIsDirectory))
@@ -1100,11 +1084,6 @@ void StaticFileRouter::sendStaticFileResponse(
         }
         return true;
     };
-    // The second exists()+canonical() escape proof used to run here
-    // on every request. When a pinned root fd is usable, the
-    // openat2 RESOLVE_BENEATH / O_NOFOLLOW walk below is the
-    // authoritative containment proof; the canonical check is kept
-    // only for the non-walkable fallback (see walkUsable below).
     const auto fingerprintOf = [](const FileStat &st) {
         CachedFileStat fingerprint;
         fingerprint.valid_ = true;
@@ -1494,8 +1473,6 @@ void StaticFileRouter::sendStaticFileResponse(
     {
         if (findCachedResponse(""))
         {
-            // Reuse the route() stat for the plain file instead of a
-            // fresh fstatat per cache hit.
             auto servedStat = preStat ? preStat : statForServing(filePath);
             if (!servedStat ||
                 !fingerprintMatches(*servedStat, cachedFingerprint))

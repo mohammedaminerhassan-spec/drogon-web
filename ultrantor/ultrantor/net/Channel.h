@@ -171,22 +171,10 @@ class ULTRANTOR_EXPORT Channel : NonCopyable
     int events_;
     int revents_;
     int index_;
-    // EpollPoller-owned (friend): last event mask successfully
-    // registered with epoll_ctl, -1 when not registered. Replaces the
-    // poller's per-fd unordered_map (hash + heap node per connection).
     int registeredEvents_{-1};
-    // EpollPoller intrusive registry of channels known to the
-    // poller (for resetAfterFork re-registration). Doubly linked
-    // through the poller's head pointer; epollListed_ guards
-    // duplicate links.
     Channel *epollNext_{nullptr};
     Channel *epollPrev_{nullptr};
     bool epollListed_{false};
-    // IoUringPoller bookkeeping: pollerDirty_ marks channels whose
-    // desired events changed since the last poll scan (dirty-list
-    // driven arming instead of a full channelsByFd_ scan);
-    // pollerDeliveredGeneration_ deduplicates CQE delivery within
-    // one poll() without a temporary hash set.
     bool pollerDirty_{false};
     std::uint64_t pollerDeliveredGeneration_{0};
     EventCallback readCallback_;

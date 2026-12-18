@@ -46,12 +46,6 @@ class ULTRANTOR_EXPORT TcpConnection
     virtual void send(const std::shared_ptr<std::string> &msgPtr) = 0;
     virtual void send(const std::shared_ptr<MsgBuffer> &msgPtr) = 0;
     virtual void sendv(std::vector<IoSlice> &&slices);
-    // The slices and the memory they point to are valid only for the
-    // duration of this call and are consumed synchronously (on the
-    // loop thread they are written or copied into send nodes before
-    // returning; off the loop thread their contents are copied
-    // before returning). Callers may therefore reuse the slice
-    // storage and the backing buffers immediately after the call.
     virtual void sendv(const IoSlice *slices, std::size_t count);
     virtual std::size_t sendPendingBytes() const noexcept;
     void setSendHighWaterMark(std::size_t bytes)
@@ -143,12 +137,6 @@ class ULTRANTOR_EXPORT TcpConnection
                                  bool isServer,
                                  std::function<void(const TcpConnectionPtr &)>
                                      upgradeCallback = nullptr) = 0;
-    // Extended form allowing the caller to supply an existing SSL
-    // context (for example a cached, fingerprinted one) instead of
-    // having a new one created from the policy. A nullptr context
-    // selects the default create-new behavior, identical to the
-    // three-argument form above. A non-null context must be a valid
-    // context created for the same client/server role.
     virtual void startEncryption(
         TLSPolicyPtr policy,
         bool isServer,

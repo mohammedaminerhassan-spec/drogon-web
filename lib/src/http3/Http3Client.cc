@@ -60,11 +60,7 @@ constexpr std::size_t kMaxPendingBytesPerConn = 1u << 20;
 constexpr int kMaxPacketsPerPump = 256;
 constexpr std::size_t kIoChunkSize = 64 * 1024;
 constexpr double kDefaultTimeoutSec = 10.0;
-// Concurrent client streams per connection. Matches the transport
-// parameter and nghttp3 limits set at connection creation below.
 constexpr std::size_t kMaxClientStreams = 16;
-// Idle pooled connections kept per Http3Client::Impl and how long an
-// idle connection survives before it is torn down.
 constexpr std::size_t kMaxIdleConns = 16;
 constexpr double kIdleTimeoutSec = 30.0;
 
@@ -164,9 +160,6 @@ struct Http3StreamState
     std::string headerScratch;
     std::string_view reqBody;
     std::size_t reqBodyOffset{0};
-    // One contiguous block holding every header name and value,
-    // mirroring the HTTP/2 client arena: nghttp3_nv entries point
-    // into it and are fixed up only after the block is complete.
     std::string nvArena;
     std::vector<nghttp3_nv> nvs;
 };
@@ -201,9 +194,6 @@ struct Http3ClientConn : public std::enable_shared_from_this<Http3ClientConn>
     unsigned int localRawLen{0};
     ultrantor::InetAddress peerAddr;
 
-    // Requests accepted by this connection but not yet submitted on
-    // a stream (still handshaking, or waiting for a free stream
-    // slot). One bidi stream is opened per submitted request.
     std::deque<std::shared_ptr<Http3RequestState>> pendingRequests;
     std::string poolKey;
     bool drainDeferred{false};
@@ -241,11 +231,6 @@ struct Http3Client::Impl
     ultrantor::TLSPolicyPtr tlsPolicy;
     std::shared_ptr<ultrantor::Resolver> resolver;
     std::unordered_map<uint64_t, std::shared_ptr<Http3ClientConn>> conns;
-    // Reusable connections by origin key (host-for-verify, port and
-    // TLS policy fingerprint; see poolKeyFor). Holds connecting and
-    // idle connections; multiplexed busy connections stay registered
-    // here too and accept further streams until GOAWAY or teardown.
-    // A key is never reused across a different TLS policy or SNI.
     std::unordered_map<std::string, std::shared_ptr<Http3ClientConn>>
         reusableConns;
     uint64_t nextConnId{1};
@@ -361,9 +346,6 @@ void destroyClientConnection(const std::shared_ptr<Http3ClientConn> &conn)
                 conn->core->reusableConns.erase(rit);
         }
     }
-    // Safety net: anything still queued or in flight on this
-    // connection fails here. Completions are deferred by
-    // failRequest, so this cannot reenter teardown.
     failAllRequests(*conn, "connection destroyed");
     if (conn->channel)
     {
@@ -503,9 +485,6 @@ void drainPendingRequests(Http3ClientConn &conn, bool force)
     }
     if (!force && (conn.pumping || conn.inRead))
     {
-        // Submitting from inside the pump/read machinery could
-        // disturb the in-flight writev/read iteration. Retry at the
-        // next safe point (flush tail or request completion).
         conn.drainDeferred = true;
         return;
     }
@@ -524,9 +503,6 @@ void drainPendingRequests(Http3ClientConn &conn, bool force)
     }
     if (!conn.pendingRequests.empty())
         conn.drainDeferred = true;
-    // Pump what was just submitted. Skipped when nothing was
-    // submitted (e.g. still at the stream cap), which also keeps
-    // the flush-tail drain from recursing.
     if (submittedAny)
         requestClientFlush(conn);
 }
@@ -1033,11 +1009,6 @@ nghttp3_ssize clientReadRequestData(nghttp3_conn *conn,
     return 1;
 }
 
-// Builds the header block for one request and submits it on a new
-// bidi stream of an already-bound connection. The request timeout
-// is armed here, at submit time, never at connect time. Returns
-// false when this request failed (already reported via failRequest);
-// per-request failures do not poison the pooled connection.
 bool submitRequestOnConn(Http3ClientConn &conn,
                          const std::shared_ptr<Http3RequestState> &requestState)
 {
@@ -1246,9 +1217,6 @@ int clientHandshakeCompleted(ngtcp2_conn *conn, void *userData)
     }
     qc->http3Bound = true;
 
-    // Submit every queued request now that the connection is bound.
-    // Forced: this runs inside the handshake callback, the same
-    // context the previous single-request submission ran in.
     drainPendingRequests(*qc, true);
     requestClientFlush(*qc);
     return 0;
@@ -1553,9 +1521,6 @@ int clientStreamClose(nghttp3_conn *conn,
     }
     if (!qc->destroyed && !qc->finished)
     {
-        // A stream slot freed up. Defer the actual submit to the
-        // flush tail / completion path instead of submitting from
-        // inside nghttp3 stream processing.
         qc->drainDeferred = true;
         if (auto self = qc->weak_from_this().lock())
             maybeReturnToIdle(self);
@@ -1929,12 +1894,9 @@ int clientShutdown(nghttp3_conn *conn, int64_t id, void *connUserData)
         if (it != self->core->reusableConns.end() && it->second == self)
             self->core->reusableConns.erase(it);
     }
-    // Queued (never submitted) requests can never be served now.
     failPendingRequests(*qc, "peer GOAWAY");
     if (id != NGHTTP3_SHUTDOWN_NOTICE_PUSH_ID)
     {
-        // Streams above the last processed id are refused by the
-        // peer; streams at or below it may still complete.
         std::vector<std::shared_ptr<Http3RequestState>> refused;
         for (auto &kv : qc->streams)
         {
@@ -2432,19 +2394,10 @@ void startClientConnection(const std::shared_ptr<Http3RequestState> &state,
     nghttp3_conn_set_max_client_streams_bidi(conn->http3Conn, 16);
     nghttp3_conn_set_max_concurrent_streams(conn->http3Conn, 16);
 
-    // No request timeout here: timeouts arm at submit time in
-    // submitRequestOnConn. requestClientFlush kicks the handshake.
     requestClientFlush(*conn);
 #endif
 }
 
-// Origin key for the reusable-connection map: host-for-verify
-// (the SNI identity the certificate was verified against), port,
-// and the full TLS policy fingerprint. Connections are never
-// reused across a different key, hence never across SNI or policy
-// changes. The peer IP is deliberately not part of the key: a
-// pooled connection stays pinned to the address it connected to,
-// matching standard connection-pool semantics.
 std::string poolKeyFor(const ultrantor::TLSPolicyPtr &policy,
                        const Http3RequestState &state)
 {
@@ -2472,11 +2425,6 @@ std::string poolKeyFor(const ultrantor::TLSPolicyPtr &policy,
     return key;
 }
 
-// Loop-thread entry point after DNS resolution: reuse a pooled
-// connection for the origin when one is usable, otherwise create
-// a new one. Requests landing on a connecting or stream-saturated
-// connection queue in pendingRequests and are submitted by
-// drainPendingRequests at handshake completion / stream close.
 void dispatchRequestOnLoop(const std::shared_ptr<Http3RequestState> &state,
                            const ultrantor::InetAddress &addr)
 {

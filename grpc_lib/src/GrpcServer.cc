@@ -552,14 +552,6 @@ bool GrpcServer::start()
         {
             builder.RegisterService(service);
         }
-        // grpc++ refuses to start a server with no frequently-polled
-        // completion queue ("At least one of the completion queues must
-        // be frequently polled"): its internal sync CQs are only
-        // created when a registered service has synchronous methods,
-        // and the callback CQ only for callback APIs. A method-less
-        // (or empty) service set would therefore never bind. Supply
-        // one frequently-polled CQ of our own in exactly that case and
-        // keep it alive until shutdown() (see listenerCq_).
         bool anySyncOrCallback = false;
         for (::grpc::Service *service : services_)
         {
@@ -739,13 +731,6 @@ void GrpcServer::shutdown(std::chrono::milliseconds grace)
         std::lock_guard<std::mutex> lock(mutex_);
         if (listenerCq_)
         {
-            // Must follow the server shutdown (grpc++ requirement) and
-            // precede destruction of the Server object: grpc posts
-            // internal request tags (e.g. UnimplementedAsyncRequest)
-            // whose FinalizeResult dereferences live server state, so
-            // draining after server.reset() segfaults (ASan trace:
-            // GenericAsyncRequest::FinalizeResult <- AsyncNextInternal
-            // <- this drain loop).
             listenerCq_->Shutdown();
             void *tag = nullptr;
             bool ok = false;

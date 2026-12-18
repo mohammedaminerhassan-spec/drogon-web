@@ -135,7 +135,6 @@ if(DROGONX_BUILD_FUZZERS)
 endif()
 
 
-# Installable CMake package for external consumers.
 set(DROGONX_WITH_OPENSSL OFF)
 set(DROGONX_WITH_SQLITE3 OFF)
 set(DROGONX_WITH_POSTGRESQL OFF)

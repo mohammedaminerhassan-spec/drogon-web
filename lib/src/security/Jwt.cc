@@ -181,16 +181,6 @@ EvpPkeyPtr loadEvpKey(const JwtKey &key, bool wantPrivate)
     return nullptr;
 }
 
-// Content-addressed cache of parsed EVP_PKEY objects. The cache key
-// is a SHA-256 fingerprint of a domain separator, the parse mode,
-// and the exact pem and der bytes, with length prefixes so field
-// boundaries cannot collide. Material that changes therefore maps
-// to a different entry and can never hit a stale parse, while
-// unchanged material is parsed once and shared. Callers still run
-// evpKeyMatchesAlgorithm on every use, so caching a key does not
-// weaken the type, curve, or RSA minimum size checks. The cache is
-// bounded: inserting past the limit clears it, and in-flight users
-// keep their own shared reference alive.
 using EvpPkeySharedPtr = std::shared_ptr<EVP_PKEY>;
 constexpr std::size_t kMaxCachedEvpKeys = 128;
 
@@ -275,25 +265,14 @@ EvpPkeySharedPtr loadEvpKeyCached(const JwtKey &key, bool wantPrivate)
     return shared;
 }
 
-// Per-key slot in front of the global content cache. The slot is
-// filled (once, under the key's own mutex) through
-// loadEvpKeyCached, so the SHA-256 fingerprint over the key
-// material is computed only for the first use of each distinct
-// JwtKey object; steady-state calls return the slot directly.
-// Lock ordering is per-key mutex before the global cache mutex,
-// and invalidateJwtKeyEvpCache follows the same order.
 EvpPkeySharedPtr loadEvpKeyForKey(const JwtKey &key, bool wantPrivate)
 {
     auto &slot = wantPrivate ? key.cachedEvpPrivate_ : key.cachedEvpPublic_;
     const auto mutexPtr = key.evpCacheMutex_;
     if (!mutexPtr)
     {
-        // Moved-from key object: no shared slot to fill.
         return loadEvpKeyCached(key, wantPrivate);
     }
-    // Validate the slot against the CURRENT material fingerprint:
-    // copies share the slot, so mutated material (key rotation)
-    // must miss the slot instead of hitting a stale parse.
     const auto fingerprint = evpKeyCacheKey(key, wantPrivate);
     auto &slotFingerprint = wantPrivate
                                 ? key.cachedEvpPrivateFingerprint_
@@ -807,10 +786,6 @@ void invalidateJwtKeyEvpCache(const JwtKey &key) noexcept
 {
     try
     {
-        // Per-key mutex before global cache mutex (same order as
-        // loadEvpKeyForKey): drop this object's slots and the global
-        // entries for its material atomically w.r.t. loaders
-        // through this object.
         const auto mutexPtr = key.evpCacheMutex_;
         std::unique_lock<std::mutex> keyLock;
         if (mutexPtr)

@@ -51,10 +51,6 @@ struct Http2ResponseHolder
     std::string asyncPending;
     size_t asyncOffset{0};
     bool asyncClosed{false};
-    // One contiguous block holding every header name and value of
-    // this response. nghttp2_nv entries point into it and are fixed
-    // up only after the block is fully built, so reallocation while
-    // appending cannot dangle them. The pool retains the capacity.
     std::string headerArena;
     std::vector<nghttp2_nv> nvs;
 };
@@ -213,10 +209,6 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
         auto it = streams.find(streamId);
         return it == streams.end() ? nullptr : it->second;
     }
-    // Combined retained bytes of both object pools. The ceiling is
-    // the same 16 MiB default as the derived retained budget, lowered
-    // further when an explicit retained budget is configured, so pool
-    // retention honors that budget instead of sitting outside it.
     size_t poolRetainedCap() const
     {
         size_t cap = kHolderPoolRetainedCap;
@@ -1127,8 +1119,6 @@ struct Http2Session::Impl : public std::enable_shared_from_this<Impl>
                         utils::getHttpFullDateStr(ultrantor::Date::date()));
         }
 
-        // Fix up nv pointers only now that the arena will not grow
-        // again for this response.
         holder.nvs.reserve(fields.size());
         for (const auto &field : fields)
         {
@@ -1474,13 +1464,6 @@ int http2OnHeader(nghttp2_session *session,
             else
             {
                 state->authoritySeen = true;
-                // Ingest through the arena-backed view path like
-                // every other header on this stream, instead of the
-                // materializing overload (which forced the whole
-                // header map into existence on the first field).
-                // Duplicate or invalid host values return false and
-                // are rejected with 400, matching the HTTP/1 view
-                // path duplicate-host rule.
                 auto &line = state->headerScratch;
                 line.clear();
                 line.reserve(6 + valueSv.size());
@@ -1844,10 +1827,6 @@ std::shared_ptr<drogon::Http2Session> drogon::Http2Session::create(
                 impl->effectiveRetainedBudget =
                     (std::numeric_limits<size_t>::max)();
             }
-            // Default ceiling: the derived budget (aggregate + headers)
-            // reaches ~106 MiB per connection at stock defaults, which
-            // multiplies unboundedly with connection count. Cap the
-            // derived value at 16 MiB unless explicitly configured.
             constexpr size_t kDefaultRetainedCeiling = 16 * 1024 * 1024;
             if (impl->effectiveRetainedBudget > kDefaultRetainedCeiling)
             {

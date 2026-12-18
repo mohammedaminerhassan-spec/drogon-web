@@ -1251,8 +1251,6 @@ void test_http_client_pool_parallel_keep_alive()
         }
         reuse_ok = returned && static_cast<bool>(reused) && third_ok;
 
-        // Pool close disconnects idle clients immediately, but does not steal a
-        // checked-out session. Returning that lease after close disconnects it.
         pool.close();
         auto rejected = pool.acquire_for(std::chrono::milliseconds{10});
         const bool held_session_survived_close = reused && reused->connected();
@@ -1690,7 +1688,7 @@ void test_websocket_session_and_encoder()
             "invalid UTF-8 text message is rejected");
 
     const std::array<std::byte, 2> reserved_close{
-        std::byte{0x03}, std::byte{0xed}}; // 1005: reserved
+        std::byte{0x03}, std::byte{0xed}};
     std::array<std::byte, 32> close_frame{};
     std::size_t close_size = 0;
     require(encode_frame(8, true, reserved_close, true, key2,
@@ -1710,7 +1708,7 @@ void test_websocket_session_and_encoder()
             "frame encoder reports insufficient destination capacity");
 
         const std::array<std::byte, 2> tls_reserved_close{
-            std::byte{0x03}, std::byte{0xf7}}; // 1015: reserved
+            std::byte{0x03}, std::byte{0xf7}};
         std::array<std::byte, 32> tls_close_frame{};
         std::size_t tls_close_size = 0;
         require(encode_frame(8, true, tls_reserved_close, true, key2,
@@ -2664,7 +2662,6 @@ void test_https_server_end_to_end()
         second_client_response->response.body == "/via-https-two" &&
         http_client.connected();
 
-    // Changing the peer identity must discard the old pooled TLS connection.
     const auto ip_client_status = http_client.perform_tls(
         client_context, "127.0.0.1", port, "GET", "/via-ip",
         std::span<const drogonx::http::HeaderView>{}, std::string_view{},
@@ -2846,7 +2843,7 @@ void test_websocket_handshake()
 }
 
 
-} // namespace
+}
 
 int main()
 {

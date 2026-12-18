@@ -90,9 +90,9 @@ class DROGON_EXPORT RequestStreamReader
         MultipartHeaderCallback headerCb,
         StreamDataCallback dataCb,
         StreamFinishCallback finishCb);
-    virtual void setMultipartLimits(size_t /*maxParts*/,
-                                    size_t /*maxHeaderLines*/,
-                                    size_t /*maxTotalHeaderSize*/)
+    virtual void setMultipartLimits(size_t ,
+                                    size_t ,
+                                    size_t )
     {
     }
 };

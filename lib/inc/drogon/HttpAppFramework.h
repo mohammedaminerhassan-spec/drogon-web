@@ -544,19 +544,10 @@ class DROGON_EXPORT HttpAppFramework : public ultrantor::NonCopyable
         bool enabled = true) = 0;
     virtual bool isWebSocketPermessageDeflateEnabled() const = 0;
 
-    // WebSocket upgrade security (CSWSH hardening). When an Origin
-    // header is present on an upgrade request (browsers always send
-    // it), it must match one of the configured allowed origins
-    // (case-insensitive comparison); an empty allowlist disables
-    // origin enforcement (the default, preserving legacy behavior).
-    // Rejects answer 403 and close the connection.
     virtual HttpAppFramework &setWebSocketAllowedOrigins(
         std::vector<std::string> origins) = 0;
     virtual const std::vector<std::string> &getWebSocketAllowedOrigins()
         const = 0;
-    // When true, upgrade requests without an Origin header are also
-    // rejected (opt-in: non-browser clients typically send no Origin
-    // and must keep working by default).
     virtual HttpAppFramework &setRejectMissingWebSocketOrigin(
         bool reject = true) = 0;
     virtual bool isRejectMissingWebSocketOrigin() const = 0;

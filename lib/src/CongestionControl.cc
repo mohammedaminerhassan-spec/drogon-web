@@ -236,11 +236,6 @@ void CongestionControl::releaseToken(
                              .count();
     if (!(rttMs > 0.0))
         return;
-    // Feed the EWMA/limit update from 1 in 16 completions. The
-    // long-window alpha uses the real elapsed time since the last
-    // sampled update (lastSampleAt_ only advances on sampled calls),
-    // so dt scaling is automatic; this bounds exp()/sqrt() and the
-    // mutex hold to 1/16 of completions.
     if ((sampleCounter_.fetch_add(1, std::memory_order_relaxed) % 16) != 0)
         return;
     std::lock_guard<std::mutex> lock(mutex_);
@@ -562,9 +557,6 @@ void CongestionControl::initAndStart(const JsonValue &config)
                                   std::move(callback),
                                   std::move(chain));
         });
-    // One completion advice is enough: releaseToken is exactly-once
-    // via the token released flag, and pre-sending covers every
-    // response that leaves the process.
     app().registerPreSendingAdvice(
         [weakPtr](const HttpRequestPtr &req,
                   const HttpResponsePtr &resp) {

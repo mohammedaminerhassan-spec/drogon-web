@@ -88,9 +88,6 @@ struct PostgresParam {
     bool is_null{false};
 };
 
-// libpq-backed sync/async PostgreSQL connection. Parameter bytes are copied to
-// bounded storage before submission. Each connection must be exclusively leased
-// to one thread/request at a time. Result views expire with their owning result.
 class PostgresConnection final {
 public:
     explicit PostgresConnection(std::string_view connection_info) {
@@ -160,7 +157,6 @@ public:
                 std::string{"PQsendQueryParams: "} + PQerrorMessage(connection_));
     }
 
-    // PQflush: 0 = all output sent, 1 = wait for POLLOUT.
     [[nodiscard]] int flush() {
         const int result = PQflush(connection_);
         if (result < 0)
@@ -178,7 +174,6 @@ public:
 
     [[nodiscard]] bool busy() const noexcept { return PQisBusy(connection_) != 0; }
 
-    // Returns an empty result when the current async result stream is drained.
     [[nodiscard]] PostgresResult next_result() {
         PGresult *result = PQgetResult(connection_);
         return result == nullptr ? PostgresResult{} :
@@ -256,5 +251,5 @@ private:
     PGconn *connection_{nullptr};
 };
 
-} // namespace drogonx::db
-#endif // DROGONX_HAS_LIBPQ
+}
+#endif

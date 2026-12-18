@@ -10,9 +10,6 @@
 #include <unistd.h>
 
 namespace drogonx::net {
-// Linux epoll reactor. Registration objects are caller-owned and must remain
-// alive until remove() completes. Register/modify/remove/run_once belong to the
-// owning event-loop thread; wake() may be called from another thread.
 class EpollReactor final {
 public:
     using Callback = void (*)(void *, int, std::uint32_t) noexcept;
@@ -95,5 +92,5 @@ private:
     int wake_fd_{-1};
     std::array<epoll_event, 256> events_{};
 };
-} // namespace drogonx::net
-#endif // __linux__
+}
+#endif

@@ -86,11 +86,6 @@ class FileBufferNode : public BufferNode
             }
             fileBytesToSend_ = length;
         }
-        // Do not lseek here: the sendfile() path passes the offset
-        // explicitly and never needs the file position, so seeking
-        // would be a wasted syscall per sendFile. readPos_ = -1
-        // forces the lazy resync in getData() (used only by the
-        // read() fallback path) to seek on first use.
         currentOffset_ = offset;
         readPos_ = -1;
     }
@@ -119,11 +114,6 @@ class FileBufferNode : public BufferNode
         if (msgBufferPtr_->readableBytes() == 0 && fileBytesToSend_ > 0 &&
             sendFd_ >= 0)
         {
-            // The buffer is empty here, so the next byte to send is
-            // currentOffset_. Explicit-offset sendfile() calls do
-            // not move the file position, so after such sends
-            // readPos_ lags currentOffset_; resync only then (the
-            // pure read() path never diverges and never lseeks).
             if (readPos_ != currentOffset_)
             {
                 if (::lseek(sendFd_, static_cast<off_t>(currentOffset_),
@@ -188,10 +178,6 @@ class FileBufferNode : public BufferNode
   private:
     int sendFd_{-1};
     long long fileBytesToSend_{0};
-    // Offset of the next byte to be sent (advanced by retrieve())
-    // and a mirror of the fd file position (advanced by read()).
-    // They diverge only across explicit-offset sendfile() sends,
-    // which do not move the file position.
     long long currentOffset_{0};
     long long readPos_{0};
     std::unique_ptr<MsgBuffer> msgBufferPtr_;

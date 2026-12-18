@@ -97,10 +97,6 @@ class RedisClientLockFree final
         RedisConnection::kDefaultMaxCommandBytes};
     double timeout_{-1.0};
 
-    // `attempts` carries the per-connection-generation consecutive-failure
-    // count used by the reconnect backoff (RedisReconnectBackoff.h): it is
-    // bumped on every disconnect, reset on a successful connect, and handed
-    // to the next generation. nullptr starts a fresh generation at 0.
     RedisConnectionPtr newConnection(
         std::shared_ptr<std::atomic<int>> attempts = nullptr);
     RedisConnectionPtr newSubscribeConnection(

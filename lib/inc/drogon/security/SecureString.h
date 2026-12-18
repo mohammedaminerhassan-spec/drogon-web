@@ -14,14 +14,6 @@ namespace drogon
 namespace security
 {
 
-// Owning holder for secret bytes that wipes its buffer on destruction,
-// on clear, and before releasing storage on assignment. It is move-only
-// so secret material is never silently duplicated by a copy. There is
-// deliberately no implicit conversion to std::string and no stream
-// insertion operator: callers must name the copy explicitly through
-// toStdString(), which keeps accidental logging of contents unlikely.
-// Allocation failure throws std::bad_alloc, as with std::string. Error
-// messages never contain secret contents.
 class SecureString
 {
   public:
@@ -71,9 +63,6 @@ class SecureString
 
     SecureString &operator=(std::string_view bytes)
     {
-        // Allocate and copy first so a failed allocation leaves the
-        // current contents intact and self-assignment from view() is
-        // safe.
         char *next = nullptr;
         if (!bytes.empty())
         {
@@ -139,8 +128,6 @@ class SecureString
         return constantTimeEqual(view(), other);
     }
 
-    // Wipes the stored bytes and drops the logical size. The zeroed
-    // capacity is retained for reuse.
     void clear() noexcept
     {
         wipeCapacity();
@@ -189,11 +176,6 @@ class SecureString
     std::size_t capacity_{0};
 };
 
-// Zeroes the live bytes of a plain string and then clears it. The
-// capacity is retained but zeroed, which is the best a caller can do
-// for a std::string it did not allocate with a wiping allocator. Used
-// to scrub short-lived plain copies after wrapping them in
-// SecureString.
 inline void wipeStdString(std::string &value) noexcept
 {
     if (!value.empty())

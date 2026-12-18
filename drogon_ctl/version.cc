@@ -16,7 +16,7 @@ static const char banner[] =
                  |___/
 )";
 
-void version::handleCommand(std::vector<std::string> &/*parameters*/)
+void version::handleCommand(std::vector<std::string> & )
 {
     const auto tlsBackend = ultrantor::utils::tlsBackend();
     const bool tlsSupported = drogon::utils::supportsTls();

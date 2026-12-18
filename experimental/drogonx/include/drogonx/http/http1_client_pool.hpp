@@ -15,15 +15,6 @@
 
 namespace drogonx::http {
 
-// Bounded pool of independently-owned HTTP/1 client sessions. Each lease has
-// exclusive access to one Http1Client, so its persistent TCP/TLS connection can
-// be reused sequentially without a mutex in the request I/O path.
-//
-// Prefer one pool per upstream origin. perform_keep_alive()/perform_tls_keep_alive()
-// reuse the leased client's connection for sequential requests to the same peer.
-// Response views point into the leased client and must be consumed/copied before
-// releasing the lease. Pool acquisition is blocking; use acquire_for() when a
-// bounded wait is required.
 template <std::size_t Capacity,
           std::size_t MaxRequestBytes = 16 * 1024,
           std::size_t MaxResponseBytes = 4 * 1024 * 1024,
@@ -151,8 +142,6 @@ public:
         return Lease{state_, index};
     }
 
-    // Prevent new leases and wake all blocked acquirers. Idle sessions are
-    // disconnected immediately; checked-out sessions close when their leases die.
     void close() noexcept {
         {
             std::lock_guard lock(state_->mutex);
@@ -184,6 +173,6 @@ private:
     std::shared_ptr<State> state_;
 };
 
-} // namespace drogonx::http
+}
 
-#endif // __linux__
+#endif

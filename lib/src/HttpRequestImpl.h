@@ -232,13 +232,6 @@ class HttpRequestImpl : public HttpRequest
         pathEncode_ = pathEncode;
     }
 
-    // Absolute-form request target ("GET http://host/path HTTP/1.1"):
-    // retains the authority component so the post-header Host
-    // cross-check can reject host-confusion (authority vs Host
-    // mismatch) instead of silently discarding the authority. Empty
-    // for origin-form targets. Set by the request parser; the value is
-    // owned by this request (the parse buffer does not outlive the
-    // request line).
     void setAbsoluteFormAuthority(std::string_view authority)
     {
         absoluteFormAuthority_.assign(authority.data(), authority.size());
@@ -796,9 +789,6 @@ class HttpRequestImpl : public HttpRequest
     std::string path_;
     std::string originalPath_;
     bool pathEncode_{true};
-    // Authority component of an absolute-form request target, retained
-    // for the Host cross-check (see setAbsoluteFormAuthority). Empty
-    // for origin-form targets.
     std::string absoluteFormAuthority_;
     std::string_view matchedPathPattern_{""};
     std::string query_;

@@ -924,9 +924,6 @@ bool parseContentLength(std::string_view value, size_t &length)
 {
     if (value.empty())
         return false;
-    // Reject leading zeros ("0005"): strict frontends normalize them
-    // differently, which creates Content-Length smuggling
-    // differentials in proxy chains. A single "0" stays valid.
     if (value.size() > 1 && value.front() == '0')
         return false;
     size_t result = 0;

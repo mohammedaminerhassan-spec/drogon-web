@@ -233,8 +233,6 @@ struct HttpMcpTransport::Impl
     std::string baseUrl;
     HttpMcpTransportOptions options;
     HttpClientPtr httpClient;
-    // Bounded worker pool for the blocking sync HTTP calls
-    // (replaces one detached thread per request).
     std::shared_ptr<ultrantor::ConcurrentTaskQueue> taskQueue;
     mutable std::mutex mutex;
     std::string sessionId;
@@ -449,8 +447,6 @@ void HttpMcpTransport::send(const JsonValue &request,
     auto impl = impl_;
     try
     {
-        // Bounded pool instead of a detached thread per request.
-        // The task captures the queue so it stays alive while queued.
         auto queue = impl->taskQueue;
         if (!queue)
         {
@@ -531,8 +527,6 @@ struct McpClient::Impl
     McpServerInfo serverInfo;
     bool initialized{false};
 
-    // Lives on Impl (not McpClient) so async completion chains can
-    // hold a shared_ptr<Impl> instead of a raw McpClient*.
     void doRequest(const std::string &method,
                    const JsonValue &params,
                    bool isNotification,
@@ -632,8 +626,6 @@ void McpClient::Impl::doRequest(const std::string &method,
                      "JSON-RPC response is not an object");
                 return;
             }
-            // One copy into a mutable local; from here the result
-            // member is moved out (no second deep copy for raw).
             JsonValue owned = response;
             if (owned.isMember("jsonrpc") && owned["jsonrpc"].isString() &&
                 owned["jsonrpc"].asStringView() != "2.0")

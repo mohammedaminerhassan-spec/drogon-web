@@ -37,16 +37,6 @@ ultrantor::TLSPolicyPtr makeServerMtlsPolicy(
                                                          std::string());
     if (!caPathOrPem.empty())
         policy->setCaPath(caPathOrPem);
-    // Request AND require a client certificate. Despite the method
-    // name, setPeerCertificateRequest(true) sets both
-    // requestPeerCertificate_ and requirePeerCertificate_ (see
-    // TLSPolicy.h), and the TLS provider turns requirePeerCertificate_
-    // into SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT. Without
-    // the require flag a server configured for mTLS would still accept
-    // connections from peers that present no certificate (e.g. when the
-    // CA is missing), so this call is what makes the client cert
-    // mandatory. It is set unconditionally — including when no CA path
-    // is supplied — so mTLS never silently degrades to "optional".
     policy->setPeerCertificateRequest(true);
     policy->setCertificateVerification(true);
     return policy;

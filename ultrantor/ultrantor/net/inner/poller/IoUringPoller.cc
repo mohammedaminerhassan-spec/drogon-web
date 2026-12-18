@@ -467,20 +467,10 @@ void IoUringPoller::resetAfterFork()
         if (channel != nullptr)
         {
             channel->pollerDirty_ = false;
-            // The fresh ring has nothing in flight: re-arm every
-            // channel that wants events on the next poll turn
-            // (mirrors EpollPoller::resetAfterFork re-adding all
-            // registered channels). Without this the fork child is
-            // deaf — no listener or connection ever gets a
-            // poll_add/multishot SQE.
             if (entry.second.desiredEvents != 0)
                 markDirty(channel);
         }
     }
-    // initRing() does not set ringValid_ itself (the constructor
-    // assigns it); omitting the assignment here left poll() taking
-    // the invalid-ring sleep path forever in the fork child, so no
-    // timer ever fired (fork tests b42_m1/ub10 under io_uring).
     ringValid_ = initRing();
     if (ringValid_)
     {
@@ -823,12 +813,6 @@ void IoUringPoller::poll(int timeoutMs, ChannelList *activeChannels)
         return;
     }
 
-    // Bounded wait instead of the former per-iteration timeout SQE:
-    // the SQE forced an extra submit on every idle poll turn (~2
-    // syscalls/iteration) for nothing. io_uring_wait_cqe_timeout with
-    // the loop's own timeout also guarantees poll() returns even if a
-    // completion never arrives (stuck removal, dropped multishot):
-    // -ETIME returns to the loop, which re-evaluates next turn.
     struct __kernel_timespec waitTs{};
     struct __kernel_timespec *waitTsPtr = nullptr;
     if (timeoutMs >= 0)
@@ -871,9 +855,6 @@ void IoUringPoller::poll(int timeoutMs, ChannelList *activeChannels)
 #if defined(IORING_CQE_F_NOTIF) && defined(IORING_CQE_F_MORE)
             if ((cqeFlags & IORING_CQE_F_NOTIF) != 0)
             {
-                // Notification CQE of a SEND_ZC send: the kernel is
-                // done with the buffer. Complete with the result
-                // recorded from the first CQE (this CQE's res is 0).
                 auto sendIt = pendingSends_.find(sendId);
                 if (sendIt != pendingSends_.end())
                 {
@@ -899,19 +880,10 @@ void IoUringPoller::poll(int timeoutMs, ChannelList *activeChannels)
             }
             if ((cqeFlags & IORING_CQE_F_MORE) != 0)
             {
-                // First CQE of a zero-copy send with a notification
-                // still pending: record the result but keep the entry
-                // and the buffer key. The kernel may still DMA from
-                // the buffer until the NOTIF CQE; completing or
-                // releasing the pin here would recycle the slab
-                // mid-DMA and corrupt the wire data.
                 pendingSendResults_[sendId] = res;
                 continue;
             }
 #endif
-            // Terminal CQE (plain send, or zero-copy send with no
-            // pending notification): the kernel is done with the
-            // buffer; complete now.
             auto sendIt = pendingSends_.find(sendId);
             if (sendIt != pendingSends_.end())
             {

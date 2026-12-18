@@ -1,5 +1,3 @@
--- TechEmpower Framework Benchmarks HTTP/1.1 pipelining script for wrk
--- Sends a batch of 16 pipelined GET requests per socket write.
 init = function(args)
   local depth = tonumber(args[1]) or 16
   local r = {}

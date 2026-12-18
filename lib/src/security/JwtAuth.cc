@@ -108,12 +108,6 @@ ultrantor::ConcurrentTaskQueue &jwtVerifyQueue()
     return *queue;
 }
 
-// Hard cap on concurrently in-flight (queued or running) asymmetric
-// (RS256/ES256/...) verifications. Each queued task pins a token and
-// request shared_ptr, so an unbounded queue lets a flood of
-// well-formed-but-unverifiable RS256 tokens exhaust memory and stall
-// the worker threads. Past the cap the filter sheds load with 503
-// instead of queueing. HS256 verifies inline and is not counted.
 constexpr std::size_t kMaxInFlightJwtVerify = 4096;
 
 std::atomic<std::size_t> &jwtVerifyInFlight()
@@ -371,10 +365,6 @@ void JwtAuthFilter::doFilter(const HttpRequestPtr &req,
     }
     for (const std::string &prefix : cfg->exemptPathPrefixes)
     {
-        // An empty prefix matches every path and would silently
-        // disable JWT auth for the whole server. Ignore it here as
-        // well as at config load, so a hand-built Config cannot turn
-        // the filter into a no-op by accident.
         if (prefix.empty())
             continue;
         const std::string &path = req->path();
@@ -413,10 +403,6 @@ void JwtAuthFilter::doFilter(const HttpRequestPtr &req,
         finishVerified(req, std::move(verified), fcb, fccb);
         return;
     }
-    // Shed load instead of growing the verify queue without bound:
-    // claim an in-flight slot atomically; past the cap, reject with
-    // 503 (the slot is never leaked because we only claim before
-    // queueing and release it from within the task).
     const std::size_t claimed =
         jwtVerifyInFlight().fetch_add(1, std::memory_order_relaxed) + 1;
     if (claimed > kMaxInFlightJwtVerify)
@@ -432,8 +418,6 @@ void JwtAuthFilter::doFilter(const HttpRequestPtr &req,
     const std::string tokenText(*token);
     jwtVerifyQueue().runTaskInQueue(
         [loop, req, cfg, tokenText, fcbPtr, fccbPtr]() mutable {
-            // Release the in-flight slot when this task finishes, even
-            // if verification throws, so the cap stays accurate.
             struct InFlightRelease
             {
                 ~InFlightRelease()
@@ -502,9 +486,6 @@ void JwtAuth::initAndStart(const JsonValue &config)
             const std::string prefix = value.asString();
             if (prefix.empty())
             {
-                // Fail closed: an empty prefix matches every path and
-                // would silently disable JWT auth server-wide. Drop it
-                // and warn rather than honouring a footgun.
                 LOG_WARN << "JwtAuth plugin: ignoring empty "
                             "exempt_path_prefixes entry (an empty "
                             "prefix would exempt every path)";

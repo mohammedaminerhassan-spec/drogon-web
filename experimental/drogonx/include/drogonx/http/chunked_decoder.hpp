@@ -44,11 +44,8 @@ namespace detail {
     }
     return false;
 }
-} // namespace detail
+}
 
-// Decodes a complete chunked body to bounded caller storage. Input may contain
-// pipelined bytes after the terminal trailer block; consumed_bytes marks its end.
-// On need_more, call again with the full accumulated body input.
 [[nodiscard]] inline ChunkedResult decode_chunked(std::string_view input,
     std::span<std::byte> output, std::size_t max_body_bytes) noexcept {
     std::size_t cursor = 0;
@@ -109,4 +106,4 @@ namespace detail {
         cursor += 2;
     }
 }
-} // namespace drogonx::http
+}

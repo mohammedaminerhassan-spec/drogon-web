@@ -19,10 +19,6 @@
 
 namespace drogonx::net {
 
-// Minimal single-owner io_uring ring. It exposes raw SQEs/CQEs and deliberately
-// leaves operation lifetime, cancellation, buffer ownership and connection state
-// to a higher layer. One thread owns submission and completion consumption.
-// Kernel support and permissions are checked by io_uring_setup.
 class IoUring final {
 public:
     explicit IoUring(unsigned entries) {
@@ -53,7 +49,6 @@ public:
     IoUring(IoUring &&) = delete;
     IoUring &operator=(IoUring &&) = delete;
 
-    // Returns null when the kernel submission ring has no free slot.
     [[nodiscard]] io_uring_sqe *get_sqe() noexcept {
         const unsigned head = load_acquire(sq_head_);
         if (local_sq_tail_ - head >= *sq_entries_)
@@ -144,7 +139,6 @@ public:
         return entry;
     }
 
-    // Publishes prepared SQEs and submits as many as the kernel accepts.
     [[nodiscard]] unsigned submit() {
         const unsigned pending = local_sq_tail_ - submitted_sq_tail_;
         if (pending == 0)
@@ -163,7 +157,6 @@ public:
         return accepted;
     }
 
-    // Publishes currently prepared SQEs and waits for min_complete CQEs.
     [[nodiscard]] unsigned submit_and_wait(unsigned min_complete) {
         const unsigned pending = local_sq_tail_ - submitted_sq_tail_;
         if (pending != 0)
@@ -193,7 +186,6 @@ public:
         return &cqes_[head & *cq_mask_];
     }
 
-    // Blocks until at least one CQE is available.
     [[nodiscard]] const io_uring_cqe *wait_cqe() {
         if (const auto *entry = peek_cqe(); entry != nullptr)
             return entry;
@@ -210,7 +202,6 @@ public:
         return peek_cqe();
     }
 
-    // CQEs must be consumed in order and advanced exactly once.
     void advance_cq(unsigned count = 1) noexcept {
         const unsigned head = load_relaxed(cq_head_);
         store_release(cq_head_, head + count);
@@ -336,5 +327,5 @@ private:
     unsigned submitted_sq_tail_{0};
 };
 
-} // namespace drogonx::net
-#endif // __linux__
+}
+#endif

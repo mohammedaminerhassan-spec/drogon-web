@@ -47,10 +47,6 @@ struct ResponseParseResult {
     ResponseView<MaxHeaders, MaxHeaderBytes, MaxBodyBytes> response{};
 };
 
-// Parses a single HTTP/1.x response. Content-Length responses preserve pipelined
-// bytes. Close-delimited responses are complete only once eof=true. For HEAD
-// requests, pass response_to_head=true so representation Content-Length is not
-// mistaken for a response body. Chunked transfer coding is returned as chunked_body for bounded decoding.
 template <std::size_t MaxHeaders = 64,
           std::size_t MaxHeaderBytes = 32 * 1024,
           std::size_t MaxBodyBytes = 8 * 1024 * 1024>
@@ -218,4 +214,4 @@ parse_response(std::string_view input, bool response_to_head = false,
     return result;
 }
 
-} // namespace drogonx::http
+}

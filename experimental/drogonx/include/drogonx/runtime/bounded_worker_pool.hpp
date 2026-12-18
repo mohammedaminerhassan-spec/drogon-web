@@ -11,10 +11,6 @@
 
 namespace drogonx::runtime {
 
-// Fixed-capacity task executor with multiple concurrent submitters.
-// The queue and submission path do not allocate or lock. When the queue is full,
-// submit() returns false so the caller can apply explicit backpressure.
-// Stop only after all producer threads have stopped submitting.
 template <std::size_t QueueCapacity = 1024>
 class BoundedWorkerPool final {
     static_assert(QueueCapacity >= 2,
@@ -54,8 +50,6 @@ public:
     BoundedWorkerPool(BoundedWorkerPool &&) = delete;
     BoundedWorkerPool &operator=(BoundedWorkerPool &&) = delete;
 
-    // Any number of producer threads may call submit() concurrently.
-    // False means stopped, invalid task, or queue full. No dynamic allocation.
     [[nodiscard]] bool submit(Task task) noexcept {
         if (task.function == nullptr ||
             stopping_.load(std::memory_order_acquire))
@@ -72,7 +66,6 @@ public:
         return true;
     }
 
-    // Wait until all accepted tasks have returned from their callbacks.
     void wait_idle() const noexcept {
         for (;;) {
             const std::size_t current = pending_.load(std::memory_order_acquire);
@@ -82,8 +75,6 @@ public:
         }
     }
 
-    // Call only after all submitters have stopped. Accepted tasks are drained.
-    // A single owner thread must call stop(); concurrent stop/join is invalid.
     void stop() noexcept {
         if (stopped_)
             return;
@@ -132,8 +123,6 @@ private:
             const std::size_t observed =
                 wake_sequence_.load(std::memory_order_acquire);
 
-            // Recheck after observing the wake sequence to avoid sleeping
-            // after a producer publishes a task.
             if (queue_.try_pop(task)) {
                 task.function(task.context);
                 complete_one();
@@ -156,4 +145,4 @@ private:
     bool stopped_{false};
 };
 
-} // namespace drogonx::runtime
+}

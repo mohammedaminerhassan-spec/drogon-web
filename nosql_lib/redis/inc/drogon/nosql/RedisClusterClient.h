@@ -39,10 +39,6 @@ class RedisClusterClient
     static constexpr size_t kSlotCount = 16384;
     static constexpr size_t kDefaultMaxRedirects = 5;
     static constexpr size_t kMaxPendingCommands = 100000;
-    // Bound on the number of distinct ASK-redirect node clients kept alive
-    // (see askNodes_). ASK targets get dedicated single-connection clients
-    // because ASKING is a per-connection flag; the map is bounded by the
-    // number of distinct node addresses ever seen in an ASK redirect.
     static constexpr size_t kMaxAskNodes = 1024;
 
     struct Options
@@ -55,19 +51,9 @@ class RedisClusterClient
         size_t maxRedirects;
         double slotsRefreshTimeoutSeconds;
         double slotsRefreshPeriodSeconds;
-        // Caps forwarded to every node client (per-connection defaults;
-        // see RedisClient::setPendingLimits). 0 selects the library hard
-        // cap for that limit; larger values clamp down to it.
         size_t maxPendingCommands{10000};
         size_t maxQueuedBytes{16 * 1024 * 1024};
         size_t maxCommandBytes{64 * 1024 * 1024};
-        // Byte budget for the cluster-level pending queue (commands queued
-        // while slot discovery is in flight / down). The count bound above
-        // alone retained up to kMaxPendingCommands * maxCommandBytes (each
-        // queued command may be up to maxCommandBytes) — terabytes in the
-        // worst case. 0 disables the byte budget (count bound only); the
-        // first command is always accepted so a single oversized command
-        // is not rejected before the queue has anything in it.
         size_t maxPendingBytes{64 * 1024 * 1024};
     };
     using RefreshCallback =
@@ -701,11 +687,6 @@ class RedisClusterClient
         uint16_t slot{0};
         bool hasSlot{false};
 
-        // Rough serialized size used for the pending-queue byte budget:
-        // format text + one byte per string argument (NUL-terminated
-        // worst case) + sizeof() per arithmetic argument, plus a small
-        // per-command framing allowance. Estimate only — the authoritative
-        // per-command cap is still enforced at send time.
         size_t estimatedBytes() const
         {
             size_t total = format.size() + 16;
@@ -748,20 +729,10 @@ class RedisClusterClient
 
     mutable std::mutex nodesMutex_;
     std::unordered_map<std::string, RedisClientPtr> nodes_;
-    // Dedicated single-connection clients for ASK redirects. ASKING is a
-    // per-connection flag that only applies to the NEXT command on THAT
-    // connection: with connectionsPerNode > 1 the two execCommandAsync
-    // calls (ASKING, then the redirected command) round-robin across
-    // different connections and the redirect deterministically fails.
-    // ASK targets therefore get their own connectionsPerNode==1 client so
-    // ASKING and the command always land on the same connection. Bounded
-    // by kMaxAskNodes; closed by closeAll().
     std::unordered_map<std::string, RedisClientPtr> askNodes_;
 
     std::mutex stateMutex_;
     std::vector<PendingItem> pending_;
-    // Estimated bytes held by pending_ (see Options::maxPendingBytes);
-    // guarded by stateMutex_ together with pending_.
     size_t pendingBytes_{0};
     std::vector<RefreshCallback> refreshWaiters_;
     bool refreshInFlight_{false};
@@ -1027,14 +998,6 @@ class RedisClusterClient
         return key;
     }
 
-    // Dedicated single-connection client for an ASK redirect target (see
-    // askNodes_). ASKING only applies to the next command on the SAME
-    // connection, so the ASKING primer and the redirected command must
-    // share one connection; a connectionsPerNode==1 client guarantees
-    // that regardless of the user's node-client configuration. Returns
-    // nullptr for unparseable addresses or when the bounded cache is full
-    // (the caller then fails the command with the original redirect
-    // error rather than growing the cache without bound).
     RedisClientPtr getOrCreateAskNode(std::string_view ip,
                                       uint16_t port,
                                       bool ipv6)
@@ -1113,11 +1076,6 @@ class RedisClusterClient
         bool rejected = false;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
-            // Count bound PLUS a byte budget: a queued command can be up
-            // to maxCommandBytes, so a count-only bound retained up to
-            // kMaxPendingCommands * maxCommandBytes while discovery was
-            // down. The first command is always accepted (matching the
-            // per-command cap semantics); the budget bounds the total.
             if (pending_.size() >= kMaxPendingCommands ||
                 (options_.maxPendingBytes > 0 && !pending_.empty() &&
                  pendingBytes_ + estimated > options_.maxPendingBytes))
@@ -1169,11 +1127,6 @@ class RedisClusterClient
             sendCommand(state, std::move(node));
             return;
         }
-        // ASK path: send ASKING, then the real command on completion. The
-        // node here is always a dedicated single-connection client (see
-        // getOrCreateAskNode / askNodes_), so both commands execute on the
-        // SAME connection — required because ASKING is a per-connection
-        // flag that only applies to the next command on that connection.
         node->execCommandAsyncWithDeadline(
             state->deadline,
             [state, node](const RedisResult &) {
@@ -1239,11 +1192,6 @@ class RedisClusterClient
             return;
         }
         ++state->redirectsUsed;
-        // ASK targets use a dedicated single-connection client (see
-        // askNodes_): ASKING is a per-connection flag, so the ASKING
-        // primer and the redirected command must execute on the SAME
-        // connection. A multi-connection node client would round-robin
-        // them across connections and the redirect would fail.
         auto target = redirect.isAsk
                           ? getOrCreateAskNode(redirect.host,
                                                redirect.port,
@@ -1422,7 +1370,6 @@ class RedisClusterClient
             refreshInFlight_ = false;
             waiters.swap(refreshWaiters_);
             pending.swap(pending_);
-            // pending_ was swapped out; the byte accounting travels with it.
             pendingBytes_ = 0;
         }
         for (auto &waiter : waiters)

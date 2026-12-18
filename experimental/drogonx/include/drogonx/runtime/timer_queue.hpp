@@ -6,8 +6,6 @@
 #include <optional>
 
 namespace drogonx::runtime {
-// Fixed-capacity min-heap timer queue. Scheduling/cancellation/expiry use no
-// dynamic memory. Timer callbacks run on the caller's thread and must be noexcept.
 template <std::size_t Capacity>
 class TimerQueue final {
     static_assert(Capacity > 0, "timer capacity must be non-zero");
@@ -96,4 +94,4 @@ private:
     std::size_t size_{0};
     TimerId next_id_{1};
 };
-} // namespace drogonx::runtime
+}

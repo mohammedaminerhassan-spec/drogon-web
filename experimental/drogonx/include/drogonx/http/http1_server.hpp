@@ -32,9 +32,6 @@
 
 namespace drogonx::http {
 
-// Linux non-blocking HTTP/1 server. Connection/request/response buffers are
-// preallocated per slot. One event-loop thread owns start/run/stop and reactor
-// registration. request_stop() is the only cross-thread control operation.
 template <std::size_t MaxConnections = 128,
           std::size_t RxCapacity = 64 * 1024,
           std::size_t TxCapacity = 64 * 1024,
@@ -102,8 +99,6 @@ public:
     explicit Http1Server(Router &router)
         : Http1Server(&Router::dispatch, &router) {}
 
-    // Enable TLS for every accepted connection. The caller owns the context
-    // and must keep it alive until the server has stopped.
 #if defined(DROGONX_HAS_OPENSSL)
     void enable_tls(const net::TlsContext &context) {
         if (listener_fd_ >= 0 || stopped_ || tls_context_ != nullptr)
@@ -114,8 +109,6 @@ public:
     }
 #endif
 
-    // Enable RFC 6455 Upgrade handling before start(). The callback executes
-    // synchronously on the event-loop thread and must not block.
 #if defined(DROGONX_HAS_OPENSSL)
     void enable_websocket(WebSocketHandler handler, void *context = nullptr) {
         if (listener_fd_ >= 0 || stopped_ || websocket_handler_ != nullptr)
@@ -127,8 +120,6 @@ public:
     }
 #endif
 
-    // Reuse the listener address/port across independent server instances.
-    // Required for Http1ServerGroup; configure before start().
     void set_reuse_port(bool enabled) {
         if (listener_fd_ >= 0 || stopped_)
             throw std::logic_error("SO_REUSEPORT must be configured before start");
@@ -141,8 +132,6 @@ public:
 #endif
     }
 
-    // Idle keep-alive/WebSocket connection timeout. Zero disables the policy.
-    // Configure before start(); async handlers are excluded while they own request views.
     void set_idle_timeout(std::chrono::milliseconds timeout) {
         if (listener_fd_ >= 0 || stopped_)
             throw std::logic_error("idle timeout must be configured before start");
@@ -151,11 +140,6 @@ public:
         idle_timeout_ = timeout;
     }
 
-    // Enable bounded asynchronous handler execution before start(). The same
-    // Handler is then invoked on a fixed worker pool; it must be thread-safe.
-    // If the task queue is full, the connection is rejected with an explicit
-    // 503 + Retry-After overload response rather than blocking the epoll loop,
-    // allocating more work, or silently dropping the request.
     void enable_async_workers(std::size_t worker_count) {
         if (listener_fd_ >= 0 || stopped_ || async_pool_)
             throw std::logic_error("async workers must be enabled once before start");
@@ -171,7 +155,6 @@ public:
     Http1Server(const Http1Server &) = delete;
     Http1Server &operator=(const Http1Server &) = delete;
 
-    // Returns the actual bound port (useful when port == 0).
     [[nodiscard]] std::uint16_t start(std::uint16_t port,
                                       std::string_view address = "0.0.0.0") {
         if (listener_fd_ >= 0 || stopped_)
@@ -235,8 +218,6 @@ public:
         return ntohs(endpoint.sin_port);
     }
 
-    // Run on the thread that called start(). request_stop() may be called from
-    // another thread; cleanup and descriptor ownership stay on this loop thread.
     void run() noexcept {
         bool graceful_stopping = false;
         std::chrono::steady_clock::time_point graceful_deadline{};
@@ -287,9 +268,6 @@ public:
         reactor_.wake();
     }
 
-    // Stop accepting new clients, drain in-flight HTTP/async responses and
-    // close WebSockets with 1001. At the deadline remaining sockets are closed.
-    // Worker callbacks must still return before the server can be destroyed.
     void request_graceful_stop(std::chrono::milliseconds timeout =
                                    std::chrono::milliseconds{5000}) noexcept {
         const auto now = std::chrono::steady_clock::now();
@@ -367,7 +345,6 @@ private:
         bool websocket_shutdown_pending{false};
         std::size_t websocket_output_size{0};
         std::size_t websocket_output_offset{0};
-        // Large WebSocket buffers are allocated only after a successful Upgrade.
         std::unique_ptr<WebSocketStorage> websocket_storage;
 #endif
     };
@@ -714,7 +691,6 @@ private:
             connection.async_abort = false;
             connection.async_keep_alive = keep_alive;
             connection.async_done.store(false, std::memory_order_relaxed);
-            // Stop reading while worker code holds views into the connection buffer.
             if (!reactor_.modify(connection.registration, EPOLLRDHUP)) {
                 connection.async_pending = false;
                 close_connection(connection);
@@ -817,8 +793,6 @@ private:
                 finish_async_completion(*completed);
         }
 
-        // async_done remains authoritative. Scan the fixed table only if the
-        // bounded completion ring overflowed; normal draining is O(completions).
         if (async_completion_overflow_.exchange(false, std::memory_order_acq_rel)) {
             for (auto &connection :
                  std::span<Connection>{connections_.get(), MaxConnections})
@@ -861,7 +835,6 @@ private:
         while (connection.active && connection.websocket &&
                connection.websocket_storage != nullptr &&
                connection.websocket_output_size == 0) {
-            // Always drain already-buffered frames before reading another socket chunk.
             const auto event = connection.websocket_storage->session.next();
             switch (event.status) {
                 case ws::SessionStatus::need_more:
@@ -1291,7 +1264,6 @@ private:
     void stop_on_loop_thread() noexcept {
         if (stopped_) return;
         stopped_ = true;
-        // Join worker callbacks before reclaiming their connection contexts.
         if (async_pool_)
             async_pool_->stop();
         close_listener();
@@ -1340,5 +1312,5 @@ private:
     std::atomic<std::uint64_t> websocket_messages_{0};
     std::atomic<std::uint64_t> websocket_pings_{0};
 };
-} // namespace drogonx::http
-#endif // __linux__
+}
+#endif

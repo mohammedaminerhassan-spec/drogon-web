@@ -104,10 +104,6 @@ ConstReverseResultIterator ConstReverseResultIterator::operator--(int)
     return old;
 }
 
-// A Result can be default/null (Result(nullptr) is used as a sentinel by
-// the ORM layer); dereferencing resultPtr_ unguarded would segfault, so
-// every accessor below treats a null result as an empty one, consistent
-// with valueView()'s existing check.
 
 Result::SizeType Result::size() const noexcept
 {

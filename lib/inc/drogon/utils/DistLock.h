@@ -46,10 +46,6 @@ class DROGON_EXPORT DistLock
 
   protected:
     DistLock() = default;
-    // Attempt one lock using a caller-supplied owner token (so
-    // acquire() can generate the token once instead of per retry).
-    // Default implementations ignore the token and delegate to
-    // tryLock(); backends override to use it.
     virtual std::optional<LockToken> tryLockWithOwnerToken(
         const std::string &key,
         std::chrono::milliseconds ttl,

@@ -41,11 +41,6 @@ void Connector::restart()
 void Connector::stop()
 {
     connect_ = false;
-    // connectGeneration_/connectTimerId_/status_ are written by
-    // the loop thread in connecting()/handleWrite(); doing the
-    // generation bump and timer invalidation here on a foreign
-    // thread raced with them. All of it now happens on the loop
-    // thread (inline when already there).
     if (loop_->isInLoopThread())
     {
         ++connectGeneration_;

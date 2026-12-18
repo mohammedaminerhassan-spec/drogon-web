@@ -553,9 +553,6 @@ ElasticsearchResult ElasticsearchClientImpl::doBulkRaw(
     {
         throw invalidArgument("bulkRaw body must not be empty");
     }
-    // Request body cap: maxRequestBytes when set, otherwise maxResponseBytes
-    // (the previous conflated behavior, kept as the default so existing
-    // configurations are unchanged).
     const size_t requestCap = options_.maxRequestBytes > 0
                                   ? options_.maxRequestBytes
                                   : options_.maxResponseBytes;

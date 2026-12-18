@@ -1,36 +1,3 @@
-// phase_ub13_httpcore_tests.cc — standalone suite for the HTTP-core
-// hardening fixes from the completed audit (findings 1, 2, 3, 4, 8,
-// 9, 12, 13, 14, 15, 16, 19).
-//
-// Covers (deterministic, loopback, short timeouts):
-//  - finding 1:  pipelined null-response no longer stalls the
-//                connection (slot completed with a synthesized 500);
-//  - finding 2:  binder handlers stay exactly-once after the
-//                binder-level guard removal (downstream pack guard),
-//                including a handler that answers twice;
-//  - finding 3:  WS regex routes with uppercase pattern text match
-//                lowercase request paths (icase regex + icase prefix
-//                gate);
-//  - finding 4:  the raw Cookie header is visible to
-//                getHeader("cookie")/headers();
-//  - finding 8:  renderToBuffer() cached path honors the
-//                contentLengthIsAllowed() gate (204/1xx);
-//  - finding 9:  a 204 answering Connection: close is server-side
-//                shut down (client observes EOF);
-//  - finding 12: HTTP/1.0 WS upgrade gets an HTTP/1.0 101 status
-//                line (applyConnectionDecision on the WS path);
-//  - finding 13: Sec-WebSocket-Version must be 13; Origin allowlist
-//                enforcement;
-//  - finding 14: Idempotency keys of unauthenticated callers from
-//                different remote addresses do not cross-replay;
-//  - finding 15: absolute-form request targets are cross-checked
-//                against Host (mismatch -> 400, match -> served);
-//  - finding 16: leading-zero Content-Length is rejected (400);
-//  - finding 19: invalid WebSocket close codes are not echoed (the
-//                connection is closed), valid ones still are.
-//
-// Raw-socket protocol tests are POSIX-only (CI runs Linux); on other
-// platforms the suite degrades to the portable unit sections.
 
 #include <drogon/HttpAppFramework.h>
 #include <drogon/HttpRequest.h>
@@ -92,16 +59,11 @@ using drogon::HttpResponsePtr;
 constexpr uint16_t kPort = 18130;
 constexpr const char *kHost = "127.0.0.1";
 
-// ---------------------------------------------------------------------------
-// Portable unit section (finding 8): renderToBuffer() cached/expired>=0
-// path must honor contentLengthIsAllowed() like the buffer overload.
-// ---------------------------------------------------------------------------
 
 void renderToBufferGateTests()
 {
     using drogon::HttpResponseImpl;
 
-    // 204 with a body on the cached (expired>=0) path: no body bytes.
     {
         auto resp = std::make_shared<HttpResponseImpl>(
             drogon::k204NoContent, drogon::CT_NONE);
@@ -112,7 +74,6 @@ void renderToBufferGateTests()
         CHECK(rendered.find("SHOULD-NOT-APPEAR") == std::string::npos);
         CHECK(rendered.find("204") != std::string::npos);
     }
-    // 1xx with a body on the cached path: no body bytes.
     {
         auto resp = std::make_shared<HttpResponseImpl>(
             drogon::k100Continue, drogon::CT_NONE);
@@ -122,7 +83,6 @@ void renderToBufferGateTests()
         const std::string rendered(buf->peek(), buf->readableBytes());
         CHECK(rendered.find("SHOULD-NOT-APPEAR") == std::string::npos);
     }
-    // 200 control: the body IS emitted on the cached path.
     {
         auto resp = std::make_shared<HttpResponseImpl>(
             drogon::k200OK, drogon::CT_TEXT_PLAIN);
@@ -132,7 +92,6 @@ void renderToBufferGateTests()
         const std::string rendered(buf->peek(), buf->readableBytes());
         CHECK(rendered.find("BODY-OK") != std::string::npos);
     }
-    // Buffer-overload parity for 204 (expired<0): no body bytes.
     {
         HttpResponseImpl resp(drogon::k204NoContent, drogon::CT_NONE);
         resp.setBody("SHOULD-NOT-APPEAR");
@@ -145,12 +104,6 @@ void renderToBufferGateTests()
               << std::endl;
 }
 
-// ---------------------------------------------------------------------------
-// Portable unit section: the filter chain (doFilters / doFilterChains)
-// keeps its exactly-once and exception semantics after the chain-state
-// consolidation. Also covers the custom-status-message ownership fix
-// (setCustomStatusCode with a transient buffer).
-// ---------------------------------------------------------------------------
 
 void customStatusMessageOwnershipTest()
 {
@@ -158,14 +111,7 @@ void customStatusMessageOwnershipTest()
     auto resp = std::make_shared<HttpResponseImpl>(
         drogon::k200OK, drogon::CT_TEXT_PLAIN);
     {
-        // Transient buffer: the response must own the message copy,
-        // not view it (the view would dangle by render time).
         std::string transient = "Custom Gone";
-        // Public 2-arg wrapper on HttpResponse: the 3-arg virtual on
-        // HttpResponseImpl is private and hides it in unqualified
-        // lookup. The qualified call routes through virtual dispatch
-        // to the impl override whose message-ownership fix this test
-        // verifies (transient buffer must not dangle by render time).
         resp->HttpResponse::setCustomStatusCode(
             499, std::string_view{transient.data(), transient.size()});
     }
@@ -228,7 +174,6 @@ void filterChainTests()
         drogon::HttpRequest::newHttpRequest());
     using drogon::middlewares_function::doFilters;
 
-    // 1. An answering filter delivers its response.
     {
         std::vector<std::shared_ptr<drogon::HttpFilterBase>> filters;
         filters.push_back(std::make_shared<Ub13TagFilter>());
@@ -244,7 +189,6 @@ void filterChainTests()
         CHECK(calls == 1);
         CHECK(body == "tagged");
     }
-    // 2. A pass filter chains to the next filter.
     {
         std::vector<std::shared_ptr<drogon::HttpFilterBase>> filters;
         filters.push_back(std::make_shared<Ub13PassFilter>());
@@ -261,7 +205,6 @@ void filterChainTests()
         CHECK(calls == 1);
         CHECK(body == "tagged");
     }
-    // 3. Chain exhaustion delivers nullptr (continue to routing).
     {
         std::vector<std::shared_ptr<drogon::HttpFilterBase>> filters;
         filters.push_back(std::make_shared<Ub13PassFilter>());
@@ -277,7 +220,6 @@ void filterChainTests()
         CHECK(calls == 1);
         CHECK(sawNull);
     }
-    // 4. A throwing filter is isolated into a 500.
     {
         std::vector<std::shared_ptr<drogon::HttpFilterBase>> filters;
         filters.push_back(std::make_shared<Ub13ThrowFilter>());
@@ -294,8 +236,6 @@ void filterChainTests()
         CHECK(calls == 1);
         CHECK(status == 500);
     }
-    // 5. Exactly-once: a filter that answers and then throws must not
-    //    deliver a second (exception) response.
     {
         std::vector<std::shared_ptr<drogon::HttpFilterBase>> filters;
         filters.push_back(std::make_shared<Ub13AnswerThenThrowFilter>());
@@ -315,9 +255,6 @@ void filterChainTests()
               << std::endl;
 }
 
-// ---------------------------------------------------------------------------
-// Raw-socket client (POSIX).
-// ---------------------------------------------------------------------------
 
 #ifndef _WIN32
 
@@ -325,7 +262,7 @@ struct ParsedResponse
 {
     int status{0};
     std::string statusLine;
-    std::vector<std::pair<std::string, std::string>> headers;  // names lowered
+    std::vector<std::pair<std::string, std::string>> headers;
     std::string body;
 
     const std::string *header(const std::string &lowerName) const
@@ -350,9 +287,6 @@ class RawClient
     RawClient(const RawClient &) = delete;
     RawClient &operator=(const RawClient &) = delete;
 
-    // Connect with retry: the listener may not be up yet when the
-    // test starts (the app's startListening is queued on the main
-    // loop).
     bool connect(const std::string &host,
                  uint16_t port,
                  double overallTimeoutSeconds = 5.0,
@@ -369,11 +303,6 @@ class RawClient
                 return false;
             if (!bindIp.empty())
             {
-                // Pin the source address: on loopback the kernel would
-                // otherwise pick 127.0.0.1 as the source for every
-                // 127.x destination, making distinct "remote" callers
-                // indistinguishable to the server (see the idempotency
-                // scope-separation test).
                 sockaddr_in bindAddr{};
                 bindAddr.sin_family = AF_INET;
                 bindAddr.sin_port = 0;
@@ -417,8 +346,6 @@ class RawClient
         return true;
     }
 
-    // Read one HTTP response (status line + headers + content-length
-    // body). False on timeout/EOF-before-complete.
     bool readResponse(ParsedResponse &out, double timeoutSeconds)
     {
         const auto deadline = std::chrono::steady_clock::now() +
@@ -435,7 +362,6 @@ class RawClient
         if (firstLineEnd == std::string_view::npos)
             return false;
         out.statusLine.assign(head.substr(0, firstLineEnd));
-        // "HTTP/1.x NNN reason"
         const auto sp1 = out.statusLine.find(' ');
         const auto sp2 =
             sp1 == std::string::npos
@@ -489,7 +415,6 @@ class RawClient
         return true;
     }
 
-    // Read raw bytes (WS frames etc.). Returns false on timeout.
     bool recvRaw(std::string &out, double timeoutSeconds)
     {
         const auto deadline = std::chrono::steady_clock::now() +
@@ -498,7 +423,6 @@ class RawClient
         return recvChunk(deadline, &out);
     }
 
-    // True when the server closes the connection within the timeout.
     bool waitForEof(double timeoutSeconds)
     {
         const auto deadline = std::chrono::steady_clock::now() +
@@ -520,10 +444,9 @@ class RawClient
             char tmp[4096];
             const ssize_t n = ::recv(fd_, tmp, sizeof(tmp), 0);
             if (n == 0)
-                return true;  // EOF
+                return true;
             if (n < 0)
                 return false;
-            // Data still pending: keep draining until EOF/timeout.
         }
     }
 
@@ -566,7 +489,6 @@ class RawClient
     std::string buf_;
 };
 
-// Client->server WS frame (masked, as RFC 6455 requires).
 std::string makeMaskedWsFrame(uint8_t opcode,
                               const std::string &payload,
                               uint32_t mask)
@@ -599,15 +521,10 @@ std::string wsUpgradeRequest(const std::string &path,
     return req;
 }
 
-// ---------------------------------------------------------------------------
-// Server-side state shared with handlers.
-// ---------------------------------------------------------------------------
 
 std::atomic<int> g_onceCount{0};
 std::atomic<int> g_idemCount{0};
 
-// WS controller with an UPPERCASE regex pattern: finding 3 requires
-// lowercase request paths to match it.
 class Ub13WsController
     : public drogon::WebSocketController<Ub13WsController>
 {
@@ -635,7 +552,6 @@ void registerHandlers()
 {
     using namespace drogon;
 
-    // Finding 1: handler answering with a null response.
     app().registerHandler(
         "/ub13/null",
         [](const HttpRequestPtr &,
@@ -644,7 +560,6 @@ void registerHandlers()
         },
         {Get});
 
-    // Control handler for the pipelining test.
     app().registerHandler(
         "/ub13/ok",
         [](const HttpRequestPtr &,
@@ -655,7 +570,6 @@ void registerHandlers()
         },
         {Get});
 
-    // Finding 2: exactly-once under load + double-answer handler.
     app().registerHandler(
         "/ub13/once",
         [](const HttpRequestPtr &,
@@ -675,11 +589,10 @@ void registerHandlers()
             cb(r1);
             auto r2 = HttpResponse::newHttpResponse(k200OK, CT_TEXT_PLAIN);
             r2->setBody("second");
-            cb(r2);  // must be absorbed by the downstream exactly-once guard
+            cb(r2);
         },
         {Get});
 
-    // Finding 4: cookie header visibility.
     app().registerHandler(
         "/ub13/cookie",
         [](const HttpRequestPtr &req,
@@ -691,7 +604,6 @@ void registerHandlers()
         },
         {Get});
 
-    // Finding 16: body echo for Content-Length cases.
     app().registerHandler(
         "/ub13/echo",
         [](const HttpRequestPtr &req,
@@ -702,7 +614,6 @@ void registerHandlers()
         },
         {Post});
 
-    // Finding 9: 204 answering Connection: close.
     app().registerHandler(
         "/ub13/204close",
         [](const HttpRequestPtr &,
@@ -714,16 +625,11 @@ void registerHandlers()
         },
         {Get});
 
-    // Finding 10: a simple controller whose class does not exist must
-    // make the route behave as absent (404) instead of crashing on a
-    // null controller or racing an erase from the main loop.
     app().registerHttpSimpleController("/ub13/missing",
                                        "Ub13NoSuchController",
                                        {});
 
 #if defined(__cpp_impl_coroutine)
-    // Finding 14: idempotency scope separation between unauthenticated
-    // callers from different remote addresses.
     {
         drogon::IdempotencyFilter::Config cfg;
         cfg.enabled = true;
@@ -746,15 +652,9 @@ void registerHandlers()
 #endif
 }
 
-// ---------------------------------------------------------------------------
-// Integration tests.
-// ---------------------------------------------------------------------------
 
 void testPipeliningNullResponse()
 {
-    // Finding 1: a null answer must not leave the pipelining slot
-    // unresolved (head-of-line block). The first request gets the
-    // synthesized 500; the second must still be served.
     RawClient client;
     CHECK(client.connect(kHost, kPort));
     const std::string pipelined =
@@ -776,9 +676,6 @@ void testPipeliningNullResponse()
 
 void testBinderExactlyOnce()
 {
-    // Finding 2: after removing the binder-level guard, exactly-once
-    // delivery must hold end-to-end (downstream pack guard), and a
-    // handler answering twice must not stall or duplicate.
     RawClient client;
     CHECK(client.connect(kHost, kPort));
     constexpr int kRequests = 50;
@@ -803,8 +700,6 @@ void testBinderExactlyOnce()
     CHECK(allOk);
     CHECK(g_onceCount.load(std::memory_order_relaxed) == kRequests);
 
-    // Double-answer handler: exactly one response on the wire, and the
-    // connection stays usable afterwards.
     ParsedResponse dbl;
     CHECK(client.sendAll("GET /ub13/double HTTP/1.1\r\nHost: x\r\n\r\n"));
     CHECK(client.readResponse(dbl, 5.0));
@@ -822,8 +717,6 @@ void testBinderExactlyOnce()
 
 void testCookieHeaderVisibility()
 {
-    // Finding 4: the raw Cookie header must be visible via
-    // getHeader("cookie") while cookies still parse.
     RawClient client;
     CHECK(client.connect(kHost, kPort));
     CHECK(client.sendAll("GET /ub13/cookie HTTP/1.1\r\nHost: x\r\n"
@@ -833,9 +726,6 @@ void testCookieHeaderVisibility()
     CHECK(resp.status == 200);
     CHECK(resp.body == "hdr=[sid=abc123; theme=dark] sid=[abc123]");
 
-    // Multiple Cookie headers: pairs from both headers parse;
-    // getHeader("cookie") reports the first (first-wins, matching
-    // findHeaderView/materializeHeaders).
     CHECK(client.sendAll("GET /ub13/cookie HTTP/1.1\r\nHost: x\r\n"
                          "Cookie: sid=one\r\nCookie: theme=dark\r\n\r\n"));
     ParsedResponse resp2;
@@ -848,8 +738,6 @@ void testCookieHeaderVisibility()
 
 void testLeadingZeroContentLength()
 {
-    // Finding 16: leading-zero Content-Length is rejected (400), while
-    // plain "0" and normal values stay valid.
     {
         RawClient client;
         CHECK(client.connect(kHost, kPort));
@@ -888,11 +776,9 @@ void testLeadingZeroContentLength()
 
 void testAbsoluteFormTarget()
 {
-    // Finding 15: absolute-form authority must agree with Host.
     const std::string hostPort = std::string(kHost) + ":" +
                                  std::to_string(kPort);
     {
-        // Mismatched authority -> 400 (host-confusion rejected).
         RawClient client;
         CHECK(client.connect(kHost, kPort));
         CHECK(client.sendAll("GET http://other.example.com/ub13/ok HTTP/1.1\r\n"
@@ -904,7 +790,6 @@ void testAbsoluteFormTarget()
         client.close();
     }
     {
-        // Matching authority -> served.
         RawClient client;
         CHECK(client.connect(kHost, kPort));
         CHECK(client.sendAll("GET http://" + hostPort +
@@ -917,7 +802,6 @@ void testAbsoluteFormTarget()
         client.close();
     }
     {
-        // Port-tolerant match (authority without port) -> served.
         RawClient client;
         CHECK(client.connect(kHost, kPort));
         CHECK(client.sendAll("GET http://" + std::string(kHost) +
@@ -930,8 +814,6 @@ void testAbsoluteFormTarget()
         client.close();
     }
     {
-        // HTTP/1.0 absolute-form without Host: nothing to conflict
-        // with -> allowed (documented behavior).
         RawClient client;
         CHECK(client.connect(kHost, kPort));
         CHECK(client.sendAll("GET http://any.example/ub13/ok HTTP/1.0\r\n\r\n"));
@@ -946,8 +828,6 @@ void testAbsoluteFormTarget()
 
 void testMissingControllerNotFound()
 {
-    // Finding 10: the not-found controller entry is marked invalid
-    // (not erased): routing treats it as absent -> 404, no crash.
     RawClient client;
     CHECK(client.connect(kHost, kPort));
     CHECK(client.sendAll("GET /ub13/missing HTTP/1.1\r\nHost: x\r\n\r\n"));
@@ -960,8 +840,6 @@ void testMissingControllerNotFound()
 
 void test204CloseShutdown()
 {
-    // Finding 9: a 204 answering Connection: close must be shut down
-    // server-side; the client observes EOF right after the response.
     RawClient client;
     CHECK(client.connect(kHost, kPort));
     CHECK(client.sendAll("GET /ub13/204close HTTP/1.1\r\nHost: x\r\n"
@@ -980,7 +858,6 @@ void testWebSocketRoutingAndSecurity()
     const std::string hostPort = std::string(kHost) + ":" +
                                  std::to_string(kPort);
 
-    // Finding 3: uppercase regex pattern matches a lowercase path.
     {
         RawClient client;
         CHECK(client.connect(kHost, kPort));
@@ -992,7 +869,6 @@ void testWebSocketRoutingAndSecurity()
         CHECK(resp.statusLine.rfind("HTTP/1.1 101", 0) == 0);
         client.close();
     }
-    // Finding 12: HTTP/1.0 upgrade gets an HTTP/1.0 101 status line.
     {
         RawClient client;
         CHECK(client.connect(kHost, kPort));
@@ -1007,7 +883,6 @@ void testWebSocketRoutingAndSecurity()
         CHECK(resp.statusLine.rfind("HTTP/1.0 101", 0) == 0);
         client.close();
     }
-    // Finding 13: Sec-WebSocket-Version must be 13.
     {
         RawClient client;
         CHECK(client.connect(kHost, kPort));
@@ -1028,8 +903,6 @@ void testWebSocketRoutingAndSecurity()
         CHECK(resp.status == 400);
         client.close();
     }
-    // Finding 13: Origin allowlist (configured with
-    // https://allowed.example in main()).
     {
         RawClient client;
         CHECK(client.connect(kHost, kPort));
@@ -1063,8 +936,6 @@ void testWebSocketCloseCodeValidation()
     const std::string hostPort = std::string(kHost) + ":" +
                                  std::to_string(kPort);
 
-    // Finding 19: invalid close code (999) -> connection closed, no
-    // echo.
     {
         RawClient client;
         CHECK(client.connect(kHost, kPort));
@@ -1085,7 +956,6 @@ void testWebSocketCloseCodeValidation()
         CHECK(eof);
         client.close();
     }
-    // Valid close code (1000) -> echoed back, then closed.
     {
         RawClient client;
         CHECK(client.connect(kHost, kPort));
@@ -1119,10 +989,6 @@ void testWebSocketCloseCodeValidation()
 #if defined(__cpp_impl_coroutine)
 void testIdempotencyScopeSeparation()
 {
-    // Finding 14: unauthenticated callers from different remote
-    // addresses must not share an idempotency keyspace. Client A uses
-    // 127.0.0.1, client B 127.0.0.2 (both loopback; the server listens
-    // on 0.0.0.0).
     const std::string body = "idem-payload-X";
     auto postRequest = [&](const std::string &key) {
         std::string req = "POST /ub13/idem HTTP/1.1\r\nHost: x\r\n";
@@ -1132,15 +998,11 @@ void testIdempotencyScopeSeparation()
         return req;
     };
 
-    // Bind each client to its own loopback source address: without an
-    // explicit bind the kernel selects 127.0.0.1 as the source for both
-    // destinations, and the server correctly sees one remote caller.
     RawClient clientA;
     CHECK(clientA.connect(kHost, kPort, 5.0, "127.0.0.1"));
     RawClient clientB;
     CHECK(clientB.connect("127.0.0.2", kPort, 5.0, "127.0.0.2"));
 
-    // A: first use of the key -> handler runs.
     CHECK(clientA.sendAll(postRequest("ub13-key-1")));
     ParsedResponse a1;
     CHECK(clientA.readResponse(a1, 5.0));
@@ -1149,8 +1011,6 @@ void testIdempotencyScopeSeparation()
     CHECK(a1.header("x-idempotency-replayed") == nullptr);
     CHECK(g_idemCount.load(std::memory_order_relaxed) == 1);
 
-    // B: same key, same body, different remote address -> must run the
-    // handler again (NOT replay A's record).
     CHECK(clientB.sendAll(postRequest("ub13-key-1")));
     ParsedResponse b1;
     CHECK(clientB.readResponse(b1, 5.0));
@@ -1159,7 +1019,6 @@ void testIdempotencyScopeSeparation()
     CHECK(b1.header("x-idempotency-replayed") == nullptr);
     CHECK(g_idemCount.load(std::memory_order_relaxed) == 2);
 
-    // A again: same key/body/address -> replayed from the cache.
     CHECK(clientA.sendAll(postRequest("ub13-key-1")));
     ParsedResponse a2;
     CHECK(clientA.readResponse(a2, 5.0));
@@ -1175,22 +1034,19 @@ void testIdempotencyScopeSeparation()
     clientB.close();
     std::cout << "[ub13] idempotency scope separation: done" << std::endl;
 }
-#endif  // __cpp_impl_coroutine
+#endif
 
-#endif  // _WIN32 (raw-socket client + protocol tests)
+#endif
 
 void runIntegrationTests()
 {
-    // Portable unit sections (no server needed).
     renderToBufferGateTests();
     customStatusMessageOwnershipTest();
     filterChainTests();
 
 #ifndef _WIN32
-    // Loopback server + raw-socket protocol tests.
     registerHandlers();
     drogon::app().addListener("0.0.0.0", kPort);
-    // CSWSH hardening config for the WS tests (finding 13).
     drogon::app().setWebSocketAllowedOrigins(
         {"https://allowed.example"});
 
@@ -1225,7 +1081,7 @@ void runIntegrationTests()
 #endif
 }
 
-}  // namespace
+}
 
 int main()
 {
