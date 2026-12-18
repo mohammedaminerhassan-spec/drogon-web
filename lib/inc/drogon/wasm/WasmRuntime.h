@@ -78,10 +78,22 @@ inline WasmCapability operator|(WasmCapability a, WasmCapability b)
                                        static_cast<uint32_t>(b));
 }
 
+inline WasmCapability &operator|=(WasmCapability &a, WasmCapability b)
+{
+    a = a | b;
+    return a;
+}
+
 inline WasmCapability operator&(WasmCapability a, WasmCapability b)
 {
     return static_cast<WasmCapability>(static_cast<uint32_t>(a) &
                                        static_cast<uint32_t>(b));
+}
+
+inline WasmCapability &operator&=(WasmCapability &a, WasmCapability b)
+{
+    a = a & b;
+    return a;
 }
 
 inline bool hasCapability(WasmCapability granted, WasmCapability wanted)
