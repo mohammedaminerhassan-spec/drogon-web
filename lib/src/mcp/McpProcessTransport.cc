@@ -182,9 +182,10 @@ std::string resolveExecutable(const std::string &command)
                            command);
 }
 
-std::vector<char *> buildEnvp(const McpProcessOptions &options)
+std::vector<char *> buildEnvp(const McpProcessOptions &options,
+                                std::vector<std::string> &entries)
 {
-    std::vector<std::string> entries;
+    entries.clear();
     if (!options.replaceEnvironment)
     {
         for (char **it = environ; *it != nullptr; ++it)
@@ -564,7 +565,8 @@ McpProcessTransport::McpProcessTransport(std::string command,
         argv.push_back(const_cast<char *>(arg.c_str()));
     }
     argv.push_back(nullptr);
-    std::vector<char *> envp = buildEnvp(impl->options);
+    std::vector<std::string> envStorage;
+    std::vector<char *> envp = buildEnvp(impl->options, envStorage);
 
     const pid_t pid = ::fork();
     if (pid < 0)
@@ -596,7 +598,7 @@ McpProcessTransport::McpProcessTransport(std::string command,
         ::close(inPipe[1]);
         ::close(outPipe[0]);
         ::close(outPipe[1]);
-        ::execv(impl->resolvedCommand.c_str(), argv.data());
+        ::execve(impl->resolvedCommand.c_str(), argv.data(), envp.data());
         ::_exit(127);
     }
     ::close(inPipe[0]);
