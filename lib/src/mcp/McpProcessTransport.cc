@@ -14,6 +14,19 @@
 #include <utility>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
+extern char **environ;
+#endif
+
 namespace drogon
 {
 namespace mcp
@@ -64,18 +77,6 @@ void invokeTransportResponse(const McpTransport::ResponseCallback &cb,
 }
 
 #if !defined(_WIN32)
-
-#include <fcntl.h>
-#include <signal.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <sys/wait.h>
-#include <unistd.h>
-#ifdef __linux__
-#include <sys/prctl.h>
-#endif
-
-extern char **environ;
 
 namespace
 {
