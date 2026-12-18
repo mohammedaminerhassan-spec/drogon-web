@@ -155,7 +155,7 @@ void DbClientManager::createDbClients(
     }
 }
 
-static std::string buildConnStr(const std::string &host,
+[[maybe_unused]] static std::string buildConnStr(const std::string &host,
                                 unsigned short port,
                                 const std::string &databaseName,
                                 const std::string &username,
