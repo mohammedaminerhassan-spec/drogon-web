@@ -297,6 +297,11 @@ void TimerQueue::addTimerInLoop(const TimerPtr &timer)
 
 void TimerQueue::invalidateTimer(TimerId id)
 {
+    if (loop_->isInLoopThread())
+    {
+        timerIdErase(id);
+        return;
+    }
     loop_->runInLoop([this, id]() { timerIdErase(id); });
 }
 
@@ -415,7 +420,12 @@ void TimerQueue::timerIdInsert(uint64_t id)
     else if ((timerIdUsed_ + timerIdTombstones_ + 1) * 10 >
              timerIdSlots_.size() * 7)
     {
-        timerIdGrow(timerIdSlots_.size() * 2);
+        // Tombstones can dominate after heavy timer churn; rehashing at the
+        // same size reclaims them without doubling the table.
+        if (timerIdTombstones_ > timerIdUsed_)
+            timerIdGrow(timerIdSlots_.size());
+        else
+            timerIdGrow(timerIdSlots_.size() * 2);
     }
     const size_t mask = timerIdSlots_.size() - 1;
     size_t pos = static_cast<size_t>(hashTimerId(id)) & mask;
