@@ -752,7 +752,26 @@ void HttpRequestImpl::materializeHeaders() const
         headers_.emplace(std::string(view.name), std::string(view.value));
     }
     headerViews_.clear();
+    headerViewIndex_.clear();
+    headerViewIndexReady_ = false;
     headersMaterialized_ = true;
+}
+
+void HttpRequestImpl::ensureHeaderViewIndex() const
+{
+    headerViewIndex_.clear();
+    headerViewIndex_.reserve(headerViews_.size());
+    for (std::size_t i = 0; i < headerViews_.size(); ++i)
+    {
+        headerViewIndex_.emplace_back(headerViews_[i].hash,
+                                      static_cast<uint32_t>(i));
+    }
+    std::sort(headerViewIndex_.begin(),
+              headerViewIndex_.end(),
+              [](const auto &lhs, const auto &rhs) {
+                  return lhs.first < rhs.first;
+              });
+    headerViewIndexReady_ = true;
 }
 
 std::string_view HttpRequestImpl::findHeaderView(
@@ -760,11 +779,18 @@ std::string_view HttpRequestImpl::findHeaderView(
 {
     if (!headersMaterialized_)
     {
+        if (!headerViewIndexReady_)
+            ensureHeaderViewIndex();
         const uint32_t hash = headerNameHashLowered(lowerField);
-        for (const auto &view : headerViews_)
+        auto it = std::lower_bound(
+            headerViewIndex_.begin(),
+            headerViewIndex_.end(),
+            hash,
+            [](const auto &entry, uint32_t h) { return entry.first < h; });
+        for (; it != headerViewIndex_.end() && it->first == hash; ++it)
         {
-            if (view.hash == hash &&
-                headerNameEqualsLowered(view.name, lowerField))
+            const auto &view = headerViews_[it->second];
+            if (headerNameEqualsLowered(view.name, lowerField))
                 return view.value;
         }
         return std::string_view{};
@@ -941,6 +967,7 @@ void HttpRequestImpl::storeHeaderView(std::string_view fieldView,
         std::string_view(nameCopy, fieldView.size()),
         arena_.copyString(valueView),
         hash});
+    headerViewIndexReady_ = false;
 }
 
 void HttpRequestImpl::setContentLengthHeaderView(size_t length)
@@ -982,6 +1009,7 @@ void HttpRequestImpl::removeHeaderView(std::string_view lowerField)
         {
             headerViews_.erase(headerViews_.begin() +
                                static_cast<std::ptrdiff_t>(i));
+            headerViewIndexReady_ = false;
             return;
         }
     }
@@ -1193,6 +1221,11 @@ void HttpRequestImpl::swap(HttpRequestImpl &that) noexcept
     swap(passThrough_, that.passThrough_);
     swap(isOnSecureConnection_, that.isOnSecureConnection_);
     swap(peerCertificate_, that.peerCertificate_);
+    // The header index is derived from headerViews_; rebuild lazily.
+    headerViewIndex_.clear();
+    headerViewIndexReady_ = false;
+    that.headerViewIndex_.clear();
+    that.headerViewIndexReady_ = false;
 }
 
 const char *HttpRequestImpl::versionString() const

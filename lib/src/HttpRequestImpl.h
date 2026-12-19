@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 #include <string_view>
+#include <utility>
 #include <future>
 #include <unordered_map>
 #include <assert.h>
@@ -70,6 +71,8 @@ class HttpRequestImpl : public HttpRequest
         flagForParsingJson_ = false;
         headers_.clear();
         headerViews_.clear();
+        headerViewIndex_.clear();
+        headerViewIndexReady_ = false;
         headersMaterialized_ = false;
         cookies_.clear();
         cookiesMaterialized_ = false;
@@ -409,6 +412,8 @@ class HttpRequestImpl : public HttpRequest
     {
         headers_.clear();
         headerViews_.clear();
+        headerViewIndex_.clear();
+        headerViewIndexReady_ = false;
         headersMaterialized_ = true;
     }
 
@@ -813,6 +818,12 @@ class HttpRequestImpl : public HttpRequest
     };
     mutable SafeStringMap<std::string> headers_;
     mutable std::vector<HeaderView> headerViews_;
+    // Sorted (hash, index) pairs over headerViews_, built on first lookup and
+    // invalidated whenever headerViews_ changes. Avoids rescanning every
+    // header for each findHeaderView call.
+    mutable std::vector<std::pair<uint32_t, uint32_t>> headerViewIndex_;
+    mutable bool headerViewIndexReady_{false};
+    void ensureHeaderViewIndex() const;
     mutable bool headersMaterialized_{false};
     mutable SafeStringMap<std::string> cookies_;
     mutable std::string_view cookieHeaderView_{};
