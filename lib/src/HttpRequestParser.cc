@@ -420,7 +420,9 @@ void HttpRequestParser::recyclePooledRequest(HttpRequestImpl *p)
     assert(loop_->isInLoopThread());
     const bool retainable = p->content_.capacity() <= 64 * 1024;
     p->reset();
-    if (retainable && requestsPool_.size() < kMaxPooledRequests)
+    const bool arenaReusable = p->arena_.stats().bytesReserved <= 8 * 1024;
+    if (retainable && arenaReusable &&
+        requestsPool_.size() < kMaxPooledRequests)
     {
         requestsPool_.emplace_back(makeRequestForPool(p));
     }

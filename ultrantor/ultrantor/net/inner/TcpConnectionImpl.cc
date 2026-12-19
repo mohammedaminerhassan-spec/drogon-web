@@ -139,6 +139,7 @@ TcpConnectionImpl::TcpConnectionImpl(EventLoop *loop,
 {
     LOG_TRACE << "new connection:" << peerAddr.toIpPort() << "->"
               << localAddr.toIpPort();
+    readBuffer_.setAutoShrink(false);
     ioChannelPtr_->setReadCallback([this]() { readCallback(); });
     ioChannelPtr_->setWriteCallback([this]() { writeCallback(); });
     ioChannelPtr_->setCloseCallback([this]() { handleClose(); });

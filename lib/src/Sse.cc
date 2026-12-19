@@ -82,6 +82,8 @@ void SseParser::setLastEventId(std::string_view id)
 void SseParser::feed(std::string_view chunk,
                      std::vector<SseEventView> &eventsOut)
 {
+    while (completed_.size() > 1024)
+        completed_.pop_front();
     feedInternal(
         chunk, [this, &eventsOut](const SseEventView &event) {
             completed_.push_back(SseEvent{std::string(event.event),
@@ -93,8 +95,6 @@ void SseParser::feed(std::string_view chunk,
                                              stored.id,
                                              stored.data,
                                              stored.retryMs});
-            while (completed_.size() > 1024)
-                completed_.pop_front();
         });
 }
 

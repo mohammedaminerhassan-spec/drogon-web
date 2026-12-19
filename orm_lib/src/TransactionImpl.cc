@@ -243,6 +243,17 @@ void TransactionImpl::rollback()
         thisPtr->rollbackRequested_ = true;
         if (thisPtr->isWorking_)
         {
+            if (!thisPtr->hasAvailableConnections())
+            {
+                thisPtr->isCommitedOrRolledback_ = true;
+                thisPtr->isWorking_ = false;
+                thisPtr->thisPtr_.reset();
+                thisPtr->failBufferedCommands(std::make_exception_ptr(
+                    TransactionRollback(
+                        "The transaction has been rolled back")));
+                thisPtr->releaseConnection();
+                return;
+            }
             auto cmdPtr = std::make_shared<SqlCmd>();
             cmdPtr->sql_ = "rollback";
             cmdPtr->parametersNumber_ = 0;

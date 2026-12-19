@@ -410,7 +410,7 @@ RedisJobStore::RedisJobStore(nosql::RedisClientPtr client,
         LOG_ERROR << "RedisJobStore created with a null Redis client";
 }
 
-const RedisJobStore::TypeKeys &RedisJobStore::keysFor(const std::string &type)
+RedisJobStore::TypeKeys RedisJobStore::keysFor(const std::string &type)
 {
     {
         std::lock_guard<std::mutex> lock(keysMutex_);
@@ -667,7 +667,7 @@ Task<void> RedisJobStore::enqueue(Job job)
 {
     requireRedisClient(client_);
     const std::string json = jobToJson(job);
-    const TypeKeys &keys = keysFor(job.type);
+    const TypeKeys keys = keysFor(job.type);
     const std::string payloadKey = payloadKeyOf(keyPrefix_);
     const int64_t score = steadyToSystemMs(job.runAt);
     co_await evalScript(client_,
@@ -683,7 +683,7 @@ Task<void> RedisJobStore::enqueue(Job job)
 
 Task<void> RedisJobStore::reapType(const std::string &type, int64_t nowMs)
 {
-    const TypeKeys &keys = keysFor(type);
+    const TypeKeys keys = keysFor(type);
     co_await evalScript(client_,
                         kReapScript,
                         {keys.scheduled, keys.inflight, memberKey_},
@@ -700,7 +700,7 @@ Task<std::optional<Job>> RedisJobStore::claimNext(
     for (const auto &type : types)
     {
         co_await reapType(type, systemNowMs());
-        const TypeKeys &keys = keysFor(type);
+        const TypeKeys keys = keysFor(type);
         const int64_t nowMs = systemNowMs();
         const int64_t expiryMs =
             nowMs +
@@ -754,7 +754,7 @@ Task<std::optional<Job>> RedisJobStore::claimNext(
 Task<void> RedisJobStore::ack(const std::string &id, const std::string &type)
 {
     requireRedisClient(client_);
-    const TypeKeys &keys = keysFor(type);
+    const TypeKeys keys = keysFor(type);
     const std::string payloadKey = payloadKeyOf(keyPrefix_);
     co_await evalScript(client_,
                         kAckScript,
@@ -770,7 +770,7 @@ Task<void> RedisJobStore::nack(const std::string &id,
                                std::chrono::milliseconds delay)
 {
     requireRedisClient(client_);
-    const TypeKeys &keys = keysFor(type);
+    const TypeKeys keys = keysFor(type);
     const std::string payloadKey = payloadKeyOf(keyPrefix_);
     job.runAt = std::chrono::steady_clock::now() + delay;
     const std::string json = jobToJson(job);
@@ -795,7 +795,7 @@ Task<void> RedisJobStore::deadLetter(const std::string &id,
                                      const Job &job)
 {
     requireRedisClient(client_);
-    const TypeKeys &keys = keysFor(type);
+    const TypeKeys keys = keysFor(type);
     const std::string payloadKey = payloadKeyOf(keyPrefix_);
     const std::string json = jobToJson(job);
     co_await evalScript(client_,
@@ -811,7 +811,7 @@ Task<void> RedisJobStore::renew(const std::string &id,
                                 std::chrono::seconds ttl)
 {
     requireRedisClient(client_);
-    const TypeKeys &keys = keysFor(type);
+    const TypeKeys keys = keysFor(type);
     const int64_t expiryMs =
         systemNowMs() +
         std::chrono::duration_cast<std::chrono::milliseconds>(ttl).count();

@@ -59,6 +59,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
+          echo "toolchain: $(clang++ --version | head -1)"
           cmake -S . -B build -GNinja \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
@@ -73,6 +74,22 @@ jobs:
           # failure so one run surfaces ALL compile errors codebase-wide
           # (instead of one ninja-stopped batch per push).
           cmake --build build --parallel -- -k 0 2>&1 | tee build.log
+      - name: Zero-error / zero-warning gate (Clang/LLVM)
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "toolchain: $(clang++ --version | head -1)"
+          if grep -Eq "error:" build.log; then
+            echo "::error::compiler errors found (see build.log)"
+            grep -E "error:" build.log | head -40 || true
+            exit 1
+          fi
+          if grep -Eq "warning:" build.log; then
+            echo "::error::compiler warnings found (zero-warning policy)"
+            grep -E "warning:" build.log | head -40 || true
+            exit 1
+          fi
+          echo "Clang/LLVM build clean: zero errors, zero warnings"
       - name: Test (Full framework + security tests)
         shell: bash
         run: |
@@ -440,6 +457,22 @@ jobs:
         run: |
           set -o pipefail
           cmake --build build --parallel --target drogon_bench -- -k 0 2>&1 | tee build.log
+      - name: Zero-error / zero-warning gate (Clang/LLVM benchmark build)
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "toolchain: $(clang++ --version | head -1)"
+          if grep -Eq "error:" build.log; then
+            echo "::error::compiler errors found (see build.log)"
+            grep -E "error:" build.log | head -40 || true
+            exit 1
+          fi
+          if grep -Eq "warning:" build.log; then
+            echo "::error::compiler warnings found (zero-warning policy)"
+            grep -E "warning:" build.log | head -40 || true
+            exit 1
+          fi
+          echo "Clang/LLVM benchmark build clean: zero errors, zero warnings"
       - name: Start Redis
         shell: bash
         run: redis-server --daemonize yes --save '' --appendonly no
@@ -496,6 +529,58 @@ jobs:
           "$B" db --file=bench_full.db --ops=300000
           echo "=== Redis SET/GET ops=150000 ==="
           "$B" redis --host=127.0.0.1 --port=6379 --ops=150000
+          echo "=== chunked upload smoke (drogon server) ==="
+          head -c 100000 /dev/zero | tr '\0' 'a' > chunked_smoke.bin
+          chunked_out=$(curl -fsS -H 'Transfer-Encoding: chunked' \
+            --data-binary @- http://127.0.0.1:18080/upload < chunked_smoke.bin)
+          echo "chunked_smoke.drogon_bytes=$chunked_out"
+          test "$chunked_out" = "100000"
+          echo "=== ultrantor HTTP server (port 18081) ==="
+          "$B" ultrantor_server --port=18081 --threads=4 &
+          ut_server_pid=$!
+          for i in $(seq 1 50); do
+            if curl -fsS http://127.0.0.1:18081/ >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.2
+          done
+          curl -fsS http://127.0.0.1:18081/json >/dev/null
+          echo "=== ultrantor HTTP client/server GET /json concurrency=50 ==="
+          "$B" ultrantor_client --host=127.0.0.1 --port=18081 --path=/json \
+            --requests=600000 --concurrency=50 --timeout=60
+          echo "=== ultrantor HTTP client/server GET /json concurrency=200 ==="
+          "$B" ultrantor_client --host=127.0.0.1 --port=18081 --path=/json \
+            --requests=600000 --concurrency=200 --timeout=60
+          echo "=== ultrantor HTTP client/server GET / (smallest) ==="
+          "$B" ultrantor_client --host=127.0.0.1 --port=18081 --path=/ \
+            --requests=600000 --concurrency=200 --timeout=60
+          echo "=== ultrantor HTTP client/server GET /big 64KiB ==="
+          "$B" ultrantor_client --host=127.0.0.1 --port=18081 \
+            --path=/big?bytes=65536 \
+            --requests=60000 --concurrency=50 --timeout=120
+          echo "=== ultrantor HTTP client/server POST /echo 1KiB ==="
+          "$B" ultrantor_client --host=127.0.0.1 --port=18081 --path=/echo \
+            --method=POST --body-size=1024 \
+            --requests=300000 --concurrency=100 --timeout=120
+          echo "=== ultrantor HTTP client/server POST /upload 64KiB ==="
+          "$B" ultrantor_client --host=127.0.0.1 --port=18081 --path=/upload \
+            --method=POST --body-size=65536 \
+            --requests=30000 --concurrency=50 --timeout=120
+          echo "=== ultrantor HTTP client/server POST /upload 1MiB ==="
+          "$B" ultrantor_client --host=127.0.0.1 --port=18081 --path=/upload \
+            --method=POST --body-size=1048576 \
+            --requests=6000 --concurrency=10 --timeout=180
+          echo "=== chunked upload smoke (ultrantor server) ==="
+          chunked_out=$(curl -fsS -H 'Transfer-Encoding: chunked' \
+            --data-binary @- http://127.0.0.1:18081/upload < chunked_smoke.bin)
+          echo "chunked_smoke.ultrantor_bytes=$chunked_out"
+          test "$chunked_out" = "100000"
+          echo "=== ultrantor server process memory/cpu after load ==="
+          grep -E "VmRSS|VmHWM" "/proc/$ut_server_pid/status" || true
+          awk '{print "ultrantor_server.utime_ticks=" $14 " stime_ticks=" $15}' \
+            "/proc/$ut_server_pid/stat" || true
+          kill "$ut_server_pid" 2>/dev/null || true
+          wait "$ut_server_pid" 2>/dev/null || true
           echo "=== server process memory/cpu after load ==="
           grep -E "VmRSS|VmHWM" "/proc/$server_pid/status" || true
           awk '{print "server.utime_ticks=" $14 " stime_ticks=" $15}' \
@@ -519,7 +604,7 @@ jobs:
               echo ""
               echo "### Raw key=value output"
               echo '```'
-              grep -E "^(http|websocket|db|redis)\." bench_full.log || true
+              grep -E "^(http|websocket|db|redis|ultrantor_client)\." bench_full.log || true
               echo '```'
             else
               echo "_bench_full.log missing - the run failed before producing output_"

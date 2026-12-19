@@ -68,6 +68,10 @@ class ULTRANTOR_EXPORT MsgBuffer
     {
         return capacity_;
     }
+    void setAutoShrink(bool enable) noexcept
+    {
+        autoShrink_ = enable;
+    }
     void releaseAll()
     {
         SlabAllocator::deallocate(bufferData_, capacity_);
@@ -168,6 +172,7 @@ class ULTRANTOR_EXPORT MsgBuffer
     char *bufferData_;
     size_t capacity_;
     size_t initCap_;
+    bool autoShrink_{true};
     const char *begin() const
     {
         return bufferData_;

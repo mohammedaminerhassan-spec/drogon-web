@@ -67,9 +67,12 @@ void RedisClientImpl::init()
     for (size_t i = 0; i < numberOfConnections_; ++i)
     {
         auto loop = loops_.getNextLoop();
-        loop->queueInLoop([this, loop]() {
-            std::lock_guard<std::mutex> lock(connectionsMutex_);
-            connections_.insert(newConnection(loop));
+        loop->queueInLoop([weak = weak_from_this(), loop]() {
+            auto self = weak.lock();
+            if (!self)
+                return;
+            std::lock_guard<std::mutex> lock(self->connectionsMutex_);
+            self->connections_.insert(self->newConnection(loop));
         });
     }
 }
@@ -773,9 +776,13 @@ std::shared_ptr<RedisSubscriber> RedisClientImpl::newSubscriber() noexcept
 {
     auto subscriber = std::make_shared<RedisSubscriberImpl>();
     auto loop = loops_.getNextLoop();
-    loop->queueInLoop([this, loop, subscriber]() {
-        std::lock_guard<std::mutex> lock(connectionsMutex_);
-        connections_.insert(newSubscribeConnection(loop, subscriber));
+    loop->queueInLoop([weak = weak_from_this(), loop, subscriber]() {
+        auto self = weak.lock();
+        if (!self)
+            return;
+        std::lock_guard<std::mutex> lock(self->connectionsMutex_);
+        self->connections_.insert(
+            self->newSubscribeConnection(loop, subscriber));
     });
 
     return subscriber;

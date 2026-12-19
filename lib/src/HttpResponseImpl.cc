@@ -394,7 +394,7 @@ HttpResponsePtr HttpResponse::newFileResponse(
     return resp;
 }
 
-static HttpResponsePtr makeFileResponseFromFdKnownSize(
+[[maybe_unused]] static HttpResponsePtr makeFileResponseFromFdKnownSize(
     int fd,
     size_t filesize,
     size_t offset,
@@ -530,7 +530,7 @@ static HttpResponsePtr makeFileResponseFromFdKnownSize(
     (void)attachmentFileName;
     (void)type;
     (void)typeString;
-    return HttpResponse::newNotFoundResponse(req);
+    return HttpResponse::newNotFoundResponse();
 #endif
 }
 

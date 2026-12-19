@@ -177,6 +177,11 @@ KafkaProducerImpl::~KafkaProducerImpl()
     }
     topics_.clear();
     topicOrder_.clear();
+    if (queue_ != nullptr)
+    {
+        rd_kafka_queue_destroy(queue_);
+        queue_ = nullptr;
+    }
     rk_.reset();
 }
 

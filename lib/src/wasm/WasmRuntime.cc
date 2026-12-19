@@ -970,6 +970,30 @@ WasmStatus WasmtimeWasmRuntime::loadModule(std::string_view moduleBytes,
     }
     state->module = module;
 
+    wasmtime_store_limiter(impl_->store, limiterMemoryBytes(limits), -1, -1,
+                           -1, -1);
+    const uint64_t instantiateFuel = limits.maxInstructions > 0
+                                        ? limits.maxInstructions
+                                        : kDefaultMaxInstructions;
+    wasmtime_error_t *fuelError =
+        wasmtime_context_set_fuel(impl_->context, instantiateFuel);
+    if (fuelError != nullptr)
+    {
+        std::string message = wasmtimeErrorMessage(fuelError);
+        wasmtime_error_delete(fuelError);
+        deleteModuleStateResources(state.get());
+        return makeStatus(WasmError::HostError,
+                          "failed to set wasmtime fuel: " + message);
+    }
+    const uint32_t instantiateTimeoutMs =
+        limits.timeoutMs > 0 ? limits.timeoutMs : kDefaultTimeoutMs;
+    const uint64_t instantiateTicks =
+        (static_cast<uint64_t>(instantiateTimeoutMs) + kEpochTickMs - 1) /
+        kEpochTickMs;
+    wasmtime_context_set_epoch_deadline(
+        impl_->context,
+        impl_->epochTicks.load(std::memory_order_acquire) + instantiateTicks);
+
     wasm_trap_t *trap = nullptr;
     error = wasmtime_linker_instantiate(state->linker, impl_->context,
                                         state->module, &state->instance,
@@ -993,9 +1017,6 @@ WasmStatus WasmtimeWasmRuntime::loadModule(std::string_view moduleBytes,
         return makeStatus(WasmError::Trap,
                           "module start function trapped: " + message);
     }
-
-    wasmtime_store_limiter(impl_->store, limiterMemoryBytes(limits), -1,
-                           -1, -1, -1);
 
     uint64_t moduleId = impl_->nextId;
     if (moduleId == 0)

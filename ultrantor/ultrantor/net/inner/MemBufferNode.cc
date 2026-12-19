@@ -99,6 +99,13 @@ class MemBufferNode : public BufferNode
     }
     void append(const char *data, size_t len) override
     {
+        if (tailSlab_ != nullptr && totalReadable_ == 0 &&
+            headSlab_ == tailSlab_ && headOffset_ == tailSlab_->used &&
+            tailSlab_->inflight == 0)
+        {
+            tailSlab_->used = 0;
+            headOffset_ = 0;
+        }
         while (len > 0)
         {
             if (tailSlab_ == nullptr ||
@@ -135,7 +142,15 @@ class MemBufferNode : public BufferNode
     void prepareForReuse() override
     {
         BufferNode::prepareForReuse();
-        unlinkAllSlabs();
+        if (firstSlab_ != nullptr && firstSlab_ == tailSlab_ &&
+            firstSlab_->inflight == 0 && firstSlab_->capacity <= kReuseMaxSlabSize)
+        {
+            firstSlab_->used = 0;
+        }
+        else
+        {
+            unlinkAllSlabs();
+        }
         headOffset_ = 0;
         totalReadable_ = 0;
     }
@@ -144,6 +159,7 @@ class MemBufferNode : public BufferNode
     static constexpr size_t kSmallSlabSize = 4 * 1024;
     static constexpr size_t kMediumSlabSize = 16 * 1024;
     static constexpr size_t kLargeSlabSize = 64 * 1024;
+    static constexpr size_t kReuseMaxSlabSize = 16 * 1024;
     static size_t pickSlabCapacity(size_t remainingAppend)
     {
         if (remainingAppend >= 32 * 1024)

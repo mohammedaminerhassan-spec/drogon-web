@@ -240,8 +240,18 @@ SqlBinder &SqlBinder::operator<<(const std::string &str)
 SqlBinder &SqlBinder::operator<<(std::string &&str)
 {
     ++parametersNumber_;
-    parameters_.push_back(arenaCopy(str.data(), str.size()));
-    lengths_.push_back(static_cast<int>(str.size()));
+    const std::size_t size = str.size();
+    if (size >= 256)
+    {
+        auto holder = std::make_shared<std::string>(std::move(str));
+        parameters_.push_back(holder->data());
+        objs_.push_back(std::move(holder));
+    }
+    else
+    {
+        parameters_.push_back(arenaCopy(str.data(), size));
+    }
+    lengths_.push_back(static_cast<int>(size));
     if (type_ == ClientType::PostgreSQL)
     {
         formats_.push_back(0);
@@ -288,8 +298,18 @@ SqlBinder &SqlBinder::operator<<(const std::vector<char> &v)
 SqlBinder &SqlBinder::operator<<(std::vector<char> &&v)
 {
     ++parametersNumber_;
-    parameters_.push_back(arenaCopy(v.data(), v.size()));
-    lengths_.push_back(static_cast<int>(v.size()));
+    const std::size_t size = v.size();
+    if (size >= 256)
+    {
+        auto holder = std::make_shared<std::vector<char>>(std::move(v));
+        parameters_.push_back(holder->data());
+        objs_.push_back(std::move(holder));
+    }
+    else
+    {
+        parameters_.push_back(arenaCopy(v.data(), size));
+    }
+    lengths_.push_back(static_cast<int>(size));
     if (type_ == ClientType::PostgreSQL)
     {
         formats_.push_back(1);

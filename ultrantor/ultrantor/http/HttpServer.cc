@@ -108,6 +108,11 @@ inline void appendUint(MsgBuffer &buf, std::size_t val)
     buf.append(tmp, static_cast<std::size_t>(res.ptr - tmp));
 }
 
+// Pause reading from a peer once this many bytes are queued for writing; the
+// write-complete callback resumes. This bounds userspace buffering per
+// connection instead of letting it grow to the 16 MiB hard cap.
+constexpr std::size_t kWriteHighWaterMarkBytes = 256 * 1024;
+
 }
 
 void HttpResponseWriter::writeStatus(int statusCode, std::string_view reason)
@@ -342,6 +347,11 @@ void HttpServer::onConnection(const TcpConnectionPtr &conn)
     {
         conn->setTcpNoDelay(true);
         conn->setContext(std::make_shared<ConnContext>(limits_));
+        conn->setHighWaterMarkCallback(
+            [](const TcpConnectionPtr &c, std::size_t) { c->pauseReading(); },
+            kWriteHighWaterMarkBytes);
+        conn->setWriteCompleteCallback(
+            [](const TcpConnectionPtr &c) { c->resumeReading(); });
     }
     else
     {

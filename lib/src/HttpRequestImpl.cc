@@ -861,6 +861,7 @@ bool HttpRequestImpl::addHeaderViewLine(std::string_view line)
         storeHeaderView(fieldView, valueView);
         return true;
     }
+    const uint32_t fieldHash = headerNameHashLowered(fieldView);
     const bool isContentLength = utils::ci_equals(fieldView, "content-length");
     if (isContentLength)
     {
@@ -871,7 +872,8 @@ bool HttpRequestImpl::addHeaderViewLine(std::string_view line)
             headerViews_.begin(),
             headerViews_.end(),
             [&](const HeaderView &view) {
-                return headerNameEqualsLowered(view.name, fieldView);
+                return view.hash == fieldHash &&
+                       headerNameEqualsLowered(view.name, fieldView);
             });
         if (duplicate)
             return false;
@@ -910,7 +912,8 @@ bool HttpRequestImpl::addHeaderViewLine(std::string_view line)
             headerViews_.begin(),
             headerViews_.end(),
             [&](const HeaderView &view) {
-                return headerNameEqualsLowered(view.name, fieldView);
+                return view.hash == fieldHash &&
+                       headerNameEqualsLowered(view.name, fieldView);
             });
         if (duplicate)
             return !rejectDuplicate;

@@ -49,6 +49,36 @@ enum class ParseStatus : std::uint8_t
     kError
 };
 
+namespace detail
+{
+struct ChunkedBodyDecodeState
+{
+    enum class Phase : std::uint8_t
+    {
+        kSizeLine = 0,
+        kData,
+        kDataCrlf,
+        kTrailers
+    };
+
+    Phase phase{Phase::kSizeLine};
+    std::size_t rawPos{0};
+    std::size_t chunkRemaining{0};
+
+    bool fresh() const noexcept
+    {
+        return phase == Phase::kSizeLine && rawPos == 0 && chunkRemaining == 0;
+    }
+
+    void reset() noexcept
+    {
+        phase = Phase::kSizeLine;
+        rawPos = 0;
+        chunkRemaining = 0;
+    }
+};
+}
+
 struct ULTRANTOR_EXPORT HttpRequestView
 {
     static constexpr std::size_t kInlineHeaders = 64;
@@ -180,12 +210,17 @@ class ULTRANTOR_EXPORT HttpRequestParser
 
     void reset() noexcept
     {
-        chunkDecoded_.clear();
+        chunkState_.reset();
+        if (chunkDecoded_.capacity() > 64 * 1024)
+            std::string().swap(chunkDecoded_);
+        else
+            chunkDecoded_.clear();
     }
 
   private:
     HttpParserLimits limits_;
     std::string chunkDecoded_;
+    detail::ChunkedBodyDecodeState chunkState_;
 };
 
 class ULTRANTOR_EXPORT HttpResponseParser
@@ -203,12 +238,17 @@ class ULTRANTOR_EXPORT HttpResponseParser
 
     void reset() noexcept
     {
-        chunkDecoded_.clear();
+        chunkState_.reset();
+        if (chunkDecoded_.capacity() > 64 * 1024)
+            std::string().swap(chunkDecoded_);
+        else
+            chunkDecoded_.clear();
     }
 
   private:
     HttpParserLimits limits_;
     std::string chunkDecoded_;
+    detail::ChunkedBodyDecodeState chunkState_;
 };
 
 ULTRANTOR_EXPORT bool iequalsAscii(std::string_view a,

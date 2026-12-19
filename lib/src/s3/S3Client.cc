@@ -685,7 +685,11 @@ void S3Client::uploadObjectMultipart(const std::string &bucket,
             }
 
             auto step = std::make_shared<std::function<void()>>();
-            *step = [this, state, step]() {
+            std::weak_ptr<std::function<void()>> weakStep = step;
+            *step = [this, state, weakStep]() {
+                auto step = weakStep.lock();
+                if (!step)
+                    return;
                 if (state->nextPart >= state->partCount)
                 {
                     completeMultipartUpload(

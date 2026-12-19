@@ -575,6 +575,7 @@ class ProviderBase : public LlmClient,
                         "invalid JSON in response: " + excerpt(errs));
                 }
                 ChatResponse response = parseResponse(root, status);
+                response.raw = std::move(root);
                 response.httpStatus = status;
                 response.ok = true;
                 return response;
@@ -848,7 +849,6 @@ class OpenAiClient final : public ProviderBase
     ChatResponse parseResponse(const JsonValue &root, int ) override
     {
         ChatResponse response;
-        response.raw = root;
         response.id = stringField(root, "id");
         response.model = stringField(root, "model");
         if (root.isObject() && root.isMember("usage"))
@@ -1121,7 +1121,6 @@ class AnthropicClient final : public ProviderBase
     ChatResponse parseResponse(const JsonValue &root, int ) override
     {
         ChatResponse response;
-        response.raw = root;
         response.id = stringField(root, "id");
         response.model = stringField(root, "model");
         response.finishReason = stringField(root, "stop_reason");
@@ -1498,7 +1497,6 @@ class GeminiClient final : public ProviderBase
     ChatResponse parseResponse(const JsonValue &root, int ) override
     {
         ChatResponse response;
-        response.raw = root;
         response.model = stringField(root, "modelVersion");
         applyUsage(root, response.usage);
         if (root.isObject() && root.isMember("candidates") &&

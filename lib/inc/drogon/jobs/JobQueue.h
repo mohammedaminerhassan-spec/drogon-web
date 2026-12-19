@@ -141,7 +141,7 @@ class DROGON_EXPORT RedisJobStore : public JobStore
         std::string inflight;
         std::string dead;
     };
-    const TypeKeys &keysFor(const std::string &type);
+    TypeKeys keysFor(const std::string &type);
     Task<void> reapType(const std::string &type, int64_t nowMs);
 
     nosql::RedisClientPtr client_;

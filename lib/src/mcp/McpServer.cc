@@ -191,8 +191,9 @@ std::optional<JsonValue> McpServer::handleJsonRpc(const JsonValue &request)
     {
         return std::nullopt;
     }
-    const JsonValue params =
-        request.isMember("params") ? request["params"] : JsonValue();
+    const JsonValue emptyParams;
+    const JsonValue &params =
+        request.isMember("params") ? request["params"] : emptyParams;
     auto paramsObject = [&params]() {
         return params.isObject() ? params : JsonValue();
     };
@@ -249,11 +250,12 @@ std::optional<JsonValue> McpServer::handleJsonRpc(const JsonValue &request)
     }
     if (method == "tools/call")
     {
-        const JsonValue arguments = params.isObject() &&
-                                            params.isMember("arguments") &&
-                                            params["arguments"].isObject()
-                                        ? params["arguments"]
-                                        : JsonValue(JsonValue::Type::Object);
+        const JsonValue fallbackArguments(JsonValue::Type::Object);
+        const JsonValue &arguments =
+            params.isObject() && params.isMember("arguments") &&
+                    params["arguments"].isObject()
+                ? params["arguments"]
+                : fallbackArguments;
         const std::string name = stringField(params, "name");
         McpToolHandler handler;
         {
@@ -417,11 +419,12 @@ std::optional<JsonValue> McpServer::handleJsonRpc(const JsonValue &request)
     }
     if (method == "prompts/get")
     {
-        const JsonValue arguments = params.isObject() &&
-                                            params.isMember("arguments") &&
-                                            params["arguments"].isObject()
-                                        ? params["arguments"]
-                                        : JsonValue(JsonValue::Type::Object);
+        const JsonValue fallbackArguments(JsonValue::Type::Object);
+        const JsonValue &arguments =
+            params.isObject() && params.isMember("arguments") &&
+                    params["arguments"].isObject()
+                ? params["arguments"]
+                : fallbackArguments;
         const std::string name = stringField(params, "name");
         McpPromptDefinition definition;
         bool found = false;

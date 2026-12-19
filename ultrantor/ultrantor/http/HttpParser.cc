@@ -27,6 +27,7 @@ constexpr std::array<bool, 256> makeTcharTable() noexcept
 }
 
 constexpr auto kTcharTable = makeTcharTable();
+constexpr std::size_t kChunkRetainBytes = 64 * 1024;
 
 inline bool isTchar(unsigned char c) noexcept
 {
@@ -236,55 +237,100 @@ bool parseHeadersBlock(std::string_view headerBlock,
     return true;
 }
 
-ParseStatus decodeChunkedBody(std::string_view rest,
-                              std::size_t maxBodyBytes,
-                              std::string &decodedOut,
-                              std::size_t &bodyConsumed)
+ParseStatus decodeChunkedBodyIncremental(
+    std::string_view rest,
+    std::size_t maxBodyBytes,
+    std::size_t maxHeaderBytes,
+    std::string &decodedOut,
+    detail::ChunkedBodyDecodeState &state,
+    std::size_t &bodyConsumed)
 {
-    decodedOut.clear();
-    std::size_t pos = 0;
+    using Phase = detail::ChunkedBodyDecodeState::Phase;
     for (;;)
     {
-        const std::size_t crlf = rest.find("\r\n", pos);
-        if (crlf == std::string_view::npos)
-            return ParseStatus::kIncomplete;
-        std::string_view sizeLine = rest.substr(pos, crlf - pos);
-        const std::size_t semi = sizeLine.find(';');
-        if (semi != std::string_view::npos)
-            sizeLine = sizeLine.substr(0, semi);
-        sizeLine = trimOws(sizeLine);
-        std::size_t chunkSize = 0;
-        if (!parseHexSize(sizeLine, chunkSize))
-            return ParseStatus::kError;
-        pos = crlf + 2;
-
-        if (chunkSize == 0)
+        switch (state.phase)
         {
-            if (pos + 2 <= rest.size() && rest[pos] == '\r' &&
-                rest[pos + 1] == '\n')
+            case Phase::kSizeLine:
             {
-                bodyConsumed = pos + 2;
+                const std::size_t crlf = rest.find("\r\n", state.rawPos);
+                if (crlf == std::string_view::npos)
+                {
+                    if (rest.size() - state.rawPos > maxHeaderBytes)
+                        return ParseStatus::kError;
+                    return ParseStatus::kIncomplete;
+                }
+                std::string_view sizeLine =
+                    rest.substr(state.rawPos, crlf - state.rawPos);
+                const std::size_t semi = sizeLine.find(';');
+                if (semi != std::string_view::npos)
+                    sizeLine = sizeLine.substr(0, semi);
+                sizeLine = trimOws(sizeLine);
+                std::size_t chunkSize = 0;
+                if (!parseHexSize(sizeLine, chunkSize))
+                    return ParseStatus::kError;
+                state.rawPos = crlf + 2;
+                if (chunkSize == 0)
+                {
+                    state.phase = Phase::kTrailers;
+                    break;
+                }
+                if (chunkSize > maxBodyBytes ||
+                    decodedOut.size() > maxBodyBytes - chunkSize)
+                    return ParseStatus::kError;
+                state.chunkRemaining = chunkSize;
+                state.phase = Phase::kData;
+                break;
+            }
+            case Phase::kData:
+            {
+                const std::size_t available = rest.size() - state.rawPos;
+                const std::size_t take =
+                    (std::min)(available, state.chunkRemaining);
+                if (take > 0)
+                {
+                    decodedOut.append(rest.data() + state.rawPos, take);
+                    state.rawPos += take;
+                    state.chunkRemaining -= take;
+                }
+                if (state.chunkRemaining != 0)
+                    return ParseStatus::kIncomplete;
+                state.phase = Phase::kDataCrlf;
+                break;
+            }
+            case Phase::kDataCrlf:
+            {
+                if (rest.size() - state.rawPos < 2)
+                    return ParseStatus::kIncomplete;
+                if (rest[state.rawPos] != '\r' ||
+                    rest[state.rawPos + 1] != '\n')
+                    return ParseStatus::kError;
+                state.rawPos += 2;
+                state.phase = Phase::kSizeLine;
+                break;
+            }
+            case Phase::kTrailers:
+            {
+                if (rest.size() - state.rawPos >= 2 &&
+                    rest[state.rawPos] == '\r' &&
+                    rest[state.rawPos + 1] == '\n')
+                {
+                    bodyConsumed = state.rawPos + 2;
+                    state.reset();
+                    return ParseStatus::kComplete;
+                }
+                const std::size_t endTrailers =
+                    rest.find("\r\n\r\n", state.rawPos);
+                if (endTrailers == std::string_view::npos)
+                {
+                    if (rest.size() - state.rawPos > maxHeaderBytes)
+                        return ParseStatus::kError;
+                    return ParseStatus::kIncomplete;
+                }
+                bodyConsumed = endTrailers + 4;
+                state.reset();
                 return ParseStatus::kComplete;
             }
-            const std::size_t endTrailers = rest.find("\r\n\r\n", pos);
-            if (endTrailers == std::string_view::npos)
-                return ParseStatus::kIncomplete;
-            bodyConsumed = endTrailers + 4;
-            return ParseStatus::kComplete;
         }
-
-        if (chunkSize > maxBodyBytes ||
-            decodedOut.size() > maxBodyBytes - chunkSize)
-            return ParseStatus::kError;
-
-        if (rest.size() - pos < chunkSize + 2)
-            return ParseStatus::kIncomplete;
-
-        decodedOut.append(rest.data() + pos, chunkSize);
-        pos += chunkSize;
-        if (rest[pos] != '\r' || rest[pos + 1] != '\n')
-            return ParseStatus::kError;
-        pos += 2;
     }
 }
 
@@ -343,6 +389,13 @@ ParseStatus HttpRequestParser::parse(const MsgBuffer &buf,
 {
     out.reset();
     consumedBytes = 0;
+    if (chunkState_.fresh())
+    {
+        if (chunkDecoded_.capacity() > kChunkRetainBytes)
+            std::string().swap(chunkDecoded_);
+        else
+            chunkDecoded_.clear();
+    }
     const std::string_view data(buf.peek(), buf.readableBytes());
     if (data.empty())
         return ParseStatus::kIncomplete;
@@ -445,9 +498,25 @@ ParseStatus HttpRequestParser::parse(const MsgBuffer &buf,
 
     if (out.chunked)
     {
+        std::string_view rest = data.substr(bodyStart);
+        if (chunkState_.rawPos > rest.size())
+        {
+            chunkState_.reset();
+            chunkDecoded_.clear();
+        }
         std::size_t bodyConsumed = 0;
-        const ParseStatus st = decodeChunkedBody(
-            data.substr(bodyStart), limits_.maxBodyBytes, chunkDecoded_, bodyConsumed);
+        const ParseStatus st = decodeChunkedBodyIncremental(
+            rest,
+            limits_.maxBodyBytes,
+            limits_.maxHeaderBytes,
+            chunkDecoded_,
+            chunkState_,
+            bodyConsumed);
+        if (st == ParseStatus::kError)
+        {
+            chunkState_.reset();
+            return st;
+        }
         if (st != ParseStatus::kComplete)
             return st;
         out.body = chunkDecoded_;
@@ -477,6 +546,13 @@ ParseStatus HttpResponseParser::parse(const MsgBuffer &buf,
 {
     out.reset();
     consumedBytes = 0;
+    if (chunkState_.fresh())
+    {
+        if (chunkDecoded_.capacity() > kChunkRetainBytes)
+            std::string().swap(chunkDecoded_);
+        else
+            chunkDecoded_.clear();
+    }
     const std::string_view data(buf.peek(), buf.readableBytes());
     if (data.empty())
         return ParseStatus::kIncomplete;
@@ -556,9 +632,25 @@ ParseStatus HttpResponseParser::parse(const MsgBuffer &buf,
 
     if (out.chunked)
     {
+        std::string_view rest = data.substr(bodyStart);
+        if (chunkState_.rawPos > rest.size())
+        {
+            chunkState_.reset();
+            chunkDecoded_.clear();
+        }
         std::size_t bodyConsumed = 0;
-        const ParseStatus st = decodeChunkedBody(
-            data.substr(bodyStart), limits_.maxBodyBytes, chunkDecoded_, bodyConsumed);
+        const ParseStatus st = decodeChunkedBodyIncremental(
+            rest,
+            limits_.maxBodyBytes,
+            limits_.maxHeaderBytes,
+            chunkDecoded_,
+            chunkState_,
+            bodyConsumed);
+        if (st == ParseStatus::kError)
+        {
+            chunkState_.reset();
+            return st;
+        }
         if (st != ParseStatus::kComplete)
             return st;
         out.body = chunkDecoded_;

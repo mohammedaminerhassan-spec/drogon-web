@@ -33,7 +33,8 @@ MsgBuffer::~MsgBuffer()
 
 MsgBuffer::MsgBuffer(const MsgBuffer &other)
     : head_(other.head_), tail_(other.tail_), bufferData_(nullptr),
-      capacity_(other.capacity_), initCap_(other.initCap_)
+      capacity_(other.capacity_), initCap_(other.initCap_),
+      autoShrink_(other.autoShrink_)
 {
     if (capacity_ > 0)
     {
@@ -66,12 +67,14 @@ MsgBuffer &MsgBuffer::operator=(const MsgBuffer &other)
     head_ = other.head_;
     tail_ = other.tail_;
     initCap_ = other.initCap_;
+    autoShrink_ = other.autoShrink_;
     return *this;
 }
 
 MsgBuffer::MsgBuffer(MsgBuffer &&other) noexcept
     : head_(other.head_), tail_(other.tail_), bufferData_(other.bufferData_),
-      capacity_(other.capacity_), initCap_(other.initCap_)
+      capacity_(other.capacity_), initCap_(other.initCap_),
+      autoShrink_(other.autoShrink_)
 {
     other.bufferData_ = nullptr;
     other.capacity_ = 0;
@@ -88,6 +91,7 @@ MsgBuffer &MsgBuffer::operator=(MsgBuffer &&other) noexcept
     head_ = other.head_;
     tail_ = other.tail_;
     initCap_ = other.initCap_;
+    autoShrink_ = other.autoShrink_;
     other.bufferData_ = nullptr;
     other.capacity_ = 0;
     other.head_ = other.tail_ = kBufferOffset;
@@ -138,6 +142,7 @@ void MsgBuffer::swap(MsgBuffer &buf) noexcept
     std::swap(head_, buf.head_);
     std::swap(tail_, buf.tail_);
     std::swap(initCap_, buf.initCap_);
+    std::swap(autoShrink_, buf.autoShrink_);
 }
 void MsgBuffer::append(const MsgBuffer &buf)
 {
@@ -243,18 +248,21 @@ void MsgBuffer::retrieve(size_t len)
 }
 void MsgBuffer::retrieveAll()
 {
-    const size_t shrinkThreshold =
-        initCap_ > ((std::numeric_limits<size_t>::max)() / 4)
-            ? (std::numeric_limits<size_t>::max)()
-            : std::max(initCap_ * 4, kShrinkMinBufferSize);
-    if (capacity_ > shrinkThreshold)
+    if (autoShrink_)
     {
-        const size_t smallerCap = initCap_ + kBufferOffset;
-        char *smaller =
-            static_cast<char *>(SlabAllocator::allocate(smallerCap));
-        SlabAllocator::deallocate(bufferData_, capacity_);
-        bufferData_ = smaller;
-        capacity_ = smallerCap;
+        const size_t shrinkThreshold =
+            initCap_ > ((std::numeric_limits<size_t>::max)() / 4)
+                ? (std::numeric_limits<size_t>::max)()
+                : std::max(initCap_ * 4, kShrinkMinBufferSize);
+        if (capacity_ > shrinkThreshold)
+        {
+            const size_t smallerCap = initCap_ + kBufferOffset;
+            char *smaller =
+                static_cast<char *>(SlabAllocator::allocate(smallerCap));
+            SlabAllocator::deallocate(bufferData_, capacity_);
+            bufferData_ = smaller;
+            capacity_ = smallerCap;
+        }
     }
     tail_ = head_ = kBufferOffset;
 }

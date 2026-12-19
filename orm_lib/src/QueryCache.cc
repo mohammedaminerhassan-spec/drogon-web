@@ -518,6 +518,8 @@ struct QueryCache::Impl
     uint64_t clearCounter{0};
     std::unordered_map<std::string, uint64_t> keyInvalidationEpochs;
     std::unordered_map<std::string, uint64_t> tagInvalidationEpochs;
+    uint64_t keyInvalidationEpochFloor{0};
+    uint64_t tagInvalidationEpochFloor{0};
     std::unordered_map<std::string, InFlightQuery> inFlight;
     std::atomic<uint64_t> l1Hits{0};
     std::atomic<uint64_t> l2Hits{0};
@@ -565,15 +567,18 @@ QueryCache::Impl::StoreSnapshot captureStoreSnapshotLocked(
 {
     QueryCache::Impl::StoreSnapshot snapshot;
     auto keyIt = impl.keyInvalidationEpochs.find(key);
-    snapshot.keyEpoch =
-        keyIt == impl.keyInvalidationEpochs.end() ? 0 : keyIt->second;
+    snapshot.keyEpoch = keyIt == impl.keyInvalidationEpochs.end()
+                            ? impl.keyInvalidationEpochFloor
+                            : keyIt->second;
     snapshot.clearEpoch = impl.clearCounter;
     for (const auto &tag : tags)
     {
         auto tagIt = impl.tagInvalidationEpochs.find(tag);
         snapshot.tagEpochs.emplace(
-            tag, tagIt == impl.tagInvalidationEpochs.end() ? 0
-                                                           : tagIt->second);
+            tag,
+            tagIt == impl.tagInvalidationEpochs.end()
+                ? impl.tagInvalidationEpochFloor
+                : tagIt->second);
     }
 #if defined(DROGON_QUERYCACHE_HAS_TENANT_CONTEXT)
     if (drogon::security::TenantContext::hasTenant())
@@ -585,6 +590,23 @@ QueryCache::Impl::StoreSnapshot captureStoreSnapshotLocked(
 #endif
     snapshot.issueThread = std::this_thread::get_id();
     return snapshot;
+}
+
+constexpr std::size_t kMaxInvalidationEpochEntries = 65536;
+
+void pruneEpochMap(std::unordered_map<std::string, uint64_t> &epochs,
+                   uint64_t &floorEpoch)
+{
+    if (epochs.size() <= kMaxInvalidationEpochEntries)
+        return;
+    uint64_t maxEpoch = floorEpoch;
+    for (const auto &entry : epochs)
+    {
+        if (entry.second > maxEpoch)
+            maxEpoch = entry.second;
+    }
+    floorEpoch = maxEpoch;
+    epochs.clear();
 }
 
 bool snapshotStoreAllowed(const std::shared_ptr<QueryCache::Impl> &impl,
@@ -599,7 +621,9 @@ bool snapshotStoreAllowed(const std::shared_ptr<QueryCache::Impl> &impl,
         }
         auto keyIt = impl->keyInvalidationEpochs.find(key);
         const uint64_t currentKeyEpoch =
-            keyIt == impl->keyInvalidationEpochs.end() ? 0 : keyIt->second;
+            keyIt == impl->keyInvalidationEpochs.end()
+                ? impl->keyInvalidationEpochFloor
+                : keyIt->second;
         if (currentKeyEpoch != snapshot.keyEpoch)
         {
             return false;
@@ -608,8 +632,9 @@ bool snapshotStoreAllowed(const std::shared_ptr<QueryCache::Impl> &impl,
         {
             auto tagIt = impl->tagInvalidationEpochs.find(entry.first);
             const uint64_t current =
-                tagIt == impl->tagInvalidationEpochs.end() ? 0
-                                                           : tagIt->second;
+                tagIt == impl->tagInvalidationEpochs.end()
+                    ? impl->tagInvalidationEpochFloor
+                    : tagIt->second;
             if (current != entry.second)
             {
                 return false;
@@ -778,8 +803,8 @@ void storeEntry(const std::shared_ptr<QueryCache::Impl> &impl,
     {
         return;
     }
-    impl->l1.put(key, result, ttl);
-    recordEntryTags(impl, key, tags);
+    if (impl->l1.put(key, result, ttl))
+        recordEntryTags(impl, key, tags);
     impl->puts.fetch_add(1, std::memory_order_relaxed);
     nosql::RedisClientPtr redis;
     {
@@ -1144,8 +1169,8 @@ void QueryCache::execSelectAsyncImpl(
                         auto shared =
                             std::make_shared<const CachedQueryResult>(
                                 std::move(*parsed));
-                        impl->l1.put(key, shared, ttlValue);
-                        recordEntryTags(impl, key, tags);
+                        if (impl->l1.put(key, shared, ttlValue))
+                            recordEntryTags(impl, key, tags);
                         completeInFlightQuery(impl,
                                               key,
                                               isInitiator,
@@ -1225,8 +1250,8 @@ CachedQueryResult QueryCache::execSelectSync(
                         auto shared =
                             std::make_shared<const CachedQueryResult>(
                                 std::move(*parsed));
-                        impl->l1.put(key, shared, ttlValue);
-                        recordEntryTags(impl, key, tags);
+                        if (impl->l1.put(key, shared, ttlValue))
+                            recordEntryTags(impl, key, tags);
                         return *shared;
                     }
                 }
@@ -1301,6 +1326,10 @@ size_t QueryCache::invalidateTag(const std::string &tag)
         {
             impl->keyInvalidationEpochs[key] = impl->invalidationCounter;
         }
+        pruneEpochMap(impl->tagInvalidationEpochs,
+                      impl->tagInvalidationEpochFloor);
+        pruneEpochMap(impl->keyInvalidationEpochs,
+                      impl->keyInvalidationEpochFloor);
     }
     size_t removed = 0;
     for (const auto &key : keys)
@@ -1351,6 +1380,8 @@ void QueryCache::invalidateKey(const std::string &cacheKey)
         }
         ++impl->invalidationCounter;
         impl->keyInvalidationEpochs[cacheKey] = impl->invalidationCounter;
+        pruneEpochMap(impl->keyInvalidationEpochs,
+                      impl->keyInvalidationEpochFloor);
     }
     impl->invalidations.fetch_add(1, std::memory_order_relaxed);
     nosql::RedisClientPtr redis;

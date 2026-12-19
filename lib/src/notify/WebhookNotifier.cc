@@ -238,7 +238,11 @@ void WebhookNotifier::send(const NotificationMessage &message,
     }
 
     auto step = std::make_shared<std::function<void()>>();
-    *step = [state, step]() mutable {
+    std::weak_ptr<std::function<void()>> weakStep = step;
+    *step = [state, weakStep]() mutable {
+        auto step = weakStep.lock();
+        if (!step)
+            return;
         auto request = HttpRequest::newHttpRequest();
         request->setMethod(Post);
         request->setPath(state->path);

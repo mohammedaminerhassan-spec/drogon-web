@@ -459,15 +459,16 @@ std::string getUuid(bool lowercase)
     free(binstr);
     return ret;
 #elif defined _WIN32
+    (void)lowercase;  // UuidCreate + %x formatting is always lowercase hex.
     uuid_t uu;
     UuidCreate(&uu);
     char tempStr[100];
     auto len = snprintf(tempStr,
                         sizeof(tempStr),
                         "%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
-                        uu.Data1,
-                        uu.Data2,
-                        uu.Data3,
+                        static_cast<unsigned int>(uu.Data1),
+                        static_cast<unsigned int>(uu.Data2),
+                        static_cast<unsigned int>(uu.Data3),
                         uu.Data4[0],
                         uu.Data4[1],
                         uu.Data4[2],
@@ -895,7 +896,8 @@ static std::string urlDecodeImpl(const char *begin,
 {
     std::string result;
     size_t len = end - begin;
-    result.reserve(len * 2);
+    // Decoding never expands the input (percent triplets shrink to one byte).
+    result.reserve(len);
     int hex = 0;
     for (size_t i = 0; i < len; ++i)
     {

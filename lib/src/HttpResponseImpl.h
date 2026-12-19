@@ -151,7 +151,7 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
 
     void removeHeaderBy(const std::string &lowerKey)
     {
-        fullHeaderString_.reset();
+        invalidateRenderCache();
         headers_.erase(lowerKey);
     }
 
@@ -159,7 +159,7 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
     {
         if (!isValidHeader(field, value))
             return;
-        fullHeaderString_.reset();
+        invalidateRenderCache();
         internal::lowercaseAsciiInPlace(field);
         headers_[std::move(field)] = value;
     }
@@ -168,7 +168,7 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
     {
         if (!isValidHeader(field, value))
             return;
-        fullHeaderString_.reset();
+        invalidateRenderCache();
         internal::lowercaseAsciiInPlace(field);
         headers_[std::move(field)] = std::move(value);
     }
@@ -179,6 +179,7 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
     {
         if (!isValidCookie(key, value))
             return;
+        invalidateRenderCache();
         cookies_[key] = Cookie(key, value);
     }
 
@@ -186,6 +187,7 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
     {
         if (!isValidCookie(cookie))
             return;
+        invalidateRenderCache();
         cookies_[cookie.key()] = cookie;
     }
 
@@ -193,6 +195,7 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
     {
         if (!isValidCookie(cookie))
             return;
+        invalidateRenderCache();
         cookies_[cookie.key()] = std::move(cookie);
     }
 
@@ -254,9 +257,11 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
     {
         expriedTime_ = expiredTime;
         datePos_ = std::string::npos;
-        if (expriedTime_ < 0 && version_ == Version::kHttp10)
+        if (expriedTime_ < 0)
         {
-            fullHeaderString_.reset();
+            httpString_.reset();
+            if (version_ == Version::kHttp10)
+                fullHeaderString_.reset();
         }
     }
 
