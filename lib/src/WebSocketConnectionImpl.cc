@@ -22,6 +22,16 @@ using namespace drogon;
 
 namespace
 {
+// Scratch buffers on a WebSocket connection live as long as the
+// connection. Keeping the peak message capacity forever multiplies by the
+// number of open connections, so anything above this band is released
+// after use.
+constexpr std::size_t kScratchRetainBytes = 64 * 1024;
+void trimScratch(std::string &scratch)
+{
+    if (scratch.capacity() > kScratchRetainBytes)
+        std::string().swap(scratch);
+}
 inline uint32_t load32(const char *p)
 {
     uint32_t v;
@@ -194,6 +204,7 @@ bool WebSocketMessageParser::decompressMessage(size_t maxOutput)
             continue;
         break;
     }
+    trimScratch(compressedScratch_);
     return ok;
 }
 
@@ -260,6 +271,7 @@ bool WebSocketConnectionImpl::compressMessage(const char *data,
         return false;
     }
     out.resize(produced - 4);
+    trimScratch(deflateScratch_);
     return true;
 }
 
@@ -447,6 +459,7 @@ void WebSocketConnectionImpl::sendWsData(const char *msg,
             ultrantor::IoSlice{maskedScratch_.data(),
                                static_cast<size_t>(payloadLen)}};
         tcpConnectionPtr_->sendv(slices, 2);
+        trimScratch(maskedScratch_);
         return;
     }
     std::string frame;
