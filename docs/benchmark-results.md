@@ -4,7 +4,10 @@ Last updated: 2026-12-19
 Benchmarked code tip: `9c64468` on `codex/drogonx-runtime-foundation`
 (the docs commit recording these runs sits directly on top of it).
 Earlier records below (`584c97c`, `06c62d6`, `62a694b`, `c93fe92`).
-CI runs: **50523155741** (#148, all jobs green, final validation) and
+CI runs: **50532304743** (#149, all jobs green; the marker-gated
+FULL benchmark was skipped by design because the 8 retention/safety
+fixes in `90c89bf..f9df353` make no throughput claim) and
+**50523155741** (#148, all jobs green, final validation) and
 **50518425993** (#147, all jobs green) and **50513087067**
 (#143, all jobs green) and **50517495044** (#146, one libstdc++ chrono
 conversion compile error in the new MCP deadline, fixed in `8956fd3`)
