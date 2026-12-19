@@ -111,6 +111,12 @@ class Poller : NonCopyable
     }
     static Poller *newPoller(EventLoop *loop);
 
+  protected:
+    EventLoop *ownerLoop() const
+    {
+        return ownerLoop_;
+    }
+
   private:
     EventLoop *ownerLoop_;
 };

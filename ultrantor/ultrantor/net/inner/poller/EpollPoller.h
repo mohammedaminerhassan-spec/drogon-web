@@ -7,6 +7,7 @@
 #if defined __linux__ || defined _WIN32
 #include <memory>
 #include <map>
+#include <vector>
 using EventList = std::vector<struct epoll_event>;
 #endif
 namespace ultrantor
@@ -19,6 +20,7 @@ class EpollPoller : public Poller
     explicit EpollPoller(EventLoop *loop);
     virtual ~EpollPoller();
     virtual void poll(int timeoutMs, ChannelList *activeChannels) override;
+    void flush() override;
     virtual void updateChannel(Channel *channel) override;
     virtual void removeChannel(Channel *channel, bool fdClosed) override;
 #if defined __linux__ || defined _WIN32
@@ -39,14 +41,17 @@ class EpollPoller : public Poller
     static constexpr size_t kMaxEventListSize = 4096;
 #ifdef _WIN32
     void *epollfd_;
-    EventCallback eventCallback_{[](uint64_t event) {}};
+    EventCallback eventCallback_{[](uint64_t) {}};
 #else
     int epollfd_;
 #endif
     EventList events_;
     Channel *registeredHead_{nullptr};
+    std::vector<Channel *> dirtyChannels_;
     void linkChannel(Channel *channel);
     void unlinkChannel(Channel *channel);
+    void markDirty(Channel *channel);
+    void clearDirty(Channel *channel);
     void update(int operation, Channel *channel);
 #ifndef NDEBUG
     using ChannelMap = std::map<int, Channel *>;

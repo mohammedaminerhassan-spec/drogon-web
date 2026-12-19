@@ -1,6 +1,7 @@
 #include <ultrantor/utils/Logger.h>
 #include "Channel.h"
 #include "EpollPoller.h"
+#include <algorithm>
 #ifdef __linux__
 #include <poll.h>
 #include <sys/epoll.h>
@@ -169,6 +170,67 @@ void EpollPoller::updateChannel(Channel *channel)
         assert(channels_[fd] == channel);
 #endif
         assert(index == kAdded);
+        if (ownerLoop()->isRunning())
+        {
+            // Coalesce enable/disable toggles within one loop turn: the
+            // flush() at the end of the iteration applies only the final
+            // event mask with a single epoll_ctl per channel, instead of a
+            // syscall per toggle. Registrations (kNew/kDeleted above) stay
+            // immediate so new channels are pollable without delay.
+            markDirty(channel);
+            return;
+        }
+        if (channel->isNoneEvent())
+        {
+            update(EPOLL_CTL_DEL, channel);
+            channel->setIndex(kDeleted);
+        }
+        else
+        {
+            update(EPOLL_CTL_MOD, channel);
+        }
+    }
+}
+void EpollPoller::markDirty(Channel *channel)
+{
+    if (!channel->pollerDirty_)
+    {
+        channel->pollerDirty_ = true;
+        dirtyChannels_.push_back(channel);
+    }
+}
+void EpollPoller::clearDirty(Channel *channel)
+{
+    if (channel->pollerDirty_)
+    {
+        channel->pollerDirty_ = false;
+        const auto it =
+            std::find(dirtyChannels_.begin(), dirtyChannels_.end(), channel);
+        if (it != dirtyChannels_.end())
+        {
+            dirtyChannels_.erase(it);
+        }
+    }
+}
+void EpollPoller::flush()
+{
+    if (dirtyChannels_.empty())
+    {
+        return;
+    }
+    std::vector<Channel *> pending;
+    pending.swap(dirtyChannels_);
+    for (Channel *channel : pending)
+    {
+        if (!channel->pollerDirty_)
+        {
+            continue;
+        }
+        channel->pollerDirty_ = false;
+        if (channel->index() != kAdded)
+        {
+            continue;
+        }
         if (channel->isNoneEvent())
         {
             update(EPOLL_CTL_DEL, channel);
@@ -183,6 +245,7 @@ void EpollPoller::updateChannel(Channel *channel)
 void EpollPoller::removeChannel(Channel *channel, bool fdClosed)
 {
     EpollPoller::assertInLoopThread();
+    clearDirty(channel);
 #ifndef NDEBUG
     int fd = channel->fd();
     assert(channels_.find(fd) != channels_.end());
@@ -235,6 +298,7 @@ void EpollPoller::unlinkChannel(Channel *channel)
 }
 void EpollPoller::onChannelDestroyed(Channel *channel)
 {
+    clearDirty(channel);
     unlinkChannel(channel);
 #ifndef NDEBUG
     auto it = channels_.find(channel->fd());
@@ -244,6 +308,11 @@ void EpollPoller::onChannelDestroyed(Channel *channel)
 }
 void EpollPoller::resetAfterFork()
 {
+    for (Channel *channel : dirtyChannels_)
+    {
+        channel->pollerDirty_ = false;
+    }
+    dirtyChannels_.clear();
 #ifdef _WIN32
     if (epollfd_ != nullptr)
         epoll_close(epollfd_);
@@ -335,6 +404,9 @@ EpollPoller::~EpollPoller()
 {
 }
 void EpollPoller::poll(int, ChannelList *)
+{
+}
+void EpollPoller::flush()
 {
 }
 void EpollPoller::updateChannel(Channel *)
