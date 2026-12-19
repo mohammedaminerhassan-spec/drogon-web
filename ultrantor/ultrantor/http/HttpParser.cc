@@ -27,7 +27,6 @@ constexpr std::array<bool, 256> makeTcharTable() noexcept
 }
 
 constexpr auto kTcharTable = makeTcharTable();
-constexpr std::size_t kChunkRetainBytes = 64 * 1024;
 
 inline bool isTchar(unsigned char c) noexcept
 {
@@ -391,7 +390,7 @@ ParseStatus HttpRequestParser::parse(const MsgBuffer &buf,
     consumedBytes = 0;
     if (chunkState_.fresh())
     {
-        if (chunkDecoded_.capacity() > kChunkRetainBytes)
+        if (chunkDecoded_.capacity() > detail::kChunkRetainBytes)
             std::string().swap(chunkDecoded_);
         else
             chunkDecoded_.clear();
@@ -548,7 +547,7 @@ ParseStatus HttpResponseParser::parse(const MsgBuffer &buf,
     consumedBytes = 0;
     if (chunkState_.fresh())
     {
-        if (chunkDecoded_.capacity() > kChunkRetainBytes)
+        if (chunkDecoded_.capacity() > detail::kChunkRetainBytes)
             std::string().swap(chunkDecoded_);
         else
             chunkDecoded_.clear();

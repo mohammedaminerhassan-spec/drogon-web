@@ -77,6 +77,8 @@ struct ChunkedBodyDecodeState
         chunkRemaining = 0;
     }
 };
+
+inline constexpr std::size_t kChunkRetainBytes = 8 * 1024;
 }
 
 struct ULTRANTOR_EXPORT HttpRequestView
@@ -211,7 +213,7 @@ class ULTRANTOR_EXPORT HttpRequestParser
     void reset() noexcept
     {
         chunkState_.reset();
-        if (chunkDecoded_.capacity() > 64 * 1024)
+        if (chunkDecoded_.capacity() > detail::kChunkRetainBytes)
             std::string().swap(chunkDecoded_);
         else
             chunkDecoded_.clear();
@@ -239,7 +241,7 @@ class ULTRANTOR_EXPORT HttpResponseParser
     void reset() noexcept
     {
         chunkState_.reset();
-        if (chunkDecoded_.capacity() > 64 * 1024)
+        if (chunkDecoded_.capacity() > detail::kChunkRetainBytes)
             std::string().swap(chunkDecoded_);
         else
             chunkDecoded_.clear();
