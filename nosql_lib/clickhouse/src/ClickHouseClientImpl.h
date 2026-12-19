@@ -6,7 +6,9 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <vector>
 
 namespace drogon
 {
@@ -63,11 +65,15 @@ class ClickHouseClientImpl final
         HttpMethod method,
         const std::map<std::string, std::string> &extraParams) const;
     void configureClient(const HttpClientPtr &client) const;
+    HttpClientPtr acquireStreamClient();
+    void releaseStreamClient(HttpClientPtr client);
 
     std::string baseUrl_;
     ClickHouseOptions options_;
     std::string authHeader_;
     HttpClientPtr httpClient_;
+    std::mutex streamPoolMutex_;
+    std::vector<HttpClientPtr> streamClientPool_;
     std::atomic<size_t> inFlightOps_{0};
 };
 }

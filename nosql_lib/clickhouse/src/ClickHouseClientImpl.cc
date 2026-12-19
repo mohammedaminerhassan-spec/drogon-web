@@ -673,6 +673,49 @@ ClickHouseResult ClickHouseClientImpl::doSelect(std::string query,
     return result;
 }
 
+HttpClientPtr ClickHouseClientImpl::acquireStreamClient()
+{
+    {
+        std::lock_guard<std::mutex> lock(streamPoolMutex_);
+        if (!streamClientPool_.empty())
+        {
+            auto client = streamClientPool_.back();
+            streamClientPool_.pop_back();
+            return client;
+        }
+    }
+    HttpClientPtr client;
+    try
+    {
+        client = HttpClient::newHttpClient(baseUrl_,
+                                           options_.loop,
+                                           options_.validateCert);
+    }
+    catch (const std::exception &e)
+    {
+        throw ClickHouseException(ClickHouseErrorCode::kConnection,
+                                  std::string("failed to create streaming "
+                                              "HTTP client: ") +
+                                      e.what());
+    }
+    configureClient(client);
+    return client;
+}
+
+void ClickHouseClientImpl::releaseStreamClient(HttpClientPtr client)
+{
+    if (!client)
+    {
+        return;
+    }
+    client->setStreamCallback({});
+    std::lock_guard<std::mutex> lock(streamPoolMutex_);
+    if (streamClientPool_.size() < 4)
+    {
+        streamClientPool_.push_back(std::move(client));
+    }
+}
+
 ClickHouseResult ClickHouseClientImpl::doSelectStream(
     std::string query,
     ClickHouseRowCallback &&rowCallback,
@@ -691,21 +734,22 @@ ClickHouseResult ClickHouseClientImpl::doSelectStream(
     state->maxBytes = options_.maxBytes == 0
                           ? (std::numeric_limits<size_t>::max)()
                           : options_.maxBytes;
-    HttpClientPtr client;
-    try
+    HttpClientPtr client = acquireStreamClient();
+    // Return the client to the pool on every exit path (returns and throws
+    // alike). Streaming clients are held exclusively while checked out
+    // because the stream callback is a per-client setting; sequential
+    // streams then reuse the pooled connection instead of paying a fresh
+    // connect (and TLS handshake) per query.
+    struct StreamClientGuard
     {
-        client = HttpClient::newHttpClient(baseUrl_,
-                                           options_.loop,
-                                           options_.validateCert);
-    }
-    catch (const std::exception &e)
-    {
-        throw ClickHouseException(ClickHouseErrorCode::kConnection,
-                                  std::string("failed to create streaming "
-                                              "HTTP client: ") +
-                                      e.what());
-    }
-    configureClient(client);
+        ClickHouseClientImpl *self;
+        HttpClientPtr client;
+        ~StreamClientGuard()
+        {
+            self->releaseStreamClient(std::move(client));
+        }
+    };
+    [[maybe_unused]] StreamClientGuard streamGuard{this, client};
     client->setStreamCallback(
         [state](const char *data, size_t length) {
             if (state->error)

@@ -3544,29 +3544,45 @@ bool HttpClientImpl::releaseConnectionToSharedPool(
     if (maxIdle == 0 || idleTimeout == 0)
         return false;
     auto &pool = sharedPoolForLoop(loop_);
-    auto &entries = pool[conn->key];
     const auto now = std::chrono::steady_clock::now();
-    for (auto it = entries.begin(); it != entries.end();)
+    // Opportunistic sweep across every key: without it, idle connections
+    // pooled under one-off hosts stay pinned (with their sockets) until
+    // that same key is touched again. Runs only on release, and only when
+    // sharing is enabled (guarded above).
+    for (auto poolIt = pool.begin(); poolIt != pool.end();)
     {
-        const auto &idle = it->conn;
-        const auto tcpConn = idle && idle->tcpClient
-                                 ? idle->tcpClient->connection()
-                                 : TcpConnectionPtr{};
-        if (!idle || it->expiresAt <= now || !tcpConn ||
-            !tcpConn->connected())
+        auto &keyEntries = poolIt->second;
+        for (auto it = keyEntries.begin(); it != keyEntries.end();)
         {
-            if (idle)
+            const auto &idle = it->conn;
+            const auto tcpConn = idle && idle->tcpClient
+                                     ? idle->tcpClient->connection()
+                                     : TcpConnectionPtr{};
+            if (!idle || it->expiresAt <= now || !tcpConn ||
+                !tcpConn->connected())
             {
-                idle->tracked = false;
-                teardownHttp2Connection(idle);
+                if (idle)
+                {
+                    idle->tracked = false;
+                    teardownHttp2Connection(idle);
+                }
+                it = keyEntries.erase(it);
             }
-            it = entries.erase(it);
+            else
+            {
+                ++it;
+            }
+        }
+        if (keyEntries.empty())
+        {
+            poolIt = pool.erase(poolIt);
         }
         else
         {
-            ++it;
+            ++poolIt;
         }
     }
+    auto &entries = pool[conn->key];
     if (entries.size() >= maxIdle)
         return false;
     dropConnection(conn);

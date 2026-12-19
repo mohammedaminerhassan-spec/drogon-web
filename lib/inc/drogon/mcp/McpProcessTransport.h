@@ -19,6 +19,11 @@ struct McpProcessOptions
     bool replaceEnvironment{false};
     std::string workingDir;
     std::size_t maxLineBytes{16 * 1024 * 1024};
+    // Per-request deadline for in-flight stdio requests; 0 disables it.
+    // Expired entries are reaped with a kTimeout error instead of pinning
+    // their callbacks (and blocking synchronous callers) forever when the
+    // child process hangs without answering.
+    double requestTimeoutSeconds{30.0};
 };
 
 class DROGON_EXPORT McpProcessTransport : public McpStdioTransport

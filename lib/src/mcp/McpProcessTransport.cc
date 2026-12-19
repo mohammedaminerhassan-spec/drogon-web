@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -16,6 +17,7 @@
 
 #if !defined(_WIN32)
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -54,7 +56,7 @@ void invokeTransportError(const McpTransport::ErrorCallback &cb,
     }
 }
 
-void invokeTransportResponse(const McpTransport::ResponseCallback &cb,
+[[maybe_unused]] void invokeTransportResponse(const McpTransport::ResponseCallback &cb,
                              const JsonValue &response)
 {
     if (!cb)
@@ -229,6 +231,8 @@ struct McpPendingEntry
 {
     McpTransport::ResponseCallback onResponse;
     McpTransport::ErrorCallback onError;
+    // Steady-clock deadline; the epoch value means "no deadline".
+    std::chrono::steady_clock::time_point deadline{};
 };
 }
 
@@ -270,6 +274,28 @@ struct McpProcessTransport::Impl
                 lineBuf.erase(0, newline + 1);
                 return true;
             }
+#ifndef _WIN32
+            struct pollfd pfd {};
+            pfd.fd = readFd;
+            pfd.events = POLLIN;
+            const int pollResult = ::poll(&pfd, 1, 100);
+            if (pollResult == 0)
+            {
+                // No data within 100 ms: give expired requests their
+                // timeout instead of blocking in read() forever behind a
+                // hung child process.
+                reapExpiredPending();
+                continue;
+            }
+            if (pollResult < 0)
+            {
+                if (errno == EINTR)
+                {
+                    continue;
+                }
+                return false;
+            }
+#endif
             const ssize_t bytesRead = ::read(readFd, chunk, sizeof(chunk));
             if (bytesRead < 0)
             {
@@ -305,6 +331,36 @@ struct McpProcessTransport::Impl
         for (auto &entry : doomed)
         {
             invokeTransportError(entry.second.onError, error);
+        }
+    }
+
+    void reapExpiredPending()
+    {
+        std::map<std::string, McpPendingEntry> expired;
+        const auto now = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            for (auto it = pending.begin(); it != pending.end();)
+            {
+                const auto deadline = it->second.deadline;
+                if (deadline.time_since_epoch().count() != 0 &&
+                    deadline <= now)
+                {
+                    expired.emplace(it->first, std::move(it->second));
+                    it = pending.erase(it);
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+        }
+        for (auto &entry : expired)
+        {
+            invokeTransportError(
+                entry.second.onError,
+                McpException(McpErrorCode::kTimeout,
+                             "MCP stdio request timed out"));
         }
     }
 };
@@ -692,6 +748,7 @@ void McpProcessTransport::send(const JsonValue &request,
                          "MCP server process is not running"));
         return;
     }
+    impl->reapExpiredPending();
     const std::string line = serializeRequest(request);
     if (line.empty() || line.find('\n') != std::string::npos)
     {
@@ -707,6 +764,12 @@ void McpProcessTransport::send(const JsonValue &request,
     if (hasId)
     {
         idKey = request["id"].toJsonString();
+        const auto deadline =
+            impl->options.requestTimeoutSeconds > 0
+                ? std::chrono::steady_clock::now() +
+                      std::chrono::duration<double>(
+                          impl->options.requestTimeoutSeconds)
+                : std::chrono::steady_clock::time_point{};
         std::lock_guard<std::mutex> lock(impl->stateMutex);
         if (impl->pending.find(idKey) != impl->pending.end())
         {
@@ -717,7 +780,8 @@ void McpProcessTransport::send(const JsonValue &request,
             impl->pending.emplace(
                 idKey,
                 McpPendingEntry{std::move(responseCallback),
-                                std::move(errorCallback)});
+                                std::move(errorCallback),
+                                deadline});
         }
     }
     if (duplicateId)
