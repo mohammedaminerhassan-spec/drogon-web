@@ -185,6 +185,7 @@ bool convertElementToOwn(const jsonic::dom::element &element,
                 return failWith(errorOut, simdErrorString(error));
             }
             JsonValue object(JsonValue::Type::Object);
+            std::vector<JsonValue::Object::value_type> fields;
             for (const auto field : domObject)
             {
                 JsonValue converted;
@@ -197,8 +198,9 @@ bool convertElementToOwn(const jsonic::dom::element &element,
                 {
                     return false;
                 }
-                object.insertOrAssign(field.key, std::move(converted));
+                fields.emplace_back(field.key, std::move(converted));
             }
+            object.members().assignSorted(std::move(fields));
             out = std::move(object);
             return true;
         }
@@ -612,6 +614,7 @@ bool convertValueToOwn(jsonic::ondemand::value &value,
                 return failWith(errorOut, simdErrorString(objectError));
             }
             JsonValue object(JsonValue::Type::Object);
+            std::vector<JsonValue::Object::value_type> fields;
             auto beginResult = odObject.begin();
             jsonic::ondemand::object_iterator it{};
             const auto beginError = std::move(beginResult).get(it);
@@ -651,8 +654,9 @@ bool convertValueToOwn(jsonic::ondemand::value &value,
                 {
                     return false;
                 }
-                object.insertOrAssign(key, std::move(converted));
+                fields.emplace_back(key, std::move(converted));
             }
+            object.members().assignSorted(std::move(fields));
             out = std::move(object);
             return true;
         }

@@ -133,6 +133,11 @@ class DROGON_EXPORT JsonValue
         {
             return !(*this == other);
         }
+
+        // Bulk build: sorts by key and keeps the last value for duplicate
+        // keys (identical to repeated insertOrAssign), then swaps the result
+        // in. One sort instead of O(n) shifting per insertion.
+        void assignSorted(std::vector<value_type> &&fields);
     };
 
     JsonValue() noexcept;
@@ -276,6 +281,7 @@ class DROGON_EXPORT JsonValue
     void swapPayload(JsonValue &other);
     const Array &elements() const;
     const Object &members() const;
+    Object &members();
     template <bool Const>
     class IteratorT
     {
@@ -615,6 +621,34 @@ inline JsonValue::Object::size_type JsonValue::Object::erase(
 inline bool JsonValue::Object::operator==(const Object &other) const
 {
     return entries == other.entries;
+}
+
+inline void JsonValue::Object::assignSorted(std::vector<value_type> &&fields)
+{
+    std::stable_sort(
+        fields.begin(),
+        fields.end(),
+        [](const value_type &lhs, const value_type &rhs) {
+            return lhs.first < rhs.first;
+        });
+    size_type write = 0;
+    for (size_type read = 0; read < fields.size();)
+    {
+        size_type last = read;
+        while (last + 1 < fields.size() &&
+               fields[last + 1].first == fields[read].first)
+        {
+            ++last;
+        }
+        if (write != last)
+        {
+            fields[write] = std::move(fields[last]);
+        }
+        ++write;
+        read = last + 1;
+    }
+    fields.resize(write);
+    entries.swap(fields);
 }
 
 }

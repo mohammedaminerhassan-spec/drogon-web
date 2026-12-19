@@ -89,10 +89,22 @@ class DROGON_EXPORT ResponseStream
         {
             return asyncStream_->send(data.data(), data.size());
         }
-        std::ostringstream oss;
-        oss << std::hex << data.length() << "\r\n";
-        oss << data << "\r\n";
-        return asyncStream_->send(oss.str());
+        char header[24];
+        const int headerLen = std::snprintf(header,
+                                            sizeof(header),
+                                            "%zx\r\n",
+                                            data.size());
+        if (headerLen <= 0 ||
+            !asyncStream_->send(header, static_cast<size_t>(headerLen)))
+        {
+            return false;
+        }
+        if (!data.empty() &&
+            !asyncStream_->send(data.data(), data.size()))
+        {
+            return false;
+        }
+        return asyncStream_->send("\r\n", 2);
     }
     bool send(std::string_view data)
     {

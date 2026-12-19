@@ -990,6 +990,12 @@ const JsonValue::Object &JsonValue::members() const
     requireObject("members");
     return std::get<Object>(storage_);
 }
+
+JsonValue::Object &JsonValue::members()
+{
+    requireObject("members");
+    return std::get<Object>(storage_);
+}
 template <bool Const>
 typename JsonValue::IteratorT<Const>::reference
 JsonValue::IteratorT<Const>::operator*() const
