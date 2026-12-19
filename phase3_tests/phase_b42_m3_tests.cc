@@ -346,7 +346,18 @@ void stackSlicesTests()
                                 slices[1].size} == "hello"));
     }
     resp->setExpiredTime(60);
-    CHECK(impl->appendToIovecs(slices, 4) == 0);
+    // Cached responses take the slice path too: one slice over the rendered
+    // httpString_ (status line, headers and body), refreshed on each call.
+    const size_t cachedCount = impl->appendToIovecs(slices, 4);
+    CHECK(cachedCount == 1);
+    if (cachedCount == 1)
+    {
+        const std::string rendered{static_cast<const char *>(slices[0].data),
+                                   slices[0].size};
+        CHECK(rendered.rfind("HTTP/1.1 200", 0) == 0);
+        CHECK(rendered.size() >= 5 &&
+              rendered.compare(rendered.size() - 5, 5, "hello") == 0);
+    }
 }
 
 void fileResponseFromFdTests()
