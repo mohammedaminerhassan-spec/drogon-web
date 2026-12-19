@@ -204,11 +204,14 @@ void EpollPoller::clearDirty(Channel *channel)
     if (channel->pollerDirty_)
     {
         channel->pollerDirty_ = false;
+        // Order-insensitive: flush() processes every remaining entry and
+        // skips ones whose pollerDirty_ flag was cleared.
         const auto it =
             std::find(dirtyChannels_.begin(), dirtyChannels_.end(), channel);
         if (it != dirtyChannels_.end())
         {
-            dirtyChannels_.erase(it);
+            *it = dirtyChannels_.back();
+            dirtyChannels_.pop_back();
         }
     }
 }
