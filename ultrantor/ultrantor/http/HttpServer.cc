@@ -113,6 +113,13 @@ inline void appendUint(MsgBuffer &buf, std::size_t val)
 // connection instead of letting it grow to the 16 MiB hard cap.
 constexpr std::size_t kWriteHighWaterMarkBytes = 256 * 1024;
 
+// Bodies below this size take the deferred sendv path in HttpResponseWriter
+// (header buffer + payload slices, at most one copy). Larger bodies keep
+// the contiguous-buffer path: measurements showed the two-slice writev
+// regressing bulk transfer (~30% on 64 KiB-1 MiB responses) while helping
+// small responses.
+constexpr std::size_t kMaxDeferredBodyBytes = 32 * 1024;
+
 }
 
 void HttpResponseWriter::writeStatus(int statusCode, std::string_view reason)
@@ -176,7 +183,7 @@ void HttpResponseWriter::send(std::string_view body)
         pos += 23;
     }
     outBuf_.append(tail, pos);
-    if (deferBody_)
+    if (deferBody_ && body.size() < kMaxDeferredBodyBytes)
     {
         // The caller (HttpServer::onMessage) sends the payload via sendv
         // next to the header buffer, so it is copied at most once instead
@@ -241,7 +248,7 @@ void HttpResponseWriter::send(int statusCode,
                 pos += 23;
             }
             outBuf_.append(hdr, pos);
-            if (deferBody_)
+            if (deferBody_ && body.size() < kMaxDeferredBodyBytes)
             {
                 bodyView_ = body;
                 hasBodyView_ = true;
