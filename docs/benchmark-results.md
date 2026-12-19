@@ -1,10 +1,13 @@
 # drogon-web — Test and Benchmark Results Record
 
 Last updated: 2026-12-19
-Benchmarked code tip: `3f108b7` on `codex/drogonx-runtime-foundation`
-(the docs commit recording this run sits directly on top of it).
+Benchmarked code tip: `9b98946` on `codex/drogonx-runtime-foundation`
+(the docs commit recording these runs sits directly on top of it).
 Earlier records below (`584c97c`, `06c62d6`, `62a694b`, `c93fe92`).
-CI runs: **50503042844** — memory-leak fixes plus hot-path audits
+CI runs: **50510291153** (#141, all jobs green) and **50508382161**
+(#140, all jobs green) and **50506635544** (#139, builds and FULL
+benchmark green; one stale test expectation failed and was fixed in
+`35956b1`) — optimization rounds on top of **50503042844** — memory-leak fixes plus hot-path audits
 (incremental chunked decoding, slab/buffer retention fixes, HTTP
 backpressure), Clang/LLVM build with an explicit zero-error/zero-warning
 gate (Ubuntu clang 21.1.8), all jobs green, FULL drogon_bench with
@@ -17,6 +20,66 @@ FULL drogon_bench green with errors=0) — **50085579059**, the scaled-up
 (3x workloads, ~5.4M operations) FULL benchmark run — and **50128255463**
 (the same scaled recipes after the hot-path allocation/copy removal
 audits, also fully green with errors=0; see the perf section below).
+
+## Optimization rounds (commits `ee76567..9b98946`, CI runs #139/#140/#141)
+
+Changes: cached responses take the appendToIovecs slice path (one slice
+over the rendered `httpString_`, no full copy per hit); static-file
+cache stores one-time gzip/brotli/zstd variants next to the identity
+entry so hits skip per-request compression and the response clone;
+`getHeaderBy` materializes only the requested header; the static
+containment check skips `filesystem::absolute()` for already-absolute
+targets; the ultrantor response writer defers payloads under 32 KiB to
+a header+body `sendv` (payload copied at most once), larger bodies keep
+the contiguous-buffer path. Run #139 failed exactly one check
+(`phase_b42_m3_tests` expected the old `appendToIovecs == 0` contract
+for cached responses); the expectation was updated to the new slice
+contract and #140/#141 are fully green (Clang zero-warning gate,
+ASan/UBSan, fuzz, io_uring, FULL drogon_bench, errors=0 everywhere).
+
+Drogon server, median of #139-#141 vs run #136 (shared runner):
+
+| Workload | #136 | #139-#141 median | Delta |
+|---|---:|---:|---:|
+| GET /json conc=50 | 148,912 rps | 183,061 rps | +23% |
+| GET /json conc=200 | 150,733 rps | 186,936 rps | +24% |
+| GET /json conc=1000 | 127,579 rps | 174,916 rps | +37% |
+| GET / (smallest) | 159,306 rps | 192,133 rps | +21% |
+| GET /big 64 KiB | 36,353 rps | 39,294 rps | +8% |
+| POST /upload 1 MiB | 3,341 rps | 3,374 rps | ~0% |
+| POST /upload 64 KiB | 39,137 rps | 46,047 rps | +18% |
+| POST /echo 1 KiB | 143,418 rps | 177,641 rps | +24% |
+| WebSocket (20 x 60000) | 97,932 msg/s | 129,962 msg/s | +33% |
+
+Ultrantor server/client, median of #139-#141 vs its first baseline
+(#136 sections): /json c50 277,275 rps (+31%), c200 285,042 (+32%),
+GET / 280,206 (+31%), POST /echo 267,907 (+38%), POST /upload 64 KiB
+102,919 (+11%). Two honest exceptions: (1) ultrantor bulk download
+(/big 64 KiB) measured 61-64k rps in #139/#140 with unrestricted
+deferral vs 92,393 in #136; after the 32 KiB threshold (#141) it
+measured 134,341 rps — directionally restored, but #141 drew a fast
+runner (untouched SQLite 79k/136k/129k ops/s in #141 vs 38-55k in
+#139/#140, i.e. roughly 2x), so the threshold effect cannot be
+isolated from this single sample. (2) ultrantor POST /upload 1 MiB
+measured 7.3k-8.6k rps across #139-#141 vs 10,674 in #136; the upload
+direction is untouched by these changes, so this is recorded as
+unresolved variance rather than attributed.
+
+Server RSS in #141: drogon VmRSS 52,344 kB / VmHWM 57,124 kB;
+ultrantor VmRSS 49,340 kB / VmHWM 59,660 kB. Chunked smokes:
+100,000 bytes on both servers in every run.
+
+Reading: against the historical band documented below, the optimized
+medians sit at or above the top of the band on small-response HTTP and
+WebSocket. The untouched SQLite/Redis rows swung -11%..-25% between
+#136 and #139/#140 and ~2x up in #141, which sets the noise floor for
+this runner class: single-run deltas under ~20% are not evidence
+either way. The defensible claim is structural (fewer copies and
+allocations on the cached/static/header paths, bounded retention,
+zero-warning green builds) plus medians consistently above the #136
+sample on the targeted paths. No superiority claim versus Actix,
+Axum, or nginx is made from these numbers (see the honesty rules
+below).
 
 ## Latest verification (commit `3f108b7`, CI run 50503042844, #136)
 
