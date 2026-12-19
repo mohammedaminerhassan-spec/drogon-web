@@ -1,6 +1,7 @@
 #pragma once
 #include <drogon/exports.h>
 
+#include <algorithm>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -10,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -67,7 +69,71 @@ class DROGON_EXPORT JsonValue
     };
 
     using Array = std::vector<JsonValue>;
-    using Object = std::map<std::string, JsonValue, std::less<>>;
+
+    // Flat sorted object storage: one contiguous vector instead of a
+    // std::map node per member. Entries stay sorted by key, so iteration
+    // order, comparisons, and serialization match the previous
+    // std::map-backed Object exactly, while parsing avoids one heap node
+    // per member. The interface mirrors the std::map subset used by
+    // drogon and downstream callers. Member definitions live after the
+    // class (JsonValue is incomplete inside its own body).
+    struct Object
+    {
+        using value_type = std::pair<std::string, JsonValue>;
+        using iterator = typename std::vector<value_type>::iterator;
+        using const_iterator =
+            typename std::vector<value_type>::const_iterator;
+        using size_type = std::size_t;
+        using difference_type = std::ptrdiff_t;
+
+        std::vector<value_type> entries;
+
+        bool empty() const noexcept;
+        size_type size() const noexcept;
+        void clear() noexcept;
+        void swap(Object &other);
+
+        iterator begin() noexcept;
+        const_iterator begin() const noexcept;
+        const_iterator cbegin() const noexcept;
+        iterator end() noexcept;
+        const_iterator end() const noexcept;
+        const_iterator cend() const noexcept;
+
+        iterator find(std::string_view key);
+        const_iterator find(std::string_view key) const;
+        iterator lower_bound(std::string_view key);
+        const_iterator lower_bound(std::string_view key) const;
+        iterator upper_bound(std::string_view key);
+        const_iterator upper_bound(std::string_view key) const;
+        size_type count(std::string_view key) const;
+        bool contains(std::string_view key) const;
+
+        JsonValue &at(std::string_view key);
+        const JsonValue &at(std::string_view key) const;
+        JsonValue &operator[](std::string_view key);
+        const JsonValue &operator[](std::string_view key) const;
+
+        template <typename... Args>
+        std::pair<iterator, bool> emplace(Args &&...args);
+        template <typename... Args>
+        iterator emplace_hint(const_iterator hint, Args &&...args);
+        std::pair<iterator, bool> insert(const value_type &value);
+        std::pair<iterator, bool> insert(value_type &&value);
+        template <typename Value>
+        std::pair<iterator, bool> insert_or_assign(std::string_view key,
+                                                   Value &&value);
+
+        iterator erase(iterator pos);
+        iterator erase(const_iterator pos);
+        size_type erase(std::string_view key);
+
+        bool operator==(const Object &other) const;
+        bool operator!=(const Object &other) const
+        {
+            return !(*this == other);
+        }
+    };
 
     JsonValue() noexcept;
     JsonValue(std::nullptr_t) noexcept;
@@ -289,5 +355,266 @@ class DROGON_EXPORT JsonValue
                       const JsonValueWriteOptions &options,
                       std::size_t depth) const;
 };
+
+// JsonValue::Object definitions (out of line: JsonValue is complete here).
+
+inline bool JsonValue::Object::empty() const noexcept
+{
+    return entries.empty();
+}
+
+inline JsonValue::Object::size_type JsonValue::Object::size() const noexcept
+{
+    return entries.size();
+}
+
+inline void JsonValue::Object::clear() noexcept
+{
+    entries.clear();
+}
+
+inline void JsonValue::Object::swap(Object &other)
+{
+    entries.swap(other.entries);
+}
+
+inline JsonValue::Object::iterator JsonValue::Object::begin() noexcept
+{
+    return entries.begin();
+}
+
+inline JsonValue::Object::const_iterator JsonValue::Object::begin()
+    const noexcept
+{
+    return entries.begin();
+}
+
+inline JsonValue::Object::const_iterator JsonValue::Object::cbegin()
+    const noexcept
+{
+    return entries.cbegin();
+}
+
+inline JsonValue::Object::iterator JsonValue::Object::end() noexcept
+{
+    return entries.end();
+}
+
+inline JsonValue::Object::const_iterator JsonValue::Object::end() const noexcept
+{
+    return entries.end();
+}
+
+inline JsonValue::Object::const_iterator JsonValue::Object::cend() const noexcept
+{
+    return entries.cend();
+}
+
+inline JsonValue::Object::iterator JsonValue::Object::lower_bound(
+    std::string_view key)
+{
+    return std::lower_bound(
+        entries.begin(),
+        entries.end(),
+        key,
+        [](const value_type &entry, std::string_view k) {
+            return entry.first < k;
+        });
+}
+
+inline JsonValue::Object::const_iterator JsonValue::Object::lower_bound(
+    std::string_view key) const
+{
+    return std::lower_bound(
+        entries.begin(),
+        entries.end(),
+        key,
+        [](const value_type &entry, std::string_view k) {
+            return entry.first < k;
+        });
+}
+
+inline JsonValue::Object::iterator JsonValue::Object::upper_bound(
+    std::string_view key)
+{
+    size_type lo = 0;
+    size_type hi = entries.size();
+    while (lo < hi)
+    {
+        const size_type mid = lo + (hi - lo) / 2;
+        if (entries[mid].first <= key)
+        {
+            lo = mid + 1;
+        }
+        else
+        {
+            hi = mid;
+        }
+    }
+    return entries.begin() + static_cast<difference_type>(lo);
+}
+
+inline JsonValue::Object::const_iterator JsonValue::Object::upper_bound(
+    std::string_view key) const
+{
+    size_type lo = 0;
+    size_type hi = entries.size();
+    while (lo < hi)
+    {
+        const size_type mid = lo + (hi - lo) / 2;
+        if (entries[mid].first <= key)
+        {
+            lo = mid + 1;
+        }
+        else
+        {
+            hi = mid;
+        }
+    }
+    return entries.begin() + static_cast<difference_type>(lo);
+}
+
+inline JsonValue::Object::iterator JsonValue::Object::find(
+    std::string_view key)
+{
+    const auto it = lower_bound(key);
+    return (it != end() && it->first == key) ? it : end();
+}
+
+inline JsonValue::Object::const_iterator JsonValue::Object::find(
+    std::string_view key) const
+{
+    const auto it = lower_bound(key);
+    return (it != end() && it->first == key) ? it : end();
+}
+
+inline JsonValue::Object::size_type JsonValue::Object::count(
+    std::string_view key) const
+{
+    return find(key) != end() ? 1 : 0;
+}
+
+inline bool JsonValue::Object::contains(std::string_view key) const
+{
+    return find(key) != end();
+}
+
+inline JsonValue &JsonValue::Object::at(std::string_view key)
+{
+    const auto it = find(key);
+    if (it == end())
+    {
+        throw std::out_of_range("JsonValue::Object::at: key not found");
+    }
+    return it->second;
+}
+
+inline const JsonValue &JsonValue::Object::at(std::string_view key) const
+{
+    const auto it = find(key);
+    if (it == end())
+    {
+        throw std::out_of_range("JsonValue::Object::at: key not found");
+    }
+    return it->second;
+}
+
+inline JsonValue &JsonValue::Object::operator[](std::string_view key)
+{
+    const auto it = lower_bound(key);
+    if (it != end() && it->first == key)
+    {
+        return it->second;
+    }
+    return entries.emplace(it, std::string(key), JsonValue{})->second;
+}
+
+inline const JsonValue &JsonValue::Object::operator[](std::string_view key) const
+{
+    return at(key);
+}
+
+template <typename... Args>
+inline std::pair<JsonValue::Object::iterator, bool>
+JsonValue::Object::emplace(Args &&...args)
+{
+    value_type entry(std::forward<Args>(args)...);
+    auto it = lower_bound(entry.first);
+    if (it != end() && it->first == entry.first)
+    {
+        return {it, false};
+    }
+    auto inserted = entries.emplace(it, std::move(entry));
+    return {inserted, true};
+}
+
+template <typename... Args>
+inline JsonValue::Object::iterator JsonValue::Object::emplace_hint(
+    const_iterator /*hint*/,
+    Args &&...args)
+{
+    value_type entry(std::forward<Args>(args)...);
+    auto it = lower_bound(entry.first);
+    if (it != end() && it->first == entry.first)
+    {
+        return it;
+    }
+    return entries.emplace(it, std::move(entry));
+}
+
+inline std::pair<JsonValue::Object::iterator, bool>
+JsonValue::Object::insert(const value_type &value)
+{
+    return emplace(value);
+}
+
+inline std::pair<JsonValue::Object::iterator, bool>
+JsonValue::Object::insert(value_type &&value)
+{
+    return emplace(std::move(value));
+}
+
+template <typename Value>
+inline std::pair<JsonValue::Object::iterator, bool>
+JsonValue::Object::insert_or_assign(std::string_view key, Value &&value)
+{
+    auto it = lower_bound(key);
+    if (it != end() && it->first == key)
+    {
+        it->second = JsonValue(std::forward<Value>(value));
+        return {it, false};
+    }
+    auto inserted = entries.emplace(it,
+                                    std::string(key),
+                                    JsonValue(std::forward<Value>(value)));
+    return {inserted, true};
+}
+
+inline JsonValue::Object::iterator JsonValue::Object::erase(iterator pos)
+{
+    return entries.erase(pos);
+}
+
+inline JsonValue::Object::iterator JsonValue::Object::erase(const_iterator pos)
+{
+    return entries.erase(entries.begin() + (pos - cbegin()));
+}
+
+inline JsonValue::Object::size_type JsonValue::Object::erase(
+    std::string_view key)
+{
+    const auto it = find(key);
+    if (it == end())
+    {
+        return 0;
+    }
+    entries.erase(it);
+    return 1;
+}
+
+inline bool JsonValue::Object::operator==(const Object &other) const
+{
+    return entries == other.entries;
+}
 
 }
