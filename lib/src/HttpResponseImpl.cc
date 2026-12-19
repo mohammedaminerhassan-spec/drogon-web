@@ -1201,9 +1201,22 @@ void HttpResponseImpl::appendToIovecs(std::vector<ultrantor::IoSlice> &out)
 size_t HttpResponseImpl::appendToIovecs(ultrantor::IoSlice *out,
                                         size_t capacity)
 {
-    if (out == nullptr || capacity == 0 || expriedTime_ >= 0 ||
-        streamCallback_ || asyncStreamCallback_ || !sendfileName_.empty())
+    if (out == nullptr || capacity == 0 || streamCallback_ ||
+        asyncStreamCallback_ || !sendfileName_.empty())
         return 0;
+    if (expriedTime_ >= 0)
+    {
+        // Cached response: renderToBuffer() refreshes the Date header and
+        // keeps the rendered bytes in httpString_, which the response object
+        // keeps alive for the duration of the caller's send. Hand it to
+        // writev as one slice instead of copying the whole response (and
+        // allocating a MsgBuffer) on every cache hit.
+        auto buf = renderToBuffer();
+        if (!buf || buf->readableBytes() == 0)
+            return 0;
+        out[0] = ultrantor::IoSlice{buf->peek(), buf->readableBytes()};
+        return 1;
+    }
     iovHeaderBuffer_.retrieveAll();
     renderHeaderForHeadMethod(iovHeaderBuffer_);
     size_t sliceCount = 0;

@@ -176,7 +176,15 @@ void HttpResponseWriter::send(std::string_view body)
         pos += 23;
     }
     outBuf_.append(tail, pos);
-    if (!body.empty())
+    if (deferBody_)
+    {
+        // The caller (HttpServer::onMessage) sends the payload via sendv
+        // next to the header buffer, so it is copied at most once instead
+        // of once into outBuf_ and again into the write queue.
+        bodyView_ = body;
+        hasBodyView_ = true;
+    }
+    else if (!body.empty())
     {
         outBuf_.append(body);
     }
@@ -233,7 +241,12 @@ void HttpResponseWriter::send(int statusCode,
                 pos += 23;
             }
             outBuf_.append(hdr, pos);
-            if (!body.empty())
+            if (deferBody_)
+            {
+                bodyView_ = body;
+                hasBodyView_ = true;
+            }
+            else if (!body.empty())
             {
                 outBuf_.append(body);
             }
@@ -386,7 +399,10 @@ void HttpServer::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf)
             break;
         }
 
-        HttpResponseWriter writer(ctx->outBuf, req.keepAlive, includeDate_);
+        HttpResponseWriter writer(ctx->outBuf,
+                                  req.keepAlive,
+                                  includeDate_,
+                                  true);
         if (router_.hasRoutes())
         {
             if (router_.match(req.method, req.path, ctx->routeMatch) &&
@@ -410,6 +426,31 @@ void HttpServer::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf)
         if (!writer.sent())
         {
             writer.sendEmpty(204);
+        }
+        if (writer.hasDeferredBody() && !writer.deferredBody().empty())
+        {
+            // Send this response's headers (accumulated in outBuf) and its
+            // payload with one writev. sendv consumes the slices
+            // synchronously: a direct writev when the socket accepts them
+            // (the handler's body view outlives this call), otherwise a copy
+            // into the write queue. Either way the payload is copied at
+            // most once, and outBuf is drained before the next pipelined
+            // request is handled.
+            IoSlice slices[2];
+            std::size_t sliceCount = 0;
+            if (ctx->outBuf.readableBytes() > 0)
+            {
+                slices[sliceCount++] = IoSlice{ctx->outBuf.peek(),
+                                               ctx->outBuf.readableBytes()};
+            }
+            slices[sliceCount++] = IoSlice{writer.deferredBody().data(),
+                                           writer.deferredBody().size()};
+            conn->sendv(slices, sliceCount);
+            ctx->outBuf.retrieveAll();
+            if (ctx->outBuf.capacityBytes() > 64 * 1024)
+            {
+                ctx->outBuf.releaseAll();
+            }
         }
 
         buf->retrieve(consumed);

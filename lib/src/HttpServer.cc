@@ -1590,8 +1590,7 @@ void HttpServer::sendResponse(const TcpConnectionPtr &conn,
     if (!isHeadMethod)
     {
         bool sentViaSendv = false;
-        if (respImplPtr->expiredTime() < 0 &&
-            !respImplPtr->asyncStreamCallback() &&
+        if (!respImplPtr->asyncStreamCallback() &&
             !respImplPtr->streamCallback() &&
             respImplPtr->sendfileName().empty())
         {
@@ -1681,7 +1680,7 @@ void HttpServer::sendResponses(
     {
         auto respImplPtr =
             static_cast<HttpResponseImpl *>(responses[0].first.get());
-        if (!responses[0].second && respImplPtr->expiredTime() < 0 &&
+        if (!responses[0].second &&
             respImplPtr->contentLengthIsAllowed() &&
             !respImplPtr->asyncStreamCallback() &&
             !respImplPtr->streamCallback() &&

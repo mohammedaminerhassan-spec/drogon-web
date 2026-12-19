@@ -70,9 +70,15 @@ static bool isUnderRoot(const std::filesystem::path &root,
         return false;
     }
     std::error_code err;
-    auto normalized =
-        std::filesystem::absolute(utils::toNativePath(target), err)
-            .lexically_normal();
+    const auto nativePath = std::filesystem::path(utils::toNativePath(target));
+    // Common case: target was built from an absolute root, so lexical
+    // normalization alone proves containment. filesystem::absolute() would
+    // add a getcwd() syscall (and allocations) per request for the same
+    // answer; only relative targets still need it.
+    const auto normalized = nativePath.is_absolute()
+                                ? nativePath.lexically_normal()
+                                : std::filesystem::absolute(nativePath, err)
+                                      .lexically_normal();
     if (err)
     {
         return false;
@@ -584,7 +590,7 @@ struct PinnedOpen
     FileStat stat;
 };
 
-static std::deque<std::string> splitComponents(const std::string &rel)
+[[maybe_unused]] static std::deque<std::string> splitComponents(const std::string &rel)
 {
     std::deque<std::string> comps;
     size_t start = 0;
@@ -628,7 +634,7 @@ static std::optional<std::vector<std::string>> relativeComponents(
     return comps;
 }
 
-static std::optional<std::vector<std::string>> pathComponentsUnderRoot(
+[[maybe_unused]] static std::optional<std::vector<std::string>> pathComponentsUnderRoot(
     const RootInfo &root, const std::string &absPath)
 {
     auto candidate = std::filesystem::path(utils::toNativePath(absPath));
@@ -1481,6 +1487,48 @@ void StaticFileRouter::sendStaticFileResponse(
             }
         }
     }
+    if (contentEncoding.empty())
+    {
+        // In-memory compressed variants stored next to the identity entry
+        // (see the cache-store path below). Serving one avoids recompressing
+        // the body on every cache hit; the variant already carries
+        // Content-Encoding, so the response compression path leaves it
+        // untouched.
+        const auto tryVariant = [&](const char *encoding) {
+            if (!findCachedResponse(encoding))
+            {
+                return false;
+            }
+            auto servedStat = preStat ? preStat : statForServing(filePath);
+            if (!servedStat ||
+                !fingerprintMatches(*servedStat, cachedFingerprint))
+            {
+                dropCachedResponse(encoding);
+                return false;
+            }
+            contentEncoding = encoding;
+            return true;
+        };
+#ifdef USE_BROTLI
+        if (app().isBrotliEnabled() &&
+            acceptEncoding.find("br") != std::string::npos)
+        {
+            (void)tryVariant("br");
+        }
+#endif
+#ifdef USE_ZSTD
+        if (contentEncoding.empty() && app().isZstdEnabled() &&
+            acceptEncoding.find("zstd") != std::string::npos)
+        {
+            (void)tryVariant("zstd");
+        }
+#endif
+        if (contentEncoding.empty() && app().isGzipEnabled() &&
+            acceptEncoding.find("gzip") != std::string::npos)
+        {
+            (void)tryVariant("gzip");
+        }
+    }
     buildCacheKey(contentEncoding);
     if (selectedFilePath != filePath && !walkUsable &&
         escapesRoot(selectedFilePath))
@@ -1667,6 +1715,73 @@ void StaticFileRouter::sendStaticFileResponse(
                             threadCache.erase(iter);
                         }
                     });
+            }
+            if (contentEncoding.empty())
+            {
+                // Precompress once alongside the identity entry so later hits
+                // serve the encoded variant instead of recompressing (and
+                // deep-copying) the response on every request.
+                auto *respImpl = static_cast<HttpResponseImpl *>(resp.get());
+                if (respImpl->shouldBeCompressed())
+                {
+                    const auto body = resp->getBody();
+                    const auto storeVariant =
+                        [&](const char *encoding, std::string compressed) {
+                            if (compressed.empty() ||
+                                cacheMap.size() >= kMaxCachedStaticResponses)
+                            {
+                                return;
+                            }
+                            auto variant =
+                                std::make_shared<HttpResponseImpl>(*respImpl);
+                            variant->setBody(std::move(compressed));
+                            variant->addHeader("Content-Encoding", encoding);
+                            variant->setExpiredTime(staticFilesCacheTime_);
+                            CachedStaticResponse cachedVariant;
+                            cachedVariant.response_ = variant;
+                            cachedVariant.stat_ = servedFingerprint;
+                            const std::string variantKey =
+                                buildCacheKey(encoding);
+                            cacheMap[variantKey] =
+                                std::move(cachedVariant);
+                            staticFilesCacheMap_->getThreadData()->insert(
+                                variantKey,
+                                0,
+                                staticFilesCacheTime_,
+                                [this, cacheKey = variantKey]() {
+                                    LOG_TRACE << "Erase cache";
+                                    auto &threadCache =
+                                        staticFilesCache_->getThreadData();
+                                    auto iter = threadCache.find(cacheKey);
+                                    if (iter != threadCache.end())
+                                    {
+                                        threadCache.erase(iter);
+                                    }
+                                });
+                        };
+#ifdef USE_BROTLI
+                    if (app().isBrotliEnabled())
+                    {
+                        storeVariant("br",
+                                     drogon::utils::brotliCompress(
+                                         body.data(), body.size()));
+                    }
+#endif
+#ifdef USE_ZSTD
+                    if (app().isZstdEnabled())
+                    {
+                        storeVariant("zstd",
+                                     drogon::utils::zstdCompress(
+                                         body.data(), body.size()));
+                    }
+#endif
+                    if (app().isGzipEnabled())
+                    {
+                        storeVariant("gzip",
+                                     drogon::utils::gzipCompress(body.data(),
+                                                                 body.size()));
+                    }
+                }
             }
         }
         callback(resp);

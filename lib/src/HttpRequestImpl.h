@@ -420,12 +420,25 @@ class HttpRequestImpl : public HttpRequest
 
     const std::string &getHeaderBy(const std::string &lowerField) const
     {
-        materializeHeaders();
         static const std::string defaultVal;
-        auto it = headers_.find(lowerField);
-        if (it != headers_.end())
+        if (auto it = headers_.find(lowerField); it != headers_.end())
         {
             return it->second;
+        }
+        if (!headersMaterialized_)
+        {
+            // Resolve against the zero-copy views first and materialize only
+            // the requested entry, instead of converting every header (three
+            // string allocations per header) on the first lookup. A view
+            // with an empty value still has non-null data, so it stays
+            // distinguishable from a missing header.
+            const auto value = findHeaderView(lowerField);
+            if (value.data() == nullptr)
+            {
+                return defaultVal;
+            }
+            auto inserted = headers_.emplace(lowerField, std::string(value));
+            return inserted.first->second;
         }
         return defaultVal;
     }

@@ -21,8 +21,12 @@ class ULTRANTOR_EXPORT HttpResponseWriter : NonCopyable
   public:
     explicit HttpResponseWriter(MsgBuffer &outBuf,
                                 bool keepAlive,
-                                bool includeDate = false) noexcept
-        : outBuf_(outBuf), keepAlive_(keepAlive), includeDate_(includeDate)
+                                bool includeDate = false,
+                                bool deferBody = false) noexcept
+        : outBuf_(outBuf),
+          keepAlive_(keepAlive),
+          includeDate_(includeDate),
+          deferBody_(deferBody)
     {
     }
 
@@ -41,6 +45,16 @@ class ULTRANTOR_EXPORT HttpResponseWriter : NonCopyable
         return sent_;
     }
 
+    bool hasDeferredBody() const noexcept
+    {
+        return hasBodyView_;
+    }
+
+    std::string_view deferredBody() const noexcept
+    {
+        return bodyView_;
+    }
+
     bool keepAlive() const noexcept
     {
         return keepAlive_;
@@ -57,8 +71,11 @@ class ULTRANTOR_EXPORT HttpResponseWriter : NonCopyable
     MsgBuffer &outBuf_;
     bool keepAlive_{true};
     bool includeDate_{false};
+    bool deferBody_{false};
     bool statusWritten_{false};
     bool sent_{false};
+    bool hasBodyView_{false};
+    std::string_view bodyView_;
 };
 
 class ULTRANTOR_EXPORT HttpServer : NonCopyable
