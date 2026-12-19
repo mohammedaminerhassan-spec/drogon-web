@@ -364,6 +364,8 @@ void HttpClient::dispatchNextInLoop()
         {
             conn_->send(sendBuf_.peek(), sendBuf_.readableBytes());
             sendBuf_.retrieveAll();
+            if (sendBuf_.capacityBytes() > 64 * 1024)
+                sendBuf_.releaseAll();
         }
         return;
     }
