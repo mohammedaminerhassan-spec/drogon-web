@@ -1,10 +1,13 @@
 # drogon-web — Test and Benchmark Results Record
 
 Last updated: 2026-12-19
-Benchmarked code tip: `9b98946` on `codex/drogonx-runtime-foundation`
+Benchmarked code tip: `8956fd3` on `codex/drogonx-runtime-foundation`
 (the docs commit recording these runs sits directly on top of it).
 Earlier records below (`584c97c`, `06c62d6`, `62a694b`, `c93fe92`).
-CI runs: **50510291153** (#141, all jobs green) and **50508382161**
+CI runs: **50518425993** (#147, all jobs green) and **50513087067**
+(#143, all jobs green) and **50517495044** (#146, one libstdc++ chrono
+conversion compile error in the new MCP deadline, fixed in `8956fd3`)
+and **50510291153** (#141, all jobs green) and **50508382161**
 (#140, all jobs green) and **50506635544** (#139, builds and FULL
 benchmark green; one stale test expectation failed and was fixed in
 `35956b1`) — optimization rounds on top of **50503042844** — memory-leak fixes plus hot-path audits
@@ -20,6 +23,52 @@ FULL drogon_bench green with errors=0) — **50085579059**, the scaled-up
 (3x workloads, ~5.4M operations) FULL benchmark run — and **50128255463**
 (the same scaled recipes after the hot-path allocation/copy removal
 audits, also fully green with errors=0; see the perf section below).
+
+## Final rounds (commits `f774357..8956fd3`, CI runs #143/#146/#147)
+
+Further changes on top of the optimization rounds below: per-connection
+inline header arena trimmed 64 -> 16 (overflow via `extraHeaders`
+unchanged); WebSocket payload allocations reused via
+`TemporaryBuffer::resizeInPlace` when uniquely owned; `AsyncStream::
+alive()` (+ `ResponseStream::alive()`) so live-stream polling releases
+dead peers (timer and congestion reservation) instead of leaking them
+on idle channels; ClickHouse streaming clients pooled (max 4,
+exclusive check-out with RAII check-in, callback cleared on release);
+shared HttpClient pool swept across all keys on release; MCP stdio
+per-request deadlines (30 s default in `McpProcessOptions`, 0 disables)
+reaped with `kTimeout` from the reader poll loop (100 ms) and on send;
+EpollPoller coalesces enable/disable toggles through a dirty list
+flushed once per loop turn (registrations stay immediate, dirty state
+cleared on remove/destroy/fork). Run #146 failed exactly one TU
+(libstdc++ rejects `duration<double>` -> `steady_clock::time_point` in
+the new MCP deadline); fixed by building the deadline from
+milliseconds in `8956fd3`. #143 and #147 are fully green (Clang
+zero-warning gate, ASan/UBSan, fuzz, io_uring, FULL bench, errors=0).
+
+Run #147 drogon rows (rps): /json c50 148,288; c200 151,387; c1000
+119,265; / 154,529; /big 34,463; upload 1 MiB 3,178; upload 64 KiB
+36,890; echo 148,320; WebSocket 101,539 msg/s; SQLite 52,756 / 58,895 /
+54,789 ops/s; Redis 17,345 / 16,734 ops/s. Ultrantor rows: /json c50
+209,531; c200 214,147; / 207,431; /big 89,165; echo 198,512; upload
+64 KiB 85,437; upload 1 MiB 10,075. Chunked smokes 100,000 bytes on
+both servers. RSS #147: drogon VmRSS 54,236 kB / VmHWM 57,076 kB;
+ultrantor 47,492 / 58,164 kB.
+
+Medians across the five optimized samples (#139, #140, #141, #143,
+#147) vs #136: drogon /json c50 163,283 rps (+10%), c200 178,759
+(+19%), c1000 172,236 (+35%), GET / 184,396 (+16%), WebSocket 129,010
+msg/s (+32%); ultrantor small-response rows +24%..+38% (medians:
+c50 262,405, c200 283,192, GET / 277,613, echo 261,175 rps). Run #143
+drew a slow runner (untouched SQLite 34k/38k/41k, Redis ~10.4k) and
+#141 a fast one (SQLite ~79k/136k/129k), which is the documented
++/-40% variance again: post-threshold ultrantor bulk (/big) reads
+134k (#141, fast), 69k (#143, slow), 89k (#147, normal) vs 92k in
+#136 — i.e. back to roughly baseline once runner speed is accounted
+for, not proven above it. No superiority claim is made from these
+numbers (see the honesty rules below); the defensible gains remain
+structural (coalesced epoll_ctl, fewer copies/allocations, bounded
+retention everywhere, dead-peer cleanup) with medians at or above the
+historical band on the targeted paths.
 
 ## Optimization rounds (commits `ee76567..9b98946`, CI runs #139/#140/#141)
 
