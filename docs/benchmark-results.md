@@ -1,10 +1,11 @@
 # drogon-web — Test and Benchmark Results Record
 
 Last updated: 2026-12-19
-Benchmarked code tip: `8956fd3` on `codex/drogonx-runtime-foundation`
+Benchmarked code tip: `9c64468` on `codex/drogonx-runtime-foundation`
 (the docs commit recording these runs sits directly on top of it).
 Earlier records below (`584c97c`, `06c62d6`, `62a694b`, `c93fe92`).
-CI runs: **50518425993** (#147, all jobs green) and **50513087067**
+CI runs: **50523155741** (#148, all jobs green, final validation) and
+**50518425993** (#147, all jobs green) and **50513087067**
 (#143, all jobs green) and **50517495044** (#146, one libstdc++ chrono
 conversion compile error in the new MCP deadline, fixed in `8956fd3`)
 and **50510291153** (#141, all jobs green) and **50508382161**
@@ -23,6 +24,33 @@ FULL drogon_bench green with errors=0) — **50085579059**, the scaled-up
 (3x workloads, ~5.4M operations) FULL benchmark run — and **50128255463**
 (the same scaled recipes after the hot-path allocation/copy removal
 audits, also fully green with errors=0; see the perf section below).
+
+## Final validation (commit `9c64468`, CI run #148)
+
+All executed jobs green. Change since #147: `JsonValue::Object` storage
+is now a flat sorted vector (`entries`) instead of `std::map` — same
+iteration order, comparisons, serialization, and the map-subset
+interface (`find`/`lower_bound`/`emplace_hint`/`insert_or_assign`/
+`operator[]`/`at`/`erase`/...), with member definitions out of line
+after the class. Parsing no longer allocates a tree node per object
+member. Verified locally with a functional test (document-order parse
+with sorted iteration, cross-order equality, overwrite/insert,
+5,000-member reverse-order bulk insert) in addition to the CI suites.
+
+Run #148 (another fast runner draw — untouched SQLite at best-recorded
+levels, so treat as a fast sample, not isolated JsonValue attribution;
+drogon_bench /json serves a static body and does not exercise JSON
+parsing directly): drogon /json 255,643 / 257,990 / 237,118 rps
+(c50/c200/c1000), GET / 267,637, /big 53,380 (~3.50 GB/s), upload
+1 MiB 4,454, upload 64 KiB 59,921, echo 252,853, WebSocket 200,114
+msg/s, SQLite 80,005 / 131,779 / 121,887 ops/s, Redis 18,594 / 18,836
+ops/s. Ultrantor: /json c50 391,299, c200 420,893, GET / 408,168,
+/big 131,853 (~8.65 GB/s), echo 368,499, upload 64 KiB 137,150, upload
+1 MiB 9,130. Chunked smokes 100,000 bytes on both servers. RSS:
+drogon VmRSS 53,644 kB / VmHWM 57,120 kB; ultrantor 48,788 / 59,768 kB.
+Errors=0 everywhere. The structural reading (fewer allocations on the
+JSON parse path) is the defensible claim; throughput attribution
+still needs dedicated hardware (see the honesty rules below).
 
 ## Final rounds (commits `f774357..8956fd3`, CI runs #143/#146/#147)
 
