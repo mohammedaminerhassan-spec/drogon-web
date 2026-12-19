@@ -2227,20 +2227,19 @@ AsyncStreamPtr TcpConnectionImpl::sendAsyncStream(bool disableKickoff)
     }
     else
     {
-        loop_->queueInLoop([this,
-                            thisPtr = shared_from_this(),
+        loop_->queueInLoop([thisPtr = shared_from_this(),
                             node = std::move(asyncStreamNode),
                             disableKickoff]() mutable {
             if (disableKickoff)
             {
-                auto entry = kickoffEntry_.lock();
+                auto entry = thisPtr->kickoffEntry_.lock();
                 if (entry)
                 {
                     entry->reset();
-                    kickoffEntry_.reset();
+                    thisPtr->kickoffEntry_.reset();
                 }
-                idleTimeoutBackup_ = idleTimeout_;
-                idleTimeout_ = 0;
+                thisPtr->idleTimeoutBackup_ = thisPtr->idleTimeout_;
+                thisPtr->idleTimeout_ = 0;
             }
 
             if (thisPtr->encryptionPending_ || thisPtr->tlsHandshakePending_)
