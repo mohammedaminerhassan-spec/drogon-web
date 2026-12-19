@@ -767,8 +767,9 @@ void McpProcessTransport::send(const JsonValue &request,
         const auto deadline =
             impl->options.requestTimeoutSeconds > 0
                 ? std::chrono::steady_clock::now() +
-                      std::chrono::duration<double>(
-                          impl->options.requestTimeoutSeconds)
+                      std::chrono::milliseconds(
+                          static_cast<long long>(
+                              impl->options.requestTimeoutSeconds * 1000.0))
                 : std::chrono::steady_clock::time_point{};
         std::lock_guard<std::mutex> lock(impl->stateMutex);
         if (impl->pending.find(idKey) != impl->pending.end())
