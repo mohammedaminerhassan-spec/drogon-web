@@ -81,7 +81,7 @@ struct ChunkedBodyDecodeState
 
 struct ULTRANTOR_EXPORT HttpRequestView
 {
-    static constexpr std::size_t kInlineHeaders = 64;
+    static constexpr std::size_t kInlineHeaders = 16;
 
     HttpMethod method{HttpMethod::kUnknown};
     std::string_view methodStr;
@@ -146,7 +146,7 @@ struct ULTRANTOR_EXPORT HttpRequestView
 
 struct ULTRANTOR_EXPORT HttpResponseView
 {
-    static constexpr std::size_t kInlineHeaders = 64;
+    static constexpr std::size_t kInlineHeaders = 16;
 
     int statusCode{0};
     std::string_view version;

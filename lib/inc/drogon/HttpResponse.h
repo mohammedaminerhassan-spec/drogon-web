@@ -74,6 +74,11 @@ class DROGON_EXPORT ResponseStream
         return asyncStream_ ? asyncStream_->pendingBytes() : 0;
     }
 
+    bool alive() const
+    {
+        return asyncStream_ && asyncStream_->alive();
+    }
+
     bool send(const std::string &data)
     {
         if (!asyncStream_)

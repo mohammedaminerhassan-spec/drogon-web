@@ -111,6 +111,20 @@ class TemporaryBuffer
         return share(0, size_);
     }
 
+    // Reuse the owned allocation in place when this buffer is the sole
+    // owner of a base-aligned block large enough for n bytes. Returns
+    // false (leaving *this unchanged) otherwise.
+    bool resizeInPlace(std::size_t n) noexcept
+    {
+        if (ctrl_ == nullptr || data_ != ctrl_->data || capacity_ < n ||
+            ctrl_->refs.load(std::memory_order_relaxed) != 1)
+        {
+            return false;
+        }
+        size_ = n;
+        return true;
+    }
+
     void trimFront(std::size_t n) noexcept
     {
         assert(n <= size_);

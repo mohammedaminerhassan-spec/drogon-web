@@ -152,8 +152,16 @@ FrameParseStatus WebSocketCodec::parseFrame(MsgBuffer &buf,
 
     outFrame.fin = fin;
     outFrame.opcode = static_cast<Opcode>(op);
-    outFrame.payload =
-        TemporaryBuffer(static_cast<std::size_t>(payloadLen));
+    if (payloadLen == 0)
+    {
+        outFrame.payload = TemporaryBuffer{};
+    }
+    else if (!outFrame.payload.resizeInPlace(
+                 static_cast<std::size_t>(payloadLen)))
+    {
+        outFrame.payload =
+            TemporaryBuffer(static_cast<std::size_t>(payloadLen));
+    }
     if (payloadLen > 0)
     {
         std::memcpy(outFrame.payload.getWrite(),

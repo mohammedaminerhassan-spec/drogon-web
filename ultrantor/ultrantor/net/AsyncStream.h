@@ -19,6 +19,13 @@ class ULTRANTOR_EXPORT AsyncStream : public NonCopyable
     {
         return 0;
     }
+    // Whether the underlying transport is still usable. Producers polling
+    // an idle stream use this to detect a vanished peer instead of leaking
+    // timers/state until the next failed send.
+    virtual bool alive() const
+    {
+        return true;
+    }
 };
 using AsyncStreamPtr = std::unique_ptr<AsyncStream>;
 }

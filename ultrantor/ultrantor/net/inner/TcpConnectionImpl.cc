@@ -2107,9 +2107,11 @@ class AsyncStreamImpl : public AsyncStream
 {
   public:
     AsyncStreamImpl(std::function<bool(const char *, size_t)> callback,
-                    std::function<std::size_t()> pendingCallback)
+                    std::function<std::size_t()> pendingCallback,
+                    std::function<bool()> aliveCallback = {})
         : callback_(std::move(callback)),
-          pendingCallback_(std::move(pendingCallback))
+          pendingCallback_(std::move(pendingCallback)),
+          aliveCallback_(std::move(aliveCallback))
     {
     }
     AsyncStreamImpl() = delete;
@@ -2122,6 +2124,10 @@ class AsyncStreamImpl : public AsyncStream
     std::size_t pendingBytes() const override
     {
         return pendingCallback_ ? pendingCallback_() : 0;
+    }
+    bool alive() const override
+    {
+        return callback_ && aliveCallback_ && aliveCallback_();
     }
     void close() override
     {
@@ -2139,6 +2145,7 @@ class AsyncStreamImpl : public AsyncStream
   private:
     std::function<bool(const char *, size_t)> callback_;
     std::function<std::size_t()> pendingCallback_;
+    std::function<bool()> aliveCallback_;
 };
 AsyncStreamPtr TcpConnectionImpl::sendAsyncStream(bool disableKickoff)
 {
@@ -2149,6 +2156,11 @@ AsyncStreamPtr TcpConnectionImpl::sendAsyncStream(bool disableKickoff)
         [pendingWeakPtr]() -> std::size_t {
         auto self = pendingWeakPtr.lock();
         return self ? self->sendPendingBytes() : 0;
+    };
+    std::weak_ptr<TcpConnectionImpl> aliveWeakPtr = weakPtr;
+    auto aliveCallback = [aliveWeakPtr]() -> bool {
+        auto self = aliveWeakPtr.lock();
+        return self && self->status_ == ConnStatus::Connected;
     };
     auto asyncStream = std::make_unique<AsyncStreamImpl>(
         [asyncStreamNode, weakPtr = std::move(weakPtr)](const char *data,
@@ -2192,7 +2204,8 @@ AsyncStreamPtr TcpConnectionImpl::sendAsyncStream(bool disableKickoff)
             }
             return true;
         },
-        std::move(pendingCallback));
+        std::move(pendingCallback),
+        std::move(aliveCallback));
     if (loop_->isInLoopThread())
     {
         if (disableKickoff)

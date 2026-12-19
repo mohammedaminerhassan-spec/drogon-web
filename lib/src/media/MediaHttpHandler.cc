@@ -573,6 +573,13 @@ void pollLiveStream(const std::shared_ptr<LiveStreamState> &state)
     if (state->closed.load(std::memory_order_acquire) || !state->stream ||
         !state->engine)
         return;
+    if (!state->stream->alive())
+    {
+        // Peer vanished while the channel was idle: release the timer and
+        // the congestion reservation instead of polling a dead stream.
+        closeLiveStream(state);
+        return;
+    }
     if (state->controller &&
         state->priority != MediaPriority::High &&
         state->controller->shouldShed(state->priority))
