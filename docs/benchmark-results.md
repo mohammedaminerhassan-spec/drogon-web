@@ -1,9 +1,15 @@
 # drogon-web — Test and Benchmark Results Record
 
-Last updated: 2026-12-17
-Code tip: `584c97c` (pushed to `main` together with this record).
-Earlier records below (`06c62d6`, `62a694b`, `c93fe92`).
-CI runs: **50082551610** — first fully green run of the repair series
+Last updated: 2026-12-19
+Benchmarked code tip: `3f108b7` on `codex/drogonx-runtime-foundation`
+(the docs commit recording this run sits directly on top of it).
+Earlier records below (`584c97c`, `06c62d6`, `62a694b`, `c93fe92`).
+CI runs: **50503042844** — memory-leak fixes plus hot-path audits
+(incremental chunked decoding, slab/buffer retention fixes, HTTP
+backpressure), Clang/LLVM build with an explicit zero-error/zero-warning
+gate (Ubuntu clang 21.1.8), all jobs green, FULL drogon_bench with
+errors=0 everywhere plus new pure-ultrantor server/client sections and
+chunked-upload smokes. Earlier: **50082551610** — first fully green run of the repair series
 (every build job compiles the whole framework + tests + drogon_bench +
 drogon_ctl with `-Wall -Wextra -Werror` and zero warning lines; all 29
 test suites pass in the Linux Release, ASan/UBSan and io_uring jobs;
@@ -11,6 +17,82 @@ FULL drogon_bench green with errors=0) — **50085579059**, the scaled-up
 (3x workloads, ~5.4M operations) FULL benchmark run — and **50128255463**
 (the same scaled recipes after the hot-path allocation/copy removal
 audits, also fully green with errors=0; see the perf section below).
+
+## Latest verification (commit `3f108b7`, CI run 50503042844, #136)
+
+All executed jobs green: Linux Release Clang++ build + full test suite,
+ASan/UBSan, libFuzzer smoke, io_uring, drogon_bench smoke, FULL
+drogon_bench and the ASan upload diagnosis (`perf-profile` skipped by
+design: marker-gated on `[perf-profile]`). Toolchain recorded in the
+log: `Ubuntu clang version 21.1.8 (6ubuntu1)`. The new zero-warning gate
+step fails the Clang jobs if `build.log` contains any `error:` or
+`warning:` line; it passed (the strict-warnings `-Werror` flags were
+already in force via `cmake/StrictWarnings.cmake`). Code changes in
+this tip: incremental chunked-body decoding in the ultrantor parser
+(formerly O(n^2) re-decode per read), read-buffer retention policy and
+slab reuse in `MemBufferNode`, write-queue backpressure in the ultrantor
+`HttpServer`, header-duplicate hash check, self-cycle leak fixes
+(webhook notifier, multipart S3), transaction self-cycle break on dead
+connections, bounded `QueryCache` invalidation epochs, pre-instantiation
+Wasm limits, and an `SseParser` dangling-view fix.
+
+FULL drogon_bench from run 50503042844 (4 server threads, shared
+4-core `ubuntu-latest` runner, loopback, client and server on the same
+box, errors=0 everywhere):
+
+| Workload | Throughput | p50 | p99 | Errors |
+|---|---|---|---|---|
+| GET /json conc=50 | 148,912 rps | 131 us | 3,075 us | 0 |
+| GET /json conc=200 | 150,733 rps | 1,193 us | 5,531 us | 0 |
+| GET /json conc=1000 | 127,579 rps | 6,994 us | 15,326 us | 0 |
+| GET / (smallest) | 159,306 rps | 834 us | 5,278 us | 0 |
+| GET /big 64 KiB | 36,353 rps (~2.38 GB/s) | 1,355 us | 3,296 us | 0 |
+| POST /upload 1 MiB | 3,341 rps (~3.50 GB/s) | 1,787 us | 14,013 us | 0 |
+| POST /upload 64 KiB | 39,137 rps | 1,072 us | 4,029 us | 0 |
+| POST /echo 1 KiB | 143,418 rps | 278 us | 4,289 us | 0 |
+| WebSocket (20 x 60000) | 97,932 msg/s | 203 us | 491 us | 0 |
+| SQLite insert-sync | 50,314 ops/s | - | - | 0 |
+| SQLite select by id | 54,217 ops/s | - | - | 0 |
+| SQLite tx-batch (1000) | 55,346 ops/s | - | - | 0 |
+| Redis SET (sync) | 16,747 ops/s | - | - | 0 |
+| Redis GET (sync) | 16,880 ops/s | - | - | 0 |
+
+Chunked-upload smokes (100,000 bytes, `Transfer-Encoding: chunked`):
+drogon server returned 100000, ultrantor server returned 100000 —
+the incremental decoder is exercised end to end in CI.
+
+New pure-ultrantor sections (ultrantor_server + pipelined
+ultrantor_client, same runner; first baseline, no earlier record):
+
+| Workload | Throughput | p50 | p99 | Errors |
+|---|---|---|---|---|
+| GET /json conc=50 | 211,504 rps | 81 us | 2,195 us | 0 |
+| GET /json conc=200 | 215,419 rps | 900 us | 3,973 us | 0 |
+| GET / (smallest) | 213,914 rps | 913 us | 3,681 us | 0 |
+| GET /big 64 KiB | 92,393 rps (~6.06 GB/s) | 402 us | 2,426 us | 0 |
+| POST /echo 1 KiB | 194,759 rps | 337 us | 2,977 us | 0 |
+| POST /upload 64 KiB | 92,497 rps | 348 us | 2,658 us | 0 |
+| POST /upload 1 MiB | 10,674 rps (~11.19 GB/s loopback) | 935 us | 2,943 us | 0 |
+
+Caveat on the bulk-transfer gap vs the drogon rows above: the
+ultrantor client pipelines while the drogon bench client does not, so
+part of the delta is client-side. Treat the ultrantor rows as a
+baseline for this stack, not as a like-for-like server ranking.
+
+Server RSS after load: drogon VmRSS 50,668 kB, VmHWM 57,200 kB
+(utime 1392 + stime 4181 ticks); ultrantor VmRSS 50,192 kB,
+VmHWM 60,652 kB (utime 206 + stime 2029 ticks).
+
+Reading against the records below: run 50295123268 (next section) was
+an outlier-fast sample on this runner class — its SQLite rates were
+also 1.6-2.3x the historical band — so the -25%..-50% deltas against
+that single run are not regression evidence. Against the historical
+band (#66: /json 115k/135k/115k, WS 81k; Phase-1 medians: /json
+131k/143k/131k, WS 86k), this run sits inside the band, at or above
+the median on HTTP and WebSocket. No improvement or regression claim
+is made from this single shared-runner sample; the provable wins of
+this tip are structural (O(n) chunked decoding, bounded retention,
+leak/cycle fixes) and the fully green zero-warning Clang build.
 
 ## Latest verification (commit `5e3d187`, CI run 50295123268)
 
