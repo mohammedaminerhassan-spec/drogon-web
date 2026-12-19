@@ -187,4 +187,4 @@ class NumaArena final : public std::pmr::memory_resource
 };
 #endif
 
-}  // namespace ultrantor
+}

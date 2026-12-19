@@ -213,8 +213,6 @@ int main(int argc, char *argv[])
     auto dbMu = std::make_shared<std::mutex>();
 #endif
 
-    // The ORM initializes drogon::app()'s thread-local loop on the main
-    // thread; creating a second EventLoop here would throw at startup.
     ultrantor::EventLoop *mainLoop = drogon::app().getLoop();
     ultrantor::InetAddress addr("0.0.0.0", opt.port);
     ultrantor::http::HttpServer server(mainLoop, addr, "tfb_ultrantor", true, true);

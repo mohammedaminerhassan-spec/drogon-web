@@ -39,12 +39,6 @@ bool sqPollEnvEnabled()
 }
 bool singleIssuerEnvEnabled()
 {
-    // Opt-in only: IORING_SETUP_SINGLE_ISSUER rejects submissions from any
-    // thread other than the ring's creator with EEXIST.  EventLoop pollers
-    // are frequently constructed on one thread and driven on another (and
-    // are re-armed after fork), so enabling this by default hangs HTTP
-    // clients.  Keep it available for deployments that guarantee a single
-    // issuer thread.
     return envFlagEnabled("ULTRANTOR_IO_URING_SINGLE_ISSUER");
 }
 bool registerRingFdsEnvEnabled()

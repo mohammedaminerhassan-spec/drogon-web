@@ -239,4 +239,4 @@ class BoundedWorkerPool : public NonCopyable
     std::condition_variable idleCv_;
 };
 
-}  // namespace ultrantor
+}
