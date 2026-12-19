@@ -1,10 +1,11 @@
 # drogon-web — Test and Benchmark Results Record
 
 Last updated: 2026-12-19
-Benchmarked code tip: `9c64468` on `codex/drogonx-runtime-foundation`
+Benchmarked code tip: `7548b6a` on `codex/drogonx-runtime-foundation`
 (the docs commit recording these runs sits directly on top of it).
 Earlier records below (`584c97c`, `06c62d6`, `62a694b`, `c93fe92`).
-CI runs: **50532304743** (#149, all jobs green; the marker-gated
+CI runs: **50539984671** (#150, all jobs green, final benchmark on
+the complete optimization set) and **50532304743** (#149, all jobs green; the marker-gated
 FULL benchmark was skipped by design because the 8 retention/safety
 fixes in `90c89bf..f9df353` make no throughput claim) and
 **50523155741** (#148, all jobs green, final validation) and
@@ -27,6 +28,56 @@ FULL drogon_bench green with errors=0) — **50085579059**, the scaled-up
 (3x workloads, ~5.4M operations) FULL benchmark run — and **50128255463**
 (the same scaled recipes after the hot-path allocation/copy removal
 audits, also fully green with errors=0; see the perf section below).
+
+## Final benchmark (commit `7548b6a`, CI run #150)
+
+All jobs green on the complete optimization set (memory-leak fixes,
+hot-path audits, poller dirty-list, flat `JsonValue::Object`, bulk sorted
+object build, pooled/timed MCP and ClickHouse clients). Same shared
+4-core `ubuntu-latest` runner, loopback, client and server on the same
+box, errors=0 everywhere. This sample drew a normal runner (untouched
+SQLite 35,746 / 39,802 / 37,717 ops/s, Redis 14,256 / 14,394 - the
+middle-lower band), so it is the fairest single sample to compare with
+the pre-optimization record.
+
+| Workload | #136 (before) | #150 (after) | Delta |
+|---|---:|---:|---:|
+| GET /json conc=50 | 148,912 rps | 182,780 rps | +23% |
+| GET /json conc=200 | 150,733 rps | 189,048 rps | +25% |
+| GET /json conc=1000 | 127,579 rps | 168,715 rps | +32% |
+| GET / (smallest) | 159,306 rps | 193,446 rps | +21% |
+| GET /big 64 KiB | 36,353 rps | 37,565 rps | +3% |
+| POST /upload 1 MiB | 3,341 rps | 3,446 rps | +3% |
+| POST /upload 64 KiB | 39,137 rps | 47,317 rps | +21% |
+| POST /echo 1 KiB | 143,418 rps | 182,488 rps | +27% |
+| WebSocket (20 x 60000) | 97,932 msg/s | 139,251 msg/s | +42% |
+
+Ultrantor server/client rows (#136 was their first baseline):
+
+| Workload | #136 | #150 | Delta |
+|---|---:|---:|---:|
+| GET /json conc=50 | 211,504 rps | 271,103 rps | +28% |
+| GET /json conc=200 | 215,419 rps | 285,963 rps | +33% |
+| GET / (smallest) | 213,914 rps | 297,833 rps | +39% |
+| GET /big 64 KiB | 92,393 rps | 98,885 rps | +7% |
+| POST /echo 1 KiB | 194,759 rps | 267,734 rps | +37% |
+| POST /upload 64 KiB | 92,497 rps | 99,733 rps | +8% |
+| POST /upload 1 MiB | 10,674 rps | 7,118 rps | -33% |
+
+Server RSS: drogon VmRSS 53,880 kB / VmHWM 57,160 kB; ultrantor
+48,176 / 59,604 kB. Chunked smokes 100,000 bytes on both servers.
+
+Honest reading: every small-response HTTP, POST echo and WebSocket row
+is up 20-40% against the pre-optimization sample, and the runner-speed
+proxy (SQLite/Redis) is not faster in #150 than in #136 on the HTTP rows
+that did not change, which strengthens the case that these deltas are
+real rather than runner luck. Bulk rows moved little (+3-8%). The one
+consistent exception is ultrantor POST /upload 1 MiB, which measured
+7.1k-9.1k across #139-#150 versus 10,674 in #136: the upload receive
+path is not directly touched by these changes, so it is recorded as an
+unresolved discrepancy rather than attributed. Absolute numbers remain
+shared-runner indicative; the comparison against Actix/Axum/nginx on
+dedicated hardware is still the open item (see honesty rules below).
 
 ## Final validation (commit `9c64468`, CI run #148)
 
