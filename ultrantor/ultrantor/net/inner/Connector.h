@@ -74,7 +74,7 @@ class Connector : public NonCopyable,
     };
     static constexpr int kMaxRetryDelayMs = 30 * 1000;
     static constexpr int kInitRetryDelayMs = 500;
-    std::shared_ptr<Channel> channelPtr_;
+    std::unique_ptr<Channel> channelPtr_;
     EventLoop *loop_;
     InetAddress serverAddr_;
 

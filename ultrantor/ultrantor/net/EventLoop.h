@@ -130,6 +130,7 @@ class ULTRANTOR_EXPORT EventLoop : NonCopyable
   private:
     friend class TcpServer;
     friend class Channel;
+    friend class Connector;
 
     void removeChannel(Channel *channel, bool fdClosed);
     template <typename T>

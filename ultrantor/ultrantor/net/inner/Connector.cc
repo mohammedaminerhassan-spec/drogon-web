@@ -222,8 +222,7 @@ int Connector::removeAndResetChannel()
     channelPtr_->disableAll();
     channelPtr_->remove();
     int sockfd = channelPtr_->fd();
-    loop_->queueInLoop([channelPtr = channelPtr_]() {});
-    channelPtr_.reset();
+    loop_->releaseAfterEventHandling(channelPtr_);
     return sockfd;
 }
 
