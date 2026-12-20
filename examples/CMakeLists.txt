@@ -1,6 +1,0 @@
-add_executable(crud_smoke crud_smoke/main.cc)
-target_link_libraries(crud_smoke PRIVATE Drogon::Drogon)
-set_property(TARGET crud_smoke PROPERTY CXX_STANDARD ${DROGON_CXX_STANDARD})
-set_property(TARGET crud_smoke PROPERTY CXX_STANDARD_REQUIRED ON)
-set_property(TARGET crud_smoke PROPERTY CXX_EXTENSIONS OFF)
-drogon_apply_strict_warnings(crud_smoke)

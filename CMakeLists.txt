@@ -115,14 +115,119 @@ if(USE_SPDLOG)
   endif(spdlog_FOUND)
 endif(USE_SPDLOG)
 
-include(cmake/StrictWarnings.cmake)
+# ---- StrictWarnings (formerly cmake/StrictWarnings.cmake) ----
+function(drogon_apply_strict_warnings target)
+    if(NOT WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Werror)
+    elseif(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+        target_compile_options(${target} PRIVATE /W4 /WX /wd4251 /wd4275 /wd4100)
+    endif()
+endfunction()
 drogon_apply_strict_warnings(${PROJECT_NAME})
 
 include(GenerateExportHeader)
 generate_export_header(${PROJECT_NAME} EXPORT_FILE_NAME ${CMAKE_CURRENT_BINARY_DIR}/exports/drogon/exports.h)
 
-include(cmake/DrogonUtilities.cmake)
+# ---- DrogonUtilities (formerly cmake/DrogonUtilities.cmake) ----
+function(drogon_create_views arg)
+  if(ARGC LESS 3)
+    message(STATUS "arguments error when calling drogon_create_views")
+    return()
+  endif()
+  file(MAKE_DIRECTORY ${ARGV2})
+  file(GLOB_RECURSE SCP_LIST ${ARGV1}/*.csp)
+  foreach(cspFile ${SCP_LIST})
+    file(RELATIVE_PATH
+         inFile
+         ${CMAKE_CURRENT_SOURCE_DIR}
+         ${cspFile})
+    if(ARGC GREATER 3 AND ARGV3)
+      string(REPLACE "/"
+                     "_"
+                     f1
+                     ${inFile})
+      string(REPLACE "\\"
+                     "_"
+                     f2
+                     ${f1})
+      string(REPLACE ".csp"
+                     ""
+                     outputFile
+                     ${f2})
+      set(p2ns "")
+      if("${ARGV3}" STREQUAL "TRUE")
+        set(p2ns "--path-to-namespace")
+      endif()
+      if ( (ARGC EQUAL 5) AND ( NOT "${ARGV4}" STREQUAL "") )
+        string(REPLACE "::" "_" nSpace ${ARGV4})
+        set(outputFile "${nSpace}_${outputFile}")
+        set(ns -n ${ARGV4})
+      else()
+        set(ns "")
+      endif()
+      add_custom_command(OUTPUT ${ARGV2}/${outputFile}.${DEFAULT_HEADER_EXTENSION} ${ARGV2}/${outputFile}.${DEFAULT_SOURCE_EXTENSION}
+                         COMMAND drogon_ctl
+                                 ARGS
+                                 create
+                                 view
+                                 ${inFile}
+                                 ${p2ns}
+                                 -o
+                                 ${ARGV2}
+                                 ${ns}
+                         DEPENDS ${cspFile}
+                         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+                         VERBATIM)
+      set(VIEWSRC ${VIEWSRC} ${ARGV2}/${outputFile}.${DEFAULT_SOURCE_EXTENSION})
+    else()
+      get_filename_component(classname ${cspFile} NAME_WE)
+      add_custom_command(OUTPUT ${ARGV2}/${classname}.${DEFAULT_HEADER_EXTENSION} ${ARGV2}/${classname}.${DEFAULT_SOURCE_EXTENSION}
+                         COMMAND drogon_ctl
+                                 ARGS
+                                 create
+                                 view
+                                 ${inFile}
+                                 -o
+                                 ${ARGV2}
+                         DEPENDS ${cspFile}
+                         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+                         VERBATIM)
+      set(VIEWSRC ${VIEWSRC} ${ARGV2}/${classname}.${DEFAULT_SOURCE_EXTENSION})
+    endif()
+  endforeach()
+  target_sources(${ARGV0} PRIVATE ${VIEWSRC})
+endfunction(drogon_create_views)
+
+function(ParseAndAddDrogonTests target_name)
+  file(GLOB _drogon_test_sources CONFIGURE_DEPENDS
+       ${CMAKE_CURRENT_SOURCE_DIR}/*.cc
+       ${CMAKE_CURRENT_SOURCE_DIR}/*.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/*.cxx)
+  if(NOT _drogon_test_sources)
+    message(WARNING
+      "ParseAndAddDrogonTests(${target_name}): no test sources found in "
+      "${CMAKE_CURRENT_SOURCE_DIR}; no test executable created")
+    return()
+  endif()
+  set(_drogon_test_exe "${target_name}_tests")
+  if(NOT TARGET ${_drogon_test_exe})
+    add_executable(${_drogon_test_exe} ${_drogon_test_sources})
+    if(TARGET Drogon::Drogon)
+      target_link_libraries(${_drogon_test_exe} PRIVATE Drogon::Drogon)
+    elseif(TARGET drogon)
+      target_link_libraries(${_drogon_test_exe} PRIVATE drogon)
+    else()
+      message(WARNING
+        "ParseAndAddDrogonTests(${target_name}): neither Drogon::Drogon "
+        "nor drogon target found; ${_drogon_test_exe} created unlinked")
+    endif()
+  endif()
+  enable_testing()
+  add_test(NAME ${_drogon_test_exe} COMMAND ${_drogon_test_exe})
+endfunction(ParseAndAddDrogonTests)
+
 include(CheckIncludeFileCXX)
+include(FindPackageHandleStandardArgs)
 
 check_include_file_cxx(any HAS_ANY)
 check_include_file_cxx(string_view HAS_STRING_VIEW)
@@ -145,22 +250,22 @@ endif ()
 target_include_directories(
         ${PROJECT_NAME}
         PUBLIC
-        $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/ultrantor>)
+        $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/networking>)
 target_include_directories(
     ${PROJECT_NAME}
     PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib/inc>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/lib/inc>
-    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/orm_lib/inc>
-    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/nosql_lib/redis/inc>
-    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/nosql_lib/mongodb/inc>
-    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/nosql_lib/clickhouse/inc>
-    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/nosql_lib/kafka/inc>
-    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/nosql_lib/rabbitmq/inc>
-    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/nosql_lib/elasticsearch/inc>
-    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/nosql_lib/meilisearch/inc>
-    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/nosql_lib/qdrant/inc>
-    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/nosql_lib/milvus/inc>
-    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/grpc_lib/inc>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib/orm_lib/inc>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib/orm_lib/nosql_lib/redis/inc>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib/orm_lib/nosql_lib/mongodb/inc>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib/orm_lib/nosql_lib/clickhouse/inc>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib/orm_lib/nosql_lib/kafka/inc>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib/orm_lib/nosql_lib/rabbitmq/inc>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib/orm_lib/nosql_lib/elasticsearch/inc>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib/orm_lib/nosql_lib/meilisearch/inc>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib/orm_lib/nosql_lib/qdrant/inc>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib/orm_lib/nosql_lib/milvus/inc>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib/grpc_lib/inc>
     $<BUILD_INTERFACE:${PROJECT_BINARY_DIR}>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/exports>
     $<INSTALL_INTERFACE:${INSTALL_INCLUDE_DIR}>)
@@ -172,7 +277,7 @@ if (WIN32 AND EXISTS "${PROJECT_SOURCE_DIR}/third_party/mman-win32")
 endif ()
 
 add_library(Drogon::Drogon ALIAS ${PROJECT_NAME})
-set(ULTRANTOR_DIR ${PROJECT_SOURCE_DIR}/ultrantor)
+set(ULTRANTOR_DIR ${PROJECT_SOURCE_DIR}/networking)
 option(BUILD_C-ARES "Build C-ARES" ON)
 set(ULTRANTOR_USE_TLS
     ""
@@ -186,7 +291,6 @@ set_property(
            botan
            none
 )
-list(APPEND CMAKE_MODULE_PATH ${ULTRANTOR_DIR}/cmake_modules/)
 
 set(ULTRANTOR_MAJOR_VERSION 1)
 set(ULTRANTOR_MINOR_VERSION 5)
@@ -551,7 +655,62 @@ if(ULTRANTOR_USE_TLS STREQUAL "openssl" OR ULTRANTOR_USE_TLS STREQUAL "")
 endif()
 
 if(ULTRANTOR_TLS_PROVIDER STREQUAL "None" AND (ULTRANTOR_USE_TLS STREQUAL "botan" OR ULTRANTOR_USE_TLS STREQUAL ""))
-  find_package(Botan)
+  # ---- FindBotan (formerly networking/cmake_modules/FindBotan.cmake) ----
+  function(find_botan_pkgconfig package_name botan_ver)
+    if(TARGET Botan::Botan)
+      return()
+    endif()
+    pkg_check_modules(
+      Botan
+      QUIET
+      IMPORTED_TARGET
+      ${package_name}
+    )
+    if(TARGET PkgConfig::Botan)
+      add_library(Botan::Botan ALIAS PkgConfig::Botan)
+      if(botan_ver EQUAL 3)
+        target_compile_features(PkgConfig::Botan INTERFACE cxx_std_20)
+      endif()
+    endif()
+  endfunction()
+  function(find_botan_search package_name botan_ver)
+    if(TARGET Botan::Botan)
+      return()
+    endif()
+    find_path(
+      Botan_INCLUDE_DIRS
+      NAMES botan/botan.h
+      PATH_SUFFIXES ${package_name}
+      DOC "The Botan include directory"
+    )
+    find_library(
+      Botan_LIBRARIES
+      NAMES botan ${package_name}
+      DOC "The Botan library"
+    )
+    mark_as_advanced(Botan_INCLUDE_DIRS Botan_LIBRARIES)
+    add_library(Botan::Botan IMPORTED UNKNOWN)
+    set_target_properties(
+      Botan::Botan
+      PROPERTIES
+      IMPORTED_LOCATION "${Botan_LIBRARIES}"
+      INTERFACE_INCLUDE_DIRECTORIES "${Botan_INCLUDE_DIRS}"
+    )
+    if(botan_ver EQUAL 3)
+      target_compile_features(Botan::Botan INTERFACE cxx_std_20)
+    endif()
+    if(WIN32)
+      target_compile_definitions(Botan::Botan INTERFACE -DNOMINMAX=1)
+    endif()
+  endfunction()
+  find_package(PkgConfig)
+  if(NOT WIN32 AND PKG_CONFIG_FOUND)
+    find_botan_pkgconfig(botan-3 3)
+  endif()
+  if(NOT TARGET Botan::Botan)
+    find_botan_search(botan-3 3)
+  endif()
+  find_package_handle_standard_args(Botan REQUIRED_VARS Botan_LIBRARIES Botan_INCLUDE_DIRS)
   if(Botan_FOUND)
     target_compile_definitions(ultrantor PRIVATE USE_BOTAN)
     target_link_libraries(ultrantor PRIVATE Botan::Botan)
@@ -612,7 +771,24 @@ endif(HAVE_SPDLOG)
 
 set(HAVE_C-ARES NO)
 if(BUILD_C-ARES)
-  find_package(c-ares)
+  # ---- Findc-ares (formerly networking/cmake_modules/Findc-ares.cmake) ----
+  find_path(C-ARES_INCLUDE_DIRS ares.h)
+  find_library(C-ARES_LIBRARIES NAMES cares)
+  if(C-ARES_INCLUDE_DIRS AND C-ARES_LIBRARIES)
+    add_library(c-ares_lib INTERFACE IMPORTED)
+    set_target_properties(
+      c-ares_lib
+      PROPERTIES
+      INTERFACE_INCLUDE_DIRECTORIES "${C-ARES_INCLUDE_DIRS}" INTERFACE_LINK_LIBRARIES "${C-ARES_LIBRARIES}"
+    )
+  endif()
+  find_package_handle_standard_args(
+    c-ares
+    DEFAULT_MSG
+    C-ARES_INCLUDE_DIRS
+    C-ARES_LIBRARIES
+  )
+  mark_as_advanced(C-ARES_INCLUDE_DIRS C-ARES_LIBRARIES)
   if(c-ares_FOUND)
     message(STATUS "c-ares found!")
     set(HAVE_C-ARES TRUE)
@@ -752,8 +928,38 @@ endif()
 
 include(CMakePackageConfigHelpers)
 file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/ultrantor/CMakeFiles)
+# The package config template lives inline here (single-file project); it is
+# written to the build tree before configure_package_config_file consumes it.
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/ultrantor/CMakeFiles/UltrantorConfig.cmake.in
+[[
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+# c-ares (formerly networking/cmake_modules/Findc-ares.cmake, now inline).
+find_path(C-ARES_INCLUDE_DIRS ares.h)
+find_library(C-ARES_LIBRARIES NAMES cares)
+if(C-ARES_INCLUDE_DIRS AND C-ARES_LIBRARIES)
+  add_library(c-ares_lib INTERFACE IMPORTED)
+  set_target_properties(
+    c-ares_lib
+    PROPERTIES
+    INTERFACE_INCLUDE_DIRECTORIES "${C-ARES_INCLUDE_DIRS}" INTERFACE_LINK_LIBRARIES "${C-ARES_LIBRARIES}"
+  )
+endif()
+# ultrantor PRIVATE-links OpenSSL when it was the TLS provider at build time
+# (exported as $<LINK_ONLY:OpenSSL::SSL OpenSSL::Crypto> for static builds);
+# resolve those imported targets for consumers of this package.
+if(@OpenSSL_FOUND@)
+    find_dependency(OpenSSL REQUIRED)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/UltrantorTargets.cmake")
+
+check_required_components(Ultrantor)
+]])
 configure_package_config_file(
-  ${ULTRANTOR_DIR}/cmake/templates/UltrantorConfig.cmake.in ${CMAKE_CURRENT_BINARY_DIR}/ultrantor/CMakeFiles/UltrantorConfig.cmake
+  ${CMAKE_CURRENT_BINARY_DIR}/ultrantor/CMakeFiles/UltrantorConfig.cmake.in ${CMAKE_CURRENT_BINARY_DIR}/ultrantor/CMakeFiles/UltrantorConfig.cmake
   INSTALL_DESTINATION ${INSTALL_ULTRANTOR_CMAKE_DIR}
 )
 write_basic_package_version_file(
@@ -764,8 +970,6 @@ write_basic_package_version_file(
 install(
   FILES "${CMAKE_CURRENT_BINARY_DIR}/ultrantor/CMakeFiles/UltrantorConfig.cmake"
         "${CMAKE_CURRENT_BINARY_DIR}/ultrantor/CMakeFiles/UltrantorConfigVersion.cmake"
-        "${ULTRANTOR_DIR}/cmake_modules/Findc-ares.cmake"
-        "${ULTRANTOR_DIR}/cmake_modules/FindBotan.cmake"
   DESTINATION "${INSTALL_ULTRANTOR_CMAKE_DIR}"
   COMPONENT dev
 )
@@ -920,9 +1124,125 @@ elseif (WIN32)
     target_link_libraries(${PROJECT_NAME} PRIVATE shlwapi ws2_32 iphlpapi)
 endif ()
 
-list(APPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake_modules/)
+# ---- FindFilesystem (formerly cmake_modules/FindFilesystem.cmake) ----
+if(NOT TARGET std::filesystem)
+    include(CMakePushCheckState)
+    include(CheckIncludeFileCXX)
+    if(CMAKE_CROSSCOMPILING)
+        include(CheckCXXSourceCompiles)
+        macro(_cmcm_check_cxx_source code var)
+            check_cxx_source_compiles("${code}" ${var})
+        endmacro()
+    else()
+        include(CheckCXXSourceRuns)
+        macro(_cmcm_check_cxx_source code var)
+            check_cxx_source_runs("${code}" ${var})
+        endmacro()
+    endif()
 
-find_package(Filesystem COMPONENTS Final)
+    cmake_push_check_state()
+
+    set(CMAKE_REQUIRED_QUIET ${Filesystem_FIND_QUIETLY})
+    set(BACKUP_CXX_STANDARD "${CMAKE_CXX_STANDARD}")
+    set(BACKUP_CXX_STANDARD_DEFINED FALSE)
+    if(DEFINED CMAKE_CXX_STANDARD)
+        set(BACKUP_CXX_STANDARD_DEFINED TRUE)
+    endif()
+    set(CMAKE_CXX_STANDARD 17)
+    set(find_experimental TRUE)
+    set(find_final TRUE)
+
+    check_include_file_cxx("filesystem" _CXX_FILESYSTEM_HAVE_HEADER)
+    mark_as_advanced(_CXX_FILESYSTEM_HAVE_HEADER)
+    if(_CXX_FILESYSTEM_HAVE_HEADER)
+        set(find_experimental FALSE)
+    endif()
+
+    if(find_experimental)
+        check_include_file_cxx("experimental/filesystem" _CXX_FILESYSTEM_HAVE_EXPERIMENTAL_HEADER)
+        mark_as_advanced(_CXX_FILESYSTEM_HAVE_EXPERIMENTAL_HEADER)
+    else()
+        set(_CXX_FILESYSTEM_HAVE_EXPERIMENTAL_HEADER FALSE)
+    endif()
+
+    if(_CXX_FILESYSTEM_HAVE_HEADER)
+        set(_have_fs TRUE)
+        set(_fs_header filesystem)
+        set(_fs_namespace std::filesystem)
+        set(_is_experimental FALSE)
+    elseif(_CXX_FILESYSTEM_HAVE_EXPERIMENTAL_HEADER)
+        set(_have_fs TRUE)
+        set(_fs_header experimental/filesystem)
+        set(_fs_namespace std::experimental::filesystem)
+        set(_is_experimental TRUE)
+    else()
+        set(_have_fs FALSE)
+    endif()
+
+    set(CXX_FILESYSTEM_HAVE_FS ${_have_fs} CACHE BOOL "TRUE if we have the C++ filesystem headers")
+    set(CXX_FILESYSTEM_HEADER ${_fs_header} CACHE STRING "The header that should be included to obtain the filesystem APIs")
+    set(CXX_FILESYSTEM_NAMESPACE ${_fs_namespace} CACHE STRING "The C++ namespace that contains the filesystem APIs")
+    set(CXX_FILESYSTEM_IS_EXPERIMENTAL ${_is_experimental} CACHE BOOL "TRUE if the C++ filesystem library is the experimental version")
+
+    set(_found FALSE)
+
+    if(CXX_FILESYSTEM_HAVE_FS)
+        string(CONFIGURE [[
+            #include <cstdio>
+            #include <@CXX_FILESYSTEM_HEADER@>
+
+            int main() {
+                auto cwd = @CXX_FILESYSTEM_NAMESPACE@::current_path();
+                printf("%s", cwd.generic_string().c_str());
+                return EXIT_SUCCESS;
+            }
+        ]] code @ONLY)
+        set(prev_req_flags ${CMAKE_REQUIRED_FLAGS})
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
+            OR CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
+            set(CMAKE_REQUIRED_FLAGS ${prev_req_flags} -std=c++17)
+        endif ()
+        _cmcm_check_cxx_source("${code}" CXX_FILESYSTEM_NO_LINK_NEEDED)
+
+        set(can_link ${CXX_FILESYSTEM_NO_LINK_NEEDED})
+
+        if(NOT CXX_FILESYSTEM_NO_LINK_NEEDED)
+            set(prev_libraries ${CMAKE_REQUIRED_LIBRARIES})
+            set(CMAKE_REQUIRED_LIBRARIES ${prev_libraries} -lstdc++fs)
+            _cmcm_check_cxx_source("${code}" CXX_FILESYSTEM_STDCPPFS_NEEDED)
+            set(can_link ${CXX_FILESYSTEM_STDCPPFS_NEEDED})
+            if(NOT CXX_FILESYSTEM_STDCPPFS_NEEDED)
+                set(CMAKE_REQUIRED_LIBRARIES ${prev_libraries} -lc++fs)
+                _cmcm_check_cxx_source("${code}" CXX_FILESYSTEM_CPPFS_NEEDED)
+                set(can_link ${CXX_FILESYSTEM_CPPFS_NEEDED})
+            endif()
+        endif()
+
+        if(can_link)
+            add_library(std::filesystem INTERFACE IMPORTED)
+            set_property(TARGET std::filesystem APPEND PROPERTY INTERFACE_COMPILE_FEATURES cxx_std_17)
+            set(_found TRUE)
+
+            if(CXX_FILESYSTEM_NO_LINK_NEEDED)
+            elseif(CXX_FILESYSTEM_STDCPPFS_NEEDED)
+                set_property(TARGET std::filesystem APPEND PROPERTY INTERFACE_LINK_LIBRARIES -lstdc++fs)
+            elseif(CXX_FILESYSTEM_CPPFS_NEEDED)
+                set_property(TARGET std::filesystem APPEND PROPERTY INTERFACE_LINK_LIBRARIES -lc++fs)
+            endif()
+        endif()
+    endif()
+
+    cmake_pop_check_state()
+
+    set(Filesystem_FOUND ${_found} CACHE BOOL "TRUE if we can run a program using std::filesystem" FORCE)
+
+    if(BACKUP_CXX_STANDARD_DEFINED)
+        set(CMAKE_CXX_STANDARD "${BACKUP_CXX_STANDARD}")
+    else()
+        unset(CMAKE_CXX_STANDARD)
+    endif()
+endif()
+
 if(CXX_FILESYSTEM_HAVE_FS)
     message(STATUS "Found std::filesystem")
 else ()
@@ -931,10 +1251,22 @@ endif()
 
 if (DROGON_CXX_STANDARD EQUAL 17)
     message(STATUS "use c++17")
+    include(CheckCXXSourceCompiles)
     set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
-    try_compile(check_filesystem_path ${CMAKE_BINARY_DIR}/cmaketest
-        ${PROJECT_SOURCE_DIR}/cmake/tests/check_has_std_filesystem_path.cc
-        CXX_STANDARD 17)
+    set(_drogon_saved_cxx_standard "${CMAKE_CXX_STANDARD}")
+    set(CMAKE_CXX_STANDARD 17)
+    # Formerly cmake/tests/check_has_std_filesystem_path.cc
+    check_cxx_source_compiles([=[
+#include <filesystem>
+
+int main()
+{
+    std::filesystem::path aPath("../");
+    return 0;
+}
+]=] check_filesystem_path)
+    set(CMAKE_CXX_STANDARD "${_drogon_saved_cxx_standard}")
+    unset(_drogon_saved_cxx_standard)
     set(CMAKE_TRY_COMPILE_TARGET_TYPE)
     if (NOT check_filesystem_path)
       message(FATAL_ERROR "The std::filesystem seems to be a partial implementation,"
@@ -985,23 +1317,141 @@ if (NOT ${CMAKE_SYSTEM_NAME} STREQUAL "FreeBSD"
         add_definitions(-DUSE_BOOST_UUID=1)
     else ()
         add_definitions(-DUSE_BOOST_UUID=0)
-        find_package(UUID REQUIRED)
+        # ---- FindUUID (formerly cmake_modules/FindUUID.cmake) ----
+        if(UUID_LIBRARIES AND UUID_INCLUDE_DIRS)
+          set(UUID_FOUND TRUE)
+        else()
+          find_path(
+            UUID_INCLUDE_DIR
+            NAMES uuid.h
+            PATH_SUFFIXES uuid
+            HINTS ${UUID_DIR}/include
+                  $ENV{UUID_DIR}/include
+                  $ENV{UUID_DIR}
+                  ${DELTA3D_EXT_DIR}/inc
+                  $ENV{DELTA_ROOT}/ext/inc
+                  $ENV{DELTA_ROOT}
+            PATHS
+              ~/Library/Frameworks
+              /Library/Frameworks
+              /usr/local/include
+              /usr/include
+              /usr/include/gdal
+              /sw/include
+              /opt/local/include
+              /opt/csw/include
+              /opt/include
+              [HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session\ Manager\\Environment;OSG_ROOT]/include
+              /usr/freeware/include)
+
+          find_library(UUID_LIBRARY
+                       NAMES uuid ossp-uuid
+                       HINTS ${UUID_DIR}/lib
+                             $ENV{UUID_DIR}/lib
+                             $ENV{UUID_DIR}
+                             ${DELTA3D_EXT_DIR}/lib
+                             $ENV{DELTA_ROOT}/ext/lib
+                             $ENV{DELTA_ROOT}
+                             $ENV{OSG_ROOT}/lib
+                       PATHS ~/Library/Frameworks
+                             /Library/Frameworks
+                             /usr/local/lib
+                             /usr/lib
+                             /sw/lib
+                             /opt/local/lib
+                             /opt/csw/lib
+                             /opt/lib
+                             /usr/freeware/lib64)
+
+          find_library(UUID_LIBRARY_DEBUG
+                       NAMES uuidd
+                       HINTS ${UUID_DIR}/lib
+                             $ENV{UUID_DIR}/lib
+                             $ENV{UUID_DIR}
+                             ${DELTA3D_EXT_DIR}/lib
+                             $ENV{DELTA_ROOT}/ext/lib
+                             $ENV{DELTA_ROOT}
+                             $ENV{OSG_ROOT}/lib
+                       PATHS ~/Library/Frameworks
+                             /Library/Frameworks
+                             /usr/local/lib
+                             /usr/lib
+                             /sw/lib
+                             /opt/local/lib
+                             /opt/csw/lib
+                             /opt/lib
+                             /usr/freeware/lib64)
+
+          # BSD-derived systems and Apple ship libc UUID support; the old `BSD`
+          # variable was never defined, so the relaxation silently never applied.
+          if(NOT UUID_LIBRARY AND
+             (CMAKE_SYSTEM_NAME MATCHES "FreeBSD|OpenBSD|NetBSD|DragonFly" OR APPLE))
+            set(UUID_LIBRARY "")
+          endif()
+
+          set(UUID_INCLUDE_DIRS ${UUID_INCLUDE_DIR})
+          set(UUID_LIBRARIES ${UUID_LIBRARY})
+
+          if(UUID_INCLUDE_DIRS)
+            if((CMAKE_SYSTEM_NAME MATCHES "FreeBSD|OpenBSD|NetBSD|DragonFly" OR APPLE)
+               OR UUID_LIBRARIES)
+              set(UUID_FOUND TRUE)
+            endif()
+          endif()
+
+          if(UUID_FOUND)
+            if(NOT UUID_FIND_QUIETLY)
+              message(STATUS "Found UUID: ${UUID_LIBRARIES}")
+            endif()
+          endif()
+          mark_as_advanced(UUID_INCLUDE_DIRS UUID_LIBRARIES)
+        endif()
+        if(UUID_FOUND)
+          add_library(UUID_lib INTERFACE IMPORTED)
+          set_target_properties(UUID_lib
+                                PROPERTIES INTERFACE_INCLUDE_DIRECTORIES
+                                           "${UUID_INCLUDE_DIRS}"
+                                           INTERFACE_LINK_LIBRARIES
+                                           "${UUID_LIBRARIES}")
+        else()
+          set(UUID_LIBRARIES)
+          set(UUID_INCLUDE_DIRS)
+          message(FATAL_ERROR "Could not find UUID")
+        endif()
         target_link_libraries(${PROJECT_NAME} PRIVATE UUID_lib)
 
-        try_compile(normal_uuid ${CMAKE_BINARY_DIR}/cmaketest
-            ${PROJECT_SOURCE_DIR}/cmake/tests/normal_uuid_lib_test.cc
-            LINK_LIBRARIES UUID_lib
-            OUTPUT_VARIABLE NORMAL_UUID_COMPILE_OUTPUT)
-        try_compile(ossp_uuid ${CMAKE_BINARY_DIR}/cmaketest
-            ${PROJECT_SOURCE_DIR}/cmake/tests/ossp_uuid_lib_test.cc
-            LINK_LIBRARIES UUID_lib
-            OUTPUT_VARIABLE OSSP_UUID_COMPILE_OUTPUT)
+        include(CheckCXXSourceCompiles)
+        set(_drogon_saved_required_libraries "${CMAKE_REQUIRED_LIBRARIES}")
+        set(CMAKE_REQUIRED_LIBRARIES UUID_lib)
+        # Formerly cmake/tests/normal_uuid_lib_test.cc
+        check_cxx_source_compiles([=[
+#include <uuid.h>
+int main()
+{
+    uuid_t uu;
+    uuid_generate(uu);
+    return 0;
+}
+]=] normal_uuid)
+        # Formerly cmake/tests/ossp_uuid_lib_test.cc
+        check_cxx_source_compiles([=[
+#include <uuid.h>
+int main()
+{
+    uuid_t *uuid;
+    uuid_create(&uuid);
+    uuid_make(uuid, UUID_MAKE_V1);
+    return 0;
+}
+]=] ossp_uuid)
+        set(CMAKE_REQUIRED_LIBRARIES "${_drogon_saved_required_libraries}")
+        unset(_drogon_saved_required_libraries)
         if (normal_uuid)
             add_definitions(-DUSE_OSSP_UUID=0)
         elseif (ossp_uuid)
             add_definitions(-DUSE_OSSP_UUID=1)
         else ()
-            message(FATAL_ERROR "uuid lib error:\n${NORMAL_UUID_COMPILE_OUTPUT}\n${OSSP_UUID_COMPILE_OUTPUT}")
+            message(FATAL_ERROR "uuid lib error: neither the normal nor the OSSP uuid API could be linked; see CMakeError.log")
         endif ()
     endif ()
 endif (NOT ${CMAKE_SYSTEM_NAME} STREQUAL "FreeBSD"
@@ -1009,7 +1459,46 @@ endif (NOT ${CMAKE_SYSTEM_NAME} STREQUAL "FreeBSD"
     AND NOT WIN32)
 
 if (BUILD_BROTLI)
-    find_package(Brotli)
+    # ---- FindBrotli (formerly cmake_modules/FindBrotli.cmake) ----
+    if(APPLE)
+        execute_process(
+            COMMAND brew --prefix brotli
+            OUTPUT_VARIABLE HOMEBREW_BROTLI_PREFIX
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+        )
+        if(HOMEBREW_BROTLI_PREFIX)
+            list(APPEND CMAKE_PREFIX_PATH ${HOMEBREW_BROTLI_PREFIX})
+        endif()
+    endif()
+
+    find_path(BROTLI_INCLUDE_DIR "brotli/decode.h")
+
+    find_library(BROTLICOMMON_LIBRARY NAMES brotlicommon brotlicommon-static)
+    find_library(BROTLIDEC_LIBRARY NAMES brotlidec brotlidec-static)
+    find_library(BROTLIENC_LIBRARY NAMES brotlienc brotlienc-static)
+
+    find_package_handle_standard_args(Brotli
+                                      REQUIRED_VARS
+                                      BROTLIDEC_LIBRARY
+                                      BROTLIENC_LIBRARY
+                                      BROTLICOMMON_LIBRARY
+                                      BROTLI_INCLUDE_DIR
+                                      FAIL_MESSAGE
+                                      "Could NOT find BROTLI")
+
+    set(BROTLI_INCLUDE_DIRS ${BROTLI_INCLUDE_DIR})
+    set(BROTLI_LIBRARIES ${BROTLIDEC_LIBRARY}
+                         ${BROTLIENC_LIBRARY} ${BROTLICOMMON_LIBRARY})
+
+    if(Brotli_FOUND)
+      add_library(Brotli_lib INTERFACE IMPORTED)
+      set_target_properties(Brotli_lib
+                            PROPERTIES INTERFACE_INCLUDE_DIRECTORIES
+                                       "${BROTLI_INCLUDE_DIRS}"
+                                       INTERFACE_LINK_LIBRARIES
+                                       "${BROTLI_LIBRARIES}")
+    endif()
     if (Brotli_FOUND)
         message(STATUS "Brotli found")
         add_definitions(-DUSE_BROTLI)
@@ -1018,7 +1507,43 @@ if (BUILD_BROTLI)
 endif (BUILD_BROTLI)
 
 if (BUILD_ZSTD)
-    find_package(ZSTD)
+    # ---- FindZSTD (formerly cmake_modules/FindZSTD.cmake) ----
+    if(APPLE)
+        execute_process(
+            COMMAND brew --prefix zstd
+            OUTPUT_VARIABLE HOMEBREW_ZSTD_PREFIX
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+        )
+        if(HOMEBREW_ZSTD_PREFIX)
+            list(APPEND CMAKE_PREFIX_PATH ${HOMEBREW_ZSTD_PREFIX})
+        endif()
+    endif()
+
+    find_path(ZSTD_INCLUDE_DIR "zstd.h")
+
+    find_library(ZSTD_LIBRARY NAMES zstd zstd_static libzstd libzstd_static)
+
+    find_package_handle_standard_args(ZSTD
+                                      REQUIRED_VARS
+                                      ZSTD_LIBRARY
+                                      ZSTD_INCLUDE_DIR
+                                      FAIL_MESSAGE
+                                      "Could NOT find ZSTD")
+
+    set(ZSTD_INCLUDE_DIRS ${ZSTD_INCLUDE_DIR})
+    set(ZSTD_LIBRARIES ${ZSTD_LIBRARY})
+
+    if(ZSTD_FOUND AND NOT TARGET ZSTD_lib)
+      add_library(ZSTD_lib INTERFACE IMPORTED)
+      set_target_properties(ZSTD_lib
+                            PROPERTIES INTERFACE_INCLUDE_DIRECTORIES
+                                       "${ZSTD_INCLUDE_DIRS}"
+                                       INTERFACE_LINK_LIBRARIES
+                                       "${ZSTD_LIBRARIES}")
+    endif()
+
+    mark_as_advanced(ZSTD_INCLUDE_DIR ZSTD_LIBRARY)
     if (ZSTD_FOUND)
         message(STATUS "Zstd found")
         add_definitions(-DUSE_ZSTD)
@@ -1142,17 +1667,17 @@ set(private_headers
     lib/src/SharedLibManager.h)
 if(DROGON_BUILD_HTTP_NOSQL)
     set(DROGON_SOURCES ${DROGON_SOURCES}
-        nosql_lib/clickhouse/src/ClickHouseClientImpl.cc
-        nosql_lib/elasticsearch/src/ElasticsearchClientImpl.cc
-        nosql_lib/meilisearch/src/MeilisearchClientImpl.cc
-        nosql_lib/qdrant/src/QdrantClientImpl.cc
-        nosql_lib/milvus/src/MilvusClientImpl.cc)
+        lib/orm_lib/nosql_lib/clickhouse/src/ClickHouseClientImpl.cc
+        lib/orm_lib/nosql_lib/elasticsearch/src/ElasticsearchClientImpl.cc
+        lib/orm_lib/nosql_lib/meilisearch/src/MeilisearchClientImpl.cc
+        lib/orm_lib/nosql_lib/qdrant/src/QdrantClientImpl.cc
+        lib/orm_lib/nosql_lib/milvus/src/MilvusClientImpl.cc)
     set(private_headers ${private_headers}
-        nosql_lib/clickhouse/src/ClickHouseClientImpl.h
-        nosql_lib/elasticsearch/src/ElasticsearchClientImpl.h
-        nosql_lib/meilisearch/src/MeilisearchClientImpl.h
-        nosql_lib/qdrant/src/QdrantClientImpl.h
-        nosql_lib/milvus/src/MilvusClientImpl.h)
+        lib/orm_lib/nosql_lib/clickhouse/src/ClickHouseClientImpl.h
+        lib/orm_lib/nosql_lib/elasticsearch/src/ElasticsearchClientImpl.h
+        lib/orm_lib/nosql_lib/meilisearch/src/MeilisearchClientImpl.h
+        lib/orm_lib/nosql_lib/qdrant/src/QdrantClientImpl.h
+        lib/orm_lib/nosql_lib/milvus/src/MilvusClientImpl.h)
 endif()
 if(DROGON_BUILD_MCP)
     set(DROGON_SOURCES ${DROGON_SOURCES}
@@ -1247,45 +1772,200 @@ if(EXISTS ${PROJECT_SOURCE_DIR}/lib/src/wasm/WasmRuntime.cc)
 endif()
 
 if (BUILD_POSTGRESQL)
-    find_package(pg)
+    # ---- Findpg (formerly cmake_modules/Findpg.cmake) ----
+    if(APPLE)
+        execute_process(
+            COMMAND brew --prefix libpq
+            OUTPUT_VARIABLE HOMEBREW_PG_PREFIX
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+        )
+        if(HOMEBREW_PG_PREFIX)
+            list(APPEND CMAKE_PREFIX_PATH ${HOMEBREW_PG_PREFIX})
+        endif()
+    endif()
+
+    find_package(PostgreSQL)
+    if(PostgreSQL_FOUND)
+      set(PG_LIBRARIES ${PostgreSQL_LIBRARIES})
+      set(PG_INCLUDE_DIRS ${PostgreSQL_INCLUDE_DIRS})
+      message(STATUS "pg inc: " ${PostgreSQL_INCLUDE_DIRS})
+      add_library(pg_lib INTERFACE IMPORTED)
+      set_target_properties(pg_lib
+                            PROPERTIES INTERFACE_INCLUDE_DIRECTORIES
+                                       "${PostgreSQL_INCLUDE_DIRS}"
+                                       INTERFACE_LINK_LIBRARIES
+                                       "${PostgreSQL_LIBRARIES}")
+      mark_as_advanced(PG_INCLUDE_DIRS PG_LIBRARIES)
+    endif()
+    find_package_handle_standard_args(pg
+                                      DEFAULT_MSG
+                                      PG_LIBRARIES
+                                      PG_INCLUDE_DIRS)
     if (pg_FOUND)
         message(STATUS "libpq inc path:" ${PG_INCLUDE_DIRS})
         message(STATUS "libpq lib:" ${PG_LIBRARIES})
         target_link_libraries(${PROJECT_NAME} PRIVATE pg_lib)
         set(DROGON_SOURCES
             ${DROGON_SOURCES}
-            orm_lib/src/postgresql_impl/PostgreSQLResultImpl.cc
-            orm_lib/src/postgresql_impl/PgListener.cc)
+            lib/orm_lib/src/postgresql_impl/PostgreSQLResultImpl.cc
+            lib/orm_lib/src/postgresql_impl/PgListener.cc)
         set(private_headers
             ${private_headers}
-            orm_lib/src/postgresql_impl/PostgreSQLResultImpl.h
-            orm_lib/src/postgresql_impl/PgListener.h)
+            lib/orm_lib/src/postgresql_impl/PostgreSQLResultImpl.h
+            lib/orm_lib/src/postgresql_impl/PgListener.h)
         if (LIBPQ_BATCH_MODE)
-            try_compile(libpq_supports_batch ${CMAKE_BINARY_DIR}/cmaketest
-                ${PROJECT_SOURCE_DIR}/cmake/tests/test_libpq_batch_mode.cc
-                LINK_LIBRARIES ${PostgreSQL_LIBRARIES}
-                CMAKE_FLAGS "-DINCLUDE_DIRECTORIES=${PostgreSQL_INCLUDE_DIR}")
+            include(CheckCXXSourceCompiles)
+            set(_drogon_saved_required_libraries "${CMAKE_REQUIRED_LIBRARIES}")
+            set(_drogon_saved_required_includes "${CMAKE_REQUIRED_INCLUDES}")
+            set(CMAKE_REQUIRED_LIBRARIES ${PostgreSQL_LIBRARIES})
+            set(CMAKE_REQUIRED_INCLUDES ${PostgreSQL_INCLUDE_DIR})
+            # Formerly cmake/tests/test_libpq_batch_mode.cc
+            check_cxx_source_compiles([=[
+#include <libpq-fe.h>
+
+int main()
+{
+    PQenterPipelineMode(NULL);
+    PQexitPipelineMode(NULL);
+    PQpipelineSync(NULL);
+    PQpipelineStatus(NULL);
+}
+]=] libpq_supports_batch)
+            set(CMAKE_REQUIRED_LIBRARIES "${_drogon_saved_required_libraries}")
+            set(CMAKE_REQUIRED_INCLUDES "${_drogon_saved_required_includes}")
+            unset(_drogon_saved_required_libraries)
+            unset(_drogon_saved_required_includes)
         endif (LIBPQ_BATCH_MODE)
         if (libpq_supports_batch)
             message(STATUS "The libpq supports batch mode")
             option(LIBPQ_SUPPORTS_BATCH_MODE "libpq batch mode" ON)
             set(DROGON_SOURCES
                 ${DROGON_SOURCES}
-                orm_lib/src/postgresql_impl/PgBatchConnection.cc)
+                lib/orm_lib/src/postgresql_impl/PgBatchConnection.cc)
         else (libpq_supports_batch)
             option(LIBPQ_SUPPORTS_BATCH_MODE "libpq batch mode" OFF)
             set(DROGON_SOURCES
                 ${DROGON_SOURCES}
-                orm_lib/src/postgresql_impl/PgConnection.cc)
+                lib/orm_lib/src/postgresql_impl/PgConnection.cc)
             set(private_headers
                 ${private_headers}
-                orm_lib/src/postgresql_impl/PgConnection.h)
+                lib/orm_lib/src/postgresql_impl/PgConnection.h)
         endif (libpq_supports_batch)
     endif (pg_FOUND)
 endif (BUILD_POSTGRESQL)
 
 if (BUILD_MYSQL)
-    find_package(MySQL QUIET)
+    # ---- FindMySQL (formerly cmake_modules/FindMySQL.cmake) ----
+    find_path(MARIADB_INCLUDE_DIRS
+              NAMES mysql.h
+              PATH_SUFFIXES mariadb
+              PATHS /usr/include/mysql
+                    /usr/local/include/mysql
+                    /usr/include/mariadb
+                    /usr/local/include/mariadb
+                    /opt/mysql/mysql/include
+                    /opt/mysql/mysql/include/mysql
+                    /opt/mysql/include
+                    /opt/local/include/mysql5
+                    /usr/local/mysql/include
+                    /usr/local/mysql/include/mysql
+                    /usr/local/mariadb/include
+                    /usr/local/mariadb/include/mariadb
+                    /opt/rh/rh-mariadb105/root/usr/include
+                    /opt/rh/rh-mariadb105/root/usr/include/mysql
+                    $ENV{ProgramFiles}/MySQL/*/include
+                    $ENV{SystemDrive}/MySQL/*/include)
+
+    find_path(MYSQL_INCLUDE_DIRS
+              NAMES mysql.h
+              PATH_SUFFIXES mysql
+              PATHS /usr/include/mysql
+                    /usr/local/include/mysql
+                    /usr/include/mariadb
+                    /usr/local/include/mariadb
+                    /opt/mysql/mysql/include
+                    /opt/mysql/mysql/include/mysql
+                    /opt/mysql/include
+                    /opt/local/include/mysql5
+                    /usr/local/mysql/include
+                    /usr/local/mysql/include/mysql
+                    /usr/local/mariadb/include
+                    /usr/local/mariadb/include/mariadb
+                    /opt/rh/rh-mariadb105/root/usr/include
+                    /opt/rh/rh-mariadb105/root/usr/include/mysql
+                    $ENV{ProgramFiles}/MySQL/*/include
+                    $ENV{SystemDrive}/MySQL/*/include)
+
+    if(EXISTS "${MARIADB_INCLUDE_DIRS}/mysql.h")
+      set(MYSQL_INCLUDE_DIRS ${MARIADB_INCLUDE_DIRS})
+    elseif(EXISTS "${MYSQL_INCLUDE_DIRS}/mysql.h")
+
+    elseif(EXISTS "${MYSQL_INCLUDE_DIRS}/mysql/mysql.h")
+      set(MYSQL_INCLUDE_DIRS ${MYSQL_INCLUDE_DIRS}/mysql)
+    endif()
+    if(WIN32)
+      if(CMAKE_BUILD_TYPE STREQUAL Debug)
+        set(libsuffixDist debug)
+        set(libsuffixBuild Debug)
+      else(CMAKE_BUILD_TYPE STREQUAL Debug)
+        set(libsuffixDist opt)
+        set(libsuffixBuild Release)
+        add_definitions(-DDBUG_OFF)
+      endif(CMAKE_BUILD_TYPE STREQUAL Debug)
+
+      find_library(MYSQL_LIBRARIES
+                   NAMES mariadbclient
+                   PATHS $ENV{MYSQL_DIR}/lib/${libsuffixDist}
+                         $ENV{MYSQL_DIR}/libmysql
+                         $ENV{MYSQL_DIR}/libmysql/${libsuffixBuild}
+                         $ENV{MYSQL_DIR}/client/${libsuffixBuild}
+                         $ENV{MYSQL_DIR}/libmysql/${libsuffixBuild}
+                         $ENV{ProgramFiles}/MySQL/*/lib/${libsuffixDist}
+                         $ENV{SystemDrive}/MySQL/*/lib/${libsuffixDist})
+    else(WIN32)
+      find_library(MYSQL_LIBRARIES
+                   NAMES mysqlclient_r mariadbclient mariadb
+                   PATHS /usr/lib/mysql
+                         /usr/lib/mariadb
+                         /usr/local/lib/mysql
+                         /usr/local/lib/mariadb
+                         /usr/local/mysql/lib
+                         /usr/local/mysql/lib/mysql
+                         /opt/local/mysql5/lib
+                         /opt/local/lib/mysql5/mysql
+                         /opt/mysql/mysql/lib/mysql
+                         /opt/mysql/lib/mysql
+                         /opt/rh/rh-mariadb105/root/usr/lib64)
+    endif(WIN32)
+
+    if(MYSQL_INCLUDE_DIRS AND MYSQL_LIBRARIES)
+      message(STATUS "MySQL Include dir: ${MYSQL_INCLUDE_DIRS}")
+      message(STATUS "MySQL client libraries: ${MYSQL_LIBRARIES}")
+    endif(MYSQL_INCLUDE_DIRS AND MYSQL_LIBRARIES)
+
+    find_package_handle_standard_args(MySQL
+                                      DEFAULT_MSG
+                                      MYSQL_LIBRARIES
+                                      MYSQL_INCLUDE_DIRS)
+    if(MySQL_FOUND)
+      add_library(MySQL_lib UNKNOWN IMPORTED)
+      set_target_properties(MySQL_lib PROPERTIES
+      INTERFACE_INCLUDE_DIRECTORIES "${MYSQL_INCLUDE_DIRS}"
+      IMPORTED_LOCATION "${MYSQL_LIBRARIES}")
+      find_package(OpenSSL QUIET)
+      if(OpenSSL_FOUND)
+        target_link_libraries(MySQL_lib INTERFACE $<LINK_ONLY:OpenSSL::SSL> $<LINK_ONLY:OpenSSL::Crypto>)
+        message(STATUS "mysql: OpenSSL found!")
+      else()
+        message(STATUS "mysql: OpenSSL missing!")
+      endif()
+    else(MySQL_FOUND)
+      set(MYSQL_LIBRARIES)
+      set(MYSQL_INCLUDE_DIRS)
+    endif(MySQL_FOUND)
+
+    mark_as_advanced(MYSQL_INCLUDE_DIRS MYSQL_LIBRARIES)
     find_package(unofficial-libmariadb QUIET)
     if (MySQL_FOUND)
         target_link_libraries(${PROJECT_NAME} PRIVATE MySQL_lib)
@@ -1315,19 +1995,49 @@ if (BUILD_MYSQL)
 
         set(DROGON_SOURCES
             ${DROGON_SOURCES}
-            orm_lib/src/mysql_impl/MysqlConnection.cc
-            orm_lib/src/mysql_impl/MysqlResultImpl.cc)
+            lib/orm_lib/src/mysql_impl/MysqlConnection.cc
+            lib/orm_lib/src/mysql_impl/MysqlResultImpl.cc)
         set(private_headers
             ${private_headers}
-            orm_lib/src/mysql_impl/MysqlConnection.h
-            orm_lib/src/mysql_impl/MysqlResultImpl.h)
+            lib/orm_lib/src/mysql_impl/MysqlConnection.h
+            lib/orm_lib/src/mysql_impl/MysqlResultImpl.h)
     else (DROGON_FOUND_MYSQL)
         message(STATUS "MySql was not found.")
     endif (DROGON_FOUND_MYSQL)
 endif (BUILD_MYSQL)
 
 if (BUILD_SQLITE)
-    find_package(SQLite3 QUIET)
+    # ---- FindSQLite3 (formerly cmake_modules/FindSQLite3.cmake) ----
+    if(APPLE)
+        execute_process(
+            COMMAND brew --prefix sqlite3
+            OUTPUT_VARIABLE HOMEBREW_SQLITE3_PREFIX
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+        )
+        if(HOMEBREW_SQLITE3_PREFIX)
+            list(APPEND CMAKE_PREFIX_PATH ${HOMEBREW_SQLITE3_PREFIX})
+        endif()
+    endif()
+    find_path(SQLITE3_INCLUDE_DIRS NAMES sqlite3.h)
+    find_library(SQLITE3_LIBRARIES NAMES sqlite3)
+    find_package_handle_standard_args(SQLite3
+                                      DEFAULT_MSG
+                                      SQLITE3_LIBRARIES
+                                      SQLITE3_INCLUDE_DIRS)
+    if(SQLite3_FOUND AND NOT TARGET SQLite3_lib)
+      add_library(SQLite3_lib INTERFACE IMPORTED)
+      set_target_properties(SQLite3_lib
+                            PROPERTIES INTERFACE_INCLUDE_DIRECTORIES
+                                       "${SQLITE3_INCLUDE_DIRS}"
+                                       INTERFACE_LINK_LIBRARIES
+                                       "${SQLITE3_LIBRARIES}")
+    elseif(NOT SQLite3_FOUND)
+      set(SQLITE3_LIBRARIES)
+      set(SQLITE3_INCLUDE_DIRS)
+    endif()
+
+    mark_as_advanced(SQLITE3_INCLUDE_DIRS SQLITE3_LIBRARIES)
     find_package(unofficial-sqlite3 QUIET)
     if (SQLite3_FOUND)
         target_link_libraries(${PROJECT_NAME} PRIVATE SQLite3_lib)
@@ -1341,12 +2051,12 @@ if (BUILD_SQLITE)
         message(STATUS "Ok! We find sqlite3!")
         set(DROGON_SOURCES
             ${DROGON_SOURCES}
-            orm_lib/src/sqlite3_impl/Sqlite3Connection.cc
-            orm_lib/src/sqlite3_impl/Sqlite3ResultImpl.cc)
+            lib/orm_lib/src/sqlite3_impl/Sqlite3Connection.cc
+            lib/orm_lib/src/sqlite3_impl/Sqlite3ResultImpl.cc)
         set(private_headers
             ${private_headers}
-            orm_lib/src/sqlite3_impl/Sqlite3Connection.h
-            orm_lib/src/sqlite3_impl/Sqlite3ResultImpl.h)
+            lib/orm_lib/src/sqlite3_impl/Sqlite3Connection.h
+            lib/orm_lib/src/sqlite3_impl/Sqlite3ResultImpl.h)
     else (DROGON_FOUND_SQLite3)
         message(STATUS "sqlite3 was not found.")
     endif (DROGON_FOUND_SQLite3)
@@ -1362,40 +2072,89 @@ if (BUILD_ORACLE OR BUILD_MSSQL)
         target_link_libraries(${PROJECT_NAME} PRIVATE ${ODBC_LIBRARY})
         set(DROGON_SOURCES
             ${DROGON_SOURCES}
-            orm_lib/src/odbc_impl/OdbcConnection.cc
-            orm_lib/src/odbc_impl/OdbcResultImpl.cc)
+            lib/orm_lib/src/odbc_impl/OdbcConnection.cc
+            lib/orm_lib/src/odbc_impl/OdbcResultImpl.cc)
         set(private_headers
             ${private_headers}
-            orm_lib/src/odbc_impl/OdbcConnection.h
-            orm_lib/src/odbc_impl/OdbcResultImpl.h)
+            lib/orm_lib/src/odbc_impl/OdbcConnection.h
+            lib/orm_lib/src/odbc_impl/OdbcResultImpl.h)
     else ()
         message(STATUS "ODBC was not found, Oracle/MSSQL support disabled.")
     endif ()
 endif ()
 
 if (BUILD_REDIS)
-    find_package(Hiredis)
+    # ---- FindHiredis (formerly cmake_modules/FindHiredis.cmake) ----
+    if(APPLE)
+        execute_process(
+            COMMAND brew --prefix hiredis
+            OUTPUT_VARIABLE HOMEBREW_HIREDIS_PREFIX
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+        )
+        if(HOMEBREW_HIREDIS_PREFIX)
+            list(APPEND CMAKE_PREFIX_PATH ${HOMEBREW_HIREDIS_PREFIX})
+        endif()
+    endif()
+
+    if (HIREDIS_INCLUDE_DIRS AND HIREDIS_LIBRARIES)
+        set(HIREDIS_FIND_QUIETLY TRUE)
+        set(Hiredis_FOUND TRUE)
+    else ()
+        find_path(
+                HIREDIS_INCLUDE_DIR
+                NAMES hiredis/hiredis.h
+                HINTS ${HIREDIS_ROOT_DIR}
+                PATH_SUFFIXES include)
+
+        find_library(
+                HIREDIS_LIBRARY
+                NAMES hiredis
+                HINTS ${HIREDIS_ROOT_DIR}
+                PATH_SUFFIXES ${CMAKE_INSTALL_LIBDIR})
+
+        set(HIREDIS_INCLUDE_DIRS ${HIREDIS_INCLUDE_DIR})
+        set(HIREDIS_LIBRARIES ${HIREDIS_LIBRARY})
+
+        find_package_handle_standard_args(
+                Hiredis DEFAULT_MSG HIREDIS_LIBRARY HIREDIS_INCLUDE_DIR)
+
+        mark_as_advanced(HIREDIS_LIBRARY HIREDIS_INCLUDE_DIR)
+    endif ()
+
+    if(Hiredis_FOUND)
+        add_library(Hiredis_lib INTERFACE IMPORTED)
+        set_target_properties(Hiredis_lib
+                PROPERTIES INTERFACE_INCLUDE_DIRECTORIES
+                "${HIREDIS_INCLUDE_DIRS}"
+                INTERFACE_LINK_LIBRARIES
+                "${HIREDIS_LIBRARIES}")
+    endif()
+
+    if(Hiredis_FOUND AND WIN32 AND MINGW)
+        target_link_libraries(Hiredis_lib INTERFACE ws2_32 secur32 crypt32 bcrypt zstd curl shlwapi)
+    endif()
     if (Hiredis_FOUND)
         add_definitions(-DUSE_REDIS)
         target_link_libraries(${PROJECT_NAME} PRIVATE Hiredis_lib)
         set(DROGON_SOURCES
             ${DROGON_SOURCES}
-            nosql_lib/redis/src/RedisClientImpl.cc
-            nosql_lib/redis/src/RedisClientLockFree.cc
-            nosql_lib/redis/src/RedisClientManager.cc
-            nosql_lib/redis/src/RedisConnection.cc
-            nosql_lib/redis/src/RedisResult.cc
-            nosql_lib/redis/src/RedisTransactionImpl.cc
-            nosql_lib/redis/src/SubscribeContext.cc
-            nosql_lib/redis/src/RedisSubscriberImpl.cc)
+            lib/orm_lib/nosql_lib/redis/src/RedisClientImpl.cc
+            lib/orm_lib/nosql_lib/redis/src/RedisClientLockFree.cc
+            lib/orm_lib/nosql_lib/redis/src/RedisClientManager.cc
+            lib/orm_lib/nosql_lib/redis/src/RedisConnection.cc
+            lib/orm_lib/nosql_lib/redis/src/RedisResult.cc
+            lib/orm_lib/nosql_lib/redis/src/RedisTransactionImpl.cc
+            lib/orm_lib/nosql_lib/redis/src/SubscribeContext.cc
+            lib/orm_lib/nosql_lib/redis/src/RedisSubscriberImpl.cc)
         set(private_headers
             ${private_headers}
-            nosql_lib/redis/src/RedisClientImpl.h
-            nosql_lib/redis/src/RedisClientLockFree.h
-            nosql_lib/redis/src/RedisConnection.h
-            nosql_lib/redis/src/RedisTransactionImpl.h
-            nosql_lib/redis/src/SubscribeContext.h
-            nosql_lib/redis/src/RedisSubscriberImpl.h)
+            lib/orm_lib/nosql_lib/redis/src/RedisClientImpl.h
+            lib/orm_lib/nosql_lib/redis/src/RedisClientLockFree.h
+            lib/orm_lib/nosql_lib/redis/src/RedisConnection.h
+            lib/orm_lib/nosql_lib/redis/src/RedisTransactionImpl.h
+            lib/orm_lib/nosql_lib/redis/src/SubscribeContext.h
+            lib/orm_lib/nosql_lib/redis/src/RedisSubscriberImpl.h)
 
     endif (Hiredis_FOUND)
 endif (BUILD_REDIS)
@@ -1411,14 +2170,14 @@ if (BUILD_MONGO)
         target_link_libraries(${PROJECT_NAME} PRIVATE PkgConfig::MONGOC)
         set(DROGON_SOURCES
             ${DROGON_SOURCES}
-            nosql_lib/mongodb/src/MongoClientImpl.cc)
+            lib/orm_lib/nosql_lib/mongodb/src/MongoClientImpl.cc)
         set(private_headers
             ${private_headers}
-            nosql_lib/mongodb/src/MongoClientImpl.h)
+            lib/orm_lib/nosql_lib/mongodb/src/MongoClientImpl.h)
     else ()
         set(DROGON_SOURCES
             ${DROGON_SOURCES}
-            nosql_lib/mongodb/src/MongoClientSkipped.cc)
+            lib/orm_lib/nosql_lib/mongodb/src/MongoClientSkipped.cc)
     endif ()
 endif (BUILD_MONGO)
 
@@ -1433,17 +2192,17 @@ if (BUILD_KAFKA)
         target_link_libraries(${PROJECT_NAME} PRIVATE PkgConfig::RDKAFKA)
         set(DROGON_SOURCES
             ${DROGON_SOURCES}
-            nosql_lib/kafka/src/KafkaProducerImpl.cc
-            nosql_lib/kafka/src/KafkaConsumerImpl.cc)
+            lib/orm_lib/nosql_lib/kafka/src/KafkaProducerImpl.cc
+            lib/orm_lib/nosql_lib/kafka/src/KafkaConsumerImpl.cc)
         set(private_headers
             ${private_headers}
-            nosql_lib/kafka/src/KafkaProducerImpl.h
-            nosql_lib/kafka/src/KafkaConsumerImpl.h
-            nosql_lib/kafka/src/KafkaImplCommon.h)
+            lib/orm_lib/nosql_lib/kafka/src/KafkaProducerImpl.h
+            lib/orm_lib/nosql_lib/kafka/src/KafkaConsumerImpl.h
+            lib/orm_lib/nosql_lib/kafka/src/KafkaImplCommon.h)
     else ()
         set(DROGON_SOURCES
             ${DROGON_SOURCES}
-            nosql_lib/kafka/src/KafkaSkipped.cc)
+            lib/orm_lib/nosql_lib/kafka/src/KafkaSkipped.cc)
     endif ()
 endif (BUILD_KAFKA)
 
@@ -1458,17 +2217,17 @@ if (BUILD_RABBITMQ)
         target_link_libraries(${PROJECT_NAME} PRIVATE PkgConfig::RABBITMQ)
         set(DROGON_SOURCES
             ${DROGON_SOURCES}
-            nosql_lib/rabbitmq/src/RabbitProducerImpl.cc
-            nosql_lib/rabbitmq/src/RabbitConsumerImpl.cc)
+            lib/orm_lib/nosql_lib/rabbitmq/src/RabbitProducerImpl.cc
+            lib/orm_lib/nosql_lib/rabbitmq/src/RabbitConsumerImpl.cc)
         set(private_headers
             ${private_headers}
-            nosql_lib/rabbitmq/src/RabbitProducerImpl.h
-            nosql_lib/rabbitmq/src/RabbitConsumerImpl.h
-            nosql_lib/rabbitmq/src/RabbitImplCommon.h)
+            lib/orm_lib/nosql_lib/rabbitmq/src/RabbitProducerImpl.h
+            lib/orm_lib/nosql_lib/rabbitmq/src/RabbitConsumerImpl.h
+            lib/orm_lib/nosql_lib/rabbitmq/src/RabbitImplCommon.h)
     else ()
         set(DROGON_SOURCES
             ${DROGON_SOURCES}
-            nosql_lib/rabbitmq/src/RabbitSkipped.cc)
+            lib/orm_lib/nosql_lib/rabbitmq/src/RabbitSkipped.cc)
     endif ()
 endif (BUILD_RABBITMQ)
 
@@ -1496,22 +2255,22 @@ if (DROGON_BUILD_GRPC AND GRPCPP_FOUND AND PROTOBUF_FOUND)
     add_definitions(-DUSE_GRPC)
     target_include_directories(
         ${PROJECT_NAME}
-        PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/grpc_lib/inc>)
+        PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib/grpc_lib/inc>)
     target_link_libraries(${PROJECT_NAME} PUBLIC PkgConfig::GRPCPP
                                                  PkgConfig::PROTOBUF)
-    set(DROGON_SOURCES ${DROGON_SOURCES} grpc_lib/src/GrpcClientImpl.cc)
-    set(DROGON_SOURCES ${DROGON_SOURCES} grpc_lib/src/GrpcServer.cc)
-    set(private_headers ${private_headers} grpc_lib/src/GrpcClientImpl.h)
+    set(DROGON_SOURCES ${DROGON_SOURCES} lib/grpc_lib/src/GrpcClientImpl.cc)
+    set(DROGON_SOURCES ${DROGON_SOURCES} lib/grpc_lib/src/GrpcServer.cc)
+    set(private_headers ${private_headers} lib/grpc_lib/src/GrpcClientImpl.h)
 else ()
     message(STATUS "gRPC support disabled (DROGON_BUILD_GRPC=OFF or libgrpc++/protobuf not found; skipped shim)")
-    set(DROGON_SOURCES ${DROGON_SOURCES} grpc_lib/src/GrpcClientSkipped.cc)
-    set(DROGON_SOURCES ${DROGON_SOURCES} grpc_lib/src/GrpcServerSkipped.cc)
+    set(DROGON_SOURCES ${DROGON_SOURCES} lib/grpc_lib/src/GrpcClientSkipped.cc)
+    set(DROGON_SOURCES ${DROGON_SOURCES} lib/grpc_lib/src/GrpcServerSkipped.cc)
 endif ()
 set(GRPC_HEADERS
-    grpc_lib/inc/drogon/grpc/GrpcClient.h
-    grpc_lib/inc/drogon/grpc/GrpcResult.h
-    grpc_lib/inc/drogon/grpc/GrpcException.h
-    grpc_lib/inc/drogon/grpc/GrpcServer.h)
+    lib/grpc_lib/inc/drogon/grpc/GrpcClient.h
+    lib/grpc_lib/inc/drogon/grpc/GrpcResult.h
+    lib/grpc_lib/inc/drogon/grpc/GrpcException.h
+    lib/grpc_lib/inc/drogon/grpc/GrpcServer.h)
 install(FILES ${GRPC_HEADERS}
         DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/grpc)
 
@@ -1534,9 +2293,9 @@ if(NOT ARGON2_LIBRARY)
     message(FATAL_ERROR "libargon2 not found (install libargon2-dev)")
 endif()
 target_link_libraries(${PROJECT_NAME} PRIVATE OpenSSL::Crypto ${ARGON2_LIBRARY})
-add_library(drogon_jsonic STATIC ${PROJECT_SOURCE_DIR}/lib/third_party/jsonic/jsonic.cpp)
+add_library(drogon_jsonic STATIC ${PROJECT_SOURCE_DIR}/lib/jsonic/jsonic/jsonic.cpp)
 target_include_directories(drogon_jsonic
-                           PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib/third_party/jsonic>)
+                           PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib/jsonic/jsonic>)
 set_target_properties(drogon_jsonic PROPERTIES
                       CXX_STANDARD 17
                       CXX_STANDARD_REQUIRED ON
@@ -1604,7 +2363,18 @@ execute_process(COMMAND "git" rev-parse HEAD
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     OUTPUT_VARIABLE GIT_SHA1
     ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE)
-configure_file("${PROJECT_SOURCE_DIR}/cmake/templates/version.h.in"
+# version.h template (formerly cmake/templates/version.h.in), now inline.
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/lib/inc/drogon")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/lib/inc/drogon/version.h.in" [[
+#pragma once
+
+#define MAJOR @DROGON_MAJOR_VERSION@
+#define MINOR @DROGON_MINOR_VERSION@
+#define PATCH @DROGON_PATCH_VERSION@
+#define DROGON_VERSION "@DROGON_VERSION_STRING@"
+#define DROGON_VERSION_SHA1 "@GIT_SHA1@"
+]])
+configure_file("${CMAKE_CURRENT_BINARY_DIR}/lib/inc/drogon/version.h.in"
     "${CMAKE_CURRENT_BINARY_DIR}/lib/inc/drogon/version.h" @ONLY)
 
 if (BUILD_CTL)
@@ -1618,34 +2388,34 @@ if (BUILD_CTL)
         set(DROGON_CTL "$<TARGET_FILE:_drogon_ctl>")
     endif (CMAKE_CROSSCOMPILING)
     set(ctl_sources
-        drogon_ctl/cmd.cc
-        drogon_ctl/create.cc
-        drogon_ctl/create_client_sdk.cc
-        drogon_ctl/create_controller.cc
-        drogon_ctl/create_filter.cc
-        drogon_ctl/create_migration.cc
-        drogon_ctl/create_model.cc
-        drogon_ctl/create_plugin.cc
-        drogon_ctl/create_project.cc
-        drogon_ctl/create_view.cc
-        drogon_ctl/help.cc
-        drogon_ctl/install_plugin.cc
-        drogon_ctl/main.cc
-        drogon_ctl/migrate.cc
-        drogon_ctl/package_plugin.cc
-        drogon_ctl/press.cc
-        drogon_ctl/version.cc)
+        drogon/cmd.cc
+        drogon/create.cc
+        drogon/create_client_sdk.cc
+        drogon/create_controller.cc
+        drogon/create_filter.cc
+        drogon/create_migration.cc
+        drogon/create_model.cc
+        drogon/create_plugin.cc
+        drogon/create_project.cc
+        drogon/create_view.cc
+        drogon/help.cc
+        drogon/install_plugin.cc
+        drogon/main.cc
+        drogon/migrate.cc
+        drogon/package_plugin.cc
+        drogon/press.cc
+        drogon/version.cc)
     add_executable(_drogon_ctl
-                   drogon_ctl/main.cc
-                   drogon_ctl/cmd.cc
-                   drogon_ctl/create.cc
-                   drogon_ctl/create_view.cc)
+                   drogon/main.cc
+                   drogon/cmd.cc
+                   drogon/create.cc
+                   drogon/create_view.cc)
     target_link_libraries(_drogon_ctl ${PROJECT_NAME})
     target_compile_definitions(_drogon_ctl PRIVATE
         DEFAULT_SOURCE_EXTENSION=${DEFAULT_SOURCE_EXTENSION}
         DEFAULT_HEADER_EXTENSION=${DEFAULT_HEADER_EXTENSION}
         )
-    file(GLOB SCP_LIST ${PROJECT_SOURCE_DIR}/drogon_ctl/templates/*.csp)
+    file(GLOB SCP_LIST ${PROJECT_SOURCE_DIR}/drogon/templates/*.csp)
     foreach(cspFile ${SCP_LIST})
       message(STATUS "cspFile:" ${cspFile})
       get_filename_component(classname ${cspFile} NAME_WE)
@@ -1666,7 +2436,7 @@ if (BUILD_CTL)
         DEFAULT_HEADER_EXTENSION=${DEFAULT_HEADER_EXTENSION}
         )
     target_link_libraries(drogon_ctl PRIVATE ${PROJECT_NAME})
-    target_include_directories(drogon_ctl PRIVATE ${PROJECT_SOURCE_DIR}/drogon_ctl)
+    target_include_directories(drogon_ctl PRIVATE ${PROJECT_SOURCE_DIR}/drogon)
     add_dependencies(drogon_ctl _drogon_ctl)
     message(STATUS "bin:" ${INSTALL_BIN_DIR})
     install(TARGETS _drogon_ctl RUNTIME DESTINATION ${INSTALL_BIN_DIR})
@@ -1796,7 +2566,30 @@ if(DROGON_BUILD_EXAMPLES AND
 endif()
 
 if (COZ_PROFILING)
-    find_package(coz-profiler REQUIRED)
+    # ---- Findcoz-profiler (formerly cmake_modules/Findcoz-profiler.cmake) ----
+    find_path(COZ_INCLUDE_DIRS NAMES coz.h)
+
+    find_library(COZ_LIBRARIES NAMES coz PATH_SUFFIXES coz-profiler)
+
+    find_package_handle_standard_args(coz-profiler
+                                      DEFAULT_MSG
+                                      COZ_LIBRARIES
+                                      COZ_INCLUDE_DIRS)
+
+    if(coz-profiler_FOUND)
+      add_library(coz::coz INTERFACE IMPORTED)
+      set_target_properties(coz::coz
+                            PROPERTIES INTERFACE_INCLUDE_DIRECTORIES
+                                       ${COZ_INCLUDE_DIRS}
+                                       INTERFACE_LINK_LIBRARIES
+                                       ${COZ_LIBRARIES})
+    else(coz-profiler_FOUND)
+      set(COZ_LIBRARIES)
+      set(COZ_INCLUDE_DIRS)
+      message(FATAL_ERROR "Could NOT find coz-profiler (COZ_PROFILING is ON)")
+    endif(coz-profiler_FOUND)
+
+    mark_as_advanced(COZ_INCLUDE_DIRS COZ_LIBRARIES)
     target_compile_definitions(${PROJECT_NAME} PRIVATE COZ_PROFILING=1)
     target_include_directories(${PROJECT_NAME} PUBLIC ${COZ_INCLUDE_DIRS})
     target_link_libraries(${PROJECT_NAME} PRIVATE coz::coz)
@@ -1805,22 +2598,22 @@ endif (COZ_PROFILING)
 if (BUILD_ORM)
     set(DROGON_SOURCES
         ${DROGON_SOURCES}
-        orm_lib/src/ArrayParser.cc
-        orm_lib/src/Criteria.cc
-        orm_lib/src/DbClient.cc
-        orm_lib/src/DbClientImpl.cc
-        orm_lib/src/DbClientLockFree.cc
-        orm_lib/src/DbRouting.cc
-        orm_lib/src/QueryCache.cc
-        orm_lib/src/DbConnection.cc
-        orm_lib/src/DbListener.cc
-        orm_lib/src/Exception.cc
-        orm_lib/src/Field.cc
-        orm_lib/src/Result.cc
-        orm_lib/src/Row.cc
-        orm_lib/src/SqlBinder.cc
-        orm_lib/src/TransactionImpl.cc
-        orm_lib/src/RestfulController.cc)
+        lib/orm_lib/src/ArrayParser.cc
+        lib/orm_lib/src/Criteria.cc
+        lib/orm_lib/src/DbClient.cc
+        lib/orm_lib/src/DbClientImpl.cc
+        lib/orm_lib/src/DbClientLockFree.cc
+        lib/orm_lib/src/DbRouting.cc
+        lib/orm_lib/src/QueryCache.cc
+        lib/orm_lib/src/DbConnection.cc
+        lib/orm_lib/src/DbListener.cc
+        lib/orm_lib/src/Exception.cc
+        lib/orm_lib/src/Field.cc
+        lib/orm_lib/src/Result.cc
+        lib/orm_lib/src/Row.cc
+        lib/orm_lib/src/SqlBinder.cc
+        lib/orm_lib/src/TransactionImpl.cc
+        lib/orm_lib/src/RestfulController.cc)
 endif (BUILD_ORM)
 set(DROGON_HEADERS
     lib/inc/drogon/Attribute.h
@@ -1864,14 +2657,14 @@ set(DROGON_HEADERS
 set(private_headers
     ${private_headers}
     lib/src/DbClientManager.h
-    orm_lib/src/DbClientImpl.h
-    orm_lib/src/DbConnection.h
-    orm_lib/src/ResultImpl.h
-    orm_lib/src/TransactionImpl.h)
+    lib/orm_lib/src/DbClientImpl.h
+    lib/orm_lib/src/DbConnection.h
+    lib/orm_lib/src/ResultImpl.h
+    lib/orm_lib/src/TransactionImpl.h)
 if (pg_FOUND OR DROGON_FOUND_MYSQL OR DROGON_FOUND_SQLite3)
     set(DROGON_SOURCES
         ${DROGON_SOURCES}
-        orm_lib/src/DbClientManager.cc)
+        lib/orm_lib/src/DbClientManager.cc)
 else (pg_FOUND OR DROGON_FOUND_MYSQL OR DROGON_FOUND_SQLite3)
     set(DROGON_SOURCES
         ${DROGON_SOURCES}
@@ -1930,7 +2723,27 @@ endforeach (loop_var)
 
 set(INCLUDING_DIRS ${INS_STRING})
 
-configure_file(${PROJECT_SOURCE_DIR}/cmake/templates/config.h.in
+# config.h template (formerly cmake/templates/config.h.in), now inline.
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}${CMAKE_FILES_DIRECTORY}/drogon")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}${CMAKE_FILES_DIRECTORY}/drogon/config.h.in" [[
+#pragma once
+
+#cmakedefine01 USE_POSTGRESQL
+#cmakedefine01 LIBPQ_SUPPORTS_BATCH_MODE
+#cmakedefine01 USE_MYSQL
+#cmakedefine01 USE_SQLITE3
+#cmakedefine01 HAS_STD_FILESYSTEM_PATH
+#cmakedefine OpenSSL_FOUND
+#cmakedefine Boost_FOUND
+
+#cmakedefine COMPILATION_FLAGS "@COMPILATION_FLAGS@@DROGON_CXX_STANDARD@"
+#cmakedefine COMPILER_COMMAND "@COMPILER_COMMAND@"
+#cmakedefine COMPILER_ID "@COMPILER_ID@"
+
+#cmakedefine INCLUDING_DIRS "@INCLUDING_DIRS@"
+]])
+file(MAKE_DIRECTORY "${PROJECT_BINARY_DIR}/drogon")
+configure_file("${CMAKE_CURRENT_BINARY_DIR}${CMAKE_FILES_DIRECTORY}/drogon/config.h.in"
     ${PROJECT_BINARY_DIR}/drogon/config.h @ONLY)
 install(TARGETS ${PROJECT_NAME}
     EXPORT DrogonTargets
@@ -1977,68 +2790,68 @@ endif()
 install(FILES ${DROGON_HEADERS} DESTINATION ${INSTALL_INCLUDE_DIR}/drogon)
 
 set(ORM_HEADERS
-    orm_lib/inc/drogon/orm/ArrayParser.h
-    orm_lib/inc/drogon/orm/BaseBuilder.h
-    orm_lib/inc/drogon/orm/Criteria.h
-    orm_lib/inc/drogon/orm/DbClient.h
-    orm_lib/inc/drogon/orm/DbConfig.h
-    orm_lib/inc/drogon/orm/DbListener.h
-    orm_lib/inc/drogon/orm/DbTypes.h
-    orm_lib/inc/drogon/orm/DeadlineQuery.h
-    orm_lib/inc/drogon/orm/Exception.h
-    orm_lib/inc/drogon/orm/QueryDeadline.h
-    orm_lib/inc/drogon/orm/Field.h
-    orm_lib/inc/drogon/orm/FilterBuilder.h
-    orm_lib/inc/drogon/orm/QueryBuilder.h
-    orm_lib/inc/drogon/orm/TransformBuilder.h
-    orm_lib/inc/drogon/orm/FunctionTraits.h
-    orm_lib/inc/drogon/orm/Mapper.h
-    orm_lib/inc/drogon/orm/CoroMapper.h
-    orm_lib/inc/drogon/orm/Result.h
-    orm_lib/inc/drogon/orm/ResultIterator.h
-    orm_lib/inc/drogon/orm/Row.h
-    orm_lib/inc/drogon/orm/RowIterator.h
-    orm_lib/inc/drogon/orm/SqlBinder.h
-    orm_lib/inc/drogon/orm/Migrations.h
-    orm_lib/inc/drogon/orm/DbRouting.h
-    orm_lib/inc/drogon/orm/QueryCache.h
-    orm_lib/inc/drogon/orm/PgVector.h
-    orm_lib/inc/drogon/orm/RestfulController.h)
+    lib/orm_lib/inc/drogon/orm/ArrayParser.h
+    lib/orm_lib/inc/drogon/orm/BaseBuilder.h
+    lib/orm_lib/inc/drogon/orm/Criteria.h
+    lib/orm_lib/inc/drogon/orm/DbClient.h
+    lib/orm_lib/inc/drogon/orm/DbConfig.h
+    lib/orm_lib/inc/drogon/orm/DbListener.h
+    lib/orm_lib/inc/drogon/orm/DbTypes.h
+    lib/orm_lib/inc/drogon/orm/DeadlineQuery.h
+    lib/orm_lib/inc/drogon/orm/Exception.h
+    lib/orm_lib/inc/drogon/orm/QueryDeadline.h
+    lib/orm_lib/inc/drogon/orm/Field.h
+    lib/orm_lib/inc/drogon/orm/FilterBuilder.h
+    lib/orm_lib/inc/drogon/orm/QueryBuilder.h
+    lib/orm_lib/inc/drogon/orm/TransformBuilder.h
+    lib/orm_lib/inc/drogon/orm/FunctionTraits.h
+    lib/orm_lib/inc/drogon/orm/Mapper.h
+    lib/orm_lib/inc/drogon/orm/CoroMapper.h
+    lib/orm_lib/inc/drogon/orm/Result.h
+    lib/orm_lib/inc/drogon/orm/ResultIterator.h
+    lib/orm_lib/inc/drogon/orm/Row.h
+    lib/orm_lib/inc/drogon/orm/RowIterator.h
+    lib/orm_lib/inc/drogon/orm/SqlBinder.h
+    lib/orm_lib/inc/drogon/orm/Migrations.h
+    lib/orm_lib/inc/drogon/orm/DbRouting.h
+    lib/orm_lib/inc/drogon/orm/QueryCache.h
+    lib/orm_lib/inc/drogon/orm/PgVector.h
+    lib/orm_lib/inc/drogon/orm/RestfulController.h)
 install(FILES ${ORM_HEADERS} DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/orm)
 
 set(NOSQL_HEADERS
-    nosql_lib/redis/inc/drogon/nosql/RedisClient.h
-    nosql_lib/redis/inc/drogon/nosql/RedisResult.h
-    nosql_lib/redis/inc/drogon/nosql/RedisSubscriber.h
-    nosql_lib/redis/inc/drogon/nosql/RedisException.h
-    nosql_lib/redis/inc/drogon/nosql/RedisClusterClient.h
-    nosql_lib/redis/inc/drogon/nosql/RedisSentinelClient.h
-    nosql_lib/mongodb/inc/drogon/nosql/MongoClient.h
-    nosql_lib/mongodb/inc/drogon/nosql/MongoResult.h
-    nosql_lib/mongodb/inc/drogon/nosql/MongoException.h
-    nosql_lib/kafka/inc/drogon/nosql/KafkaProducer.h
-    nosql_lib/kafka/inc/drogon/nosql/KafkaConsumer.h
-    nosql_lib/kafka/inc/drogon/nosql/KafkaResult.h
-    nosql_lib/kafka/inc/drogon/nosql/KafkaException.h
-    nosql_lib/rabbitmq/inc/drogon/nosql/RabbitProducer.h
-    nosql_lib/rabbitmq/inc/drogon/nosql/RabbitConsumer.h
-    nosql_lib/rabbitmq/inc/drogon/nosql/RabbitResult.h
-    nosql_lib/rabbitmq/inc/drogon/nosql/RabbitException.h
-    nosql_lib/clickhouse/inc/drogon/nosql/ClickHouseClient.h
-    nosql_lib/clickhouse/inc/drogon/nosql/ClickHouseResult.h
-    nosql_lib/clickhouse/inc/drogon/nosql/ClickHouseException.h
-    nosql_lib/elasticsearch/inc/drogon/nosql/ElasticsearchClient.h
-    nosql_lib/elasticsearch/inc/drogon/nosql/ElasticsearchResult.h
-    nosql_lib/elasticsearch/inc/drogon/nosql/ElasticsearchException.h
-    nosql_lib/meilisearch/inc/drogon/nosql/MeilisearchClient.h
-    nosql_lib/meilisearch/inc/drogon/nosql/MeilisearchResult.h
-    nosql_lib/meilisearch/inc/drogon/nosql/MeilisearchException.h
-    nosql_lib/qdrant/inc/drogon/nosql/QdrantClient.h
-    nosql_lib/qdrant/inc/drogon/nosql/QdrantResult.h
-    nosql_lib/qdrant/inc/drogon/nosql/QdrantException.h
-    nosql_lib/milvus/inc/drogon/nosql/MilvusClient.h
-    nosql_lib/milvus/inc/drogon/nosql/MilvusResult.h
-    nosql_lib/milvus/inc/drogon/nosql/MilvusException.h)
+    lib/orm_lib/nosql_lib/redis/inc/drogon/nosql/RedisClient.h
+    lib/orm_lib/nosql_lib/redis/inc/drogon/nosql/RedisResult.h
+    lib/orm_lib/nosql_lib/redis/inc/drogon/nosql/RedisSubscriber.h
+    lib/orm_lib/nosql_lib/redis/inc/drogon/nosql/RedisException.h
+    lib/orm_lib/nosql_lib/redis/inc/drogon/nosql/RedisClusterClient.h
+    lib/orm_lib/nosql_lib/redis/inc/drogon/nosql/RedisSentinelClient.h
+    lib/orm_lib/nosql_lib/mongodb/inc/drogon/nosql/MongoClient.h
+    lib/orm_lib/nosql_lib/mongodb/inc/drogon/nosql/MongoResult.h
+    lib/orm_lib/nosql_lib/mongodb/inc/drogon/nosql/MongoException.h
+    lib/orm_lib/nosql_lib/kafka/inc/drogon/nosql/KafkaProducer.h
+    lib/orm_lib/nosql_lib/kafka/inc/drogon/nosql/KafkaConsumer.h
+    lib/orm_lib/nosql_lib/kafka/inc/drogon/nosql/KafkaResult.h
+    lib/orm_lib/nosql_lib/kafka/inc/drogon/nosql/KafkaException.h
+    lib/orm_lib/nosql_lib/rabbitmq/inc/drogon/nosql/RabbitProducer.h
+    lib/orm_lib/nosql_lib/rabbitmq/inc/drogon/nosql/RabbitConsumer.h
+    lib/orm_lib/nosql_lib/rabbitmq/inc/drogon/nosql/RabbitResult.h
+    lib/orm_lib/nosql_lib/rabbitmq/inc/drogon/nosql/RabbitException.h
+    lib/orm_lib/nosql_lib/clickhouse/inc/drogon/nosql/ClickHouseClient.h
+    lib/orm_lib/nosql_lib/clickhouse/inc/drogon/nosql/ClickHouseResult.h
+    lib/orm_lib/nosql_lib/clickhouse/inc/drogon/nosql/ClickHouseException.h
+    lib/orm_lib/nosql_lib/elasticsearch/inc/drogon/nosql/ElasticsearchClient.h
+    lib/orm_lib/nosql_lib/elasticsearch/inc/drogon/nosql/ElasticsearchResult.h
+    lib/orm_lib/nosql_lib/elasticsearch/inc/drogon/nosql/ElasticsearchException.h
+    lib/orm_lib/nosql_lib/meilisearch/inc/drogon/nosql/MeilisearchClient.h
+    lib/orm_lib/nosql_lib/meilisearch/inc/drogon/nosql/MeilisearchResult.h
+    lib/orm_lib/nosql_lib/meilisearch/inc/drogon/nosql/MeilisearchException.h
+    lib/orm_lib/nosql_lib/qdrant/inc/drogon/nosql/QdrantClient.h
+    lib/orm_lib/nosql_lib/qdrant/inc/drogon/nosql/QdrantResult.h
+    lib/orm_lib/nosql_lib/qdrant/inc/drogon/nosql/QdrantException.h
+    lib/orm_lib/nosql_lib/milvus/inc/drogon/nosql/MilvusClient.h
+    lib/orm_lib/nosql_lib/milvus/inc/drogon/nosql/MilvusResult.h
+    lib/orm_lib/nosql_lib/milvus/inc/drogon/nosql/MilvusException.h)
 install(FILES ${NOSQL_HEADERS} DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/nosql)
 
 set(DROGON_UTIL_HEADERS
@@ -2181,8 +2994,201 @@ source_group("Private Headers"
              FILES
              ${private_headers})
 include(CMakePackageConfigHelpers)
+file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}${CMAKE_FILES_DIRECTORY})
+# The package config template lives inline here (single-file project). The
+# helper Find modules it used to ship are inlined into this file instead, so
+# the installed config no longer needs them next to it.
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}${CMAKE_FILES_DIRECTORY}/DrogonConfig.cmake.in
+[=[
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+
+find_dependency(Ultrantor REQUIRED)
+if(@GRPCPP_FOUND@ AND @PROTOBUF_FOUND@)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(GRPCPP REQUIRED IMPORTED_TARGET grpc++)
+pkg_check_modules(PROTOBUF REQUIRED IMPORTED_TARGET protobuf)
+endif()
+if(@MONGOC_FOUND@)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(MONGOC REQUIRED IMPORTED_TARGET libmongoc-1.0)
+endif()
+if(@RDKAFKA_FOUND@)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(RDKAFKA REQUIRED IMPORTED_TARGET rdkafka)
+endif()
+if(@RABBITMQ_FOUND@)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(RABBITMQ REQUIRED IMPORTED_TARGET librabbitmq)
+endif()
+if(@NGHTTP2_FOUND@)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(NGHTTP2 REQUIRED IMPORTED_TARGET libnghttp2)
+endif()
+if(@DROGON_USE_BOOST_UUID@)
+    find_dependency(boost_uuid REQUIRED CONFIG)
+elseif(NOT ${CMAKE_SYSTEM_NAME} STREQUAL "FreeBSD"
+   AND NOT ${CMAKE_SYSTEM_NAME} STREQUAL "OpenBSD"
+   AND NOT WIN32)
+    find_package(UUID)
+endif()
+find_dependency(ZLIB REQUIRED)
+# drogon links OpenSSL::Crypto (PRIVATE; exported as $<LINK_ONLY:...> for the
+# default static build) and, with USE_SPDLOG=ON, PUBLIC spdlog::spdlog_header_only.
+# Consumers must resolve these imported targets, so find them here.
+find_dependency(OpenSSL REQUIRED)
+if(@USE_SPDLOG@)
+    find_dependency(spdlog CONFIG REQUIRED)
+endif()
+if(@pg_FOUND@)
+find_package(pg)
+endif()
+if(@SQLite3_FOUND@)
+find_package(SQLite3)
+endif()
+if(@MySQL_FOUND@)
+find_package(MySQL)
+endif()
+if(@Brotli_FOUND@)
+find_package(Brotli)
+endif()
+if(@ZSTD_FOUND@)
+find_package(ZSTD)
+endif()
+if(@COZ-PROFILER_FOUND@)
+find_package(coz-profiler)
+endif()
+if(@Hiredis_FOUND@)
+find_package(Hiredis)
+endif()
+if(@yaml-cpp_FOUND@)
+find_dependency(yaml-cpp)
+endif()
+if(@BUILD_SHARED_LIBS@)
+find_dependency(Threads)
+endif()
+if(@HAS_STD_FILESYSTEM_PATH@ AND NOT TARGET std::filesystem)
+add_library(std::filesystem INTERFACE IMPORTED)
+set_property(TARGET std::filesystem APPEND PROPERTY INTERFACE_COMPILE_FEATURES cxx_std_17)
+endif()
+
+get_filename_component(DROGON_CMAKE_DIR "${CMAKE_CURRENT_LIST_FILE}" PATH)
+if(NOT TARGET Drogon::Drogon)
+  include("${DROGON_CMAKE_DIR}/DrogonTargets.cmake")
+endif()
+
+get_target_property(DROGON_INCLUDE_DIRS Drogon::Drogon INTERFACE_INCLUDE_DIRECTORIES)
+set(DROGON_LIBRARIES Drogon::Drogon)
+set(DROGON_EXECUTABLE drogon_ctl)
+
+# ---- DrogonUtilities (formerly cmake/DrogonUtilities.cmake) ----
+if(NOT DEFINED DEFAULT_SOURCE_EXTENSION)
+    set(DEFAULT_SOURCE_EXTENSION "cc" CACHE STRING "Default source file extension (e.g., cc, cpp, cxx)")
+endif()
+if(NOT DEFINED DEFAULT_HEADER_EXTENSION)
+    set(DEFAULT_HEADER_EXTENSION "h" CACHE STRING "Default header file extension (e.g., h, hpp, hxx)")
+endif()
+
+function(drogon_create_views arg)
+  if(ARGC LESS 3)
+    message(STATUS "arguments error when calling drogon_create_views")
+    return()
+  endif()
+  file(MAKE_DIRECTORY ${ARGV2})
+  file(GLOB_RECURSE SCP_LIST ${ARGV1}/*.csp)
+  foreach(cspFile ${SCP_LIST})
+    file(RELATIVE_PATH
+         inFile
+         ${CMAKE_CURRENT_SOURCE_DIR}
+         ${cspFile})
+    if(ARGC GREATER 3 AND ARGV3)
+      string(REPLACE "/"
+                     "_"
+                     f1
+                     ${inFile})
+      string(REPLACE "\\"
+                     "_"
+                     f2
+                     ${f1})
+      string(REPLACE ".csp"
+                     ""
+                     outputFile
+                     ${f2})
+      set(p2ns "")
+      if("${ARGV3}" STREQUAL "TRUE")
+        set(p2ns "--path-to-namespace")
+      endif()
+      if ( (ARGC EQUAL 5) AND ( NOT "${ARGV4}" STREQUAL "") )
+        string(REPLACE "::" "_" nSpace ${ARGV4})
+        set(outputFile "${nSpace}_${outputFile}")
+        set(ns -n ${ARGV4})
+      else()
+        set(ns "")
+      endif()
+      add_custom_command(OUTPUT ${ARGV2}/${outputFile}.${DEFAULT_HEADER_EXTENSION} ${ARGV2}/${outputFile}.${DEFAULT_SOURCE_EXTENSION}
+                         COMMAND drogon_ctl
+                                 ARGS
+                                 create
+                                 view
+                                 ${inFile}
+                                 ${p2ns}
+                                 -o
+                                 ${ARGV2}
+                                 ${ns}
+                         DEPENDS ${cspFile}
+                         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+                         VERBATIM)
+      set(VIEWSRC ${VIEWSRC} ${ARGV2}/${outputFile}.${DEFAULT_SOURCE_EXTENSION})
+    else()
+      get_filename_component(classname ${cspFile} NAME_WE)
+      add_custom_command(OUTPUT ${ARGV2}/${classname}.${DEFAULT_HEADER_EXTENSION} ${ARGV2}/${classname}.${DEFAULT_SOURCE_EXTENSION}
+                         COMMAND drogon_ctl
+                                 ARGS
+                                 create
+                                 view
+                                 ${inFile}
+                                 -o
+                                 ${ARGV2}
+                         DEPENDS ${cspFile}
+                         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+                         VERBATIM)
+      set(VIEWSRC ${VIEWSRC} ${ARGV2}/${classname}.${DEFAULT_SOURCE_EXTENSION})
+    endif()
+  endforeach()
+  target_sources(${ARGV0} PRIVATE ${VIEWSRC})
+endfunction(drogon_create_views)
+
+function(ParseAndAddDrogonTests target_name)
+  file(GLOB _drogon_test_sources CONFIGURE_DEPENDS
+       ${CMAKE_CURRENT_SOURCE_DIR}/*.cc
+       ${CMAKE_CURRENT_SOURCE_DIR}/*.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/*.cxx)
+  if(NOT _drogon_test_sources)
+    message(WARNING
+      "ParseAndAddDrogonTests(${target_name}): no test sources found in "
+      "${CMAKE_CURRENT_SOURCE_DIR}; no test executable created")
+    return()
+  endif()
+  set(_drogon_test_exe "${target_name}_tests")
+  if(NOT TARGET ${_drogon_test_exe})
+    add_executable(${_drogon_test_exe} ${_drogon_test_sources})
+    if(TARGET Drogon::Drogon)
+      target_link_libraries(${_drogon_test_exe} PRIVATE Drogon::Drogon)
+    elseif(TARGET drogon)
+      target_link_libraries(${_drogon_test_exe} PRIVATE drogon)
+    else()
+      message(WARNING
+        "ParseAndAddDrogonTests(${target_name}): neither Drogon::Drogon "
+        "nor drogon target found; ${_drogon_test_exe} created unlinked")
+    endif()
+  endif()
+  enable_testing()
+  add_test(NAME ${_drogon_test_exe} COMMAND ${_drogon_test_exe})
+endfunction(ParseAndAddDrogonTests)
+]=])
 configure_package_config_file(
-    cmake/templates/DrogonConfig.cmake.in
+    ${CMAKE_CURRENT_BINARY_DIR}${CMAKE_FILES_DIRECTORY}/DrogonConfig.cmake.in
     ${CMAKE_CURRENT_BINARY_DIR}${CMAKE_FILES_DIRECTORY}/DrogonConfig.cmake
     INSTALL_DESTINATION
     ${INSTALL_DROGON_CMAKE_DIR})
@@ -2193,16 +3199,6 @@ write_basic_package_version_file(
 install(FILES
     "${CMAKE_CURRENT_BINARY_DIR}${CMAKE_FILES_DIRECTORY}/DrogonConfig.cmake"
     "${CMAKE_CURRENT_BINARY_DIR}/DrogonConfigVersion.cmake"
-    "${CMAKE_CURRENT_SOURCE_DIR}/cmake_modules/FindUUID.cmake"
-    "${CMAKE_CURRENT_SOURCE_DIR}/cmake_modules/FindSQLite3.cmake"
-    "${CMAKE_CURRENT_SOURCE_DIR}/cmake_modules/FindMySQL.cmake"
-    "${CMAKE_CURRENT_SOURCE_DIR}/cmake_modules/Findpg.cmake"
-    "${CMAKE_CURRENT_SOURCE_DIR}/cmake_modules/FindBrotli.cmake"
-    "${CMAKE_CURRENT_SOURCE_DIR}/cmake_modules/FindZSTD.cmake"
-    "${CMAKE_CURRENT_SOURCE_DIR}/cmake_modules/Findcoz-profiler.cmake"
-    "${CMAKE_CURRENT_SOURCE_DIR}/cmake_modules/FindHiredis.cmake"
-    "${CMAKE_CURRENT_SOURCE_DIR}/cmake_modules/FindFilesystem.cmake"
-    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/DrogonUtilities.cmake"
     DESTINATION "${INSTALL_DROGON_CMAKE_DIR}"
     COMPONENT dev)
 install(EXPORT DrogonTargets
@@ -2217,7 +3213,7 @@ if(DOXYGEN_FOUND)
   set(DOXYGEN_BUILTIN_STL_SUPPORT YES)
   set(DOXYGEN_USE_MDFILE_AS_MAINPAGE README.md)
   set(DOXYGEN_STRIP_FROM_INC_PATH ${PROJECT_SOURCE_DIR}/lib/inc
-                                  ${PROJECT_SOURCE_DIR}/orm_lib/inc
+                                  ${PROJECT_SOURCE_DIR}/lib/orm_lib/inc
                                   ${CMAKE_CURRENT_BINARY_DIR}/exports)
   set(DOXYGEN_EXAMPLE_PATTERNS *)
   if(WIN32)
