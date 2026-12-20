@@ -168,8 +168,6 @@ bool parseHeadersBlock(std::string_view headerBlock,
                        bool &isHttp11)
 {
     std::size_t pos = 0;
-    bool sawHost = false;
-    (void)sawHost;
     while (pos < headerBlock.size())
     {
         const std::size_t eol = headerBlock.find("\r\n", pos);
@@ -192,40 +190,51 @@ bool parseHeadersBlock(std::string_view headerBlock,
         if (!out.addHeader(name, value, maxHeadersCount))
             return false;
 
-        if (iequalsAscii(name, "Content-Length"))
+        switch (name.size())
         {
-            std::size_t cl = 0;
-            if (!parseUint64Decimal(value, cl))
-                return false;
-            if (out.hasContentLength && out.contentLength != cl)
-                return false;
-            out.hasContentLength = true;
-            out.contentLength = cl;
-        }
-        else if (iequalsAscii(name, "Transfer-Encoding"))
-        {
-            if (value.size() >= 7)
-            {
-                for (std::size_t i = 0; i + 7 <= value.size(); ++i)
+            case 14:
+                if (iequalsAscii(name, "Content-Length"))
                 {
-                    if (iequalsAscii(value.substr(i, 7), "chunked"))
+                    std::size_t cl = 0;
+                    if (!parseUint64Decimal(value, cl))
+                        return false;
+                    if (out.hasContentLength && out.contentLength != cl)
+                        return false;
+                    out.hasContentLength = true;
+                    out.contentLength = cl;
+                }
+                break;
+            case 17:
+                if (iequalsAscii(name, "Transfer-Encoding"))
+                {
+                    if (value.size() >= 7)
                     {
-                        out.chunked = true;
-                        break;
+                        for (std::size_t i = 0; i + 7 <= value.size(); ++i)
+                        {
+                            if (iequalsAscii(value.substr(i, 7), "chunked"))
+                            {
+                                out.chunked = true;
+                                break;
+                            }
+                        }
                     }
                 }
-            }
-        }
-        else if (iequalsAscii(name, "Connection"))
-        {
-            if (iequalsAscii(value, "close"))
-            {
-                out.keepAlive = false;
-            }
-            else if (iequalsAscii(value, "keep-alive"))
-            {
-                out.keepAlive = true;
-            }
+                break;
+            case 10:
+                if (iequalsAscii(name, "Connection"))
+                {
+                    if (iequalsAscii(value, "close"))
+                    {
+                        out.keepAlive = false;
+                    }
+                    else if (iequalsAscii(value, "keep-alive"))
+                    {
+                        out.keepAlive = true;
+                    }
+                }
+                break;
+            default:
+                break;
         }
     }
 
@@ -324,6 +333,35 @@ ParseStatus decodeChunkedBodyIncremental(
                     if (rest.size() - state.rawPos > maxHeaderBytes)
                         return ParseStatus::kError;
                     return ParseStatus::kIncomplete;
+                }
+                const std::string_view trailerBlock =
+                    rest.substr(state.rawPos, endTrailers - state.rawPos + 2);
+                std::size_t tpos = 0;
+                while (tpos < trailerBlock.size())
+                {
+                    const std::size_t teol = trailerBlock.find("\r\n", tpos);
+                    if (teol == std::string_view::npos)
+                        return ParseStatus::kError;
+                    const std::string_view tline =
+                        trailerBlock.substr(tpos, teol - tpos);
+                    tpos = teol + 2;
+                    if (tline.empty())
+                        continue;
+                    const std::size_t tcolon = tline.find(':');
+                    if (tcolon == std::string_view::npos || tcolon == 0)
+                        return ParseStatus::kError;
+                    const std::string_view tname = tline.substr(0, tcolon);
+                    const std::string_view tval =
+                        trimOws(tline.substr(tcolon + 1));
+                    if (!isValidHeaderName(tname) || !isValidHeaderValue(tval))
+                        return ParseStatus::kError;
+                    if (iequalsAscii(tname, "Content-Length") ||
+                        iequalsAscii(tname, "Transfer-Encoding") ||
+                        iequalsAscii(tname, "Host") ||
+                        iequalsAscii(tname, "Trailer"))
+                    {
+                        return ParseStatus::kError;
+                    }
                 }
                 bodyConsumed = endTrailers + 4;
                 state.reset();

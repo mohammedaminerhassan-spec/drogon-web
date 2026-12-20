@@ -290,11 +290,11 @@ ssize_t MsgBuffer::readFd(int fd, int *retErrno)
     }
     return n;
 #else
-    char extBuffer[8192];
+    char extBuffer[65536];
     struct iovec vec[2];
     size_t writable = writableBytes();
     vec[0].iov_base = bufferData_ != nullptr ? begin() + tail_ : nullptr;
-    vec[0].iov_len = static_cast<int>(writable);
+    vec[0].iov_len = writable;
     vec[1].iov_base = extBuffer;
     vec[1].iov_len = sizeof(extBuffer);
     const int iovcnt = (writable < sizeof extBuffer) ? 2 : 1;
@@ -305,12 +305,12 @@ ssize_t MsgBuffer::readFd(int fd, int *retErrno)
     }
     else if (static_cast<size_t>(n) <= writable)
     {
-        tail_ += n;
+        tail_ += static_cast<size_t>(n);
     }
     else
     {
         tail_ += writable;
-        append(extBuffer, n - writable);
+        append(extBuffer, static_cast<size_t>(n) - writable);
     }
     return n;
 #endif

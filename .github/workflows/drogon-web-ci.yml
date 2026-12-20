@@ -65,6 +65,7 @@ jobs:
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_STANDARD=20 \
+            -DDROGON_PERF_NATIVE=ON \
             -DDROGON_BUILD_BENCHMARKS=ON 2>&1 | tee configure.log
       - name: Build
         shell: bash
@@ -356,6 +357,7 @@ jobs:
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_STANDARD=20 \
+            -DDROGON_PERF_NATIVE=ON \
             -DDROGON_BUILD_BENCHMARKS=ON 2>&1 | tee configure.log
       - name: Build drogon_bench
         shell: bash
@@ -451,6 +453,7 @@ jobs:
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_STANDARD=20 \
+            -DDROGON_PERF_NATIVE=ON \
             -DDROGON_BUILD_BENCHMARKS=ON 2>&1 | tee configure.log
       - name: Build drogon_bench
         shell: bash

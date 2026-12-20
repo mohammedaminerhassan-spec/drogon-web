@@ -82,7 +82,8 @@ class BoundedWorkerPool : public NonCopyable
             return false;
         }
         submitted_.fetch_add(1, std::memory_order_relaxed);
-        if (waitingWorkers_.load(std::memory_order_acquire) > 0)
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (waitingWorkers_.load(std::memory_order_relaxed) > 0)
         {
             std::lock_guard<std::mutex> lock(wakeMutex_);
             wakeCv_.notify_one();
@@ -215,12 +216,12 @@ class BoundedWorkerPool : public NonCopyable
                 continue;
             }
             std::unique_lock<std::mutex> lock(wakeMutex_);
-            waitingWorkers_.fetch_add(1, std::memory_order_acq_rel);
+            waitingWorkers_.fetch_add(1, std::memory_order_seq_cst);
             wakeCv_.wait(lock, [this]() {
                 return stopping_.load(std::memory_order_acquire) ||
                        queue_.sizeApprox() > 0;
             });
-            waitingWorkers_.fetch_sub(1, std::memory_order_acq_rel);
+            waitingWorkers_.fetch_sub(1, std::memory_order_release);
         }
     }
 

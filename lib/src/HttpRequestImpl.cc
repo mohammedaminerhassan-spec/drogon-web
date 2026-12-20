@@ -26,10 +26,37 @@ using namespace drogon;
 
 namespace
 {
-bool containsForbiddenCtl(std::string_view str, bool allowTab)
+bool containsForbiddenCtl(std::string_view str, bool allowTab) noexcept
 {
-    for (const unsigned char c : str)
+    const char *p = str.data();
+    const std::size_t n = str.size();
+    std::size_t i = 0;
+    constexpr std::uint64_t kOnes = 0x0101010101010101ULL;
+    constexpr std::uint64_t kHigh = 0x8080808080808080ULL;
+    constexpr std::uint64_t kDelMask = 0x7F7F7F7F7F7F7F7FULL;
+    while (i + 8 <= n)
     {
+        std::uint64_t w = 0;
+        std::memcpy(&w, p + i, sizeof(w));
+        const std::uint64_t hasLt20 = (w - kOnes * 0x20ULL) & ~w & kHigh;
+        const std::uint64_t xDel = w ^ kDelMask;
+        const std::uint64_t hasDel = (xDel - kOnes) & ~xDel & kHigh;
+        if (hasLt20 != 0 || hasDel != 0)
+        {
+            if (!allowTab)
+                return true;
+            for (std::size_t j = 0; j < 8; ++j)
+            {
+                const unsigned char c = static_cast<unsigned char>(p[i + j]);
+                if ((c < 0x20 && c != '\t') || c == 0x7F)
+                    return true;
+            }
+        }
+        i += 8;
+    }
+    for (; i < n; ++i)
+    {
+        const unsigned char c = static_cast<unsigned char>(p[i]);
         if ((c < 0x20 && (!allowTab || c != '\t')) || c == 0x7F)
             return true;
     }

@@ -3,12 +3,50 @@
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
     defined(_M_IX86)
 #include <immintrin.h>
+#if defined(__GNUC__) || defined(__clang__) || defined(__AVX2__)
+#define ULTRANTOR_WS_RUNTIME_AVX2 1
+#endif
 #endif
 
 namespace ultrantor
 {
 namespace ws
 {
+#if defined(ULTRANTOR_WS_RUNTIME_AVX2)
+namespace
+{
+inline bool wsCpuHasAvx2() noexcept
+{
+#if defined(__AVX2__)
+    return true;
+#elif defined(__GNUC__) || defined(__clang__)
+    static const bool hasAvx2 = __builtin_cpu_supports("avx2") != 0;
+    return hasAvx2;
+#else
+    return false;
+#endif
+}
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx2")))
+#endif
+inline std::size_t applyMaskAvx2Blocks(char *data,
+                                       std::size_t len,
+                                       std::uint32_t mask32) noexcept
+{
+    const __m256i vmask = _mm256_set1_epi32(static_cast<int>(mask32));
+    std::size_t i = 0;
+    while (i + 32 <= len)
+    {
+        __m256i v = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i *>(data + i));
+        v = _mm256_xor_si256(v, vmask);
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(data + i), v);
+        i += 32;
+    }
+    return i;
+}
+}
+#endif
 
 bool WebSocketCodec::isKnownOpcode(std::uint8_t op) noexcept
 {
@@ -35,19 +73,10 @@ void WebSocketCodec::applyMask(char *data,
             (static_cast<std::uint32_t>(k[1]) << 8) |
             (static_cast<std::uint32_t>(k[2]) << 16) |
             (static_cast<std::uint32_t>(k[3]) << 24);
-#if defined(__AVX2__)
-        if (len >= 32)
+#if defined(ULTRANTOR_WS_RUNTIME_AVX2)
+        if (len >= 32 && wsCpuHasAvx2())
         {
-            const __m256i vmask =
-                _mm256_set1_epi32(static_cast<int>(mask32));
-            while (i + 32 <= len)
-            {
-                __m256i v = _mm256_loadu_si256(
-                    reinterpret_cast<const __m256i *>(data + i));
-                v = _mm256_xor_si256(v, vmask);
-                _mm256_storeu_si256(reinterpret_cast<__m256i *>(data + i), v);
-                i += 32;
-            }
+            i = applyMaskAvx2Blocks(data, len, mask32);
         }
 #endif
 #if defined(__SSE2__) || defined(_M_X64) || \
