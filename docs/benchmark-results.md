@@ -4,6 +4,12 @@ Last updated: 2026-12-19
 Benchmarked code tip: `61c5413` on `codex/drogonx-runtime-foundation`
 (the docs commit recording these runs sits directly on top of it).
 Earlier records below (`584c97c`, `06c62d6`, `62a694b`, `c93fe92`).
+
+> Branding note: `ultrantor` is drogon-web's internal networking engine, not a
+> separate product. The `ultrantor_server`/`ultrantor_client` drogon_bench
+> modes exercise that engine directly as an internal performance reference;
+> application code builds on the drogon-web framework API (see
+> [architecture](architecture.md)).
 CI runs: **50612482529** (#151, all jobs green, FULL benchmark on
 `61c5413`) and **50539984671** (#150, all jobs green, final benchmark on
 the complete optimization set) and **50532304743** (#149, all jobs green; the marker-gated

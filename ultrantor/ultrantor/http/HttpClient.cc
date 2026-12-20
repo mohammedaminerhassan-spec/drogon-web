@@ -465,6 +465,17 @@ void HttpClient::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf)
             parser_.parse(*buf, resp_, consumed, headMethod);
         if (st == ParseStatus::kIncomplete)
             break;
+        if (st == ParseStatus::kCloseDelimited)
+        {
+            // HttpClient does not finalize close-delimited bodies (the
+            // parser-level kCloseDelimited flow targets drogon's client,
+            // which consumes headers itself). Consume the bytes and wait;
+            // the disconnect path fails the pending request. This branch
+            // is only reachable when allowCloseDelimitedBody was enabled
+            // via setParserLimits().
+            buf->retrieve(consumed);
+            break;
+        }
         if (st == ParseStatus::kError)
         {
             buf->retrieveAll();

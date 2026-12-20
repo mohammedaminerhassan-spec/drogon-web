@@ -179,6 +179,72 @@ void HttpResponseWriter::ensureStatusWritten(int defaultCode)
     }
 }
 
+void HttpResponseWriter::sendInterim(int statusCode, std::string_view reason)
+{
+    if (sent_)
+        return;
+    if (reason.empty())
+    {
+        const auto fast = fastStatusLine(statusCode);
+        if (!fast.empty())
+        {
+            outBuf_.append(fast);
+            outBuf_.append("\r\n", 2);
+            return;
+        }
+        reason = "Continue";
+    }
+    outBuf_.append("HTTP/1.1 ", 9);
+    appendUint(outBuf_, static_cast<std::size_t>(statusCode));
+    outBuf_.append(" ", 1);
+    appendHeaderSafe(outBuf_, reason);
+    outBuf_.append("\r\n\r\n", 4);
+}
+
+bool HttpResponseWriter::enableChunkedEncoding()
+{
+    if (sent_ || chunkedEncoding_)
+        return false;
+    ensureStatusWritten(200);
+    outBuf_.append("Transfer-Encoding: chunked\r\n", 28);
+    if (keepAlive_)
+    {
+        outBuf_.append("Connection: keep-alive\r\n", 24);
+    }
+    else
+    {
+        outBuf_.append("Connection: close\r\n", 19);
+    }
+    outBuf_.append("\r\n", 2);
+    chunkedEncoding_ = true;
+    return true;
+}
+
+bool HttpResponseWriter::sendChunk(std::string_view chunk)
+{
+    if (!chunkedEncoding_ || chunkedFinished_ || sent_)
+        return false;
+    if (chunk.empty() || headMethod_)
+        return true;
+    char tmp[32];
+    auto res = std::to_chars(tmp, tmp + sizeof(tmp), chunk.size(), 16);
+    outBuf_.append(tmp, static_cast<std::size_t>(res.ptr - tmp));
+    outBuf_.append("\r\n", 2);
+    outBuf_.append(chunk);
+    outBuf_.append("\r\n", 2);
+    return true;
+}
+
+bool HttpResponseWriter::finishChunked()
+{
+    if (!chunkedEncoding_ || chunkedFinished_)
+        return false;
+    outBuf_.append("0\r\n\r\n", 5);
+    chunkedFinished_ = true;
+    sent_ = true;
+    return true;
+}
+
 void HttpResponseWriter::addHeader(std::string_view name,
                                    std::string_view value)
 {
@@ -193,6 +259,14 @@ void HttpResponseWriter::send(std::string_view body)
 {
     if (sent_)
         return;
+    if (chunkedEncoding_)
+    {
+        // Single-chunk send in chunked mode (deferBody_ does not apply:
+        // framing must be contiguous in outBuf_).
+        (void)sendChunk(body);
+        (void)finishChunked();
+        return;
+    }
     sent_ = true;
     ensureStatusWritten(200);
     char tail[96];
@@ -210,6 +284,10 @@ void HttpResponseWriter::send(std::string_view body)
         pos += 23;
     }
     outBuf_.append(tail, pos);
+    // HEAD: Content-Length above already carries the would-be body size;
+    // no body bytes follow (and nothing is deferred for sendv).
+    if (headMethod_)
+        return;
     if (deferBody_ && body.size() < kMaxDeferredBodyBytes)
     {
         // The caller (HttpServer::onMessage) sends the payload via sendv
@@ -230,8 +308,8 @@ void HttpResponseWriter::send(int statusCode,
 {
     if (sent_)
         return;
-    if (!statusWritten_ && contentType.size() <= 128 &&
-        !hasHeaderCtl(contentType))
+    if (!statusWritten_ && !chunkedEncoding_ &&
+        contentType.size() <= 128 && !hasHeaderCtl(contentType))
     {
         const auto fast = fastStatusLine(statusCode);
         if (!fast.empty())
@@ -276,20 +354,26 @@ void HttpResponseWriter::send(int statusCode,
                 pos += 23;
             }
             outBuf_.append(hdr, pos);
-            if (deferBody_ && body.size() < kMaxDeferredBodyBytes)
+            if (!headMethod_)
             {
-                bodyView_ = body;
-                hasBodyView_ = true;
-            }
-            else if (!body.empty())
-            {
-                outBuf_.append(body);
+                if (deferBody_ && body.size() < kMaxDeferredBodyBytes)
+                {
+                    bodyView_ = body;
+                    hasBodyView_ = true;
+                }
+                else if (!body.empty())
+                {
+                    outBuf_.append(body);
+                }
             }
             return;
         }
     }
     writeStatus(statusCode);
-    if (!contentType.empty())
+    // In chunked mode the header block was already terminated by
+    // enableChunkedEncoding(); headers (incl. Content-Type) must be added
+    // before enabling. Skip here rather than corrupt the framing.
+    if (!contentType.empty() && !chunkedEncoding_)
     {
         outBuf_.append("Content-Type: ", 14);
         appendHeaderSafe(outBuf_, contentType);
@@ -312,6 +396,12 @@ void HttpResponseWriter::sendEmpty(int statusCode)
 {
     if (sent_)
         return;
+    if (chunkedEncoding_)
+    {
+        // Headers were terminated at enable time; just close the stream.
+        (void)finishChunked();
+        return;
+    }
     sent_ = true;
     writeStatus(statusCode);
     if (keepAlive_)
@@ -400,9 +490,20 @@ void HttpServer::onConnection(const TcpConnectionPtr &conn)
             kWriteHighWaterMarkBytes);
         conn->setWriteCompleteCallback(
             [](const TcpConnectionPtr &c) { c->resumeReading(); });
+        if (establishedCallback_)
+            establishedCallback_(conn);
     }
     else
     {
+        if (auto ctx = conn->getContext<ConnContext>();
+            ctx && ctx->timeoutTimer != ultrantor::InvalidTimerId)
+        {
+            ++ctx->timeoutGeneration;
+            conn->getLoop()->invalidateTimer(ctx->timeoutTimer);
+            ctx->timeoutTimer = ultrantor::InvalidTimerId;
+        }
+        if (closedCallback_)
+            closedCallback_(conn);
         conn->clearContext();
     }
 }
@@ -438,6 +539,7 @@ void HttpServer::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf)
                                   req.keepAlive,
                                   includeDate_,
                                   true);
+        writer.setHeadMethod(req.method == HttpMethod::kHead);
         if (router_.hasRoutes())
         {
             if (router_.match(req.method, req.path, ctx->routeMatch) &&
@@ -516,6 +618,36 @@ void HttpServer::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf)
     if (closeAfterSend)
     {
         conn->shutdown();
+        return;
+    }
+    // Partial-request deadline: arm while an incomplete request sits in the
+    // buffer, disarm once everything parsed. The generation guard makes a
+    // stale timer a no-op after a completed request or connection close.
+    if (requestTimeoutSec_ > 0)
+    {
+        if (buf->readableBytes() > 0)
+        {
+            if (ctx->timeoutTimer == ultrantor::InvalidTimerId)
+            {
+                std::weak_ptr<TcpConnection> weakConn = conn;
+                const auto generation = ++ctx->timeoutGeneration;
+                ctx->timeoutTimer = conn->getLoop()->runAfter(
+                    requestTimeoutSec_,
+                    [weakConn, ctxPtr = ctx, generation]() {
+                        if (ctxPtr->timeoutGeneration != generation)
+                            return;
+                        ctxPtr->timeoutTimer = ultrantor::InvalidTimerId;
+                        if (auto c = weakConn.lock())
+                            c->forceClose();
+                    });
+            }
+        }
+        else if (ctx->timeoutTimer != ultrantor::InvalidTimerId)
+        {
+            ++ctx->timeoutGeneration;
+            conn->getLoop()->invalidateTimer(ctx->timeoutTimer);
+            ctx->timeoutTimer = ultrantor::InvalidTimerId;
+        }
     }
 }
 

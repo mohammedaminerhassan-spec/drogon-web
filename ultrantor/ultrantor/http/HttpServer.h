@@ -1,11 +1,17 @@
 #pragma once
 
+// ultrantor::http is the private networking engine of drogon-web (wire
+// protocols only). HttpResponseWriter is the canonical HTTP/1.1 response
+// serializer: status line, headers, Content-Length or chunked framing,
+// HEAD body suppression, and 1xx interim responses.
+
 #include <ultrantor/exports.h>
 #include <ultrantor/http/HttpParser.h>
 #include <ultrantor/http/RadixRouter.h>
 #include <ultrantor/net/TcpServer.h>
 #include <ultrantor/utils/MsgBuffer.h>
 #include <ultrantor/utils/NonCopyable.h>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <string>
@@ -31,7 +37,27 @@ class ULTRANTOR_EXPORT HttpResponseWriter : NonCopyable
     }
 
     void writeStatus(int statusCode, std::string_view reason = {});
+    // Writes an interim (1xx) status line + blank line immediately,
+    // without consuming the final-response state (e.g. 100 Continue
+    // before the request body is read). No-op after send().
+    void sendInterim(int statusCode, std::string_view reason = {});
     void addHeader(std::string_view name, std::string_view value);
+    // Chunked streaming: call enableChunkedEncoding() before send(), then
+    // sendChunk() any number of times, then finishChunked(). enable
+    // terminates the header block (Transfer-Encoding + Connection), so
+    // addHeader() must precede it. Returns false when not applicable
+    // (already sent / already chunked).
+    bool enableChunkedEncoding();
+    bool sendChunk(std::string_view chunk);
+    bool finishChunked();
+    bool chunkedEncoding() const noexcept
+    {
+        return chunkedEncoding_;
+    }
+    bool chunkedFinished() const noexcept
+    {
+        return chunkedFinished_;
+    }
     void send(std::string_view body);
     void send(int statusCode,
               std::string_view contentType,
@@ -39,6 +65,31 @@ class ULTRANTOR_EXPORT HttpResponseWriter : NonCopyable
     void sendJson(std::string_view jsonBody, int statusCode = 200);
     void sendText(std::string_view textBody, int statusCode = 200);
     void sendEmpty(int statusCode = 204);
+
+    // TODO(networking-consolidation): async response completion
+    // (finishAsync + HttpServer::setAsyncHandler) is not implemented yet;
+    // it needs per-connection ordered response slots with owned buffers.
+    // Drogon's binding layer provides async handling today.
+
+    // Backpressure hooks into the owning connection's read side (wired
+    // by HttpServer). pauseReading() stops further request bytes from
+    // being delivered until resumeReading() is called.
+    void setFlowControlHooks(std::function<void()> pauseHook,
+                             std::function<void()> resumeHook)
+    {
+        pauseHook_ = std::move(pauseHook);
+        resumeHook_ = std::move(resumeHook);
+    }
+    void pauseReading()
+    {
+        if (pauseHook_)
+            pauseHook_();
+    }
+    void resumeReading()
+    {
+        if (resumeHook_)
+            resumeHook_();
+    }
 
     bool sent() const noexcept
     {
@@ -65,6 +116,18 @@ class ULTRANTOR_EXPORT HttpResponseWriter : NonCopyable
         keepAlive_ = ka;
     }
 
+    // HEAD responses carry Content-Length but no body bytes. HttpServer
+    // sets this from the request method; standalone users may set it too.
+    void setHeadMethod(bool head) noexcept
+    {
+        headMethod_ = head;
+    }
+
+    bool headMethod() const noexcept
+    {
+        return headMethod_;
+    }
+
   private:
     void ensureStatusWritten(int defaultCode);
 
@@ -75,7 +138,12 @@ class ULTRANTOR_EXPORT HttpResponseWriter : NonCopyable
     bool statusWritten_{false};
     bool sent_{false};
     bool hasBodyView_{false};
+    bool headMethod_{false};
+    bool chunkedEncoding_{false};
+    bool chunkedFinished_{false};
     std::string_view bodyView_;
+    std::function<void()> pauseHook_;
+    std::function<void()> resumeHook_;
 };
 
 class ULTRANTOR_EXPORT HttpServer : NonCopyable
@@ -83,6 +151,9 @@ class ULTRANTOR_EXPORT HttpServer : NonCopyable
   public:
     using HttpHandler =
         std::function<void(const HttpRequestView &, HttpResponseWriter &)>;
+
+    using ConnectionCallback =
+        std::function<void(const TcpConnectionPtr &conn)>;
 
     HttpServer(EventLoop *loop,
                const InetAddress &listenAddr,
@@ -100,11 +171,40 @@ class ULTRANTOR_EXPORT HttpServer : NonCopyable
     }
     void setIdleTimeout(std::size_t seconds);
     void setParserLimits(HttpParserLimits limits);
+
+    const HttpParserLimits &parserLimits() const noexcept
+    {
+        return limits_;
+    }
+
+    // Per-request deadline: a partial request not completed within this
+    // many seconds force-closes the connection. 0 (default) disables.
+    void setRequestTimeoutSeconds(double seconds) noexcept
+    {
+        requestTimeoutSec_ = seconds;
+    }
+    double requestTimeoutSeconds() const noexcept
+    {
+        return requestTimeoutSec_;
+    }
+
     void enableSSL(TLSPolicyPtr policy);
 
     void setHandler(HttpHandler handler)
     {
         handler_ = std::move(handler);
+    }
+
+    // Lifecycle notifications (loop thread). The established callback
+    // runs after the per-connection context is installed; the closed
+    // callback runs before it is cleared.
+    void setConnectionEstablishedCallback(ConnectionCallback callback)
+    {
+        establishedCallback_ = std::move(callback);
+    }
+    void setConnectionClosedCallback(ConnectionCallback callback)
+    {
+        closedCallback_ = std::move(callback);
     }
 
     void route(HttpMethod method, std::string_view path, HttpHandler handler)
@@ -131,6 +231,9 @@ class ULTRANTOR_EXPORT HttpServer : NonCopyable
         HttpRequestView req;
         RadixRouter::MatchResult routeMatch;
         MsgBuffer outBuf;
+        // Partial-request deadline bookkeeping (setRequestTimeoutSeconds).
+        ultrantor::TimerId timeoutTimer{ultrantor::InvalidTimerId};
+        std::uint64_t timeoutGeneration{0};
     };
 
     void onConnection(const TcpConnectionPtr &conn);
@@ -141,6 +244,9 @@ class ULTRANTOR_EXPORT HttpServer : NonCopyable
     RadixRouter router_;
     HttpParserLimits limits_;
     bool includeDate_{false};
+    double requestTimeoutSec_{0};
+    ConnectionCallback establishedCallback_;
+    ConnectionCallback closedCallback_;
 };
 
 }

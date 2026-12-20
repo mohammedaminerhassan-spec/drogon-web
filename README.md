@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://isocpp.org/"><img src="https://img.shields.io/badge/C%2B%2B-20%20%2F%2023%20Native-00599C?style=flat-square&logo=cplusplus&logoColor=white" alt="C++20/23" /></a>
   <a href="https://www.kernel.org/"><img src="https://img.shields.io/badge/Linux-Server%20Only-FCC624?style=flat-square&logo=linux&logoColor=black" alt="Linux Server Only" /></a>
-  <a href="https://github.com/drogonframework/drogon"><img src="https://img.shields.io/badge/Core-Drogon%20%2B%20Ultrantor-6E40C9?style=flat-square" alt="Drogon + Ultrantor" /></a>
+  <a href="https://github.com/drogonframework/drogon"><img src="https://img.shields.io/badge/Core-drogon--web-6E40C9?style=flat-square" alt="Core: drogon-web" /></a>
   <a href="https://kernel.org/doc/html/latest/io_uring/"><img src="https://img.shields.io/badge/I%2FO-io__uring%20%2B%20epoll-10B981?style=flat-square" alt="io_uring + epoll" /></a>
   <a href="https://userver.tech/"><img src="https://img.shields.io/badge/Resilience-userver--inspired-FF6B00?style=flat-square" alt="userver-inspired" /></a>
   <img src="https://img.shields.io/badge/JSON-jsonic%20%2B%20Zero--DOM-00B4D8?style=flat-square" alt="jsonic" />
@@ -56,7 +56,7 @@
 
 ## Introduction
 
-**drogon-web** is a native **C++20 (detection-gated) Linux-only backend framework** engineered by **Ghassan** and the **Ghassan AI Team**. Built by unifying and deeply hardening **Drogon**, **Ultrantor**, **jsonic**, and **`userver`-inspired** distributed systems primitives, it is designed from the ground up to replace garbage-collected runtimes and heavy microservice stacks with a single, deterministic, ultra-low-latency native engine.
+**drogon-web** is a native **C++20 (detection-gated) Linux-only backend framework** engineered by **Ghassan** and the **Ghassan AI Team**. Built by deeply hardening **Drogon** around its internal **Ultrantor** networking engine, the vendored **jsonic** JSON parser, and **`userver`-inspired** distributed systems primitives, it is designed from the ground up to replace garbage-collected runtimes and heavy microservice stacks with a single, deterministic, ultra-low-latency native engine.
 
 Rather than relying on per-request heap allocations or global locks, `drogon-web` runs on a **thread-per-core** architecture (`SO_REUSEPORT` + CPU affinity pinning) with **`io_uring`** available opt-in (`-DDROGON_USE_IO_URING=ON`; `epoll` is the default poller), **lazy zero-waste connection buffers**, **`MSG_ZEROCOPY`**, **AVX2-accelerated WebSockets & BLAKE3**, and **100% `jsonic` + zero-DOM `JsonSerialize`** (with `jsoncpp` completely eradicated).
 
@@ -93,9 +93,16 @@ Whether you are building **infinite-scroll social feeds (Reels / Shorts)**, **li
 └─────────────────────────┘  └──────────────────────────┘  └─────────────────────────┘
 ```
 
+**Layering:** drogon-web is the product/framework (public API, HTTP/WS app
+layer, DB/ORM, plugins, ecosystem); `ultrantor/` is its **private internal
+networking engine** (transport, HTTP/1.1 and WebSocket wire), linked directly
+into the Drogon library — not a standalone product to be combined separately.
+The decision, layer diagram and build/export topology are recorded in
+[docs/architecture.md](docs/architecture.md).
+
 | Subsystem | Key Capabilities |
 | :--- | :--- |
-| **Ultrantor Networking (`ultrantor/`)** | Native C++20 event-loop engine with `IoUringPoller` (`IORING_SETUP_COOP_TASKRUN`, `IORING_OP_RECV_MULTISHOT`, `IORING_OP_SEND_ZC`, registered buffers) and `EpollPoller`, `ThreadAffinity` CPU pinning, `SO_REUSEPORT`, `alignas(64)` lock-free queues, lazy `MsgBuffer` (zero idle RAM), `sendfile`, `sendv`, kTLS (`SSL_OP_ENABLE_KTLS`), and opt-in `MSG_ZEROCOPY`. |
+| **Internal Networking Engine — Ultrantor (`ultrantor/`)** | drogon-web's private engine, statically linked into Drogon (not a standalone product). Native C++20 event-loop engine with `IoUringPoller` (`IORING_SETUP_COOP_TASKRUN`, `IORING_OP_RECV_MULTISHOT`, `IORING_OP_SEND_ZC`, registered buffers) and `EpollPoller`, `ThreadAffinity` CPU pinning, `SO_REUSEPORT`, `alignas(64)` lock-free queues, lazy `MsgBuffer` (zero idle RAM), `sendfile`, `sendv`, kTLS (`SSL_OP_ENABLE_KTLS`), and opt-in `MSG_ZEROCOPY`. |
 | **HTTP & `HttpClient` Core** | AVX2/SWAR zero-copy `std::string_view` request parsing, Compressed Radix Tree router, precomputed static HTTP status lines, `iovec` scatter-gather writes, `206 Partial Content` byte-range streaming, shared per-loop `HttpClient` connection pooling, HTTP/1.1 pipelining, HTTP/2 multiplexing (`libnghttp2`), HTTP/3 (`ngtcp2`/`nghttp3`), and `c-ares` async DNS caching. |
 | **JSON Engine (`jsonic`)** | `jsoncpp` completely removed. Unified `drogon::JsonValue` backed by the vendored `jsonic` parser (`lib/third_party/jsonic/`) (DOM + additive On-Demand, configurable anti-DoS caps) paired with `JsonSerialize.h` for zero-DOM, direct-to-`MsgBuffer`/`Arena` compile-time struct serialization using SWAR escaping and `std::to_chars`. |
 | **Memory & Concurrency** | Thread-local `Arena` allocator (with Linux `MADV_HUGEPAGE` hints), `ObjectPool<T>`, `IOThreadStorage`, `RcuVariable<T>` lock-free read-mostly state, `SpinLock`, and optional `mimalloc` / `jemalloc` allocator support. |

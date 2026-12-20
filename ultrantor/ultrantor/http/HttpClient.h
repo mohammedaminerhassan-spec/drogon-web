@@ -84,6 +84,16 @@ class ULTRANTOR_EXPORT HttpClient
     void setParserLimits(HttpParserLimits limits) noexcept
     {
         limits_ = limits;
+        // The parser was constructed from the initial limits; rebuild it
+        // so the new limits actually take effect (drive-by fix: this
+        // previously only updated the stored copy). Note this drops any
+        // in-flight chunked-decode state - call before sending requests.
+        parser_ = HttpResponseParser(limits_);
+    }
+
+    const HttpParserLimits &parserLimits() const noexcept
+    {
+        return limits_;
     }
 
     EventLoop *getLoop() const noexcept

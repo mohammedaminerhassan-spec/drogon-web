@@ -393,6 +393,80 @@ if(DROGON_USE_HTTP3)
         endif()
     endif()
 endif()
+# === Ultrantor wire-engine consolidation: HTTP/2 + HTTP/3 (AG4 handoff) ===
+# End state: ultrantor is the sole networking engine (transport + HTTP/1.1 +
+# WebSocket + HTTP/2 + HTTP/3 wire protocols); drogon keeps only the
+# framework/API bindings. Until AG4 lands the engine sources under
+# ultrantor/ultrantor/http2|http3/, the blocks below stay inert and drogon
+# keeps building its bindings from lib/src/http2|http3 (see the
+# NGHTTP2_FOUND / DROGON_USE_HTTP3 blocks). When AG4's files appear, the
+# engines compile into the ultrantor target automatically (file(GLOB) picks
+# up whatever file split AG4 chooses); AG3/AG4 must then remove the drogon
+# bindings from DROGON_SOURCES and re-point them at the ultrantor engines —
+# until then both sides would define the same engine symbols.
+# TODO(AG4): verify header names below once the engine headers land; the
+# EXISTS globs self-adjust, but the install lists are derived from the globs.
+if(DROGON_USE_HTTP3 AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux"
+   AND EXISTS ${ULTRANTOR_DIR}/ultrantor/http3)
+    message(WARNING "Ultrantor HTTP/3 engine requires Linux; skipping it (DROGON_USE_HTTP3 engine discovery above already disabled HTTP/3 when deps are missing)")
+endif()
+# HTTP/2 engine: active only when libnghttp2 was found (same condition that
+# currently links it into Drogon) AND AG4's sources exist.
+if(EXISTS ${ULTRANTOR_DIR}/ultrantor/http2)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND AND NOT NGHTTP2_FOUND)
+        pkg_check_modules(NGHTTP2 IMPORTED_TARGET libnghttp2)
+    endif()
+    if(NGHTTP2_FOUND)
+        file(GLOB _ultrantor_http2_sources CONFIGURE_DEPENDS
+             ${ULTRANTOR_DIR}/ultrantor/http2/*.cc
+             ${ULTRANTOR_DIR}/ultrantor/http2/*.cpp)
+        file(GLOB _ultrantor_http2_headers CONFIGURE_DEPENDS
+             ${ULTRANTOR_DIR}/ultrantor/http2/*.h
+             ${ULTRANTOR_DIR}/ultrantor/http2/*.hpp)
+        if(_ultrantor_http2_sources)
+            target_sources(ultrantor PRIVATE ${_ultrantor_http2_sources})
+            target_compile_definitions(ultrantor PRIVATE USE_HTTP2)
+            target_link_libraries(ultrantor PRIVATE PkgConfig::NGHTTP2)
+            set(ultrantor_public_http2_headers ${_ultrantor_http2_headers})
+            message(STATUS "Ultrantor HTTP/2 engine enabled (AG4 sources under ultrantor/http2/)")
+        endif()
+        unset(_ultrantor_http2_sources)
+        unset(_ultrantor_http2_headers)
+    else()
+        message(STATUS "Ultrantor HTTP/2 engine sources present but libnghttp2 not found; skipping the engine (install libnghttp2-dev to enable)")
+    endif()
+endif()
+# HTTP/3 engine: active only when DROGON_USE_HTTP3 stayed ON (the discovery
+# block above already verified ngtcp2/nghttp3/gnutls and turned it OFF on
+# failure) AND AG4's sources exist. Reuses the discovered variables; links
+# them PRIVATE into ultrantor, mirroring today's drogon-side linkage.
+if(DROGON_USE_HTTP3 AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+   AND EXISTS ${ULTRANTOR_DIR}/ultrantor/http3)
+    file(GLOB _ultrantor_http3_sources CONFIGURE_DEPENDS
+         ${ULTRANTOR_DIR}/ultrantor/http3/*.cc
+         ${ULTRANTOR_DIR}/ultrantor/http3/*.cpp)
+    file(GLOB _ultrantor_http3_headers CONFIGURE_DEPENDS
+         ${ULTRANTOR_DIR}/ultrantor/http3/*.h
+         ${ULTRANTOR_DIR}/ultrantor/http3/*.hpp)
+    if(_ultrantor_http3_sources)
+        target_sources(ultrantor PRIVATE ${_ultrantor_http3_sources})
+        target_compile_definitions(ultrantor PRIVATE USE_HTTP3)
+        target_link_libraries(ultrantor PRIVATE
+            ${DROGON_NGTCP2_LIBRARY}
+            ${DROGON_NGHTTP3_LIBRARY}
+            ${DROGON_NGTCP2_CRYPTO_GNUTLS_LIBRARY}
+            ${DROGON_GNUTLS_LIBRARY})
+        target_include_directories(ultrantor PRIVATE
+            ${DROGON_NGTCP2_INCLUDE_DIR}
+            ${DROGON_NGHTTP3_INCLUDE_DIR}
+            ${DROGON_GNUTLS_INCLUDE_DIR})
+        set(ultrantor_public_http3_headers ${_ultrantor_http3_headers})
+        message(STATUS "Ultrantor HTTP/3 engine enabled (AG4 sources under ultrantor/http3/)")
+    endif()
+    unset(_ultrantor_http3_sources)
+    unset(_ultrantor_http3_headers)
+endif()
 if(DROGON_USE_FFMPEG AND DROGON_BUILD_MEDIA)
     find_path(DROGON_AVFORMAT_INCLUDE_DIR NAMES libavformat/avformat.h)
     find_library(DROGON_AVFORMAT_LIBRARY NAMES avformat)
@@ -666,6 +740,15 @@ install(FILES ${ultrantor_public_net_headers} DESTINATION ${INSTALL_INCLUDE_DIR}
 install(FILES ${ultrantor_public_utils_headers} DESTINATION ${INSTALL_INCLUDE_DIR}/ultrantor/utils)
 install(FILES ${ultrantor_public_http_headers} DESTINATION ${INSTALL_INCLUDE_DIR}/ultrantor/http)
 install(FILES ${ultrantor_public_ws_headers} DESTINATION ${INSTALL_INCLUDE_DIR}/ultrantor/websocket)
+# AG4 handoff: install the HTTP/2 + HTTP/3 wire-engine headers when the
+# engines exist (lists are set by the guarded blocks above; empty — and
+# therefore inert — until AG4 lands the sources).
+if(ultrantor_public_http2_headers)
+    install(FILES ${ultrantor_public_http2_headers} DESTINATION ${INSTALL_INCLUDE_DIR}/ultrantor/http2)
+endif()
+if(ultrantor_public_http3_headers)
+    install(FILES ${ultrantor_public_http3_headers} DESTINATION ${INSTALL_INCLUDE_DIR}/ultrantor/http3)
+endif()
 
 include(CMakePackageConfigHelpers)
 file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/ultrantor/CMakeFiles)

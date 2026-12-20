@@ -7,6 +7,9 @@ the main framework, and the invariant that must hold after the port.
 Implementation belongs to the owning domains (ultrantor = M1/M2, HTTP
 server = M3, HttpClient = M4, WS/SSE/H2/H3 = M5, ORM = M7, NoSQL = M8);
 this document only fixes the mapping so the ports do not diverge.
+`experimental/drogonx/` is an experimental runtime foundation and is not part
+of the shipped drogon-web product or its layering (see
+[architecture](architecture.md)).
 
 Conventions: paths are repo-relative. Line numbers were read at tip
 `a0360cd` plus the B4-2 working tree; symbols are the stable anchor if
