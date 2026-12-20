@@ -63,7 +63,6 @@ jobs:
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_CTL=OFF \
-            -DBUILD_ORM=OFF \
             -DDROGON_BUILD_BENCHMARKS=ON
           cmake --build build --target drogon_bench_server -j"$(nproc)"
 
