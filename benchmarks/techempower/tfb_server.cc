@@ -182,7 +182,14 @@ int main(int argc, char *argv[])
     // can run concurrently instead of serializing on a single connection.
     auto db = drogon::orm::DbClient::newSqlite3Client(
         "filename=" + opt.dbFile, threads);
+    // SQLite has a single writer: concurrent update transactions on
+    // different pooled connections collide on the write lock and stall
+    // every IO-loop thread blocked in execSqlSync (observed: 6 requests
+    // in 10s). Serialize only the /updates transaction; reads stay
+    // parallel across the pool (WAL).
+    auto updatesMu = std::make_shared<std::mutex>();
     db->execSqlSync("PRAGMA journal_mode=WAL");
+    db->execSqlSync("PRAGMA busy_timeout=5000");
     db->execSqlSync("PRAGMA synchronous=NORMAL");
     db->execSqlSync("PRAGMA temp_store=MEMORY");
     db->execSqlSync("PRAGMA cache_size=-65536");
@@ -361,7 +368,7 @@ int main(int argc, char *argv[])
         "/updates",
         [
 #if USE_SQLITE3
-            db
+            db, updatesMu
 #else
             cache
 #endif
@@ -374,6 +381,7 @@ int main(int argc, char *argv[])
             out.push_back('[');
             char tmp[64];
 #if USE_SQLITE3
+            std::lock_guard<std::mutex> updateLock(*updatesMu);
             auto tx = db->newTransaction();
 #endif
             for (int i = 0; i < count; ++i)

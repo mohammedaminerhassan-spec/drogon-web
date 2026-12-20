@@ -176,18 +176,14 @@ public:
                     inet_pton(AF_INET6, host.c_str(), ipv6_address) == 1;
                 if (ip_address != nullptr || ipv6_literal) {
                     if (verify_peer_) {
-#if defined(OPENSSL_VERSION_NUMBER) && \
-    (OPENSSL_VERSION_NUMBER >= 0x30200000L)
-                        const auto ip_length =
-                            ip_address != nullptr
-                                ? ASN1_STRING_get_length(ip_address)
-                                : 0;
-#else
+// ASN1_STRING_length works on OpenSSL 1.1.1 through 3.x (the
+                        // renamed ASN1_STRING_get_length is not declared by
+                        // every 3.x header set the CI matrix uses; it is
+                        // only deprecated, not removed, in 4.x).
                         const auto ip_length =
                             ip_address != nullptr
                                 ? ASN1_STRING_length(ip_address)
                                 : 0;
-#endif
                         const bool ip_set =
                             ip_address != nullptr
                                 ? X509_VERIFY_PARAM_set1_ip(
