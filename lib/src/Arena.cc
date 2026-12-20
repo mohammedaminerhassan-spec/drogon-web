@@ -201,10 +201,11 @@ Arena::Block *Arena::createBlock(size_t payloadCapacity,
 void Arena::destroyBlock(Block *block) noexcept
 {
     void *raw = block->allocation;
-    const size_t total = block->allocationSize;
     const size_t alignment = block->alignment;
     block->~Block();
-    ::operator delete(raw, total, std::align_val_t(alignment));
+    // Unsized aligned delete: the sized form is not declared by every
+    // standard library/compiler combination (e.g. Clang + libstdc++).
+    ::operator delete(raw, std::align_val_t(alignment));
 }
 
 void Arena::recordAllocation(size_t usedExtra) noexcept
@@ -287,7 +288,7 @@ void *Arena::allocateLarge(size_t bytes, size_t alignment)
     }
     catch (...)
     {
-        ::operator delete(ptr, bytes, std::align_val_t(alignment));
+        ::operator delete(ptr, std::align_val_t(alignment));
         throw;
     }
     node->ptr = ptr;
@@ -336,9 +337,7 @@ void Arena::freeLargeAllocations() noexcept
     while (node != nullptr)
     {
         LargeAllocation *next = node->next;
-        ::operator delete(node->ptr,
-                          node->bytes,
-                          std::align_val_t(node->alignment));
+        ::operator delete(node->ptr, std::align_val_t(node->alignment));
         delete node;
         node = next;
     }
