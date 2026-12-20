@@ -36,7 +36,12 @@ using GcsResult = S3Result;
 using GcsListCallback =
     std::function<void(const S3Result &, const std::vector<std::string> &)>;
 
+/// GCS S3-XML-compatible client. listObjects() paginates through
+/// NextMarker pages when the client is managed by std::shared_ptr
+/// (GcsClient::create); a stack-constructed client lists a single
+/// page only, since the chain cannot keep it alive across pages.
 class DROGON_EXPORT GcsClient
+    : public std::enable_shared_from_this<GcsClient>
 {
   public:
     explicit GcsClient(GcsConfig config);
@@ -90,6 +95,18 @@ class DROGON_EXPORT GcsClient
 
   private:
     GcsClient(GcsConfig config, HttpClientPtr defaultClient);
+
+    struct ListState
+    {
+        std::string bucket;
+        std::string prefix;
+        std::string marker;
+        size_t pages{0};
+        std::vector<std::string> keys;
+        GcsListCallback callback;
+    };
+    void listNextPage(const std::shared_ptr<GcsClient> &self,
+                      const std::shared_ptr<ListState> &state);
 
     HttpRequestPtr buildSignedRequest(
         HttpMethod method,

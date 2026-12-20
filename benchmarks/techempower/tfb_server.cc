@@ -178,8 +178,10 @@ int main(int argc, char *argv[])
 
 #if USE_SQLITE3
     std::remove(opt.dbFile.c_str());
+    // One pooled connection per IO loop so DB handlers on different loops
+    // can run concurrently instead of serializing on a single connection.
     auto db = drogon::orm::DbClient::newSqlite3Client(
-        "filename=" + opt.dbFile, 1);
+        "filename=" + opt.dbFile, threads);
     db->execSqlSync("PRAGMA journal_mode=WAL");
     db->execSqlSync("PRAGMA synchronous=NORMAL");
     db->execSqlSync("PRAGMA temp_store=MEMORY");
@@ -210,7 +212,6 @@ int main(int argc, char *argv[])
         }
         tx->commit();
     }
-    auto dbMu = std::make_shared<std::mutex>();
 #endif
 
     ultrantor::EventLoop *mainLoop = drogon::app().getLoop();
@@ -243,7 +244,7 @@ int main(int argc, char *argv[])
         "/db",
         [
 #if USE_SQLITE3
-            db, dbMu
+            db
 #else
             cache
 #endif
@@ -253,7 +254,6 @@ int main(int argc, char *argv[])
             int rnd = 0;
 #if USE_SQLITE3
             {
-                std::lock_guard<std::mutex> lk(*dbMu);
                 auto res = db->execSqlSync(
                     "SELECT id, randomNumber FROM World WHERE id = ?", id);
                 rnd = res.empty() ? 0 : res[0]["randomNumber"].as<int>();
@@ -271,7 +271,7 @@ int main(int argc, char *argv[])
         "/queries",
         [
 #if USE_SQLITE3
-            db, dbMu
+            db
 #else
             cache
 #endif
@@ -283,9 +283,6 @@ int main(int argc, char *argv[])
             out.reserve(static_cast<size_t>(count) * 40 + 4);
             out.push_back('[');
             char tmp[64];
-#if USE_SQLITE3
-            std::lock_guard<std::mutex> lk(*dbMu);
-#endif
             for (int i = 0; i < count; ++i)
             {
                 if (i > 0)
@@ -311,7 +308,7 @@ int main(int argc, char *argv[])
         "/fortunes",
         [
 #if USE_SQLITE3
-            db, dbMu
+            db
 #else
             cache
 #endif
@@ -321,7 +318,6 @@ int main(int argc, char *argv[])
             rows.clear();
 #if USE_SQLITE3
             {
-                std::lock_guard<std::mutex> lk(*dbMu);
                 auto res = db->execSqlSync("SELECT id, message FROM Fortune");
                 rows.reserve(res.size() + 1);
                 for (const auto &r : res)
@@ -365,7 +361,7 @@ int main(int argc, char *argv[])
         "/updates",
         [
 #if USE_SQLITE3
-            db, dbMu
+            db
 #else
             cache
 #endif
@@ -378,7 +374,6 @@ int main(int argc, char *argv[])
             out.push_back('[');
             char tmp[64];
 #if USE_SQLITE3
-            std::lock_guard<std::mutex> lk(*dbMu);
             auto tx = db->newTransaction();
 #endif
             for (int i = 0; i < count; ++i)

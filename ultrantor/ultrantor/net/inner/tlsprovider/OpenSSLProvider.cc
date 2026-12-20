@@ -380,9 +380,10 @@ struct SSLContext
 #endif
         if (ctx_ == nullptr)
             throw std::runtime_error("Failed to create SSL context");
-        const char *cipherList =
-            isServer ? "ECDHE+AESGCM:ECDHE+CHACHA20:!aNULL:!kRSA"
-                     : "MEDIUM:HIGH:!aNULL:!MD5:!RC4:!3DES";
+        // Enforce ECDHE (forward secrecy) + AEAD for both roles. The client
+        // list previously used MEDIUM:HIGH, which admitted non-PFS RSA-CBC
+        // suites. sslConfCmds (applied below) can still override this.
+        const char *cipherList = "ECDHE+AESGCM:ECDHE+CHACHA20:!aNULL:!kRSA";
         if (SSL_CTX_set_cipher_list(ctx_.get(), cipherList) != 1)
             throw std::runtime_error("Failed to select secure ciphers");
 #if OPENSSL_VERSION_NUMBER >= 0x10101000L
@@ -926,7 +927,6 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
                     BIO_set_close(sockBio, 0);
                 rbio_ = sockBio;
                 wbio_ = sockBio;
-                socketFd_ = fd;
                 socketBioMode_ = true;
                 SSL_set_options(ssl_, SSL_OP_ENABLE_KTLS);
                 LOG_TRACE << "OpenSSLProvider: socket BIO mode, "
@@ -1660,7 +1660,6 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
     BIO *rbio_;
     BIO *wbio_;
     bool socketBioMode_{false};
-    int socketFd_{-1};
     SSL_SESSION *configuredSession_{nullptr};
     bool processedHandshakeError_{false};
     bool processedSslError_{false};

@@ -653,6 +653,19 @@ void RabbitProducerImpl::handleNackFrame(const amqp_basic_nack_t *nack)
     }
 }
 
+// DOCUMENTED LIMITATION (basic.return attribution): AMQP basic.return does
+// not carry the publisher sequence number — it only echoes the exchange /
+// routing_key of the unroutable message. The returned message's properties
+// (which would allow correlation via message_id) arrive in the content frames
+// that follow, and this implementation discards those frames. A return is
+// therefore attributed to the first not-yet-returned outstanding publish.
+// When several publishes to the same exchange/routing_key are outstanding at
+// once, a return meant for one of them can be attributed to a different one:
+// the attributed job receives a kReturned error that may not be its own, while
+// the genuinely unroutable job reports success when its own basic.ack/nack
+// arrives. For precise mandatory-return attribution, set a unique message_id
+// per publish (and correlate via the returned content frames), or keep at most
+// one outstanding publish per exchange/routing_key.
 void RabbitProducerImpl::handleReturnFrame(const amqp_basic_return_t *ret)
 {
     for (auto &[seqNo, job] : pending_)

@@ -381,7 +381,17 @@ void OdbcConnection::noteConnectionLoss(SQLSMALLINT handleType,
               << "): " << diag.message;
     status_ = ConnectStatus::Bad;
     auto thisPtr = shared_from_this();
-    closeCallback_(thisPtr);
+    // Defer the teardown: the caller (execSqlInQueue) still owns the current
+    // statement handle and will read its diagnostics / free it after we
+    // return. Disconnecting the DBC here would invalidate the statement
+    // handle before it is released (use-after-free).
+    loop_->queueInLoop([thisPtr]() {
+        if (thisPtr->status_ != ConnectStatus::Bad)
+        {
+            return;
+        }
+        thisPtr->closeCallback_(thisPtr);
+    });
 }
 
 OdbcConnection::OdbcConnection(ultrantor::EventLoop *loop,
@@ -572,13 +582,61 @@ bool OdbcConnection::handleTransactionControl(
                          "transaction end";
         }
     }
+    // Track the autocommit state so onConnectionReleased() can restore it
+    // if a stray "begin" ever leaves the connection in a transaction when
+    // it is returned to the pool.
+    autocommitOff_ = (kind == TransactionControl::Begin) && odbcOk(ret);
     if (!odbcOk(ret))
     {
-        exceptCallback(makeError(SQL_HANDLE_DBC, dbc, sql));
+        try
+        {
+            exceptCallback(makeError(SQL_HANDLE_DBC, dbc, sql));
+        }
+        catch (const std::exception &e)
+        {
+            LOG_ERROR << "ODBC exception callback threw: " << e.what();
+        }
+        catch (...)
+        {
+            LOG_ERROR << "ODBC exception callback threw an unknown exception";
+        }
         return true;
     }
-    rcb(Result(std::make_shared<OdbcResultImpl>()));
+    try
+    {
+        rcb(Result(std::make_shared<OdbcResultImpl>()));
+    }
+    catch (const std::exception &e)
+    {
+        LOG_ERROR << "ODBC result callback threw: " << e.what();
+    }
+    catch (...)
+    {
+        LOG_ERROR << "ODBC result callback threw an unknown exception";
+    }
     return true;
+}
+
+void OdbcConnection::onConnectionReleased()
+{
+    const bool wasOff = autocommitOff_;
+    autocommitOff_ = false;
+    if (!wasOff || !dbcHolder_ || dbcHolder_->dbc == SQL_NULL_HANDLE)
+    {
+        return;
+    }
+    // A raw "begin" without a matching commit/rollback left autocommit off;
+    // restore it before this connection serves other borrowers.
+    if (!odbcOk(SQLSetConnectAttr(dbcHolder_->dbc,
+                                  SQL_ATTR_AUTOCOMMIT,
+                                  reinterpret_cast<SQLPOINTER>(
+                                      static_cast<uintptr_t>(
+                                          SQL_AUTOCOMMIT_ON)),
+                                  SQL_IS_INTEGER)))
+    {
+        LOG_ERROR << "ODBC failed to restore autocommit when the connection "
+                     "was released to the pool";
+    }
 }
 
 void OdbcConnection::execSqlInQueue(
@@ -593,29 +651,72 @@ void OdbcConnection::execSqlInQueue(
     bool notifyIdle)
 {
     LOG_TRACE << "sql:" << sql;
-    auto finish = [this, notifyIdle]() {
-        if (notifyIdle)
+    // User callbacks must never throw out of the event-loop task; log and
+    // contain instead (same hardening as the MySQL/PG result paths).
+    const auto reportError =
+        [&exceptCallback](const std::exception_ptr &err) {
+            if (!exceptCallback)
+            {
+                return;
+            }
+            try
+            {
+                exceptCallback(err);
+            }
+            catch (const std::exception &e)
+            {
+                LOG_ERROR << "ODBC exception callback threw: " << e.what();
+            }
+            catch (...)
+            {
+                LOG_ERROR << "ODBC exception callback threw an unknown "
+                             "exception";
+            }
+        };
+    const auto deliverResult = [&rcb](const Result &res) {
+        if (!rcb)
         {
-            this->notifyIdle();
+            return;
+        }
+        try
+        {
+            rcb(res);
+        }
+        catch (const std::exception &e)
+        {
+            LOG_ERROR << "ODBC result callback threw: " << e.what();
+        }
+        catch (...)
+        {
+            LOG_ERROR << "ODBC result callback threw an unknown exception";
+        }
+    };
+    auto finish = [this, notifyIdle]() {
+        // Do not hand a broken connection back for more work: the client
+        // must wait for the reconnect instead of draining its queue against
+        // a dead connection.
+        if (notifyIdle && status_ == ConnectStatus::Ok)
+        {
+            notifyIdle();
         }
     };
     if (status_ != ConnectStatus::Ok || !dbcHolder_ ||
         dbcHolder_->dbc == SQL_NULL_HANDLE)
     {
-        exceptCallback(std::make_exception_ptr(BrokenConnection()));
+        reportError(std::make_exception_ptr(BrokenConnection()));
         finish();
         return;
     }
     if (drogon::internal::deadlineExpired(deadline))
     {
-        exceptCallback(std::make_exception_ptr(TimeoutError(
+        reportError(std::make_exception_ptr(TimeoutError(
             "SQL execution deadline exceeded before dispatch")));
         finish();
         return;
     }
     if (trimView(sql).empty())
     {
-        exceptCallback(std::make_exception_ptr(
+        reportError(std::make_exception_ptr(
             SqlError("empty SQL statement", std::string{sql})));
         finish();
         return;
@@ -629,7 +730,7 @@ void OdbcConnection::execSqlInQueue(
     if (parameters.size() != paraNum || length.size() != paraNum ||
         format.size() != paraNum)
     {
-        exceptCallback(std::make_exception_ptr(SqlError(
+        reportError(std::make_exception_ptr(SqlError(
             "parameter count does not match binder arrays",
             std::string{sql})));
         finish();
@@ -638,7 +739,7 @@ void OdbcConnection::execSqlInQueue(
     if (sql.size() > static_cast<size_t>(
                          (std::numeric_limits<SQLINTEGER>::max)()))
     {
-        exceptCallback(std::make_exception_ptr(
+        reportError(std::make_exception_ptr(
             SqlError("SQL statement is too large", std::string{sql})));
         finish();
         return;
@@ -661,7 +762,7 @@ void OdbcConnection::execSqlInQueue(
         SQLFreeStmt(stmt, SQL_RESET_PARAMS);
         if (cacheIt->second.paramCount != paraNum)
         {
-            exceptCallback(std::make_exception_ptr(SqlError(
+            reportError(std::make_exception_ptr(SqlError(
                 "The number of parameters does not match the number of "
                 "placeholders",
                 std::string{sql})));
@@ -675,7 +776,7 @@ void OdbcConnection::execSqlInQueue(
             SQLAllocHandle(SQL_HANDLE_STMT, dbcHolder_->dbc, &stmt);
         if (!odbcOk(allocRet) || stmt == SQL_NULL_HSTMT)
         {
-            exceptCallback(
+            reportError(
                 makeError(SQL_HANDLE_DBC, dbcHolder_->dbc, sql));
             finish();
             return;
@@ -688,7 +789,7 @@ void OdbcConnection::execSqlInQueue(
                                      static_cast<SQLINTEGER>(sql.size()));
         if (!odbcOk(prepareRet))
         {
-            exceptCallback(makeError(SQL_HANDLE_STMT, stmt, sql));
+            reportError(makeError(SQL_HANDLE_STMT, stmt, sql));
             finish();
             return;
         }
@@ -697,7 +798,7 @@ void OdbcConnection::execSqlInQueue(
         if (odbcOk(SQLNumParams(stmt, &paramCount)) &&
             paramCount != static_cast<SQLSMALLINT>(paraNum))
         {
-            exceptCallback(std::make_exception_ptr(SqlError(
+            reportError(std::make_exception_ptr(SqlError(
                 "The number of parameters does not match the number of "
                 "placeholders",
                 std::string{sql})));
@@ -869,7 +970,7 @@ void OdbcConnection::execSqlInQueue(
                 indicators[i] = SQL_NULL_DATA;
                 break;
             default:
-                exceptCallback(std::make_exception_ptr(SqlError(
+                reportError(std::make_exception_ptr(SqlError(
                     "ODBC does not recognize the parameter type",
                     std::string{sql})));
                 finish();
@@ -887,7 +988,7 @@ void OdbcConnection::execSqlInQueue(
                                         indicatorPtr);
         if (!odbcOk(bindRet))
         {
-            exceptCallback(makeError(SQL_HANDLE_STMT, stmt, sql));
+            reportError(makeError(SQL_HANDLE_STMT, stmt, sql));
             finish();
             return;
         }
@@ -896,7 +997,7 @@ void OdbcConnection::execSqlInQueue(
     auto execRet = SQLExecute(stmt);
     if (execRet == SQL_NEED_DATA)
     {
-        exceptCallback(std::make_exception_ptr(SqlError(
+        reportError(std::make_exception_ptr(SqlError(
             "ODBC driver requested streamed parameter data, which is "
             "not supported",
             std::string{sql})));
@@ -908,12 +1009,12 @@ void OdbcConnection::execSqlInQueue(
         noteConnectionLoss(SQL_HANDLE_STMT, stmt);
         if (hasDeadline && drogon::internal::deadlineExpired(deadline))
         {
-            exceptCallback(std::make_exception_ptr(TimeoutError(
+            reportError(std::make_exception_ptr(TimeoutError(
                 "SQL execution deadline exceeded")));
         }
         else
         {
-            exceptCallback(makeError(SQL_HANDLE_STMT, stmt, sql));
+            reportError(makeError(SQL_HANDLE_STMT, stmt, sql));
         }
         finish();
         return;
@@ -936,7 +1037,7 @@ void OdbcConnection::execSqlInQueue(
         if (!odbcOk(SQLNumResultCols(stmt, &columnCount)))
         {
             noteConnectionLoss(SQL_HANDLE_STMT, stmt);
-            exceptCallback(makeError(SQL_HANDLE_STMT, stmt, sql));
+            reportError(makeError(SQL_HANDLE_STMT, stmt, sql));
             finish();
             return;
         }
@@ -970,7 +1071,7 @@ void OdbcConnection::execSqlInQueue(
                                        &nullable)))
             {
                 noteConnectionLoss(SQL_HANDLE_STMT, stmt);
-                exceptCallback(makeError(SQL_HANDLE_STMT, stmt, sql));
+                reportError(makeError(SQL_HANDLE_STMT, stmt, sql));
                 finish();
                 return;
             }
@@ -1032,7 +1133,7 @@ void OdbcConnection::execSqlInQueue(
     {
         if (hasDeadline && drogon::internal::deadlineExpired(deadline))
         {
-            exceptCallback(std::make_exception_ptr(TimeoutError(
+            reportError(std::make_exception_ptr(TimeoutError(
                 "SQL execution deadline exceeded")));
             finish();
             return;
@@ -1047,12 +1148,12 @@ void OdbcConnection::execSqlInQueue(
             noteConnectionLoss(SQL_HANDLE_STMT, stmt);
             if (hasDeadline && drogon::internal::deadlineExpired(deadline))
             {
-                exceptCallback(std::make_exception_ptr(TimeoutError(
+                reportError(std::make_exception_ptr(TimeoutError(
                     "SQL execution deadline exceeded")));
             }
             else
             {
-                exceptCallback(makeError(SQL_HANDLE_STMT, stmt, sql));
+                reportError(makeError(SQL_HANDLE_STMT, stmt, sql));
             }
             finish();
             return;
@@ -1128,7 +1229,7 @@ void OdbcConnection::execSqlInQueue(
             }
             if (!cellOk)
             {
-                exceptCallback(makeError(SQL_HANDLE_STMT, stmt, sql));
+                reportError(makeError(SQL_HANDLE_STMT, stmt, sql));
                 finish();
                 return;
             }
@@ -1158,7 +1259,7 @@ void OdbcConnection::execSqlInQueue(
         resultPtr->affectedRows_ = static_cast<size_t>(rowCount);
     }
 
-    rcb(Result(std::move(resultPtr)));
+    deliverResult(Result(std::move(resultPtr)));
     finish();
 }
 

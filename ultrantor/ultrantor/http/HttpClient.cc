@@ -5,6 +5,29 @@ namespace ultrantor
 {
 namespace http
 {
+namespace
+{
+// Strips CR/LF/NUL from outbound header fields. Untrusted data reaching
+// method/path/host/header values would otherwise allow request splitting
+// on the wire.
+void appendSanitized(MsgBuffer &out, std::string_view sv)
+{
+    if (sv.find_first_of("\r\n") == std::string_view::npos &&
+        sv.find('\0') == std::string_view::npos)
+    {
+        out.append(sv);
+        return;
+    }
+    std::string cleaned;
+    cleaned.reserve(sv.size());
+    for (const char c : sv)
+    {
+        if (c != '\r' && c != '\n' && c != '\0')
+            cleaned.push_back(c);
+    }
+    out.append(cleaned);
+}
+} // namespace
 
 std::shared_ptr<HttpClient> HttpClient::newHttpClient(EventLoop *loop,
                                                       const InetAddress &addr,
@@ -271,18 +294,34 @@ void HttpClient::serializeRequestView(std::string_view method,
                                       bool keepAlive,
                                       MsgBuffer &out) const
 {
-    out.append(method);
+    appendSanitized(out, method);
     out.append(" ", 1);
-    out.append(path.empty() ? std::string_view("/") : path);
-    out.append(" HTTP/1.1\r\nHost: ", 17);
-    out.append(host.empty() ? std::string_view(defaultHost_) : host);
-    out.append("\r\n", 2);
+    appendSanitized(out, path.empty() ? std::string_view("/") : path);
+    out.append(" HTTP/1.1\r\n", 11);
+    // Emit the generated Host header only when the caller did not supply
+    // one; duplicate Host fields are a routing differential (RFC 9112).
+    bool userSuppliedHost = false;
+    for (std::size_t i = 0; i < headerCount; ++i)
+    {
+        if (iequalsAscii(headers[i].name, "Host"))
+        {
+            userSuppliedHost = true;
+            break;
+        }
+    }
+    if (!userSuppliedHost)
+    {
+        out.append("Host: ", 6);
+        appendSanitized(out, host.empty() ? std::string_view(defaultHost_)
+                                          : host);
+        out.append("\r\n", 2);
+    }
 
     for (std::size_t i = 0; i < headerCount; ++i)
     {
-        out.append(headers[i].name);
+        appendSanitized(out, headers[i].name);
         out.append(": ", 2);
-        out.append(headers[i].value);
+        appendSanitized(out, headers[i].value);
         out.append("\r\n", 2);
     }
 
@@ -308,19 +347,34 @@ void HttpClient::serializeRequestView(std::string_view method,
 void HttpClient::serializeRequest(const HttpClientRequest &req,
                                   MsgBuffer &out) const
 {
-    out.append(req.method);
+    appendSanitized(out, req.method);
     out.append(" ", 1);
-    out.append(req.path.empty() ? std::string_view("/") : std::string_view(req.path));
-    out.append(" HTTP/1.1\r\nHost: ", 17);
-    out.append(req.host.empty() ? std::string_view(defaultHost_)
-                                : std::string_view(req.host));
-    out.append("\r\n", 2);
+    appendSanitized(out,
+                    req.path.empty() ? std::string_view("/")
+                                     : std::string_view(req.path));
+    out.append(" HTTP/1.1\r\n", 11);
+    bool userSuppliedHost = false;
+    for (const auto &h : req.headers)
+    {
+        if (iequalsAscii(h.first, "Host"))
+        {
+            userSuppliedHost = true;
+            break;
+        }
+    }
+    if (!userSuppliedHost)
+    {
+        out.append("Host: ", 6);
+        appendSanitized(out, req.host.empty() ? std::string_view(defaultHost_)
+                                              : std::string_view(req.host));
+        out.append("\r\n", 2);
+    }
 
     for (const auto &h : req.headers)
     {
-        out.append(h.first);
+        appendSanitized(out, h.first);
         out.append(": ", 2);
-        out.append(h.second);
+        appendSanitized(out, h.second);
         out.append("\r\n", 2);
     }
 
@@ -417,6 +471,17 @@ void HttpClient::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf)
             failAllPending(ClientError::kParseError);
             conn->forceClose();
             return;
+        }
+
+        // Intermediate responses (1xx, e.g. 100 Continue or 103 Early
+        // Hints) carry no body and are not the final answer. Delivering
+        // one to the caller would consume the pending slot and desync the
+        // connection: the real response would then be attributed to a
+        // later request. Consume it and keep parsing the next response.
+        if (resp_.statusCode >= 100 && resp_.statusCode < 200)
+        {
+            buf->retrieve(consumed);
+            continue;
         }
 
         buf->retrieve(consumed);

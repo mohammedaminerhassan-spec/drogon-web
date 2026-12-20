@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -126,7 +127,9 @@ void install_plugin::handleCommand(std::vector<std::string> &parameters)
         return;
     }
     const fs::path sumsPath = source / "SHA256SUMS";
-    if (fs::exists(sumsPath, ec))
+    const bool sumsPresent = fs::exists(sumsPath, ec);
+    std::set<std::string> verifiedPaths;
+    if (sumsPresent)
     {
         bool sumsOk = false;
         const std::string sumsText = readWholeFile(sumsPath, sumsOk);
@@ -178,6 +181,7 @@ void install_plugin::handleCommand(std::vector<std::string> &parameters)
                           << "'. Refusing to install." << std::endl;
                 return;
             }
+            verifiedPaths.insert(relative);
         }
     }
 
@@ -215,6 +219,23 @@ void install_plugin::handleCommand(std::vector<std::string> &parameters)
         {"lib/" + entry, "lib/" + entry},
         {"include/" + header, "include/" + header},
     };
+    if (sumsPresent)
+    {
+        // Every file that gets installed must have been covered (and
+        // verified) by SHA256SUMS; a stale or partial manifest must not
+        // smuggle in unverified binaries.
+        for (const auto &item : items)
+        {
+            if (verifiedPaths.find(item.from) == verifiedPaths.end())
+            {
+                std::cout << "error: '" << item.from
+                          << "' is not listed in SHA256SUMS; refusing to "
+                             "install an unverified package"
+                          << std::endl;
+                return;
+            }
+        }
+    }
     for (const auto &item : items)
     {
         const fs::path from = source / item.from;
@@ -242,7 +263,8 @@ std::string install_plugin::detail()
 {
     return "usage: drogon_ctl install-plugin <distDir> [<prefix>] "
            "[--prefix <prefix>] [--force]\n"
-           "  Verifies SHA256SUMS when present, then copies the package "
+           "  When SHA256SUMS is present, verifies it and requires every "
+           "installed file to be listed in it; then copies the package "
            "into <prefix>/lib/drogon/plugins/<name>/.\n"
            "  Refuses to replace an installed plugin without --force.";
 }

@@ -7,6 +7,11 @@
 namespace drogonx::json {
 class DomParser final {
 public:
+    // Parses `input` into an owned padded buffer. Lifetime note: each parse
+    // reassigns input_, so elements/documents obtained from a PREVIOUS
+    // parse() become dangling views — keep at most one live document per
+    // parser, or copy out what you need before parsing again. Every parse
+    // allocates (simdjson's padded_string has no in-place grow API).
     [[nodiscard]] auto parse(std::string_view input) {
         simdjson::padded_string next_input{input};
         input_ = std::move(next_input);

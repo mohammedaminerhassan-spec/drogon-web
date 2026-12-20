@@ -1,5 +1,4 @@
 #pragma once
-#include "ConfigAdapterManager.h"
 #include "ConfigAdapter.h"
 #include <map>
 

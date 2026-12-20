@@ -56,6 +56,10 @@ std::string patternedBytes(size_t n, char base)
 namespace
 {
 
+#ifndef _WIN32
+// BufferNode::newFileBufferNode(const char*, ...) is only declared on
+// non-Windows platforms (the _WIN32 overload takes a wchar_t path that has
+// no in-tree definition yet); skip this test on Windows.
 void fileBufferNodeOffsetTest(const std::string &path,
                               const std::string &content)
 {
@@ -101,6 +105,7 @@ void fileBufferNodeOffsetTest(const std::string &path,
     CHECK_PHASE_B42_M2(node->remainingBytes() == 0);
     CHECK_PHASE_B42_M2(node->currentOffset() == offset + length);
 }
+#endif // !_WIN32
 
 void loopbackTransferTest(const std::string &path,
                           const std::string &fileContent)
@@ -459,7 +464,9 @@ int phaseB42M2TestsMain()
     const std::string content = patternedBytes(300 * 1024, 'a');
     const std::string path = writeTempFile(content);
 
+#ifndef _WIN32
     fileBufferNodeOffsetTest(path, content);
+#endif
     loopbackTransferTest(path, content);
     specSignatureTest();
     memBufferNodeSlabTest();

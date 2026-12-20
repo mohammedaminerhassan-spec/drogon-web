@@ -1,4 +1,5 @@
 #include "Utilities.h"
+#include <cstdint>
 #ifdef _WIN32
 #include <windows.h>
 #include <ntsecapi.h>
@@ -79,6 +80,22 @@ static std::wstring utf8Toutf16(const std::string &utf8Str)
                            (utf8Str[i + 2] & 0b00111111);
             i += 3;
         }
+        else if ((utf8Str[i] & 0b11111000) == 0b11110000)
+        {
+            if (i + 3 >= utf8Str.length())
+            {
+                return L"";
+            }
+            // 4-byte sequence: the code point (up to U+10FFFF) fits
+            // directly in wchar_t where sizeof(wchar_t) == 4. On 16-bit
+            // wchar_t platforms this path is not used - the Win32 API
+            // performs UTF-16 conversion there.
+            unicode_char = ((utf8Str[i] & 0b00000111) << 18) |
+                           ((utf8Str[i + 1] & 0b00111111) << 12) |
+                           ((utf8Str[i + 2] & 0b00111111) << 6) |
+                           (utf8Str[i + 3] & 0b00111111);
+            i += 4;
+        }
         else
         {
             return L"";
@@ -90,6 +107,37 @@ static std::wstring utf8Toutf16(const std::string &utf8Str)
     return utf16Str;
 }
 
+// Encodes one Unicode code point as UTF-8. The code point is taken as
+// uint32_t so the width comparisons are never vacuous: on 16-bit wchar_t
+// platforms (Windows) values above 0xFFFF cannot occur and the Win32 API
+// handles UTF-16 conversion there instead; on 32-bit wchar_t platforms
+// non-BMP code points take the 4-byte path.
+static void appendCodePointUtf8(std::string &utf8Str, std::uint32_t cp)
+{
+    if (cp <= 0x7FU)
+    {
+        utf8Str.push_back(static_cast<char>(cp));
+    }
+    else if (cp <= 0x7FFU)
+    {
+        utf8Str.push_back(static_cast<char>(0xC0 | ((cp >> 6) & 0x1F)));
+        utf8Str.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+    else if (cp <= 0xFFFFU)
+    {
+        utf8Str.push_back(static_cast<char>(0xE0 | ((cp >> 12) & 0x0F)));
+        utf8Str.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        utf8Str.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+    else
+    {
+        utf8Str.push_back(static_cast<char>(0xF0 | ((cp >> 18) & 0x07)));
+        utf8Str.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        utf8Str.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        utf8Str.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+}
+
 static std::string utf16Toutf8(const std::wstring &utf16Str)
 {
     std::string utf8Str;
@@ -97,26 +145,8 @@ static std::string utf16Toutf8(const std::wstring &utf16Str)
 
     for (size_t i = 0; i < utf16Str.length(); ++i)
     {
-        wchar_t unicode_char = utf16Str[i];
-
-        if (unicode_char <= 0x7F)
-        {
-            utf8Str.push_back(static_cast<char>(unicode_char));
-        }
-        else if (unicode_char <= 0x7FF)
-        {
-            utf8Str.push_back(
-                static_cast<char>(0xC0 | ((unicode_char >> 6) & 0x1F)));
-            utf8Str.push_back(static_cast<char>(0x80 | (unicode_char & 0x3F)));
-        }
-        else
-        {
-            utf8Str.push_back(
-                static_cast<char>(0xE0 | ((unicode_char >> 12) & 0x0F)));
-            utf8Str.push_back(
-                static_cast<char>(0x80 | ((unicode_char >> 6) & 0x3F)));
-            utf8Str.push_back(static_cast<char>(0x80 | (unicode_char & 0x3F)));
-        }
+        appendCodePointUtf8(utf8Str,
+                            static_cast<std::uint32_t>(utf16Str[i]));
     }
 
     return utf8Str;

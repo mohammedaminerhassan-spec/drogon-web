@@ -52,8 +52,6 @@ class Sqlite3Connection : public DbConnection,
     }
 
     void disconnect() override;
-    bool hasActiveTransaction() const;
-    void invalidate();
 
   private:
     static std::once_flag once_;

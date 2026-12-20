@@ -1,5 +1,6 @@
 #include "HttpConnectionLimit.h"
 #include <ultrantor/utils/Logger.h>
+#include <vector>
 
 using namespace drogon;
 
@@ -50,6 +51,22 @@ void HttpConnectionLimit::decrementCountersLocked(const std::string &peerIp)
     }
 }
 
+// Reserves a connection slot at accept() time, keyed by peer IP (a count, not
+// a per-fd token). The reservation is later consumed by tryAddConnection()
+// (any connection from that IP may take it) or released by
+// releaseAcceptedConnection() on disconnect-without-context.
+//
+// KNOWN LIMITATION (audit AG3-08, hypothesis): because reservations are keyed
+// by IP rather than by fd, (a) a connection whose own accept-time reservation
+// failed can consume a different connection's reservation from the same IP
+// (counts still balance), and (b) IF the underlying network library ever
+// dropped an accepted fd without ever firing the connect/disconnect connection
+// callbacks, the reserved slot would leak permanently and eventually saturate
+// maxConnectionNum. A time-based sweep would require per-reservation
+// timestamps and careful counter reconciliation in this lock-guarded path; it
+// is intentionally NOT added here until the library's callback guarantee is
+// confirmed, to avoid regressing the (correct) common path. See also
+// HttpConnectionContext::acceptedAt, which timestamps established connections.
 bool HttpConnectionLimit::tryAddAcceptedConnection(const std::string &peerIp)
 {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -111,4 +128,34 @@ void HttpConnectionLimit::releaseConnection(
     std::string ip = std::move(admitted->second);
     admittedConnections_.erase(admitted);
     decrementCountersLocked(ip);
+}
+
+void HttpConnectionLimit::forceCloseAllConnections()
+{
+    // Snapshot and detach the admitted set under the lock, then force-close
+    // outside it: forceClose() may synchronously drive disconnect callbacks
+    // that call back into releaseConnection(), which re-acquires mutex_.
+    // Because the map was cleared, those callbacks find nothing and the
+    // connection counters are intentionally left untouched (shutdown path).
+    std::vector<ultrantor::TcpConnectionPtr> conns;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        conns.reserve(admittedConnections_.size());
+        for (const auto &entry : admittedConnections_)
+        {
+            conns.push_back(entry.first);
+        }
+        admittedConnections_.clear();
+    }
+    for (auto &conn : conns)
+    {
+        // forceClose() marshals onto the connection's own loop and is a
+        // no-op unless it is still Connected/Disconnecting, so calling it
+        // unconditionally avoids reading another loop's connection state
+        // from this thread.
+        if (conn)
+        {
+            conn->forceClose();
+        }
+    }
 }

@@ -268,6 +268,13 @@ struct ProcessResult
     std::string error;
 };
 
+/// Runs a child process to completion and captures its output.
+///
+/// THREADING: run() is synchronous and BLOCKING — it polls the child
+/// until exit or the timeout (PosixSpawnProcessRunner defaults to
+/// kDefaultTimeoutSeconds = 3600). Never call it from an event-loop
+/// thread or any latency-sensitive context; dispatch it to a worker
+/// pool / thread instead.
 class IProcessRunner
 {
   public:
@@ -278,6 +285,10 @@ class IProcessRunner
                                   1ull << 20) = 0;
 };
 
+/// posix_spawn-based runner. See IProcessRunner for the blocking
+/// threading contract. Set a smaller timeout via the constructor or
+/// setTimeoutSeconds() for interactive workloads; the timeout is
+/// enforced with SIGKILL and the child is always reaped.
 class PosixSpawnProcessRunner : public IProcessRunner
 {
   public:

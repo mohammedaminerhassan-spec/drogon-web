@@ -3,6 +3,7 @@
 #include <ultrantor/utils/NonCopyable.h>
 #include <vector>
 #include <memory>
+#include <new>
 #include <type_traits>
 #include <mutex>
 
@@ -25,16 +26,27 @@ class ObjectPool : public NonCopyable,
                       "The parameter type of the ObjectPool template can't be "
                       "pointer type");
         T *p{nullptr};
+        bool recycled{false};
         {
             std::lock_guard<std::mutex> lock(mtx_);
             if (!objs_.empty())
             {
                 p = objs_.back();
                 objs_.pop_back();
+                recycled = true;
             }
         }
 
-        if (p == nullptr)
+        if (recycled)
+        {
+            // A pooled object carries stale state from its previous user.
+            // Reconstruct (outside the lock, so a slow or re-entrant T
+            // constructor cannot deadlock the pool) and hand out a freshly
+            // constructed object.
+            p->~T();
+            new (p) T();
+        }
+        else
         {
             p = new T;
         }

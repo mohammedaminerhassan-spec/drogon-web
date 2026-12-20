@@ -15,9 +15,12 @@
 
 namespace drogonx::http {
 
+// Each pooled client carries its own response buffers (see Http1Client);
+// the defaults below keep the per-client footprint at ~2 MB, so a pool of
+// Capacity N pins ~N x 2 MB.
 template <std::size_t Capacity,
           std::size_t MaxRequestBytes = 16 * 1024,
-          std::size_t MaxResponseBytes = 4 * 1024 * 1024,
+          std::size_t MaxResponseBytes = 1024 * 1024,
           std::size_t MaxHeaders = 64,
           std::size_t MaxHeaderBytes = 32 * 1024>
 class Http1ClientPool final {

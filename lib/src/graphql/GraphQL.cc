@@ -2999,6 +2999,43 @@ std::string_view trimLeftView(std::string_view text)
     return text;
 }
 
+// Determines the kind of operation a query would execute, mirroring
+// the operation-selection logic of GraphQLSchema::executeDetailed.
+// Returns nullopt when the document does not parse or no operation
+// matches; executeDetailed() then reports the precise error itself.
+// Used by the HTTP handler for CSRF hardening: callers only need the
+// answer for texts that contain the "mutation" keyword, so the extra
+// parse is never paid for query-only traffic.
+std::optional<GraphQLOperationKind> preCheckOperationKind(
+    std::string_view query,
+    std::string_view operationName,
+    std::size_t maxDepth)
+{
+    Parser parser(query, maxDepth);
+    Document document;
+    if (!parser.parseDocument(document))
+        return std::nullopt;
+    const OperationDefinition *operation = nullptr;
+    if (!operationName.empty())
+    {
+        for (const OperationDefinition &candidate : document.operations)
+        {
+            if (candidate.name == operationName)
+            {
+                operation = &candidate;
+                break;
+            }
+        }
+    }
+    else if (document.operations.size() == 1)
+    {
+        operation = &document.operations[0];
+    }
+    if (operation == nullptr)
+        return std::nullopt;
+    return operation->kind;
+}
+
 GraphQLHttpHandler makeHandlerWithSchema(
     std::shared_ptr<const GraphQLSchema> schema,
     GraphQLExecutionOptions options)
@@ -3191,6 +3228,40 @@ GraphQLHttpHandler makeHandlerWithSchema(
         {
             respondError("Missing GraphQL query", k400BadRequest);
             return;
+        }
+
+        // CSRF hardening: a browser can issue GET requests and "simple"
+        // POSTs (text/plain, form-encoded, or no Content-Type) to this
+        // endpoint cross-site without a preflight, so mutations must
+        // not run there. Mutations are only accepted over POST with
+        // Content-Type: application/json, which forces a preflight.
+        // The keyword pre-filter keeps query-only traffic free of the
+        // extra parse; preCheckOperationKind() returns nullopt for
+        // unparsable documents and lets executeDetailed() report the
+        // real parse error.
+        if (query.find("mutation") != std::string_view::npos)
+        {
+            const auto operationKind = preCheckOperationKind(
+                query, params.operationName, options.maxDepth);
+            if (operationKind &&
+                *operationKind == GraphQLOperationKind::Mutation)
+            {
+                const bool isPost = req->method() == HttpMethod::Post;
+                const bool jsonPost =
+                    isPost &&
+                    req->getContentType() == CT_APPLICATION_JSON;
+                if (!jsonPost)
+                {
+                    respondError(
+                        isPost
+                            ? "Mutations require "
+                              "Content-Type: application/json"
+                            : "Mutations are not allowed over GET",
+                        isPost ? k415UnsupportedMediaType
+                               : k405MethodNotAllowed);
+                    return;
+                }
+            }
         }
 
         GraphQLSchema::ExecuteOutcome outcome =

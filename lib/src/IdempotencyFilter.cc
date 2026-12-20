@@ -59,7 +59,25 @@ struct MemoryStore
 
 MemoryStore &memoryStore(const IdempotencyFilter::Config &cfg)
 {
-    static MemoryStore *store = new MemoryStore(cfg);
+    // Recreate the store when the configured bounds or TTL change (a plugin
+    // restart may carry new values). The previous store is intentionally
+    // leaked rather than deleted: in-flight coroutines may hold references
+    // to it across suspension points; they complete on the old store while
+    // new requests use the new one.
+    static std::mutex mutex;
+    static MemoryStore *store = nullptr;
+    static std::size_t lastMaxEntries = 0;
+    static std::chrono::milliseconds lastTtl{0};
+    const auto ttlMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(cfg.ttl);
+    std::lock_guard<std::mutex> lock(mutex);
+    if (store == nullptr || lastMaxEntries != cfg.maxEntries ||
+        lastTtl != ttlMs)
+    {
+        store = new MemoryStore(cfg);
+        lastMaxEntries = cfg.maxEntries;
+        lastTtl = ttlMs;
+    }
     return *store;
 }
 #endif
@@ -180,6 +198,13 @@ std::string scopedKey(const HttpRequestPtr &req,
     std::string scoped = method != nullptr ? method : "";
     scoped.push_back(' ');
     scoped.append(req->path());
+    // The query string is part of the request identity: two requests that
+    // differ only in query parameters must not share an idempotency slot.
+    if (!req->query().empty())
+    {
+        scoped.push_back('?');
+        scoped.append(req->query());
+    }
     scoped.append(principalScope(req, hasPrincipal));
     if (hasPrincipal != nullptr && !*hasPrincipal)
     {
@@ -200,6 +225,15 @@ std::string requestFingerprint(const HttpRequestPtr &req)
     hasher.update(" ", 1);
     const std::string &path = req->path();
     hasher.update(path.data(), path.size());
+    // Include the query string so that requests differing only in query
+    // parameters produce different fingerprints (paths never contain '?',
+    // so the '?' separator is unambiguous).
+    const std::string &query = req->query();
+    if (!query.empty())
+    {
+        hasher.update("?", 1);
+        hasher.update(query.data(), query.size());
+    }
     hasher.update("\n", 1);
     const std::string_view body = req->getBody();
     hasher.update(body.data(), body.size());
@@ -269,6 +303,27 @@ void memoryRelease(MemoryStore &store, const std::string &key)
     std::lock_guard<std::mutex> lock(store.mutex);
     store.inflight.erase(key);
 }
+
+// RAII guard: releases the in-memory in-flight leader if the coroutine is
+// destroyed without reaching an explicit store/release path (e.g. a client
+// disconnect cancelling the middleware mid-handler). Without it the key
+// would stay blocked in the inflight map forever. The Redis inflight marker
+// carries an EX TTL and self-expires, so only the memory map needs this.
+struct MemoryInflightGuard
+{
+    MemoryStore *store{nullptr};
+    std::string key;
+    // Explicit: the deleted copy ctor below counts as a user-declared
+    // constructor, which would suppress the implicit default one.
+    MemoryInflightGuard() = default;
+    ~MemoryInflightGuard()
+    {
+        if (store != nullptr)
+            memoryRelease(*store, key);
+    }
+    MemoryInflightGuard(const MemoryInflightGuard &) = delete;
+    MemoryInflightGuard &operator=(const MemoryInflightGuard &) = delete;
+};
 constexpr std::string_view kRedisKeyPrefix = "drogon:idem:";
 
 std::string redisRecordToJson(const std::string &fingerprint,
@@ -415,6 +470,7 @@ Task<HttpResponsePtr> IdempotencyFilter::invoke(
     const auto waitDeadline =
         std::chrono::steady_clock::now() + cfg->inFlightWaitTimeout;
     auto &store = memoryStore(*cfg);
+    MemoryInflightGuard inflightGuard;
     auto client = redisClientFor(*cfg);
 
     const auto lookupMemory = [&]() -> LookupResult {
@@ -506,6 +562,8 @@ Task<HttpResponsePtr> IdempotencyFilter::invoke(
             }
             if (memoryTryAcquireLeader(store, scope, fingerprint))
             {
+                inflightGuard.store = &store;
+                inflightGuard.key = scope;
                 break;
             }
         }

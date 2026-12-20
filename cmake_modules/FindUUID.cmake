@@ -62,7 +62,10 @@ else()
                      /opt/lib
                      /usr/freeware/lib64)
 
-  if(NOT UUID_LIBRARY AND (BSD OR APPLE))
+  # BSD-derived systems and Apple ship libc UUID support; the old `BSD`
+  # variable was never defined, so the relaxation silently never applied.
+  if(NOT UUID_LIBRARY AND
+     (CMAKE_SYSTEM_NAME MATCHES "FreeBSD|OpenBSD|NetBSD|DragonFly" OR APPLE))
     set(UUID_LIBRARY "")
   endif()
 
@@ -70,7 +73,8 @@ else()
   set(UUID_LIBRARIES ${UUID_LIBRARY})
 
   if(UUID_INCLUDE_DIRS)
-    if((BSD OR APPLE) OR UUID_LIBRARIES)
+    if((CMAKE_SYSTEM_NAME MATCHES "FreeBSD|OpenBSD|NetBSD|DragonFly" OR APPLE)
+       OR UUID_LIBRARIES)
       set(UUID_FOUND TRUE)
     endif()
   endif()

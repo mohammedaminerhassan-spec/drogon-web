@@ -16,10 +16,12 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace drogon
 {
+class HttpClient;
 namespace plugin
 {
 
@@ -64,6 +66,12 @@ class WasmPlugin : public Plugin<WasmPlugin>,
     std::mutex kvMutex_;
     std::map<std::string, std::string> kvStore_;
     std::size_t kvBytes_{0};
+    // Per-origin HTTP client cache for the guest drogon_http_get
+    // host function, so repeated fetches to the same origin reuse
+    // connections instead of building a fresh client each time.
+    std::mutex fetchClientsMutex_;
+    std::unordered_map<std::string, std::shared_ptr<drogon::HttpClient>>
+        fetchClients_;
 };
 
 }

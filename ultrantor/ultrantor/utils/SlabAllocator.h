@@ -47,6 +47,14 @@ class SlabAllocator final
         return block;
     }
 
+    // CONTRACT: `bytes` MUST be the exact size originally passed to
+    // allocate() for this block, and the block must never be freed with
+    // operator delete. The size class is recomputed from `bytes` (it is
+    // not stored in the block); a mismatch would push the block onto the
+    // wrong free list and later hand out an undersized block. Regions are
+    // per-thread 64 KiB chunks that are never returned to the OS, so a
+    // block freed from a different thread than it was allocated on is
+    // safely recycled through the freeing thread's free lists.
     static void deallocate(void *ptr, std::size_t bytes) noexcept
     {
         if (ptr == nullptr)

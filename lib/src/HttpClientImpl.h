@@ -51,6 +51,11 @@ struct RequestCallbackParams
     std::optional<std::chrono::steady_clock::time_point> deadline;
     uint64_t deadlineSequence{0};
     bool deadlineErased{false};
+    // Set when the request is being served by an Http3Client attempt; the
+    // request is invisible to the buffer/connection scans in
+    // fireRequestDeadline, so the deadline path must release the in-flight
+    // slot itself (completeHttp3Attempt then skips its own decrement).
+    bool http3InFlight{false};
 };
 
 class HttpClientImpl final : public HttpClient,
@@ -486,7 +491,14 @@ class HttpClientImpl final : public HttpClient,
     ConnectionPtr findPipeliningConnection();
     void releaseConnection(const ConnectionPtr &conn);
     void dropConnection(const ConnectionPtr &conn);
-    void failConnection(const ConnectionPtr &conn, ReqResult result);
+    /// Fails every in-flight request on \p conn with \p result. When
+    /// \p timeoutMatch is non-null, the HTTP/1.1 pipelined entry whose
+    /// callback wraps that params object is failed with ReqResult::Timeout
+    /// instead (its deadline expired); the remaining entries keep the
+    /// retryable \p result.
+    void failConnection(const ConnectionPtr &conn,
+                        ReqResult result,
+                        const RequestCallbackParams *timeoutMatch = nullptr);
     void failPendingRequests(ReqResult result, bool allowRetry = true);
     void onConnectionClosed(const ConnectionPtr &conn,
                             const ultrantor::TcpConnectionPtr &connPtr);

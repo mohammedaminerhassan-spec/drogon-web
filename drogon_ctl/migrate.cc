@@ -62,9 +62,18 @@ bool acquireMigrationLock(drogon::orm::DbClient &client)
     switch (client.type())
     {
         case drogon::orm::ClientType::PostgreSQL:
-            client.execSqlSync(drogon::utils::formattedString(
-                "SELECT pg_advisory_lock(%lld)", kMigrateAdvisoryLockKey));
-            return true;
+        {
+            // pg_try_advisory_lock fails fast when another migrate run holds
+            // the lock; plain pg_advisory_lock would block indefinitely and
+            // defeat the caller's lock-contention error path (which only
+            // ever triggered on MySQL's non-blocking GET_LOCK before).
+            const auto result = client.execSqlSync(
+                drogon::utils::formattedString(
+                    "SELECT pg_try_advisory_lock(%lld)",
+                    kMigrateAdvisoryLockKey));
+            return !result.empty() && !result[0][0].isNull() &&
+                   result[0][0].as<int>() == 1;
+        }
         case drogon::orm::ClientType::Mysql:
         {
             const auto result = client.execSqlSync(

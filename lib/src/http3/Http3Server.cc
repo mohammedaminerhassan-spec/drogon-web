@@ -14,6 +14,7 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <fstream>
@@ -1676,18 +1677,12 @@ void http3Rand(uint8_t *dest, std::size_t destlen,
     (void)randCtx;
     if (!fillRandom(dest, destlen))
     {
-        static thread_local uint64_t state = 0;
-        if (state == 0)
-        {
-            state = nowNs() ^ 0x9e3779b97f4a7c15ull;
-        }
-        for (std::size_t i = 0; i < destlen; ++i)
-        {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            dest[i] = static_cast<uint8_t>(state >> 56);
-        }
+        // Fail closed: the ngtcp2 rand callback cannot report failure (void
+        // return) and predictable randomness would weaken QUIC key material.
+        // fillRandom only fails when both getrandom(2) and /dev/urandom are
+        // unavailable - an unrecoverable system state.
+        LOG_FATAL << "Http3Server: entropy source unavailable; aborting";
+        abort();
     }
 }
 
@@ -2513,6 +2508,8 @@ bool Http3Server::handleIncomingDatagram(const unsigned char *senderAddr,
              it != connsByClientDcid_.end())
     {
         conn = it->second.lock();
+        if (!conn)
+            connsByClientDcid_.erase(it);
     }
 
     if (!conn)

@@ -111,6 +111,16 @@ inline bool parseHexSize(std::string_view sv, std::size_t &out) noexcept
 {
     if (sv.empty())
         return false;
+    // Pre-validate every byte as a hex digit. std::from_chars may accept a
+    // leading sign (the integral-constant grammar allows it); chunk sizes
+    // must be bare hex digits to stay in lockstep with strict peers.
+    for (unsigned char c : sv)
+    {
+        const bool isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                           (c >= 'A' && c <= 'F');
+        if (!isHex)
+            return false;
+    }
     std::uint64_t val = 0;
     const char *first = sv.data();
     const char *last = first + sv.size();
@@ -164,10 +174,11 @@ inline HttpMethod matchMethod(std::string_view m) noexcept
 template <typename HeaderContainer>
 bool parseHeadersBlock(std::string_view headerBlock,
                        HeaderContainer &out,
-                       std::size_t maxHeadersCount,
-                       bool &isHttp11)
+                       std::size_t maxHeadersCount)
 {
     std::size_t pos = 0;
+    bool hostSeen = false;
+    bool connCloseSeen = false;
     while (pos < headerBlock.size())
     {
         const std::size_t eol = headerBlock.find("\r\n", pos);
@@ -204,32 +215,72 @@ bool parseHeadersBlock(std::string_view headerBlock,
                     out.contentLength = cl;
                 }
                 break;
+            case 4:
+                if (iequalsAscii(name, "Host"))
+                {
+                    // RFC 9112 6.3: a request with more than one Host field
+                    // must be rejected; accepting duplicates would create a
+                    // routing differential with strict front-ends.
+                    if (hostSeen)
+                        return false;
+                    hostSeen = true;
+                }
+                break;
             case 17:
                 if (iequalsAscii(name, "Transfer-Encoding"))
                 {
-                    if (value.size() >= 7)
+                    // Comma-separated list of transfer codings. 'chunked'
+                    // must be the final coding (RFC 9112 6.3); a substring
+                    // match would accept invalid values like 'xchunked' and
+                    // create framing differentials, so require the last
+                    // coding to be exactly 'chunked'.
+                    std::size_t tpos = 0;
+                    std::string_view lastCoding;
+                    for (;;)
                     {
-                        for (std::size_t i = 0; i + 7 <= value.size(); ++i)
-                        {
-                            if (iequalsAscii(value.substr(i, 7), "chunked"))
-                            {
-                                out.chunked = true;
-                                break;
-                            }
-                        }
+                        const std::size_t comma = value.find(',', tpos);
+                        const std::size_t end =
+                            (comma == std::string_view::npos)
+                                ? value.size()
+                                : comma;
+                        lastCoding = trimOws(value.substr(tpos, end - tpos));
+                        if (comma == std::string_view::npos)
+                            break;
+                        tpos = comma + 1;
                     }
+                    if (!iequalsAscii(lastCoding, "chunked"))
+                        return false;
+                    out.chunked = true;
                 }
                 break;
             case 10:
                 if (iequalsAscii(name, "Connection"))
                 {
-                    if (iequalsAscii(value, "close"))
+                    // Comma-separated list of connection options; any
+                    // 'close' token (in any Connection header) ends
+                    // keep-alive and takes precedence over 'keep-alive'.
+                    std::size_t cpos = 0;
+                    for (;;)
                     {
-                        out.keepAlive = false;
-                    }
-                    else if (iequalsAscii(value, "keep-alive"))
-                    {
-                        out.keepAlive = true;
+                        const std::size_t comma = value.find(',', cpos);
+                        const std::size_t end =
+                            (comma == std::string_view::npos)
+                                ? value.size()
+                                : comma;
+                        const std::string_view token =
+                            trimOws(value.substr(cpos, end - cpos));
+                        if (iequalsAscii(token, "close"))
+                        {
+                            out.keepAlive = false;
+                            connCloseSeen = true;
+                        }
+                        else if (iequalsAscii(token, "keep-alive"))
+                        {
+                            out.keepAlive = true;
+                        }
+                        if (comma == std::string_view::npos)
+                            break;
+                        cpos = comma + 1;
                     }
                 }
                 break;
@@ -238,10 +289,12 @@ bool parseHeadersBlock(std::string_view headerBlock,
         }
     }
 
+    if (connCloseSeen)
+        out.keepAlive = false;
+
     if (out.chunked && out.hasContentLength)
         return false;
 
-    (void)isHttp11;
     return true;
 }
 
@@ -249,6 +302,7 @@ ParseStatus decodeChunkedBodyIncremental(
     std::string_view rest,
     std::size_t maxBodyBytes,
     std::size_t maxHeaderBytes,
+    std::size_t maxHeadersCount,
     std::string &decodedOut,
     detail::ChunkedBodyDecodeState &state,
     std::size_t &bodyConsumed)
@@ -334,9 +388,15 @@ ParseStatus decodeChunkedBodyIncremental(
                         return ParseStatus::kError;
                     return ParseStatus::kIncomplete;
                 }
+                // A delivered trailer section must respect the same header
+                // size and count limits as the header block; otherwise a
+                // single burst of trailer lines bypasses both caps.
+                if (endTrailers - state.rawPos > maxHeaderBytes)
+                    return ParseStatus::kError;
                 const std::string_view trailerBlock =
                     rest.substr(state.rawPos, endTrailers - state.rawPos + 2);
                 std::size_t tpos = 0;
+                std::size_t trailerCount = 0;
                 while (tpos < trailerBlock.size())
                 {
                     const std::size_t teol = trailerBlock.find("\r\n", tpos);
@@ -347,6 +407,8 @@ ParseStatus decodeChunkedBodyIncremental(
                     tpos = teol + 2;
                     if (tline.empty())
                         continue;
+                    if (++trailerCount > maxHeadersCount)
+                        return ParseStatus::kError;
                     const std::size_t tcolon = tline.find(':');
                     if (tcolon == std::string_view::npos || tcolon == 0)
                         return ParseStatus::kError;
@@ -463,9 +525,12 @@ ParseStatus HttpRequestParser::parse(const MsgBuffer &buf,
     out.method = matchMethod(out.methodStr);
     if (out.method == HttpMethod::kUnknown)
     {
+        // Extension methods are tokens (RFC 9110 4: method = token), so
+        // validate against the tchar set instead of A-Z only; 'M-SEARCH'
+        // and similar valid methods must not kill the connection.
         for (unsigned char c : out.methodStr)
         {
-            if (c < 'A' || c > 'Z')
+            if (!isTchar(c))
                 return ParseStatus::kError;
         }
     }
@@ -524,8 +589,7 @@ ParseStatus HttpRequestParser::parse(const MsgBuffer &buf,
 
     const std::string_view headerBlock =
         data.substr(headersStart, headerEnd - headersStart);
-    if (!parseHeadersBlock(
-            headerBlock, out, limits_.maxHeadersCount, isHttp11))
+    if (!parseHeadersBlock(headerBlock, out, limits_.maxHeadersCount))
     {
         return ParseStatus::kError;
     }
@@ -546,6 +610,7 @@ ParseStatus HttpRequestParser::parse(const MsgBuffer &buf,
             rest,
             limits_.maxBodyBytes,
             limits_.maxHeaderBytes,
+            limits_.maxHeadersCount,
             chunkDecoded_,
             chunkState_,
             bodyConsumed);
@@ -605,8 +670,15 @@ ParseStatus HttpResponseParser::parse(const MsgBuffer &buf,
         return ParseStatus::kError;
 
     const std::string_view statusLine = data.substr(0, lineEnd);
+    // Parity with the request parser: no bare LF/NUL inside the status
+    // line, and both version digits must be numeric.
+    if (statusLine.find('\n') != std::string_view::npos ||
+        statusLine.find('\0') != std::string_view::npos)
+        return ParseStatus::kError;
     if (statusLine.size() < 12 || statusLine.substr(0, 5) != "HTTP/" ||
-        statusLine[6] != '.' || statusLine[8] != ' ')
+        statusLine[5] < '0' || statusLine[5] > '9' ||
+        statusLine[6] != '.' || statusLine[7] < '0' || statusLine[7] > '9' ||
+        statusLine[8] != ' ')
         return ParseStatus::kError;
 
     out.version = statusLine.substr(5, 3);
@@ -656,8 +728,7 @@ ParseStatus HttpResponseParser::parse(const MsgBuffer &buf,
 
     const std::string_view headerBlock =
         data.substr(headersStart, headerEnd - headersStart);
-    if (!parseHeadersBlock(
-            headerBlock, out, limits_.maxHeadersCount, isHttp11))
+    if (!parseHeadersBlock(headerBlock, out, limits_.maxHeadersCount))
         return ParseStatus::kError;
 
     if (headRequest || (out.statusCode >= 100 && out.statusCode < 200) ||
@@ -680,6 +751,7 @@ ParseStatus HttpResponseParser::parse(const MsgBuffer &buf,
             rest,
             limits_.maxBodyBytes,
             limits_.maxHeaderBytes,
+            limits_.maxHeadersCount,
             chunkDecoded_,
             chunkState_,
             bodyConsumed);

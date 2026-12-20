@@ -99,7 +99,10 @@ JsonValue YamlConfigAdapter::getJson(
     [[maybe_unused]] const std::string &content) const
     noexcept(false)
 {
-#if HAS_YAML_CPP
+// Must match the #ifdef guard above: CMake defines HAS_YAML_CPP without a
+// value (-DHAS_YAML_CPP), so `#if HAS_YAML_CPP` would evaluate to 0 and the
+// YAML parser would be dead even when yaml-cpp is installed and linked.
+#ifdef HAS_YAML_CPP
     YAML::Node config = YAML::Load(content);
     if (!config.IsNull())
     {

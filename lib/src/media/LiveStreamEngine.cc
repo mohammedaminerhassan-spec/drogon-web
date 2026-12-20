@@ -73,6 +73,12 @@ LiveStreamEngine::ensureChannel(const std::string &name,
     auto it = channels_.find(name);
     if (it != channels_.end())
         return it->second;
+    // Bound the number of auto-created channels so an ingest stream
+    // cannot grow channel state (and RSS) without limit. 0 = no
+    // bound. See EngineOptions::maxChannels.
+    if (engineOptions_.maxChannels > 0 &&
+        channels_.size() >= engineOptions_.maxChannels)
+        return nullptr;
     auto state = std::make_shared<ChannelState>(options);
     channels_[name] = state;
     return state;
@@ -199,6 +205,8 @@ bool LiveStreamEngine::publishFrameTo(const std::string &channel,
     if (!isValidChannelName(channel))
         return false;
     auto state = ensureChannel(channel, defaultChannelOptions());
+    if (!state)
+        return false;  // channel bound reached (EngineOptions::maxChannels)
     return publishToState(*state, channel, frame);
 }
 
@@ -235,6 +243,8 @@ uint64_t LiveStreamEngine::switchSource(const std::string &channel)
     if (!isValidChannelName(channel))
         return 0;
     auto state = ensureChannel(channel, defaultChannelOptions());
+    if (!state)
+        return 0;  // channel bound reached (EngineOptions::maxChannels)
     std::lock_guard<std::mutex> lock(state->mutex);
     flushPendingLocked(*state, channel, 0, false);
     state->sourceEpoch += 1;
@@ -293,6 +303,10 @@ bool LiveStreamEngine::registerChannel(const std::string &name,
         return false;
     std::lock_guard<std::mutex> lock(channelsMutex_);
     if (channels_.find(name) != channels_.end())
+        return false;
+    // Same bound as auto-creation; see EngineOptions::maxChannels.
+    if (engineOptions_.maxChannels > 0 &&
+        channels_.size() >= engineOptions_.maxChannels)
         return false;
     channels_[name] = std::make_shared<ChannelState>(options);
     return true;

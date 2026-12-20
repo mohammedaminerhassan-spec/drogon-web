@@ -565,6 +565,22 @@ std::optional<LockToken> PgDistLock::tryLockWithOwnerToken(
 
     const std::string ownerToken =
         ownerTokenParam.empty() ? getSecureTokenHex(16) : ownerTokenParam;
+    // pg_try_advisory_lock is session-reentrant: the same session can lock
+    // the same key any number of times. Without this check a second token
+    // in the same session would silently "acquire" a key that held_ tracks
+    // under a different owner, orphaning the first holder (its unlock would
+    // then fail the token comparison and the session lock count would stay
+    // elevated). Fail closed: report the key unavailable until the tracked
+    // holder releases it or a liveness probe (extend/isHeld) clears a stale
+    // entry.
+    {
+        auto existing = held_.find(key);
+        if (existing != held_.end() &&
+            existing->second.ownerToken != ownerToken)
+        {
+            return std::nullopt;
+        }
+    }
     orm::Result lockResult = client_->execSqlSync(pgTryLockSql(), key);
     if (lockResult.empty())
     {
@@ -714,6 +730,33 @@ bool PgDistLock::extend(LockToken &token, std::chrono::milliseconds ttl)
                  << token.key << "'";
         return false;
     }
+    // Best-effort TTL: PostgreSQL advisory locks are session-scoped and
+    // have no server-side expiry, so a lapsed lease must not be extended.
+    // Release every reentrant level we track, forget the key so it can be
+    // acquired again, and report failure. (A crashed holder's lock still
+    // persists until its DB session ends - inherent to advisory locks.)
+    if (it->second.expireAtMs > 0 && wallNowMs() >= it->second.expireAtMs)
+    {
+        LOG_WARN << "PgDistLock::extend: lease for key '" << token.key
+                 << "' has lapsed; releasing the session lock";
+        const int levels = it->second.holdCount > 0 ? it->second.holdCount : 1;
+        for (int level = 0; level < levels; ++level)
+        {
+            try
+            {
+                client_->execSqlSync(pgUnlockSql(), token.key);
+            }
+            catch (const orm::DrogonDbException &e)
+            {
+                LOG_ERROR << "PgDistLock::extend: failed to release lapsed "
+                             "lease level for key '"
+                          << token.key << "': " << e.base().what();
+                break;
+            }
+        }
+        held_.erase(it);
+        return false;
+    }
     bool lost = false;
     if (!sessionStillHoldsLocked(token.key, lost))
     {
@@ -744,6 +787,13 @@ bool PgDistLock::isHeld(const LockToken &token)
     }
     auto it = held_.find(token.key);
     if (it == held_.end() || it->second.ownerToken != token.ownerToken)
+    {
+        return false;
+    }
+    // Best-effort TTL: a lapsed lease is reported as not held (read-only
+    // check; no mutation). The underlying session lock may persist until
+    // the owner's unlock()/extend() or session end cleans it up.
+    if (it->second.expireAtMs > 0 && wallNowMs() >= it->second.expireAtMs)
     {
         return false;
     }

@@ -82,6 +82,13 @@ static bool bytesSize(std::string &sizeStr, size_t &size)
         {
             return false;
         }
+        if (tmpSize == 0)
+        {
+            // "0"/"0M"/... : treat like the empty-string case (unlimited)
+            // instead of dividing by zero (SIGFPE) below.
+            size = -1;
+            return true;
+        }
         if ((size_t(-1) / tmpSize) >= size)
             size *= tmpSize;
         else
@@ -545,7 +552,14 @@ static void loadDbClients(const JsonValue &dbClients)
                        type.begin(),
                        [](unsigned char c) { return tolower(c); });
         auto host = client.get("host", "127.0.0.1").asString();
-        unsigned short port = client.get("port", 5432).asUInt();
+        auto portValue = client.get("port", 5432).asUInt();
+        if (portValue > 65535)
+        {
+            throw std::runtime_error(
+                "Db client port out of range (0-65535): " +
+                std::to_string(portValue));
+        }
+        unsigned short port = static_cast<unsigned short>(portValue);
         auto dbname = client.get("dbname", "").asString();
         if (dbname.empty() && type != "sqlite3")
         {
@@ -633,7 +647,14 @@ static void loadRedisClients(const JsonValue &redisClients)
     for (auto const &client : redisClients)
     {
         auto host = client.get("host", "127.0.0.1").asString();
-        auto port = client.get("port", 6379).asUInt();
+        auto portValue = client.get("port", 6379).asUInt();
+        if (portValue > 65535)
+        {
+            throw std::runtime_error(
+                "Redis client port out of range (0-65535): " +
+                std::to_string(portValue));
+        }
+        auto port = static_cast<unsigned short>(portValue);
         auto username = client.get("username", "").asString();
         auto password = client.get("passwd", "").asString();
         if (password.empty())
@@ -662,7 +683,14 @@ static void loadListeners(const JsonValue &listeners)
     for (auto const &listener : listeners)
     {
         auto addr = listener.get("address", "0.0.0.0").asString();
-        auto port = (uint16_t)listener.get("port", 0).asUInt();
+        auto portValue = listener.get("port", 0).asUInt();
+        if (portValue > 65535)
+        {
+            throw std::runtime_error(
+                "Listener '" + addr + "' port out of range (0-65535): " +
+                std::to_string(portValue));
+        }
+        auto port = static_cast<uint16_t>(portValue);
         auto useSSL = listener.get("https", false).asBool();
         auto cert = listener.get("cert", "").asString();
         auto key = listener.get("key", "").asString();
@@ -673,9 +701,9 @@ static void loadListeners(const JsonValue &listeners)
             {
                 if (opt.size() == 0 || opt.size() > 2)
                 {
-                    LOG_FATAL << "SSL configuration option should be an 1 or "
-                                 "2-element array";
-                    abort();
+                    throw std::runtime_error(
+                        "SSL configuration option for listener '" + addr +
+                        "' should be a 1 or 2-element array");
                 }
                 sslConfCmds.emplace_back(opt[0].asString(),
                                          opt.get(1, "").asString());
@@ -701,9 +729,9 @@ static void loadSSL(const JsonValue &sslConf)
         {
             if (opt.size() == 0 || opt.size() > 2)
             {
-                LOG_FATAL << "SSL configuration option should be an 1 or "
-                             "2-element array";
-                abort();
+                throw std::runtime_error(
+                    "SSL configuration option should be a 1 or 2-element "
+                    "array");
             }
             sslConfCmds.emplace_back(opt[0].asString(),
                                      opt.get(1, "").asString());

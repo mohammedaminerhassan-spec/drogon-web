@@ -2,7 +2,9 @@
 
 #include <drogon/utils/Utilities.h>
 
+#include <cstdio>
 #include <exception>
+#include <string_view>
 #include <utility>
 
 namespace drogon
@@ -67,6 +69,115 @@ std::string attributeField(const NotificationMessage &message,
     return it == message.attributes.end() ? std::string{} : it->second;
 }
 
+// Escapes a value for safe embedding inside a JSON string literal.
+// Used when a configured body template renders JSON so that message
+// content containing quotes, backslashes, or control characters
+// cannot break out of (or inject into) the JSON structure.
+std::string jsonEscapeForStringContext(std::string_view value)
+{
+    std::string out;
+    out.reserve(value.size() + 8);
+    for (const char c : value)
+    {
+        switch (c)
+        {
+        case '"':
+            out.append("\\\"");
+            break;
+        case '\\':
+            out.append("\\\\");
+            break;
+        case '\n':
+            out.append("\\n");
+            break;
+        case '\r':
+            out.append("\\r");
+            break;
+        case '\t':
+            out.append("\\t");
+            break;
+        case '\b':
+            out.append("\\b");
+            break;
+        case '\f':
+            out.append("\\f");
+            break;
+        default:
+            if (static_cast<unsigned char>(c) < 0x20)
+            {
+                char buf[7];
+                std::snprintf(buf,
+                              sizeof(buf),
+                              "\\u%04x",
+                              static_cast<unsigned char>(c));
+                out.append(buf);
+            }
+            else
+            {
+                out.push_back(c);
+            }
+        }
+    }
+    return out;
+}
+
+bool templateWantsJsonContext(const SmsWebhookConfig &config)
+{
+    if (config.contentType.find("json") != std::string::npos)
+        return true;
+    // Also treat a template that starts like a JSON object/array as
+    // JSON even when the content type was left at a non-JSON default.
+    std::size_t i = 0;
+    while (i < config.bodyTemplate.size() &&
+           (config.bodyTemplate[i] == ' ' || config.bodyTemplate[i] == '\t' ||
+            config.bodyTemplate[i] == '\n' || config.bodyTemplate[i] == '\r'))
+        ++i;
+    return i < config.bodyTemplate.size() &&
+           (config.bodyTemplate[i] == '{' || config.bodyTemplate[i] == '[');
+}
+
+// Single-pass placeholder renderer. Substituting {{to}}/{{message}}/
+// {{subject}} in one scan (instead of sequential replaceAll passes)
+// also prevents a substituted value from being re-scanned and
+// substituted again (e.g. a message literally containing "{{subject}}").
+std::string renderBodyTemplate(const std::string &tmpl,
+                               const std::string &to,
+                               const std::string &text,
+                               const std::string &subject,
+                               bool jsonContext)
+{
+    std::string out;
+    out.reserve(tmpl.size());
+    std::size_t i = 0;
+    while (i < tmpl.size())
+    {
+        if (tmpl.compare(i, 2, "{{") == 0)
+        {
+            const std::size_t end = tmpl.find("}}", i + 2);
+            if (end != std::string::npos)
+            {
+                const std::string_view name(tmpl.data() + i + 2,
+                                            end - i - 2);
+                if (name == "to" || name == "message" || name == "subject")
+                {
+                    const std::string &value = name == "to"
+                                                   ? to
+                                                   : (name == "message"
+                                                          ? text
+                                                          : subject);
+                    out.append(jsonContext
+                                   ? jsonEscapeForStringContext(value)
+                                   : value);
+                    i = end + 2;
+                    continue;
+                }
+            }
+        }
+        out.push_back(tmpl[i++]);
+    }
+    return out;
+}
+
 }
 
 SmsWebhookNotifier::SmsWebhookNotifier(SmsWebhookConfig config,
@@ -118,11 +229,14 @@ std::string SmsWebhookNotifier::renderBody(const SmsWebhookConfig &config,
 {
     if (!config.bodyTemplate.empty())
     {
-        std::string rendered = config.bodyTemplate;
-        utils::replaceAll(rendered, "{{to}}", to);
-        utils::replaceAll(rendered, "{{message}}", text);
-        utils::replaceAll(rendered, "{{subject}}", message.subject);
-        return rendered;
+        // JSON-context templates get escaped substitutions so message
+        // content cannot inject into or corrupt the JSON body; plain
+        // text templates keep the raw substitution behavior.
+        return renderBodyTemplate(config.bodyTemplate,
+                                  to,
+                                  text,
+                                  message.subject,
+                                  templateWantsJsonContext(config));
     }
     JsonValue body(JsonValue::Type::Object);
     body["to"] = to;

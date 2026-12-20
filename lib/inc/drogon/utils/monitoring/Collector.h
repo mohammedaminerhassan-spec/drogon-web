@@ -117,6 +117,14 @@ class Collector : public CollectorBase
     const std::string name_;
     const std::string help_;
     const std::vector<std::string> labelsNames_;
+    // CARDINALITY: one metric is created per distinct label-value vector and
+    // there is no eviction/unregister API, so metrics_ grows without bound
+    // with label cardinality. Untrusted or high-cardinality label values
+    // (user IDs, raw URLs, IPs) can therefore drive RSS growth. A hard cap
+    // is deliberately NOT enforced here: rejecting new metrics (throw) or
+    // dropping them would change behavior for existing apps, so the
+    // cardinality policy (cap + throw, LRU eviction, or warn) is left to the
+    // integrator. Bound label cardinality at the call site.
     std::map<std::vector<std::string>, std::shared_ptr<T>> metrics_;
     mutable std::mutex mutex_;
 };

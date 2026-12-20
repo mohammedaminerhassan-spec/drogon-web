@@ -44,7 +44,13 @@ using AzureResult = S3Result;
 using AzureListCallback =
     std::function<void(const S3Result &, const std::vector<std::string> &)>;
 
+/// Azure Blob client (SharedKey auth). listObjects() paginates
+/// through NextMarker pages when the client is managed by
+/// std::shared_ptr (AzureBlobClient::create); a stack-constructed
+/// client lists a single page only, since the chain cannot keep it
+/// alive across pages.
 class DROGON_EXPORT AzureBlobClient
+    : public std::enable_shared_from_this<AzureBlobClient>
 {
   public:
     explicit AzureBlobClient(AzureBlobConfig config);
@@ -109,6 +115,18 @@ class DROGON_EXPORT AzureBlobClient
 
   private:
     AzureBlobClient(AzureBlobConfig config, HttpClientPtr defaultClient);
+
+    struct ListState
+    {
+        std::string container;
+        std::string prefix;
+        std::string marker;
+        size_t pages{0};
+        std::vector<std::string> names;
+        AzureListCallback callback;
+    };
+    void listNextPage(const std::shared_ptr<AzureBlobClient> &self,
+                      const std::shared_ptr<ListState> &state);
 
     HttpRequestPtr buildSignedRequest(
         HttpMethod method,

@@ -449,6 +449,13 @@ bool HttpResponseParser::parseResponse(MsgBuffer *buf, bool forConnect)
                              (code >= 100 && code < 200 &&
                               code != k101SwitchingProtocols))
                     {
+                        // NOTE: any 1xx informational response (e.g. a "100
+                        // Continue" interim) terminates parsing here as if it
+                        // were the final response. Callers that use
+                        // Expect: 100-continue, or that must consume interim
+                        // responses before the real one, are responsible for
+                        // re-invoking the parser / reading the subsequent
+                        // response; this parser does not loop past a 1xx.
                         status_ = HttpResponseParseStatus::kGotAll;
                         hasMore = false;
                     }

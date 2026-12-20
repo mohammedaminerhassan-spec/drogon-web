@@ -98,6 +98,7 @@ if(CXX_FILESYSTEM_HAVE_FS)
             return EXIT_SUCCESS;
         }
     ]] code @ONLY)
+    set(prev_req_flags ${CMAKE_REQUIRED_FLAGS})
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
         OR CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
         set(CMAKE_REQUIRED_FLAGS ${prev_req_flags} -std=c++17)

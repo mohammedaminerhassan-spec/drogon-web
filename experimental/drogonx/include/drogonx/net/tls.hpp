@@ -9,6 +9,12 @@
 #include <string_view>
 #include <utility>
 
+#if defined(_WIN32)
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#endif
+
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
@@ -157,19 +163,35 @@ public:
                 }
                 const std::string host{peer_name};
                 ASN1_OCTET_STRING *ip_address = a2i_IPADDRESS(host.c_str());
-                if (ip_address != nullptr) {
-                    if (verify_peer_ &&
-                        X509_VERIFY_PARAM_set1_ip(
-                            SSL_get0_param(ssl_),
-                            ASN1_STRING_get0_data(ip_address),
-                            static_cast<std::size_t>(
-                                ASN1_STRING_length(ip_address))) != 1) {
-                        ASN1_OCTET_STRING_free(ip_address);
-                        SSL_free(ssl_);
-                        ssl_ = nullptr;
-                        throw_ssl_error("configure TLS IP address verification");
+                unsigned char ipv6_address[16] = {};
+                // a2i_IPADDRESS parses IPv4 only; fall back to inet_pton so
+                // IPv6 literals get IP-SAN verification instead of being
+                // misrouted through the DNS hostname path.
+                const bool ipv6_literal =
+                    ip_address == nullptr &&
+                    inet_pton(AF_INET6, host.c_str(), ipv6_address) == 1;
+                if (ip_address != nullptr || ipv6_literal) {
+                    if (verify_peer_) {
+                        const bool ip_set =
+                            ip_address != nullptr
+                                ? X509_VERIFY_PARAM_set1_ip(
+                                      SSL_get0_param(ssl_),
+                                      ASN1_STRING_get0_data(ip_address),
+                                      static_cast<std::size_t>(
+                                          ASN1_STRING_length(ip_address))) == 1
+                                : X509_VERIFY_PARAM_set1_ip(
+                                      SSL_get0_param(ssl_), ipv6_address,
+                                      sizeof(ipv6_address)) == 1;
+                        if (!ip_set) {
+                            if (ip_address != nullptr)
+                                ASN1_OCTET_STRING_free(ip_address);
+                            SSL_free(ssl_);
+                            ssl_ = nullptr;
+                            throw_ssl_error("configure TLS IP address verification");
+                        }
                     }
-                    ASN1_OCTET_STRING_free(ip_address);
+                    if (ip_address != nullptr)
+                        ASN1_OCTET_STRING_free(ip_address);
                 } else {
                     ERR_clear_error();
                     if (SSL_set_tlsext_host_name(ssl_, host.c_str()) != 1 ||

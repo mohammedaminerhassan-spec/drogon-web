@@ -9,6 +9,9 @@
 using namespace drogon::orm;
 using namespace drogon;
 
+// Backslash-escaped form understood by DbConnection::parseConnString, which
+// parses the connection strings of the MySQL and SQLite3 drivers. Values are
+// quoted only when needed; embedded ' and \ are backslash-escaped.
 inline std::string escapeConnString(const std::string &str)
 {
     bool beQuoted = str.empty() || (str.find(' ') != std::string::npos);
@@ -26,6 +29,39 @@ inline std::string escapeConnString(const std::string &str)
 
     if (beQuoted)
         return "'" + escaped + "'";
+    return escaped;
+}
+
+// libpq does NOT interpret backslash escapes in connection strings; inside a
+// quoted value a literal single quote is written by doubling it. Always
+// quote so values containing spaces, quotes or backslashes survive intact.
+inline std::string escapePgConnValue(const std::string &str)
+{
+    std::string escaped;
+    escaped.reserve(str.size() + 2);
+    escaped.push_back('\'');
+    for (char ch : str)
+    {
+        if (ch == '\'')
+            escaped.push_back('\'');
+        escaped.push_back(ch);
+    }
+    escaped.push_back('\'');
+    return escaped;
+}
+
+// Like escapePgConnValue but without the surrounding quotes: for values that
+// are embedded inside an already-quoted libpq value (the `options` string).
+inline std::string escapePgConnValueInner(const std::string &str)
+{
+    std::string escaped;
+    escaped.reserve(str.size());
+    for (char ch : str)
+    {
+        if (ch == '\'')
+            escaped.push_back('\'');
+        escaped.push_back(ch);
+    }
     return escaped;
 }
 
@@ -160,23 +196,30 @@ void DbClientManager::createDbClients(
                                 const std::string &databaseName,
                                 const std::string &username,
                                 const std::string &password,
-                                const std::string &characterSet)
+                                const std::string &characterSet,
+                                bool postgres)
 {
+    // PostgreSQL connection strings are parsed by libpq (quote + '' doubling,
+    // no backslashes); MySQL strings are parsed by parseConnString (backslash
+    // escapes). Each backend must get its own escaping.
+    auto escape = [postgres](const std::string &value) {
+        return postgres ? escapePgConnValue(value) : escapeConnString(value);
+    };
     auto connStr =
         utils::formattedString("host=%s port=%u dbname=%s user=%s",
-                               escapeConnString(host).c_str(),
+                               escape(host).c_str(),
                                port,
-                               escapeConnString(databaseName).c_str(),
-                               escapeConnString(username).c_str());
+                               escape(databaseName).c_str(),
+                               escape(username).c_str());
     if (!password.empty())
     {
         connStr += " password=";
-        connStr += escapeConnString(password);
+        connStr += escape(password);
     }
     if (!characterSet.empty())
     {
         connStr += " client_encoding=";
-        connStr += escapeConnString(characterSet);
+        connStr += escape(characterSet);
     }
     return connStr;
 }
@@ -192,16 +235,19 @@ void DbClientManager::addDbClient(const DbConfig &config)
                                     cfg.databaseName,
                                     cfg.username,
                                     cfg.password,
-                                    cfg.characterSet);
+                                    cfg.characterSet,
+                                    true);
         if (!cfg.connectOptions.empty())
         {
+            // The whole options value is quoted once for libpq; embedded
+            // single quotes are doubled (never backslash-escaped).
             std::string optionStr = " options='";
             for (auto const &[key, value] : cfg.connectOptions)
             {
                 optionStr += " -c ";
-                optionStr += escapeConnString(key);
+                optionStr += escapePgConnValueInner(key);
                 optionStr += "=";
-                optionStr += escapeConnString(value);
+                optionStr += escapePgConnValueInner(value);
             }
             optionStr += "'";
             connStr += optionStr;
@@ -223,7 +269,8 @@ void DbClientManager::addDbClient(const DbConfig &config)
                                     cfg.databaseName,
                                     cfg.username,
                                     cfg.password,
-                                    cfg.characterSet);
+                                    cfg.characterSet,
+                                    false);
         dbInfos_.emplace_back(DbInfo{connStr, config});
 #else
         std::cout << "The Mysql is not supported in current drogon build, "
@@ -236,7 +283,9 @@ void DbClientManager::addDbClient(const DbConfig &config)
     {
 #if USE_SQLITE3
         auto cfg = std::get<Sqlite3Config>(config);
-        std::string connStr = "filename=" + cfg.filename;
+        // parseConnString-compatible escaping so filenames with spaces or
+        // quotes work.
+        std::string connStr = "filename=" + escapeConnString(cfg.filename);
         dbInfos_.emplace_back(DbInfo{connStr, config});
 #else
         std::cout << "The Sqlite3 is not supported in current drogon build, "

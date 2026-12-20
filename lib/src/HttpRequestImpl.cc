@@ -94,9 +94,11 @@ void HttpRequestImpl::parseJson() const
     auto input = contentView();
     if (input.empty())
         return;
-    if (contentType_ == CT_APPLICATION_JSON ||
-        findHeaderView("content-type").find(
-            std::string_view{"application/json"}) != std::string_view::npos)
+    // contentType() forces the (now case-insensitive) parse of the header;
+    // the substring check is a case-insensitive fallback.
+    if (contentType() == CT_APPLICATION_JSON ||
+        internal::containsIgnoreCase(findHeaderView("content-type"),
+                                     "application/json"))
     {
         jsonPtr_ = std::make_shared<JsonValue>();
         drogon::detail::JsonicParseOptions options;
@@ -1450,7 +1452,16 @@ bool HttpRequestImpl::appendToBody(const char *data, size_t length)
     if (streamReaderPtr_)
     {
         assert(streamStatus_ == ReqStreamStatus::Open);
-        streamReaderPtr_->onStreamData(data, length);
+        // App code: an exception must not escape into the parser/event loop.
+        try
+        {
+            streamReaderPtr_->onStreamData(data, length);
+        }
+        catch (...)
+        {
+            streamError(std::current_exception());
+            return false;
+        }
         return true;
     }
     else if (cacheFilePtr_)
@@ -1876,30 +1887,55 @@ void HttpRequestImpl::streamStart()
 void HttpRequestImpl::streamFinish()
 {
     assert(loop_->isInLoopThread());
-    assert(streamStatus_ == ReqStreamStatus::Open);
+    if (streamStatus_ != ReqStreamStatus::Open)
+        return;  // already terminal; ignore duplicate completion
     streamStatus_ = ReqStreamStatus::Finish;
     if (streamFinishCb_)
     {
         auto cb = std::move(streamFinishCb_);
         streamFinishCb_ = nullptr;
-        cb();
+        try
+        {
+            cb();
+        }
+        catch (...)
+        {
+            LOG_ERROR << "Exception in request stream finish callback";
+        }
     }
     if (streamReaderPtr_)
     {
-        streamReaderPtr_->onStreamFinish({});
+        auto reader = std::move(streamReaderPtr_);
         streamReaderPtr_ = nullptr;
+        try
+        {
+            reader->onStreamFinish({});
+        }
+        catch (...)
+        {
+            LOG_ERROR << "Exception in request stream reader onStreamFinish";
+        }
     }
 }
 
 void HttpRequestImpl::streamError(std::exception_ptr ex)
 {
     assert(loop_->isInLoopThread());
-    assert(streamStatus_ == ReqStreamStatus::Open);
+    if (streamStatus_ != ReqStreamStatus::Open)
+        return;  // already terminal; ignore duplicate error
     streamStatus_ = ReqStreamStatus::Error;
     if (streamReaderPtr_)
     {
-        streamReaderPtr_->onStreamFinish(std::move(ex));
+        auto reader = std::move(streamReaderPtr_);
         streamReaderPtr_ = nullptr;
+        try
+        {
+            reader->onStreamFinish(std::move(ex));
+        }
+        catch (...)
+        {
+            LOG_ERROR << "Exception in request stream reader onStreamFinish";
+        }
     }
     else
     {
@@ -1910,7 +1946,14 @@ void HttpRequestImpl::streamError(std::exception_ptr ex)
     {
         auto cb = std::move(streamFinishCb_);
         streamFinishCb_ = nullptr;
-        cb();
+        try
+        {
+            cb();
+        }
+        catch (...)
+        {
+            LOG_ERROR << "Exception in request stream finish callback";
+        }
     }
 }
 

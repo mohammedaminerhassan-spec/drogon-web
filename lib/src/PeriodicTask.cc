@@ -86,7 +86,29 @@ void PeriodicTask::Impl::fire(uint64_t gen)
             if (self->running.load(std::memory_order_acquire) &&
                 self->generation.load(std::memory_order_acquire) == gen)
             {
-                self->schedule(ok);
+                // schedule() mutates the non-atomic timer/backoff state,
+                // which stop() also touches (via runInLoop). The coroutine
+                // may resume on a thread other than the loop, so marshal the
+                // reschedule onto the loop thread (same pattern as start())
+                // to keep that state single-threaded. The generation is
+                // re-checked inside the marshalled lambda so a stop() that
+                // lands between resume and execution still wins.
+                if (self->loop != nullptr &&
+                    !self->loop->isInLoopThread())
+                {
+                    self->loop->runInLoop([self, ok, gen]() {
+                        if (self->running.load(std::memory_order_acquire) &&
+                            self->generation.load(
+                                std::memory_order_acquire) == gen)
+                        {
+                            self->schedule(ok);
+                        }
+                    });
+                }
+                else
+                {
+                    self->schedule(ok);
+                }
             }
             co_return;
         });

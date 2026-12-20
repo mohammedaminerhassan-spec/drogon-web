@@ -289,7 +289,9 @@ void HttpServer::stop()
     server_.stop();
 }
 
-void HttpServer::drainRequests(EventLoop *loop, std::function<void()> drained)
+void HttpServer::drainRequests(EventLoop *loop,
+                               std::function<void()> drained,
+                               std::chrono::steady_clock::time_point deadline)
 {
     loop->assertInLoopThread();
     if (requestsInFlight()->load(std::memory_order_acquire) == 0)
@@ -297,9 +299,21 @@ void HttpServer::drainRequests(EventLoop *loop, std::function<void()> drained)
         drained();
         return;
     }
+    if (std::chrono::steady_clock::now() >= deadline)
+    {
+        // Bounded-drain escalation: a handler that never responds would
+        // otherwise keep requestsInFlight() > 0 forever and hang quit().
+        LOG_WARN << "Request drain deadline exceeded; force-closing remaining "
+                    "connections to unblock shutdown";
+        HttpConnectionLimit::instance().forceCloseAllConnections();
+        drained();
+        return;
+    }
     loop->runAfter(std::chrono::milliseconds(10),
-                   [loop, drained = std::move(drained)]() mutable {
-                       drainRequests(loop, std::move(drained));
+                   [loop,
+                     drained = std::move(drained),
+                     deadline]() mutable {
+                       drainRequests(loop, std::move(drained), deadline);
                    });
 }
 
@@ -1103,32 +1117,20 @@ void HttpServer::httpRequestHandling(
     std::shared_ptr<ControllerBinderBase> &&binderPtr,
     std::function<void(const HttpResponsePtr &)> &&callback)
 {
-    auto &cachedResp = *(binderPtr->responseCache_);
-    if (cachedResp)
-    {
-        if (cachedResp->expiredTime() == 0 ||
-            (ultrantor::Date::now() <
-             cachedResp->creationDate().after(
-                 static_cast<double>(cachedResp->expiredTime()))))
-        {
-            LOG_TRACE << "Use cached response";
-            AopAdvice::instance().passPostHandlingAdvices(req, cachedResp);
-            callback(cachedResp);
-            return;
-        }
-        else
-        {
-            cachedResp.reset();
-        }
-    }
-    struct CacheInterceptState
+    // NOTE: The former per-binder responseCache_ replay was removed: it was
+    // keyed only on (binder, method, IO thread) and ignored the query string,
+    // headers, session and body, so one request's response (e.g. a
+    // user-specific page produced with setExpiredTime() >= 0) could be
+    // replayed to a different user's request on the same route. Handlers that
+    // need caching must implement it with a request-aware key.
+    struct HandlerDispatchState
     {
         HttpRequestImplPtr req;
         std::shared_ptr<ControllerBinderBase> binderPtr;
         std::function<void(const HttpResponsePtr &)> callback;
     };
-    auto state = std::allocate_shared<CacheInterceptState>(
-        ThreadLocalPoolAllocator<CacheInterceptState>{});
+    auto state = std::allocate_shared<HandlerDispatchState>(
+        ThreadLocalPoolAllocator<HandlerDispatchState>{});
     state->req = req;
     state->binderPtr = binderPtr;
     state->callback = std::move(callback);
@@ -1138,24 +1140,6 @@ void HttpServer::httpRequestHandling(
         binderRef.handleRequest(
             state->req,
             [state](const HttpResponsePtr &resp) {
-                if (resp && resp->expiredTime() >= 0 &&
-                    resp->statusCode() != k404NotFound)
-                {
-                    static_cast<HttpResponseImpl *>(resp.get())
-                        ->makeHeaderString();
-                    auto loop = state->req->getLoop();
-                    if (loop->isInLoopThread())
-                    {
-                        state->binderPtr->responseCache_.setThreadData(resp);
-                    }
-                    else
-                    {
-                        loop->queueInLoop(
-                            [binderPtr = state->binderPtr, resp]() {
-                                binderPtr->responseCache_.setThreadData(resp);
-                            });
-                    }
-                }
                 AopAdvice::instance().passPostHandlingAdvices(state->req, resp);
                 state->callback(resp);
             });
@@ -1354,7 +1338,7 @@ void HttpServer::finishResponseOnLoop(
     if (!conn->connected())
         return;
     auto &requestParser = paramPack->requestParser_;
-    const bool pushed =
+    const auto pushResult =
         paramPack->hasPipeliningSeq_
             ? requestParser->pushResponseToPipeliningAt(
                   paramPack->pipeliningSeq_,
@@ -1362,8 +1346,11 @@ void HttpServer::finishResponseOnLoop(
                   std::move(newResp))
             : requestParser->pushResponseToPipelining(paramPack->req_,
                                                       std::move(newResp));
-    if (pushed)
+    if (pushResult != HttpRequestParser::PipeliningPushResult::kMismatch)
     {
+        // kStored means the response completed out of order and is queued
+        // behind earlier requests; it will be sent in order once they are
+        // answered, so no error is warranted.
         auto &responseBuffer = requestParser->getResponseBuffer();
         requestParser->popReadyResponses(responseBuffer);
         sendResponses(conn, responseBuffer, requestParser->getBuffer());
@@ -1458,14 +1445,16 @@ void HttpServer::handleResponse(
                                                             isHeadMethod);
             return;
         }
-        const bool pushed =
+        const auto pushResult =
             paramPack->hasPipeliningSeq_
                 ? requestParser->pushResponseToPipeliningAt(
                       paramPack->pipeliningSeq_, req, std::move(newResp))
                 : requestParser->pushResponseToPipelining(req,
                                                           std::move(newResp));
-        if (pushed)
+        if (pushResult != HttpRequestParser::PipeliningPushResult::kMismatch)
         {
+            // kStored: completed out of order, queued behind earlier requests
+            // and will be sent in order; not an error.
             auto &responseBuffer = requestParser->getResponseBuffer();
             requestParser->popReadyResponses(responseBuffer);
             if (!*loopFlagPtr)
@@ -2188,5 +2177,9 @@ static void handleHttpOptions(
     {
         resp->addHeader("Access-Control-Allow-Headers", headers);
     }
+    // The response reflects request-controlled values (Origin and the
+    // requested headers); declare them in Vary so shared caches key on them
+    // instead of serving one client's preflight response to another.
+    resp->addHeader("Vary", "Origin, Access-Control-Request-Headers");
     callback(resp);
 }

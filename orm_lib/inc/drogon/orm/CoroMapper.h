@@ -125,7 +125,19 @@ class CoroMapper : public Mapper<T>
                     }
                     else
                     {
-                        callback(T(r[0]));
+                        // A throwing model conversion must not strand the
+                        // awaiting coroutine: report it instead.
+                        T value;
+                        try
+                        {
+                            value = T(r[0]);
+                        }
+                        catch (...)
+                        {
+                            errCallback(std::current_exception());
+                            return;
+                        }
+                        callback(value);
                     }
                 };
                 binder >> std::move(errCallback);
@@ -321,7 +333,19 @@ class CoroMapper : public Mapper<T>
                     }
                     else
                     {
-                        callback(T(r[0]));
+                        // A throwing model conversion must not strand the
+                        // awaiting coroutine: report it instead.
+                        T value;
+                        try
+                        {
+                            value = T(r[0]);
+                        }
+                        catch (...)
+                        {
+                            errCallback(std::current_exception());
+                            return;
+                        }
+                        callback(value);
                     }
                 };
             binder >> std::move(errCallback);
@@ -389,12 +413,23 @@ class CoroMapper : public Mapper<T>
             if (this->offset_)
                 binder << this->offset_;
             this->clear();
-            binder >> [callback = std::move(callback)](const Result &r) {
+            binder >> [callback = std::move(callback),
+                       errCallback](const Result &r) {
                 std::vector<T> ret;
-                ret.reserve(r.size());
-                for (auto const &row : r)
+                try
                 {
-                    ret.emplace_back(row);
+                    ret.reserve(r.size());
+                    for (auto const &row : r)
+                    {
+                        ret.emplace_back(row);
+                    }
+                }
+                catch (...)
+                {
+                    // A throwing model conversion must not strand the
+                    // awaiting coroutine: report it instead.
+                    errCallback(std::current_exception());
+                    return;
                 }
                 callback(std::move(ret));
             };
@@ -443,7 +478,19 @@ class CoroMapper : public Mapper<T>
                     if (needSelection)
                     {
                         assert(r.size() == 1);
-                        callback(T(r[0]));
+                        // A throwing model conversion must not strand the
+                        // awaiting coroutine: report it instead.
+                        T value;
+                        try
+                        {
+                            value = T(r[0]);
+                        }
+                        catch (...)
+                        {
+                            errCallback(std::current_exception());
+                            return;
+                        }
+                        callback(value);
                     }
                     else
                     {
@@ -647,7 +694,11 @@ class CoroMapper : public Mapper<T>
         Arguments &&...args)
     {
         static_assert(sizeof...(args) > 0);
-        assert(colNames.size() == sizeof...(args));
+        if (colNames.size() != sizeof...(args))
+        {
+            throw UsageError("updateBy(): the number of column names does "
+                             "not match the number of arguments");
+        }
         std::string sql = "update ";
         sql += T::tableName;
         sql += " set ";
@@ -673,7 +724,11 @@ class CoroMapper : public Mapper<T>
         Arguments... args)
     {
         static_assert(sizeof...(args) > 0);
-        assert(colNames.size() == sizeof...(args));
+        if (colNames.size() != sizeof...(args))
+        {
+            throw UsageError("increment(): the number of column names does "
+                             "not match the number of arguments");
+        }
         std::string sql = "update ";
         sql += T::tableName;
         sql += " set ";

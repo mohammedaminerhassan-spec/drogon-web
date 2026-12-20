@@ -2,6 +2,7 @@
 
 #include <drogonx/runtime/pinned_worker.hpp>
 
+#include <atomic>
 #include <cstddef>
 #include <memory>
 #include <span>
@@ -34,30 +35,32 @@ class PinnedScheduler final
     PinnedScheduler(PinnedScheduler &&) = delete;
     PinnedScheduler &operator=(PinnedScheduler &&) = delete;
 
+    // Scheduler state is atomic so concurrent submit() calls cannot race
+    // on next_worker_/stopped_. NOTE: each underlying PinnedWorker queue
+    // is single-producer/single-consumer; external code must still funnel
+    // task submissions through one thread (documented contract).
     [[nodiscard]] bool submit(Task task) noexcept
     {
-        if (stopped_ || workers_.empty())
+        if (stopped_.load(std::memory_order_acquire) || workers_.empty())
             return false;
 
         const std::size_t count = workers_.size();
-        const std::size_t first = next_worker_;
+        const std::size_t first =
+            next_worker_.fetch_add(1, std::memory_order_relaxed) % count;
         for (std::size_t offset = 0; offset < count; ++offset)
         {
             const std::size_t index = (first + offset) % count;
             if (workers_[index]->submit(task))
-            {
-                next_worker_ = (index + 1) % count;
                 return true;
-            }
         }
         return false;
     }
 
     void stop() noexcept
     {
-        if (stopped_)
+        bool expected = false;
+        if (!stopped_.compare_exchange_strong(expected, true))
             return;
-        stopped_ = true;
         for (auto &worker : workers_)
             worker->stop();
     }
@@ -76,8 +79,8 @@ class PinnedScheduler final
 
   private:
     std::vector<std::unique_ptr<PinnedWorker<QueueCapacity>>> workers_;
-    std::size_t next_worker_{0};
-    bool stopped_{false};
+    std::atomic<std::size_t> next_worker_{0};
+    std::atomic<bool> stopped_{false};
 };
 
 }

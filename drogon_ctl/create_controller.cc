@@ -57,6 +57,28 @@ void create_controller::handleCommand(std::vector<std::string> &parameters)
             if ((*iter).find("--resource=") == 0)
             {
                 resource = (*iter).substr(strlen("--resource="));
+                // The resource string is embedded verbatim into a generated
+                // C++ string literal; quotes, backslashes and control
+                // characters would corrupt or inject into the generated
+                // controller code.
+                if (resource.find('"') != std::string::npos ||
+                    resource.find('\\') != std::string::npos)
+                {
+                    std::cerr << "Error parameter for '--resource': quote "
+                                 "and backslash characters are not allowed"
+                              << std::endl;
+                    exit(1);
+                }
+                for (const char c : resource)
+                {
+                    if (static_cast<unsigned char>(c) < 32)
+                    {
+                        std::cerr << "Error parameter for '--resource': "
+                                     "control characters are not allowed"
+                                  << std::endl;
+                        exit(1);
+                    }
+                }
                 parameters.erase(iter);
                 break;
             }

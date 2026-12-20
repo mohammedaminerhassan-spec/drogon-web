@@ -70,7 +70,14 @@ class DROGON_EXPORT HttpViewData
         }
         else
         {
-            while (true)
+            // Bounded retry: a result >= 0 succeeds on the first resize, so
+            // the loop only ever spins on a persistent (result < 0) encoding
+            // error. Cap attempts and buffer growth so that case yields an
+            // empty string instead of looping forever.
+            bool succeeded = false;
+            int attempts = 0;
+            constexpr size_t kMaxBufferBytes = 1u * 1024 * 1024;  // 1 MiB
+            while (attempts++ < 8 && strBuffer.size() < kMaxBufferBytes)
             {
                 if (result < 0)
                 {
@@ -78,7 +85,8 @@ class DROGON_EXPORT HttpViewData
                 }
                 else
                 {
-                    strBuffer.resize(result + 1);
+                    strBuffer.resize(
+                        static_cast<std::string::size_type>(result) + 1);
                 }
 
                 va_copy(backup_ap, ap);
@@ -92,7 +100,21 @@ class DROGON_EXPORT HttpViewData
                     ((std::string::size_type)result < strBuffer.size()))
                 {
                     strBuffer.resize(result);
+                    succeeded = true;
                     break;
+                }
+            }
+            if (!succeeded)
+            {
+                if (result < 0)
+                {
+                    strBuffer.clear();
+                }
+                else if (!strBuffer.empty())
+                {
+                    // Keep the truncated content vsnprintf actually produced
+                    // (it NUL-terminated at size-1); drop the padding slot.
+                    strBuffer.resize(strBuffer.size() - 1);
                 }
             }
         }

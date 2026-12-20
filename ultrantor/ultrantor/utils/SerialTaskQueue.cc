@@ -21,6 +21,14 @@ void SerialTaskQueue::stop()
             loop->quit();
             loopThread_.wait();
         }
+        // Fail any syncTaskInQueue waiters whose tasks were dropped by the
+        // stop above; otherwise their promises are never fulfilled and
+        // fut.get() blocks forever. Mirrors ConcurrentTaskQueue::stop().
+        {
+            std::lock_guard<std::mutex> lock(syncMutex_);
+            for (auto &state : outstandingSyncTasks_)
+                failSyncTaskState_(state);
+        }
     }
 }
 SerialTaskQueue::~SerialTaskQueue()

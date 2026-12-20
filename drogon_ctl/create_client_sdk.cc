@@ -289,7 +289,8 @@ std::string tsPath(const OperationInfo &op)
     return out;
 }
 
-std::string bracesToFormat(const std::string &path)
+std::string bracesToFormat(const std::string &path,
+                           const std::string &placeholder = "{}")
 {
     std::string out;
     for (size_t i = 0; i < path.size(); ++i)
@@ -299,7 +300,7 @@ std::string bracesToFormat(const std::string &path)
             const size_t close = path.find('}', i);
             if (close != std::string::npos)
             {
-                out.append("{}");
+                out.append(placeholder);
                 i = close;
                 continue;
             }
@@ -307,6 +308,50 @@ std::string bracesToFormat(const std::string &path)
         out.push_back(path[i]);
     }
     return out;
+}
+
+// Returns the raw names inside {...} occurrences in path order, mirroring
+// bracesToFormat's pairing rules, so emitted argument lists follow the same
+// order as the placeholders in the format string.
+std::vector<std::string> pathPlaceholdersInOrder(const std::string &path)
+{
+    std::vector<std::string> names;
+    for (size_t i = 0; i < path.size(); ++i)
+    {
+        if (path[i] == '{')
+        {
+            const size_t close = path.find('}', i);
+            if (close != std::string::npos)
+            {
+                names.push_back(path.substr(i + 1, close - i - 1));
+                i = close;
+            }
+        }
+    }
+    return names;
+}
+
+// Emits a Swift string-literal body with {param} -> \(camelCase(param))
+// interpolation. Swift String(format:) cannot take generic typed arguments
+// (Int/Bool/Double are not valid for %@/%s), so interpolation is the only
+// type-safe option.
+void emitSwiftInterpolatedPath(const std::string &path, std::ostringstream &out)
+{
+    for (size_t i = 0; i < path.size(); ++i)
+    {
+        if (path[i] == '{')
+        {
+            const size_t close = path.find('}', i);
+            if (close != std::string::npos)
+            {
+                out << "\\(" << camelCase(path.substr(i + 1, close - i - 1))
+                    << ")";
+                i = close;
+                continue;
+            }
+        }
+        out << path[i];
+    }
 }
 
 std::vector<ParamInfo> pathParams(const std::vector<ParamInfo> &params)
@@ -559,12 +604,12 @@ std::string genPythonClient(const std::vector<OperationInfo> &ops,
         out << "):\n";
         out << "    path = \"" << bracesToFormat(op.path) << "\".format(";
         bool first = true;
-        for (const auto &param : pathParams(op.params))
+        for (const auto &argName : pathPlaceholdersInOrder(op.path))
         {
             if (!first)
                 out << ", ";
             first = false;
-            out << snakeCase(param.name);
+            out << snakeCase(argName);
         }
         out << ")\n";
         out << "    query = {";
@@ -641,9 +686,12 @@ std::string genGoClient(const std::vector<OperationInfo> &ops,
         if (op.hasBody)
             out << ", body any";
         out << ") ([]byte, error) {\n";
-        out << "\tpath := fmt.Sprintf(\"" << bracesToFormat(op.path) << "\"";
-        for (const auto &param : pathParams(op.params))
-            out << ", " << camelCase(param.name);
+        // Go fmt.Sprintf needs %-style verbs; "{}" placeholders would be
+        // emitted literally and corrupt every URL with a path parameter.
+        out << "\tpath := fmt.Sprintf(\""
+            << bracesToFormat(op.path, "%v") << "\"";
+        for (const auto &argName : pathPlaceholdersInOrder(op.path))
+            out << ", " << camelCase(argName);
         out << ")\n";
         out << "\tquery := url.Values{}\n";
         for (const auto &param : op.params)
@@ -723,10 +771,12 @@ std::string genKotlinClient(const std::vector<OperationInfo> &ops,
         if (op.hasBody)
             out << ", bodyJson: String? = null";
         out << "): String {\n";
+        // Java/Kotlin String.format needs %-style verbs (%s calls toString,
+        // which works for every generated parameter type).
         out << "    val formattedPath = String.format(\""
-            << bracesToFormat(op.path) << "\"";
-        for (const auto &param : pathParams(op.params))
-            out << ", " << camelCase(param.name);
+            << bracesToFormat(op.path, "%s") << "\"";
+        for (const auto &argName : pathPlaceholdersInOrder(op.path))
+            out << ", " << camelCase(argName);
         out << ")\n";
         out << "    val queryParts = mutableListOf<String>()\n";
         for (const auto &param : op.params)
@@ -802,11 +852,9 @@ std::string genSwiftClient(const std::vector<OperationInfo> &ops,
         if (op.hasBody)
             out << ", body: Data? = nil";
         out << ") async throws -> Data {\n";
-        out << "    let path = String(format: \"" << bracesToFormat(op.path)
-            << "\"";
-        for (const auto &param : pathParams(op.params))
-            out << ", " << camelCase(param.name);
-        out << ")\n";
+        out << "    let path = \"";
+        emitSwiftInterpolatedPath(op.path, out);
+        out << "\"\n";
         out << "    guard var components = URLComponents(string: baseURL.trimmingCharacters(in: CharacterSet(charactersIn: \"/\")) + path) else { throw NSError(domain: \"client\", code: -1) }\n";
         bool anyQuery = false;
         for (const auto &param : op.params)

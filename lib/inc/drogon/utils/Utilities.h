@@ -371,9 +371,15 @@ DROGON_EXPORT bool zstdDecompressLimited(const char *data,
                                          const size_t ndata,
                                          const size_t maxOutputSize,
                                          std::string &out);
+// ALIASING HAZARD: both functions below cache the formatted date in a
+// thread_local buffer (one entry per second) and return a pointer/reference
+// to it. Two calls in the same expression or statement (e.g. logging two
+// dates) alias the same buffer - the second call overwrites the first.
+// Consume the result immediately; do not hold it across another call.
 DROGON_EXPORT char *getHttpFullDate(
     const ultrantor::Date &date = ultrantor::Date::now());
 
+// Same thread_local caching/aliasing hazard as getHttpFullDate().
 DROGON_EXPORT const std::string &getHttpFullDateStr(
     const ultrantor::Date &date = ultrantor::Date::now());
 

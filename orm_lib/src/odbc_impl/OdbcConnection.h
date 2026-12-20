@@ -67,6 +67,8 @@ class OdbcConnection : public DbConnection,
 
     void disconnect() override;
 
+    void onConnectionReleased() override;
+
     enum class TransactionControl
     {
         None,
@@ -135,6 +137,9 @@ class OdbcConnection : public DbConnection,
     std::shared_ptr<DbcHolder> dbcHolder_;
     std::string connInfo_;
     ClientType type_{ClientType::Oracle};
+    // True while an intercepted "begin" has turned SQL_ATTR_AUTOCOMMIT off;
+    // used to restore autocommit when the connection goes back to the pool.
+    bool autocommitOff_{false};
     std::list<std::string> stmtCacheOrder_;
     std::unordered_map<std::string_view, StmtCacheEntry> stmtCache_;
 };

@@ -1131,7 +1131,7 @@ void create_model::createModel(const std::string &path,
 #if USE_MYSQL
         std::cout << "mysql" << std::endl;
         auto host = config.get("host", "127.0.0.1").asString();
-        auto port = config.get("port", 5432).asUInt();
+        auto port = config.get("port", 3306).asUInt();
         auto dbname = config.get("dbname", "").asString();
         if (dbname == "")
         {
@@ -1437,6 +1437,18 @@ void create_model::handleCommand(std::vector<std::string> &parameters)
         }
     }
 
+    // --namespace=<name> form (the help text advertises it); --table= is
+    // parsed the same way above.
+    for (auto iter = parameters.begin(); iter != parameters.end(); ++iter)
+    {
+        if ((*iter).find("--namespace=") == 0)
+        {
+            namespaceOverridden_ = true;
+            namespaceName_ = (*iter).substr(12);  // strlen("--namespace=")
+            parameters.erase(iter);
+            break;
+        }
+    }
     for (auto iter = parameters.begin(); iter != parameters.end();)
     {
         if ((*iter) == "--namespace")
@@ -1452,6 +1464,9 @@ void create_model::handleCommand(std::vector<std::string> &parameters)
         }
         ++iter;
     }
+    if (namespaceOverridden_)
+        name_validation::requireValidQualifiedName("create model",
+                                                   namespaceName_);
 
     for (auto const &path : parameters)
     {
@@ -1532,7 +1547,7 @@ void create_model::createRestfulAPIController(
         data.insert("isFastDbClient", isFast);
     }
     auto dir = restfulApiConfig.get("directory", "controllers").asString();
-    if (dir[dir.length() - 1] != '/')
+    if (dir.empty() || dir[dir.length() - 1] != '/')
     {
         dir += '/';
     }

@@ -47,6 +47,26 @@ class OStringStream
         buffer_.reserve(size);
     }
 
+    // Character overloads: the generic integral template below would print
+    // a char as its numeric code (e.g. 'x' -> "120"); stream semantics
+    // expect the character itself. These non-template overloads are
+    // preferred over the template for exact char arguments.
+    OStringStream &operator<<(char c)
+    {
+        buffer_.push_back(c);
+        return *this;
+    }
+    OStringStream &operator<<(signed char c)
+    {
+        buffer_.push_back(static_cast<char>(c));
+        return *this;
+    }
+    OStringStream &operator<<(unsigned char c)
+    {
+        buffer_.push_back(static_cast<char>(c));
+        return *this;
+    }
+
     template <typename T>
     OStringStream &operator<<(T &&value)
     {

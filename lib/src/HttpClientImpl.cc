@@ -1358,6 +1358,16 @@ void HttpClientImpl::fireRequestDeadline(
     auto thisPtr = std::move(callbackParamsPtr->clientPtr);
     auto callback = std::exchange(callbackParamsPtr->callback, {});
 
+    if (callbackParamsPtr->http3InFlight)
+    {
+        // The request lives inside an Http3Client attempt and is invisible
+        // to the buffer/connection scans below; this call delivers its
+        // terminal callback, so release the in-flight slot here.
+        // completeHttp3Attempt skips its own decrement when it observes
+        // timeoutFlag already set.
+        thisPtr->outstandingRequests_.fetch_sub(1, std::memory_order_relaxed);
+    }
+
     HttpRequestPtr timedOutReq;
     for (auto iter = thisPtr->requestsBuffer_.begin();
          iter != thisPtr->requestsBuffer_.end();
@@ -1377,15 +1387,29 @@ void HttpClientImpl::fireRequestDeadline(
     if (!timedOutReq)
     {
         ConnectionPtr matchedConn;
+        int32_t matchedH2Stream = 0;
+        bool matchedH1 = false;
         for (auto &conn : thisPtr->activeConns_)
         {
             bool found = false;
             if (!conn->inflight.empty())
             {
-                const auto *timed =
-                    conn->inflight.front().callback.target<
+                // Scan the whole pipelining queue, not just the head: any
+                // in-flight request on this connection may be the timed-out
+                // one. Copying the queue keeps the scan off the live state.
+                std::queue<InflightRequest> queueCopy = conn->inflight;
+                while (!queueCopy.empty())
+                {
+                    const auto *timed = queueCopy.front().callback.target<
                         TimedRequestCallback>();
-                found = timed && timed->params == callbackParamsPtr;
+                    if (timed && timed->params == callbackParamsPtr)
+                    {
+                        found = true;
+                        matchedH1 = true;
+                        break;
+                    }
+                    queueCopy.pop();
+                }
             }
             if (!found)
             {
@@ -1396,6 +1420,7 @@ void HttpClientImpl::fireRequestDeadline(
                     if (timed && timed->params == callbackParamsPtr)
                     {
                         found = true;
+                        matchedH2Stream = kv.first;
                         break;
                     }
                 }
@@ -1409,7 +1434,28 @@ void HttpClientImpl::fireRequestDeadline(
         if (matchedConn)
         {
             cancelledInFlight = true;
-            thisPtr->failConnection(matchedConn, ReqResult::Timeout);
+            if (matchedH1)
+            {
+                // HTTP/1.1 pipelining cannot drop a single request without
+                // desynchronizing the ordered response queue, so fail the
+                // whole connection: the timed-out request gets Timeout, its
+                // siblings get a retryable NetworkFailure.
+                matchedConn->closing = true;
+                thisPtr->failConnection(matchedConn,
+                                        ReqResult::NetworkFailure,
+                                        callbackParamsPtr.get());
+            }
+            else if (matchedH2Stream != 0 && matchedConn->http2Session)
+            {
+                // HTTP/2 streams are independent: cancel only the timed-out
+                // stream and leave its siblings running.
+                matchedConn->http2Session->cancelStream(
+                    matchedH2Stream, ReqResult::Timeout);
+            }
+            else
+            {
+                thisPtr->failConnection(matchedConn, ReqResult::Timeout);
+            }
         }
     }
     if (!cancelledInFlight)
@@ -1425,6 +1471,70 @@ void HttpClientImpl::sendRequestInLoop(const drogon::HttpRequestPtr &req,
 {
     sendRequestInLoopImpl(req, std::move(callback), timeout, false);
 }
+
+namespace
+{
+// RFC 6265 5.1.3 domain-match: the host equals the cookie domain, or is a
+// subdomain of it at a dot boundary. Leading dots are ignored. The jar is
+// per-client (single host), so accepting a superdomain cookie is safe - it
+// is only ever sent back to this client's own host.
+bool cookieDomainMatch(const std::string &host,
+                       const std::string &rawCookieDomain)
+{
+    std::string cookieDomain;
+    cookieDomain.reserve(rawCookieDomain.size());
+    bool seenNonDot = false;
+    for (char ch : rawCookieDomain)
+    {
+        if (ch == '.')
+        {
+            // Skip leading dots; keep interior dots (e.g. "example.com").
+            if (seenNonDot)
+                cookieDomain.push_back('.');
+            continue;
+        }
+        seenNonDot = true;
+        cookieDomain.push_back(
+            static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    std::string lowerHost(host);
+    std::transform(lowerHost.begin(),
+                   lowerHost.end(),
+                   lowerHost.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+    if (cookieDomain.empty())
+        return false;
+    if (lowerHost == cookieDomain)
+        return true;
+    return lowerHost.size() > cookieDomain.size() &&
+           lowerHost[lowerHost.size() - cookieDomain.size() - 1] == '.' &&
+           lowerHost.compare(lowerHost.size() - cookieDomain.size(),
+                             cookieDomain.size(),
+                             cookieDomain) == 0;
+}
+
+// RFC 6265 5.1.4 path-match: identical, or cookie-path is a prefix of
+// request-path that ends at a segment boundary (so "/doc" does not match
+// "/document", but "/doc/" does match "/doc/x").
+bool cookiePathMatch(const std::string &requestPath,
+                     const std::string &cookiePath)
+{
+    if (cookiePath.empty())
+        return true;
+    if (requestPath == cookiePath)
+        return true;
+    if (requestPath.size() >= cookiePath.size() &&
+        requestPath.compare(0, cookiePath.size(), cookiePath) == 0)
+    {
+        if (cookiePath.back() == '/')
+            return true;
+        if (requestPath.size() > cookiePath.size() &&
+            requestPath[cookiePath.size()] == '/')
+            return true;
+    }
+    return false;
+}
+}  // namespace
 
 void HttpClientImpl::sendRequestInLoopImpl(const drogon::HttpRequestPtr &req,
                                            drogon::HttpReqCallback &&callback,
@@ -1546,9 +1656,7 @@ void HttpClientImpl::sendRequestInLoopImpl(const drogon::HttpRequestPtr &req,
             const std::string &cookiePath = cookie.path();
             if ((cookie.expiresDate().microSecondsSinceEpoch() == 0 ||
                  cookie.expiresDate() > cookieNow) &&
-                (cookiePath.empty() ||
-                 (reqPath.size() >= cookiePath.size() &&
-                  reqPath.compare(0, cookiePath.size(), cookiePath) == 0)))
+                cookiePathMatch(reqPath, cookiePath))
             {
                 req->addCookie(cookie.key(), cookie.value());
             }
@@ -1557,10 +1665,13 @@ void HttpClientImpl::sendRequestInLoopImpl(const drogon::HttpRequestPtr &req,
 
 #ifdef DROGON_HTTPCLIENT_HAVE_HTTP3_CLIENT
 #ifdef __cpp_impl_coroutine
+    // SSRF enforcement for the HTTP/3 path lives inside Http3Client: the
+    // policy snapshot is passed per request and checked against the
+    // resolved address before any QUIC I/O. That lets http3 work with the
+    // default tiered policy in place (previously this branch required the
+    // policy to be absent, which made http3 unreachable by default).
     if (http3Enabled_.load(std::memory_order_relaxed) && useSSL_ && !proxy_ &&
-        !streamCallback_ &&
-        !ssrfPolicySnapshot(ssrfPolicyMutex_, ssrfPolicy_) &&
-        req->getHeader("upgrade").empty() &&
+        !streamCallback_ && req->getHeader("upgrade").empty() &&
         dynamic_cast<HttpFileUploadRequest *>(req.get()) == nullptr &&
         !static_cast<drogon::HttpRequestImpl *>(req.get())->passThrough())
     {
@@ -1582,6 +1693,13 @@ void HttpClientImpl::sendRequestInLoopImpl(const drogon::HttpRequestPtr &req,
         }
         if (client3)
         {
+            // Mark the request as HTTP/3-tracked so a fired request timeout
+            // releases the in-flight slot here (the h3 attempt delivers the
+            // terminal callback later; completeHttp3Attempt then skips its
+            // own decrement because timeoutFlag is already set).
+            if (const auto *timed =
+                    callback.target<TimedRequestCallback>())
+                timed->params->http3InFlight = true;
             auto launchHttp3 =
                 [](std::shared_ptr<drogon::http3::Http3Client> h3Client,
                    HttpRequestPtr h3Req,
@@ -1592,13 +1710,19 @@ void HttpClientImpl::sendRequestInLoopImpl(const drogon::HttpRequestPtr &req,
                    ultrantor::EventLoop *h3Loop,
                    std::weak_ptr<HttpClientImpl> weakSelf,
                    bool h3Idempotent,
-                   std::string h3Key) mutable -> drogon::AsyncTask {
+                   std::string h3Key,
+                   std::shared_ptr<const security::SsrfPolicy>
+                       h3SsrfPolicy) mutable -> drogon::AsyncTask {
                 HttpResponsePtr h3Resp;
                 bool h3Threw = false;
                 try
                 {
                     h3Resp = co_await h3Client->sendRequest(
-                        h3Req, std::move(h3Host), h3Port, h3Timeout);
+                        h3Req,
+                        std::move(h3Host),
+                        h3Port,
+                        h3Timeout,
+                        std::move(h3SsrfPolicy));
                 }
                 catch (...)
                 {
@@ -1638,7 +1762,9 @@ void HttpClientImpl::sendRequestInLoopImpl(const drogon::HttpRequestPtr &req,
                                          loop_,
                                          weak_from_this(),
                                          isIdempotentMethod(req->method()),
-                                         h3CacheKey);
+                                         h3CacheKey,
+                                         ssrfPolicySnapshot(ssrfPolicyMutex_,
+                                                            ssrfPolicy_));
             (void)http3Task;
             return;
         }
@@ -2405,7 +2531,8 @@ void HttpClientImpl::failPendingRequests(ReqResult result, bool allowRetry)
 }
 
 void HttpClientImpl::failConnection(const ConnectionPtr &conn,
-                                    ReqResult result)
+                                    ReqResult result,
+                                    const RequestCallbackParams *timeoutMatch)
 {
     loop_->assertInLoopThread();
     [[maybe_unused]] auto selfGuard = weak_from_this().lock();
@@ -2439,12 +2566,21 @@ void HttpClientImpl::failConnection(const ConnectionPtr &conn,
         drained.pop();
         const auto callback = entry.callback;
         const auto reqForSpan = entry.req;
-        if (!scheduleRetryOrFail(std::move(entry), result))
+        ReqResult entryResult = result;
+        if (timeoutMatch != nullptr)
+        {
+            // The entry whose deadline expired gets Timeout (not retryable);
+            // its healthy pipelined siblings keep the retryable result.
+            const auto *timed = callback.target<TimedRequestCallback>();
+            if (timed && timed->params.get() == timeoutMatch)
+                entryResult = ReqResult::Timeout;
+        }
+        if (!scheduleRetryOrFail(std::move(entry), entryResult))
         {
             finishClientSpanForRequest(reqForSpan, 0);
             outstandingRequests_.fetch_sub(1, std::memory_order_relaxed);
             if (callback)
-                callback(result, nullptr);
+                callback(entryResult, nullptr);
         }
     }
     const bool establishmentFailure =
@@ -2929,7 +3065,8 @@ void HttpClientImpl::handleCookies(const HttpResponseImplPtr &resp)
     for (auto &iter : resp->getCookies())
     {
         auto &cookie = iter.second;
-        if (!cookie.domain().empty() && cookie.domain() != domain_)
+        if (!cookie.domain().empty() &&
+            !cookieDomainMatch(domain_, cookie.domain()))
         {
             continue;
         }
@@ -3894,13 +4031,21 @@ void HttpClientImpl::completeHttp3Attempt(const HttpRequestPtr &req,
                                           bool idempotent)
 {
     loop_->assertInLoopThread();
+    // If the request timeout already fired, fireRequestDeadline released the
+    // in-flight slot (http3InFlight) and delivered the terminal callback;
+    // do not decrement again here.
+    bool slotReleasedByTimeout = false;
+    if (const auto *timed = callback.target<TimedRequestCallback>())
+        slotReleasedByTimeout =
+            timed->params && timed->params->timeoutFlag;
     if (!threw && resp)
     {
         auto respImpl = std::dynamic_pointer_cast<HttpResponseImpl>(resp);
         const bool overCap =
             respImpl && !prepareClientResponse(respImpl, 0);
         recordRequestSuccess();
-        outstandingRequests_.fetch_sub(1, std::memory_order_relaxed);
+        if (!slotReleasedByTimeout)
+            outstandingRequests_.fetch_sub(1, std::memory_order_relaxed);
         if (respImpl)
             handleCookies(respImpl);
         finishClientSpanForRequest(
@@ -3917,12 +4062,20 @@ void HttpClientImpl::completeHttp3Attempt(const HttpRequestPtr &req,
     const bool mayFallback = !threw || idempotent;
     if (mayFallback)
     {
+        if (slotReleasedByTimeout)
+        {
+            // The request re-enters the counted in-flight state; its
+            // eventual terminal path (handleResponse/failConnection) will
+            // perform the decrement.
+            outstandingRequests_.fetch_add(1, std::memory_order_relaxed);
+        }
         enqueueRequest(req, std::move(callback), timeout);
         dispatchRequests();
         return;
     }
     recordRequestFailure();
-    outstandingRequests_.fetch_sub(1, std::memory_order_relaxed);
+    if (!slotReleasedByTimeout)
+        outstandingRequests_.fetch_sub(1, std::memory_order_relaxed);
     finishClientSpanForRequest(req, 0);
     if (callback)
         callback(ReqResult::NetworkFailure, nullptr);

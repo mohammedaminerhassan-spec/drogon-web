@@ -11,6 +11,7 @@
 #include <limits>
 #include <drogon/config.h>
 #include <ultrantor/net/InetAddress.h>
+#include <ultrantor/utils/Logger.h>
 #include <ultrantor/utils/Utilities.h>
 
 using namespace drogon;
@@ -22,6 +23,10 @@ WebSocketClientImpl::~WebSocketClientImpl()
 
 WebSocketConnectionPtr WebSocketClientImpl::getConnection()
 {
+    // websockConnPtr_ is owned by the loop thread; reading it from another
+    // thread races with the upgrade/teardown assignments.
+    if (loop_)
+        loop_->assertInLoopThread();
     return websockConnPtr_;
 }
 
@@ -29,6 +34,25 @@ void WebSocketClientImpl::stop()
 {
     stop_.store(true, std::memory_order_relaxed);
     reconnectScheduled_.store(false, std::memory_order_relaxed);
+    if (loop_ && !loop_->isInLoopThread())
+    {
+        // Member teardown must happen on the loop thread; the connection
+        // and TcpClient shared_ptrs are otherwise read and written across
+        // threads. The atomic flags above already block pending reconnects.
+        loop_->queueInLoop(
+            [weakPtr = std::weak_ptr<WebSocketClientImpl>(
+                 shared_from_this())]() {
+                if (auto self = weakPtr.lock())
+                    self->stopInLoop();
+            });
+        return;
+    }
+    stopInLoop();
+}
+
+void WebSocketClientImpl::stopInLoop()
+{
+    loop_->assertInLoopThread();
     if (websockConnPtr_)
     {
         websockConnPtr_->shutdown();
@@ -181,6 +205,7 @@ void WebSocketClientImpl::connectToServerInLoop()
                     auto port = thisPtr->serverAddr_.portNetEndian();
                     thisPtr->serverAddr_ = addr;
                     thisPtr->serverAddr_.setPortNetEndian(port);
+                    thisPtr->dnsResolved_ = true;
                     LOG_TRACE << "dns:domain=" << thisPtr->domain_
                               << ";ip=" << thisPtr->serverAddr_.toIp();
                     if ((thisPtr->serverAddr_.ipNetEndian() != 0 ||
@@ -387,6 +412,15 @@ void WebSocketClientImpl::reconnect()
     tcpClientPtr_.reset();
     websockConnPtr_.reset();
     upgraded_ = false;
+    if (dnsResolved_ && !domain_.empty())
+    {
+        // Drop the cached IP so connectToServerInLoop re-resolves the
+        // domain; otherwise the client stays pinned to the first IP it
+        // ever saw for its entire lifetime.
+        serverAddr_ = ultrantor::InetAddress(domain_,
+                                             serverAddr_.toPort());
+        dnsResolved_ = false;
+    }
     connectToServerInLoop();
 }
 
@@ -519,6 +553,10 @@ void WebSocketClientImpl::sendReq(const ultrantor::TcpConnectionPtr &connPtr)
     assert(upgradeRequest_);
     auto implPtr = static_cast<HttpRequestImpl *>(upgradeRequest_.get());
     implPtr->appendToBuffer(&buffer);
+    // Build the redacted dump only when trace logging is actually enabled;
+    // the LOG_TRACE stream itself is level-guarded but the redaction work
+    // below is not.
+    if (ultrantor::Logger::logLevel() <= ultrantor::Logger::kTrace)
     {
         std::string_view buf(buffer.peek(), buffer.readableBytes());
         std::string redacted;

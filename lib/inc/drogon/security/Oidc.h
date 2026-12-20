@@ -96,6 +96,11 @@ DROGON_EXPORT TokenIntrospection parseTokenIntrospection(
     const JsonValue &document) noexcept;
 DROGON_EXPORT std::set<JwtAlgorithm> allowedIdTokenAlgorithms(
     const OidcDiscovery &discovery) noexcept;
+/// Validates an OIDC ID token. The issuer defaults to discovery.issuer when
+/// expected.issuer is empty; the audience is mandatory: an empty
+/// expected.audience is rejected (fail closed) instead of skipping aud
+/// validation. The nonce claim is only checked when expectedNonce is
+/// non-empty.
 DROGON_EXPORT JwtVerifyResult validateIdToken(
     std::string_view idToken,
     const OidcDiscovery &discovery,
@@ -151,6 +156,8 @@ using OidcHttpClientFactory =
 struct OidcClientConfig
 {
     std::string issuer;
+    /// Also used as the expected ID-token audience; validateIdTokenAsync
+    /// refuses to run when this is empty.
     std::string clientId;
     std::string clientSecret;
     std::string redirectUri;

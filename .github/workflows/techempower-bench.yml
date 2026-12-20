@@ -53,9 +53,9 @@ jobs:
               -DBUILD_POSTGRESQL=OFF \
               -DBUILD_MYSQL=OFF \
               -DBUILD_REDIS=OFF \
-              -DBUILD_GRPC=OFF \
+              -DDROGON_BUILD_GRPC=OFF \
               -DDROGON_BUILD_BENCHMARKS=ON \
-              -DBUILD_EXAMPLES=OFF \
+              -DDROGON_BUILD_EXAMPLES=OFF \
               -DBUILD_CTL=OFF 2>&1 | tee configure.log
           }
 

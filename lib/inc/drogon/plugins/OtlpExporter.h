@@ -43,6 +43,11 @@ class DROGON_EXPORT OtlpExporter
 
     void initAndStart(const JsonValue &config) override;
     void shutdown() override;
+    /// Enqueues one log record for OTLP export. NOTE: the plugin does
+    /// not hook the framework logger automatically; records reach the
+    /// exporter only through explicit logRecord()/logMessage() calls
+    /// from application code. "enable_logs" (default false) only
+    /// controls whether the log pipeline (queue + flusher) runs.
     void logRecord(int severityNumber,
                    std::string severityText,
                    std::string body,
@@ -95,7 +100,11 @@ class DROGON_EXPORT OtlpExporter
     std::string serviceVersion_;
     std::vector<std::pair<std::string, std::string>> resourceAttributes_;
     std::vector<std::pair<std::string, std::string>> httpHeaders_;
-    bool logsEnabled_{true};
+    // Default false: log records are only enqueued via explicit
+    // logRecord()/logMessage() calls (no automatic logger hook), so
+    // enabling the pipeline by default would just spin a flusher
+    // thread over an always-empty queue.
+    bool logsEnabled_{false};
     int minSeverityNumber_{9};
     size_t maxQueueSize_{10000};
     size_t maxBatchSize_{512};

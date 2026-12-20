@@ -30,6 +30,10 @@ class HttpConnectionLimit
     void releaseConnection(const ultrantor::TcpConnectionPtr &conn);
     bool tryAddAcceptedConnection(const std::string &peerIp);
     void releaseAcceptedConnection(const std::string &peerIp);
+    // Shutdown escalation: force-close every admitted connection so an
+    // in-flight request that never responds cannot block the drain deadline.
+    // Counters are deliberately left as-is (the process is shutting down).
+    void forceCloseAllConnections();
 
   private:
     bool incrementCountersLocked(const std::string &peerIp);

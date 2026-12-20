@@ -107,6 +107,15 @@ class DROGON_EXPORT MemoryJobStore : public JobStore
     struct Impl;
     std::shared_ptr<Impl> impl_;
 };
+/// Redis-backed job store. Scheduled jobs live in a ZSET scored by
+/// their run time (epoch milliseconds), so claimNext() pops strictly
+/// by scheduled time. Job::priority is encoded in the zero-padded
+/// member-name prefix and therefore only breaks ties between jobs
+/// whose run-time scores are exactly equal (same millisecond); it does
+/// NOT reorder jobs scheduled at different times. MemoryJobStore, by
+/// contrast, honors priority fully. Fold priority into the score only
+/// together with a protocol change to the claim/reap scripts, since
+/// those scripts compare raw scores against the wall clock.
 class DROGON_EXPORT RedisJobStore : public JobStore
 {
   public:

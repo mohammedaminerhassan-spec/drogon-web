@@ -437,6 +437,25 @@ struct ReplyFrame
     const redisReply *node;
     size_t nextChild{0};
 };
+
+// hiredis transfers ownership of every reply it hands to an async command
+// callback to the callback; the reply (and its whole element tree) must be
+// released with freeReplyObject() exactly once. Every reply-receiving point
+// in this file installs this guard so that all exits (including early
+// returns and exceptions escaping logging/string construction) free it.
+struct ReplyFreeGuard
+{
+    redisReply *reply{nullptr};
+    ~ReplyFreeGuard()
+    {
+        if (reply)
+        {
+            freeReplyObject(reply);
+        }
+    }
+    ReplyFreeGuard(const ReplyFreeGuard &) = delete;
+    ReplyFreeGuard &operator=(const ReplyFreeGuard &) = delete;
+};
 }
 
 bool RedisConnection::replyWithinLimits(const redisReply *reply)
@@ -1118,6 +1137,10 @@ void RedisConnection::sendCommandInLoop(
 
 void RedisConnection::handleResult(redisReply *result)
 {
+    // The reply is owned by this callback (hiredis contract) and must be
+    // freed exactly once; any RedisResult handed to user callbacks below
+    // is valid only until this function returns (callback-scoped validity).
+    ReplyFreeGuard replyGuard{result};
     if (pendingCallbacks_.empty())
     {
         LOG_ERROR << "Redis reply without a pending command callback on "
@@ -1303,6 +1326,13 @@ void RedisConnection::sendUnsubscribeInLoop(
     {
         return;
     }
+    // Mirror sendSubscribeInLoop: the connection's map must own the context
+    // until its reply arrives. hiredis only receives a raw pointer, and the
+    // subscriber drops its own reference once unsubscribe() returns, so
+    // without this the UNSUBSCRIBE reply would dereference freed memory.
+    // handleSubscribeResult erases the entry when the unsubscribe reply is
+    // processed.
+    subContexts_.emplace(subCtx->contextId(), subCtx);
     redisAsyncFormattedCommand(
         redisContext_,
         [](redisAsyncContext *context, void *r, void *subCtx) {
@@ -1319,6 +1349,9 @@ void RedisConnection::sendUnsubscribeInLoop(
 void RedisConnection::handleSubscribeResult(redisReply *result,
                                             SubscribeContext *subCtx)
 {
+    // Same hiredis ownership contract as handleResult: free the reply on
+    // every exit path (this function has several early returns).
+    ReplyFreeGuard replyGuard{result};
     bool subscribeWithinLimits = true;
     try
     {
@@ -1361,8 +1394,9 @@ void RedisConnection::handleSubscribeResult(redisReply *result,
                   << " (dropped)";
     }
     else if (result && result->type == REDIS_REPLY_ARRAY &&
-             result->elements >= 3 &&
-        result->element[0]->type == REDIS_REPLY_STRING)
+             result->elements >= 3 && result->element[0] &&
+             result->element[0]->type == REDIS_REPLY_STRING &&
+             result->element[0]->str != nullptr)
     {
         const char *type = result->element[0]->str;
         int isPattern = (type[0] == 'p' || type[0] == 'P') ? 1 : 0;
@@ -1372,16 +1406,36 @@ void RedisConnection::handleSubscribeResult(redisReply *result,
         }
         if (strcasecmp(type, "message") == 0)
         {
+            // A pmessage reply carries 4 elements (pattern, channel,
+            // message); without the elements >= 3 + isPattern check a
+            // 3-element "pmessage" would read element[3] out of bounds.
+            if (result->elements < (3 + isPattern) ||
+                !result->element[1 + isPattern] ||
+                !result->element[2 + isPattern] ||
+                result->element[1 + isPattern]->type != REDIS_REPLY_STRING ||
+                result->element[2 + isPattern]->type != REDIS_REPLY_STRING)
+            {
+                LOG_ERROR << "Malformed redis pubsub message reply on "
+                          << hostname_ << ":" << serverAddr_.toPort()
+                          << " (dropped)";
+                return;
+            }
             if (!subCtx->alive())
             {
                 LOG_DEBUG << "Subscribe callback receive message, but "
                              "context is no longer alive";
                 return;
             }
-            std::string channel(result->element[1 + isPattern]->str,
-                                result->element[1 + isPattern]->len);
-            std::string message(result->element[2 + isPattern]->str,
-                                result->element[2 + isPattern]->len);
+            std::string channel(
+                result->element[1 + isPattern]->str
+                    ? result->element[1 + isPattern]->str
+                    : "",
+                result->element[1 + isPattern]->len);
+            std::string message(
+                result->element[2 + isPattern]->str
+                    ? result->element[2 + isPattern]->str
+                    : "",
+                result->element[2 + isPattern]->len);
             try
             {
                 subCtx->onMessage(channel, message);
@@ -1400,8 +1454,17 @@ void RedisConnection::handleSubscribeResult(redisReply *result,
             return;
         }
 
-        std::string channel(result->element[1]->str, result->element[1]->len);
-        long long number = result->element[2]->integer;
+        const redisReply *channelEl = result->element[1];
+        std::string channel =
+            (channelEl && channelEl->type == REDIS_REPLY_STRING &&
+             channelEl->str)
+                ? std::string(channelEl->str, channelEl->len)
+                : std::string();
+        long long number =
+            (result->element[2] &&
+             result->element[2]->type == REDIS_REPLY_INTEGER)
+                ? result->element[2]->integer
+                : 0;
         if (strcasecmp(type, "subscribe") == 0)
         {
             subCtx->markSubscribed();

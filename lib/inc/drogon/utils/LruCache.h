@@ -151,7 +151,9 @@ class LruCache
         }
         return it->value;
     }
-    std::optional<Value> peek(const Key &key) const noexcept
+    // Not noexcept: returns a copy of the stored Value, whose copy
+    // constructor may throw (a noexcept violation would terminate).
+    std::optional<Value> peek(const Key &key) const
     {
         std::lock_guard<std::mutex> lock(mutex_);
         const auto now = Clock::now();
@@ -164,6 +166,11 @@ class LruCache
         hits_.fetch_add(1, std::memory_order_relaxed);
         return it->value;
     }
+    // Invokes fn with the stored value while holding the cache's internal
+    // mutex (the reference is only valid for the duration of the call).
+    // Re-entrancy contract: fn MUST NOT call back into this cache instance
+    // (get/put/erase/... on the same object from fn would deadlock on the
+    // non-recursive mutex).
     template <typename Fn>
     bool withValue(const Key &key, Fn &&fn) const
     {
@@ -183,6 +190,10 @@ class LruCache
         std::invoke(std::forward<Fn>(fn), std::as_const(it->value));
         return true;
     }
+    // Invokes fn with a mutable reference to the stored value while holding
+    // the cache's internal mutex (the value's cost is recomputed and bounds
+    // re-enforced afterwards). Re-entrancy contract: fn MUST NOT call back
+    // into this cache instance (deadlock on the non-recursive mutex).
     template <typename Fn>
     bool withValueMutable(const Key &key, Fn &&fn)
     {
@@ -276,6 +287,11 @@ class LruCache
         bytesUsed_ = 0;
         earliestExpiryHint_.reset();
     }
+    // The eviction callback is invoked from cache operations (eviction,
+    // expiry, erase, clear) while the cache's internal mutex is held, and
+    // any exception it throws is swallowed. Re-entrancy contract: the
+    // callback MUST NOT call back into this cache instance (deadlock on the
+    // non-recursive mutex).
     void setEvictionCallback(EvictionFn fn)
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -979,6 +995,13 @@ class LruCacheSharded
         }
         return count;
     }
+    // Slices a global bound across shards with ceiling division, so each
+    // shard can admit up to ceil(total/shards) entries/bytes. Consequence:
+    // the aggregate capacity can exceed the requested global bound by up to
+    // (shards - 1) * perShard (and by a full shard when total < shards, due
+    // to the minimum of 1). Callers that require a hard global ceiling must
+    // account for sharding (exact remainder distribution is deliberately
+    // not done here to keep resize() a cheap per-shard operation).
     static std::size_t sliceBound(std::size_t total, std::size_t shards)
     {
         if (total == 0 || shards == 0)

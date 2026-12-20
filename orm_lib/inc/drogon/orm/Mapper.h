@@ -273,7 +273,25 @@ class Mapper
                 }
                 else
                 {
-                    rcb(T(r[0]));
+                    // A throwing model conversion must not strand the
+                    // caller: report it through the exception callback.
+                    T value;
+                    try
+                    {
+                        value = T(r[0]);
+                    }
+                    catch (const std::exception &e)
+                    {
+                        ecb(Failure(e.what()));
+                        return;
+                    }
+                    catch (...)
+                    {
+                        ecb(Failure("unknown exception while converting the "
+                                    "result row"));
+                        return;
+                    }
+                    rcb(value);
                 }
             };
             binder >> ecb;
@@ -310,19 +328,32 @@ class Mapper
             std::shared_ptr<std::promise<T>> prom =
                 std::make_shared<std::promise<T>>();
             binder >> [prom](const Result &r) {
-                if (r.size() == 0)
+                try
                 {
-                    prom->set_exception(std::make_exception_ptr(
-                        UnexpectedRows("0 rows found")));
+                    if (r.size() == 0)
+                    {
+                        prom->set_exception(std::make_exception_ptr(
+                            UnexpectedRows("0 rows found")));
+                    }
+                    else if (r.size() > 1)
+                    {
+                        prom->set_exception(std::make_exception_ptr(
+                            UnexpectedRows("Found more than one row")));
+                    }
+                    else
+                    {
+                        prom->set_value(T(r[0]));
+                    }
                 }
-                else if (r.size() > 1)
+                catch (...)
                 {
-                    prom->set_exception(std::make_exception_ptr(
-                        UnexpectedRows("Found more than one row")));
-                }
-                else
-                {
-                    prom->set_value(T(r[0]));
+                    try
+                    {
+                        prom->set_exception(std::current_exception());
+                    }
+                    catch (const std::future_error &)
+                    {
+                    }
                 }
             };
             binder >>
@@ -898,7 +929,25 @@ inline void Mapper<T>::findOne(const Criteria &criteria,
         }
         else
         {
-            rcb(T(r[0]));
+            // A throwing model conversion must not strand the caller:
+            // report it through the exception callback.
+            T value;
+            try
+            {
+                value = T(r[0]);
+            }
+            catch (const std::exception &e)
+            {
+                ecb(Failure(e.what()));
+                return;
+            }
+            catch (...)
+            {
+                ecb(Failure("unknown exception while converting the result "
+                            "row"));
+                return;
+            }
+            rcb(value);
         }
     };
     binder >> ecb;
@@ -945,19 +994,32 @@ inline std::future<T> Mapper<T>::findFutureOne(
     clear();
     std::shared_ptr<std::promise<T>> prom = std::make_shared<std::promise<T>>();
     binder >> [prom](const Result &r) {
-        if (r.size() == 0)
+        try
         {
-            prom->set_exception(
-                std::make_exception_ptr(UnexpectedRows("0 rows found")));
+            if (r.size() == 0)
+            {
+                prom->set_exception(
+                    std::make_exception_ptr(UnexpectedRows("0 rows found")));
+            }
+            else if (r.size() > 1)
+            {
+                prom->set_exception(std::make_exception_ptr(
+                    UnexpectedRows("Found more than one row")));
+            }
+            else
+            {
+                prom->set_value(T(r[0]));
+            }
         }
-        else if (r.size() > 1)
+        catch (...)
         {
-            prom->set_exception(std::make_exception_ptr(
-                UnexpectedRows("Found more than one row")));
-        }
-        else
-        {
-            prom->set_value(T(r[0]));
+            try
+            {
+                prom->set_exception(std::current_exception());
+            }
+            catch (const std::future_error &)
+            {
+            }
         }
     };
     binder >> [prom](const std::exception_ptr &e) { prom->set_exception(e); };
@@ -1059,12 +1121,25 @@ inline void Mapper<T>::findBy(const Criteria &criteria,
     if (offset_)
         binder << offset_;
     clear();
-    binder >> [rcb](const Result &r) {
+    binder >> [ecb, rcb](const Result &r) {
         std::vector<T> ret;
-        ret.reserve(r.size());
-        for (auto const &row : r)
+        try
         {
-            ret.emplace_back(row);
+            ret.reserve(r.size());
+            for (auto const &row : r)
+            {
+                ret.emplace_back(row);
+            }
+        }
+        catch (const std::exception &e)
+        {
+            ecb(Failure(e.what()));
+            return;
+        }
+        catch (...)
+        {
+            ecb(Failure("unknown exception while converting result rows"));
+            return;
         }
         rcb(std::move(ret));
     };
@@ -1113,13 +1188,26 @@ inline std::future<std::vector<T>> Mapper<T>::findFutureBy(
     std::shared_ptr<std::promise<std::vector<T>>> prom =
         std::make_shared<std::promise<std::vector<T>>>();
     binder >> [prom](const Result &r) {
-        std::vector<T> ret;
-        ret.reserve(r.size());
-        for (auto const &row : r)
+        try
         {
-            ret.emplace_back(row);
+            std::vector<T> ret;
+            ret.reserve(r.size());
+            for (auto const &row : r)
+            {
+                ret.emplace_back(row);
+            }
+            prom->set_value(std::move(ret));
         }
-        prom->set_value(std::move(ret));
+        catch (...)
+        {
+            try
+            {
+                prom->set_exception(std::current_exception());
+            }
+            catch (const std::future_error &)
+            {
+            }
+        }
     };
     binder >> [prom](const std::exception_ptr &e) { prom->set_exception(e); };
     binder.exec();
@@ -1279,7 +1367,25 @@ inline void Mapper<T>::insert(const T &obj,
             if (needSelection)
             {
                 assert(r.size() == 1);
-                rcb(T(r[0]));
+                // A throwing model conversion must not strand the caller:
+                // report it through the exception callback.
+                T value;
+                try
+                {
+                    value = T(r[0]);
+                }
+                catch (const std::exception &e)
+                {
+                    ecb(Failure(e.what()));
+                    return;
+                }
+                catch (...)
+                {
+                    ecb(Failure("unknown exception while converting the "
+                                "result row"));
+                    return;
+                }
+                rcb(value);
             }
             else
             {
@@ -1317,39 +1423,52 @@ inline std::future<T> Mapper<T>::insertFuture(const T &obj) noexcept
     std::shared_ptr<std::promise<T>> prom = std::make_shared<std::promise<T>>();
     auto client = client_;
     binder >> [client, prom, obj, needSelection](const Result &r) {
-        assert(r.affectedRows() == 1);
-        if (client->type() == ClientType::PostgreSQL)
+        try
         {
-            if (needSelection)
+            assert(r.affectedRows() == 1);
+            if (client->type() == ClientType::PostgreSQL)
             {
-                assert(r.size() == 1);
-                prom->set_value(T(r[0]));
+                if (needSelection)
+                {
+                    assert(r.size() == 1);
+                    prom->set_value(T(r[0]));
+                }
+                else
+                {
+                    prom->set_value(obj);
+                }
             }
             else
             {
-                prom->set_value(obj);
+                auto id = r.insertId();
+                auto newObj = obj;
+                newObj.updateId(id);
+                if (needSelection)
+                {
+                    auto tmp = Mapper<T>(client);
+                    DbRouting::ScopedReadFromPrimary primaryGuard;
+                    tmp.findByPrimaryKey(
+                        newObj.getPrimaryKey(),
+                        [prom](T selObj) { prom->set_value(selObj); },
+                        [prom](const DrogonDbException &e) {
+                            prom->set_exception(std::make_exception_ptr(
+                                Failure(e.base().what())));
+                        });
+                }
+                else
+                {
+                    prom->set_value(newObj);
+                }
             }
         }
-        else
+        catch (...)
         {
-            auto id = r.insertId();
-            auto newObj = obj;
-            newObj.updateId(id);
-            if (needSelection)
+            try
             {
-                auto tmp = Mapper<T>(client);
-                DbRouting::ScopedReadFromPrimary primaryGuard;
-                tmp.findByPrimaryKey(
-                    newObj.getPrimaryKey(),
-                    [prom](T selObj) { prom->set_value(selObj); },
-                    [prom](const DrogonDbException &e) {
-                        prom->set_exception(
-                            std::make_exception_ptr(Failure(e.base().what())));
-                    });
+                prom->set_exception(std::current_exception());
             }
-            else
+            catch (const std::future_error &)
             {
-                prom->set_value(newObj);
             }
         }
     };
@@ -1401,7 +1520,11 @@ size_t Mapper<T>::updateBy(const std::vector<std::string> &colNames,
                            Arguments &&...args) noexcept(false)
 {
     static_assert(sizeof...(args) > 0);
-    assert(colNames.size() == sizeof...(args));
+    if (colNames.size() != sizeof...(args))
+    {
+        throw UsageError("updateBy(): the number of column names does not "
+                         "match the number of arguments");
+    }
     clear();
     std::string sql = "update ";
     sql += T::tableName;
@@ -1479,7 +1602,12 @@ void Mapper<T>::updateBy(const std::vector<std::string> &colNames,
                          Arguments &&...args) noexcept
 {
     static_assert(sizeof...(args) > 0);
-    assert(colNames.size() == sizeof...(args));
+    if (colNames.size() != sizeof...(args))
+    {
+        ecb(UsageError("updateBy(): the number of column names does not "
+                       "match the number of arguments"));
+        return;
+    }
     clear();
     try
     {
@@ -1566,7 +1694,15 @@ inline std::future<size_t> Mapper<T>::updateFutureBy(
     Arguments &&...args) noexcept
 {
     static_assert(sizeof...(args) > 0);
-    assert(colNames.size() == sizeof...(args));
+    if (colNames.size() != sizeof...(args))
+    {
+        std::shared_ptr<std::promise<size_t>> prom =
+            std::make_shared<std::promise<size_t>>();
+        prom->set_exception(std::make_exception_ptr(
+            UsageError("updateFutureBy(): the number of column names does "
+                       "not match the number of arguments")));
+        return prom->get_future();
+    }
     clear();
     try
     {
@@ -1620,7 +1756,11 @@ inline size_t Mapper<T>::increment(const std::vector<std::string> &colNames,
                                    Arguments... args) noexcept(false)
 {
     static_assert(sizeof...(args) > 0);
-    assert(colNames.size() == sizeof...(args));
+    if (colNames.size() != sizeof...(args))
+    {
+        throw UsageError("increment(): the number of column names does not "
+                         "match the number of arguments");
+    }
     clear();
     std::string sql = "update ";
     sql += T::tableName;
@@ -1678,7 +1818,12 @@ inline void Mapper<T>::increment(const std::vector<std::string> &colNames,
                                  Arguments... args) noexcept
 {
     static_assert(sizeof...(args) > 0);
-    assert(colNames.size() == sizeof...(args));
+    if (colNames.size() != sizeof...(args))
+    {
+        ecb(UsageError("increment(): the number of column names does not "
+                       "match the number of arguments"));
+        return;
+    }
     clear();
     try
     {
@@ -1749,7 +1894,15 @@ inline std::future<size_t> Mapper<T>::incrementFuture(
     Arguments... args) noexcept
 {
     static_assert(sizeof...(args) > 0);
-    assert(colNames.size() == sizeof...(args));
+    if (colNames.size() != sizeof...(args))
+    {
+        std::shared_ptr<std::promise<size_t>> prom =
+            std::make_shared<std::promise<size_t>>();
+        prom->set_exception(std::make_exception_ptr(
+            UsageError("incrementFuture(): the number of column names does "
+                       "not match the number of arguments")));
+        return prom->get_future();
+    }
     clear();
     try
     {

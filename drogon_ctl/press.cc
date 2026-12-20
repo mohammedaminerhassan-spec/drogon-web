@@ -36,6 +36,27 @@ void outputErrorAndExit(const std::string_view &err)
     exit(1);
 }
 
+// -n/-t/-c counts must be >= 1; a bare stoll into size_t would wrap
+// negatives to huge values and 0 would hang the run (nothing ever
+// completes, loopPool_->wait() blocks forever).
+size_t parsePositiveCount(const std::string &value)
+{
+    long long parsed = 0;
+    try
+    {
+        parsed = std::stoll(value);
+    }
+    catch (...)
+    {
+        outputErrorAndExit("Invalid number!");
+    }
+    if (parsed < 1)
+    {
+        outputErrorAndExit("Number must be at least 1!");
+    }
+    return static_cast<size_t>(parsed);
+}
+
 void press::handleCommand(std::vector<std::string> &parameters)
 {
     for (auto iter = parameters.begin(); iter != parameters.end(); iter++)
@@ -51,27 +72,13 @@ void press::handleCommand(std::vector<std::string> &parameters)
                     outputErrorAndExit("No number of requests!");
                 }
                 auto &num = *iter;
-                try
-                {
-                    numOfRequests_ = std::stoll(num);
-                }
-                catch (...)
-                {
-                    outputErrorAndExit("Invalid number of requests!");
-                }
+                numOfRequests_ = parsePositiveCount(num);
                 continue;
             }
             else
             {
                 auto num = param.substr(2);
-                try
-                {
-                    numOfRequests_ = std::stoll(num);
-                }
-                catch (...)
-                {
-                    outputErrorAndExit("Invalid number of requests!");
-                }
+                numOfRequests_ = parsePositiveCount(num);
                 continue;
             }
         }
@@ -85,27 +92,13 @@ void press::handleCommand(std::vector<std::string> &parameters)
                     outputErrorAndExit("No number of threads!");
                 }
                 auto &num = *iter;
-                try
-                {
-                    numOfThreads_ = std::stoll(num);
-                }
-                catch (...)
-                {
-                    outputErrorAndExit("Invalid number of threads!");
-                }
+                numOfThreads_ = parsePositiveCount(num);
                 continue;
             }
             else
             {
                 auto num = param.substr(2);
-                try
-                {
-                    numOfThreads_ = std::stoll(num);
-                }
-                catch (...)
-                {
-                    outputErrorAndExit("Invalid number of threads!");
-                }
+                numOfThreads_ = parsePositiveCount(num);
                 continue;
             }
         }
@@ -119,27 +112,13 @@ void press::handleCommand(std::vector<std::string> &parameters)
                     outputErrorAndExit("No number of connections!");
                 }
                 auto &num = *iter;
-                try
-                {
-                    numOfConnections_ = std::stoll(num);
-                }
-                catch (...)
-                {
-                    outputErrorAndExit("Invalid number of connections!");
-                }
+                numOfConnections_ = parsePositiveCount(num);
                 continue;
             }
             else
             {
                 auto num = param.substr(2);
-                try
-                {
-                    numOfConnections_ = std::stoll(num);
-                }
-                catch (...)
-                {
-                    outputErrorAndExit("Invalid number of connections!");
-                }
+                numOfConnections_ = parsePositiveCount(num);
                 continue;
             }
         }
@@ -401,6 +380,13 @@ void press::sendRequest(const HttpClientPtr &client)
 
 void press::outputResults()
 {
+    // The last responses can complete simultaneously on different event
+    // loops; only the first caller may print the report (it ends in
+    // exit(0), but a second concurrent caller could interleave output).
+    bool expected = false;
+    if (!resultsReported_.compare_exchange_strong(expected, true))
+        return;
+
     size_t totalSent = 0;
     size_t totalRecv = 0;
     for (auto &client : clients_)
@@ -412,26 +398,28 @@ void press::outputResults()
     auto microSecs = now.microSecondsSinceEpoch() -
                      statistics_.startDate_.microSecondsSinceEpoch();
     double seconds = (double)microSecs / 1000000.0;
-    auto rps = static_cast<size_t>(statistics_.numOfGoodResponse_ / seconds);
+    if (!(seconds > 0.0))
+        seconds = 1.0;
+    const size_t goodResponses = statistics_.numOfGoodResponse_.load();
+    const size_t safeGood = goodResponses == 0 ? 1 : goodResponses;
+    auto rps =
+        static_cast<size_t>(static_cast<double>(goodResponses) / seconds);
     std::cout << std::endl;
     std::cout << "TOTALS:   " << numOfConnections_ << " connect, "
               << numOfRequests_ << " requests, "
               << statistics_.numOfGoodResponse_ << " success, "
               << statistics_.numOfBadResponse_ << " fail" << std::endl;
 
-    std::cout << "TRAFFIC:  "
-              << statistics_.bytesRecieved_ / statistics_.numOfGoodResponse_
+    std::cout << "TRAFFIC:  " << statistics_.bytesRecieved_.load() / safeGood
               << " avg bytes, "
-              << (totalRecv - statistics_.bytesRecieved_) /
-                     statistics_.numOfGoodResponse_
-              << " avg overhead, " << statistics_.bytesRecieved_ << " bytes, "
-              << totalRecv - statistics_.bytesRecieved_ << " overhead"
-              << std::endl;
+              << (totalRecv - statistics_.bytesRecieved_.load()) / safeGood
+              << " avg overhead, " << statistics_.bytesRecieved_.load()
+              << " bytes, " << totalRecv - statistics_.bytesRecieved_.load()
+              << " overhead" << std::endl;
 
     std::cout << std::setiosflags(std::ios::fixed) << std::setprecision(3)
               << "TIMING:   " << seconds << " seconds, " << rps << " rps, "
-              << (double)(statistics_.totalDelay_) /
-                     statistics_.numOfGoodResponse_ / 1000
+              << (double)(statistics_.totalDelay_.load()) / safeGood / 1000
               << " ms avg req time" << std::endl;
 
     std::cout << "SPEED:    download " << totalRecv / seconds / 1000

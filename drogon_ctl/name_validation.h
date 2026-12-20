@@ -62,9 +62,41 @@ inline void requireValidQualifiedName(const std::string &command,
 {
     if (!isValidQualifiedName(name))
     {
-        std::cerr << command << ": invalid class name '" << name << "'; "
+        std::cerr << command << ": invalid name '" << name << "'; "
                   << "expected a C++ identifier, optionally '::'-qualified "
                      "(e.g. 'MyClass' or 'ns::MyClass')" << std::endl;
+        std::exit(1);
+    }
+}
+
+// Path-safe variant for values that become directories or file-name pieces
+// (project names, view stems) rather than C++ identifiers: hyphens and dots
+// stay allowed, but separators, '..', and control characters are rejected so
+// generated output cannot be redirected outside the intended directory.
+inline bool isPathSafeName(const std::string &name)
+{
+    if (name.empty() || name.find("..") != std::string::npos)
+    {
+        return false;
+    }
+    for (const char c : name)
+    {
+        if (c == '/' || c == '\\' || static_cast<unsigned char>(c) < 32)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline void requirePathSafeName(const std::string &command,
+                                const std::string &name)
+{
+    if (!isPathSafeName(name))
+    {
+        std::cerr << command << ": invalid name '" << name << "'; must be "
+                  << "non-empty and must not contain path separators, '..', "
+                  << "or control characters" << std::endl;
         std::exit(1);
     }
 }

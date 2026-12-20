@@ -4,6 +4,7 @@
 #include <ultrantor/utils/Logger.h>
 #include <ultrantor/exports.h>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <deque>
 #include <vector>
@@ -59,6 +60,13 @@ class ULTRANTOR_EXPORT TimingWheel
     std::vector<BucketQueue> wheels_;
 
     std::atomic<size_t> ticksCounter_{0};
+
+    // Shared liveness flag. Off-loop insertEntry() calls marshal through
+    // runInLoop with a *copy* of this flag, so a lambda queued shortly
+    // before destruction becomes a no-op instead of touching a destroyed
+    // wheel. Set to false at the top of ~TimingWheel (loop thread).
+    std::shared_ptr<std::atomic<bool>> alive_{
+        std::make_shared<std::atomic<bool>>(true)};
 
     ultrantor::TimerId timerId_;
     ultrantor::EventLoop *loop_;

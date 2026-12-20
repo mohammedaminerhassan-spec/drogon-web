@@ -123,6 +123,11 @@ inline bool isValidWebSocketCloseCode(uint16_t code)
         case 1009:
         case 1010:
         case 1011:
+        // IANA-registered codes a peer may legally send; 1004/1005/1006/
+        // 1015 remain rejected because RFC 6455 forbids them on the wire.
+        case 1012:
+        case 1013:
+        case 1014:
             return true;
         default:
             return code >= 3000 && code <= 4999;
@@ -522,7 +527,16 @@ void WebSocketConnectionImpl::WebSocketConnectionImpl::shutdown(
     const CloseCode code,
     const std::string &reason)
 {
-    tcpConnectionPtr_->getLoop()->invalidateTimer(pingTimerId_);
+    // pingTimerId_ is loop-thread state; off-loop callers (including the
+    // destructor when the last reference drops elsewhere) must not touch it.
+    // The ping timer only holds a weak reference and onClose() disarms it on
+    // the loop thread when the connection actually closes.
+    auto *loop = tcpConnectionPtr_->getLoop();
+    if (loop->isInLoopThread() &&
+        pingTimerId_ != ultrantor::InvalidTimerId)
+    {
+        loop->invalidateTimer(pingTimerId_);
+    }
     if (!tcpConnectionPtr_->connected())
         return;
     std::string message;

@@ -302,20 +302,11 @@ inline bool Field::as<bool>() const
     return false;
 }
 
-template <>
-inline int Field::as<int>() const
-{
-    if (isNull())
-        return 0;
-    const auto *data = result_.getValue(row_, column_);
-    int fast{};
-    if (tryParseFull(data, result_.getLength(row_, column_), fast))
-    {
-        return fast;
-    }
-    return std::stoi(
-        std::string(data, result_.getLength(row_, column_)));
-}
+// NOTE: as<int> and as<unsigned int> intentionally have NO specializations
+// here: the generic as<T> template (defined above, via parseNumeric) clamps
+// out-of-range values — like as<long>/as<long long> do — instead of throwing
+// std::invalid_argument/std::out_of_range, so result-row conversion cannot
+// throw from an async callback and strand a future/coroutine.
 
 template <>
 inline long Field::as<long>() const
@@ -351,7 +342,15 @@ inline int8_t Field::as<int8_t>() const
     {
         return fast;
     }
-    return static_cast<int8_t>(atoi(data));
+    if (data == nullptr)
+        return 0;
+    // Clamp instead of silently truncating like atoi() did.
+    const long long parsed = std::strtoll(data, nullptr, 10);
+    if (parsed > (std::numeric_limits<int8_t>::max)())
+        return (std::numeric_limits<int8_t>::max)();
+    if (parsed < (std::numeric_limits<int8_t>::min)())
+        return (std::numeric_limits<int8_t>::min)();
+    return static_cast<int8_t>(parsed);
 }
 
 template <>
@@ -365,30 +364,16 @@ inline long long Field::as<long long>() const
     {
         return fast;
     }
-    return atoll(data);
+    if (data == nullptr)
+        return 0;
+    // strtoll saturates on overflow (unlike atoll, whose overflow behavior
+    // is unspecified).
+    return std::strtoll(data, nullptr, 10);
 }
 
-template <>
-inline unsigned int Field::as<unsigned int>() const
-{
-    if (isNull())
-        return 0;
-    const auto *data = result_.getValue(row_, column_);
-    unsigned int fast{};
-    if (tryParseFull(data, result_.getLength(row_, column_), fast))
-    {
-        return fast;
-    }
-    const unsigned long parsed = std::stoul(
-        std::string(data, result_.getLength(row_, column_)));
-    if (parsed >
-        static_cast<unsigned long>(
-            (std::numeric_limits<unsigned int>::max)()))
-    {
-        throw std::out_of_range("Field::as<unsigned int> overflow");
-    }
-    return static_cast<unsigned int>(parsed);
-}
+// as<unsigned int> intentionally has no specialization: the generic template
+// clamps out-of-range values instead of throwing std::out_of_range (see the
+// note at as<int> above).
 
 template <>
 inline unsigned long Field::as<unsigned long>() const
@@ -422,7 +407,13 @@ inline uint8_t Field::as<uint8_t>() const
     {
         return fast;
     }
-    return static_cast<uint8_t>(atoi(data));
+    if (data == nullptr)
+        return 0;
+    // Clamp instead of silently truncating like atoi() did.
+    const unsigned long long parsed = std::strtoull(data, nullptr, 10);
+    if (parsed > (std::numeric_limits<uint8_t>::max)())
+        return (std::numeric_limits<uint8_t>::max)();
+    return static_cast<uint8_t>(parsed);
 }
 
 template <>

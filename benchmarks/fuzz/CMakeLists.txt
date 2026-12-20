@@ -5,7 +5,7 @@ if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     return()
 endif()
 
-foreach(fuzzer IN ITEMS json_parse http_request_parse)
+foreach(fuzzer IN ITEMS json_parse http_request_parse http_parser_raw)
     add_executable(fuzz_${fuzzer} fuzz_${fuzzer}.cc)
     target_link_libraries(fuzz_${fuzzer} PRIVATE Drogon::Drogon)
     target_compile_options(fuzz_${fuzzer} PRIVATE

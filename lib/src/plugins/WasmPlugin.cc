@@ -27,6 +27,7 @@ constexpr std::size_t kMaxKvTotalBytes = 32 * 1024 * 1024;
 constexpr std::size_t kMaxFetchUrlBytes = 8192;
 constexpr std::size_t kMaxFetchBodyBytes = 16 * 1024 * 1024;
 constexpr double kFetchTimeoutSeconds = 10.0;
+constexpr std::size_t kMaxFetchClients = 32;
 
 bool isValidRouteSegment(const std::string &value, std::size_t maxLength)
 {
@@ -306,6 +307,13 @@ wasm::WasmCapability WasmPlugin::parseCapabilities(const JsonValue &entry)
 wasm::WasmLimits WasmPlugin::parseLimits(const JsonValue &entry)
 {
     wasm::WasmLimits limits;
+    // Default guest memory cap. A zero maxMemoryBytes makes the
+    // wasmtime store limiter unlimited, so without this default a
+    // malicious module could grow its linear memory until the host is
+    // exhausted (fuel/epoch limits bound CPU, not RSS). Operators can
+    // raise or remove the cap with limits.max_memory_bytes; an
+    // explicit 0 still means "unlimited".
+    limits.maxMemoryBytes = 64 * 1024 * 1024;
     if (!entry.isMember("limits"))
     {
         return limits;
@@ -627,12 +635,39 @@ std::optional<std::string> WasmPlugin::fetchUrl(std::string_view url)
     const std::string pathAndQuery = fullUrl.substr(authorityEnd);
     const std::string target =
         pathAndQuery.empty() ? std::string("/") : pathAndQuery;
-    auto client = HttpClient::newHttpClient(origin, nullptr, true);
+    // Reuse one client per origin so repeated guest fetches keep
+    // connections warm. The body cap is applied to the client BEFORE
+    // sending so an oversized response is rejected at the HTTP layer
+    // instead of being fully buffered and checked afterwards.
+    drogon::HttpClientPtr client;
+    {
+        std::lock_guard<std::mutex> lock(fetchClientsMutex_);
+        const auto cached = fetchClients_.find(origin);
+        if (cached != fetchClients_.end())
+        {
+            client = cached->second;
+        }
+        else
+        {
+            client = HttpClient::newHttpClient(origin, nullptr, true);
+            if (client)
+            {
+                client->setSsrfPolicy(policy);
+                client->setMaxResponseBodySize(kMaxFetchBodyBytes);
+                if (fetchClients_.size() >= kMaxFetchClients)
+                {
+                    // In-flight fetches hold their own shared_ptr, so
+                    // dropping the map entries is safe.
+                    fetchClients_.clear();
+                }
+                fetchClients_.emplace(origin, client);
+            }
+        }
+    }
     if (!client)
     {
         return std::nullopt;
     }
-    client->setSsrfPolicy(policy);
     auto req = HttpRequest::newHttpRequest();
     req->setMethod(Get);
     req->setPath(target);

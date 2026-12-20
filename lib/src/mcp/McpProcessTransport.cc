@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -573,39 +574,33 @@ McpProcessTransport::McpProcessTransport(std::string command,
     }
     impl->resolvedCommand = resolveExecutable(command);
 
+    // AF_UNIX socketpairs (instead of pipes) so the parent can write
+    // with MSG_NOSIGNAL: a child that exits closes its end and our
+    // send() then returns EPIPE instead of raising SIGPIPE. This
+    // avoids mutating the host process's SIGPIPE disposition, which
+    // used to be set to SIG_IGN process-wide for the lifetime of the
+    // application.
     int inPipe[2] = {-1, -1};
     int outPipe[2] = {-1, -1};
-    if (::pipe(inPipe) != 0)
+    if (::socketpair(AF_UNIX, SOCK_STREAM, 0, inPipe) != 0)
     {
         throw McpException(McpErrorCode::kConnection,
-                           std::string("pipe() failed: ") +
+                           std::string("socketpair() failed: ") +
                                std::strerror(errno));
     }
-    if (::pipe(outPipe) != 0)
+    if (::socketpair(AF_UNIX, SOCK_STREAM, 0, outPipe) != 0)
     {
         const int savedErrno = errno;
         ::close(inPipe[0]);
         ::close(inPipe[1]);
         throw McpException(McpErrorCode::kConnection,
-                           std::string("pipe() failed: ") +
+                           std::string("socketpair() failed: ") +
                                std::strerror(savedErrno));
     }
     ::fcntl(inPipe[0], F_SETFD, FD_CLOEXEC);
     ::fcntl(inPipe[1], F_SETFD, FD_CLOEXEC);
     ::fcntl(outPipe[0], F_SETFD, FD_CLOEXEC);
     ::fcntl(outPipe[1], F_SETFD, FD_CLOEXEC);
-
-    if (::signal(SIGPIPE, SIG_IGN) == SIG_ERR)
-    {
-        const int savedErrno = errno;
-        ::close(inPipe[0]);
-        ::close(inPipe[1]);
-        ::close(outPipe[0]);
-        ::close(outPipe[1]);
-        throw McpException(McpErrorCode::kInternalError,
-                           std::string("failed to ignore SIGPIPE: ") +
-                               std::strerror(savedErrno));
-    }
 
     std::vector<std::string> argStorage;
     argStorage.reserve(impl->args.size() + 1);
@@ -638,6 +633,10 @@ McpProcessTransport::McpProcessTransport(std::string command,
     }
     if (pid == 0)
     {
+        // The parent no longer changes SIGPIPE process-wide, but the
+        // host application may itself ignore SIGPIPE; ignored signals
+        // persist across execve(), so normalize the child's own
+        // disposition here (child-local, not a host mutation).
         ::signal(SIGPIPE, SIG_DFL);
         (void)::setsid();
         if (!impl->options.workingDir.empty() &&
@@ -853,7 +852,11 @@ bool McpProcessTransport::writeLine(const std::string &line)
     std::size_t remaining = out.size();
     while (remaining > 0)
     {
-        const ssize_t written = ::write(impl->writeFd, data, remaining);
+        // MSG_NOSIGNAL: writeFd is an AF_UNIX socketpair (see the
+        // constructor); a dead child yields EPIPE here instead of a
+        // SIGPIPE, so the host's signal disposition is never touched.
+        const ssize_t written =
+            ::send(impl->writeFd, data, remaining, MSG_NOSIGNAL);
         if (written < 0)
         {
             if (errno == EINTR)

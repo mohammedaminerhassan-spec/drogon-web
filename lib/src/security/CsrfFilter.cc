@@ -4,6 +4,7 @@
 #include <drogon/utils/Utilities.h>
 #include <atomic>
 #include <mutex>
+#include <string_view>
 #include <utility>
 
 namespace drogon
@@ -107,6 +108,35 @@ void CsrfFilter::doFilter(const HttpRequestPtr &req,
     auto cfg = configSnapshot();
     static const Config kDefaultConfig;
     const Config &effective = cfg ? *cfg : kDefaultConfig;
+    // Optional Origin allowlist (defense in depth). Checked before the
+    // Bearer exemption so a mismatched Origin is rejected regardless.
+    // Requests without an Origin header pass: non-browser clients do not
+    // send one and remain protected by the double-submit check below.
+    if (!effective.allowedOrigins.empty())
+    {
+        const std::string_view origin = drogon::utils::trim(
+            std::string_view(req->getHeader("Origin")));
+        if (!origin.empty())
+        {
+            bool originOk = false;
+            for (const auto &allowed : effective.allowedOrigins)
+            {
+                if (drogon::utils::ci_equals(allowed, origin))
+                {
+                    originOk = true;
+                    break;
+                }
+            }
+            if (!originOk)
+            {
+                auto resp = HttpResponse::newHttpResponse(k403Forbidden,
+                                                          CT_TEXT_PLAIN);
+                resp->setBody("Forbidden");
+                fcb(std::move(resp));
+                return;
+            }
+        }
+    }
     if (effective.exemptBearerAuthorization &&
         isBearerHeader(req->getHeader("Authorization")))
     {

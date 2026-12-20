@@ -4,7 +4,7 @@ Status: design document. No runtime code in `experimental/drogonx/` was
 changed for this plan, and nothing here is implemented by the plan itself.
 Each item names the DrogonX source design, the exact insertion point in
 the main framework, and the invariant that must hold after the port.
-Implementation belongs to the owning domains (trantor = M1/M2, HTTP
+Implementation belongs to the owning domains (ultrantor = M1/M2, HTTP
 server = M3, HttpClient = M4, WS/SSE/H2/H3 = M5, ORM = M7, NoSQL = M8);
 this document only fixes the mapping so the ports do not diverge.
 
@@ -17,8 +17,8 @@ lines drift.
 Landed in the main framework (each in its owning domain, not by this
 document):
 
-- Bounded MPMC queue (section 1): landed in trantor
-  (`trantor/trantor/utils/LockFreeQueue.h`, B4-2 M1) with a ticket
+- Bounded MPMC queue (section 1): landed in ultrantor
+  (`ultrantor/ultrantor/utils/LockFreeQueue.h`, B4-2 M1) with a ticket
   spill path; `EventLoop` gained a fairness budget in the same batch.
 - Bounded executor with surfaced overload (section 2, main side):
   landed for the NoSQL HTTP clients as
@@ -30,7 +30,7 @@ document):
 - Header arena views + lazy materialization (M3, B4-2) landed in the
   main request path; this was a main-side design, not a DrogonX port.
 - Affinity-by-index (section 3, first gap): already present before
-  B4-2 in `trantor/trantor/utils/ThreadAffinity.h` and
+  B4-2 in `ultrantor/ultrantor/utils/ThreadAffinity.h` and
   `EventLoopThreadPool::start()`; B4-2 M1 kept it. It remains plain
   index order — **NUMA-aware CPU ordering and `mbind` memory binding
   are still experimental-only** (`numa_topology.hpp`,
@@ -61,9 +61,9 @@ DrogonX design:
 
 Main-framework insertion points:
 
-- `trantor/trantor/utils/LockFreeQueue.h` is the existing header-only
+- `ultrantor/ultrantor/utils/LockFreeQueue.h` is the existing header-only
   queue surface (installed public header, listed in `CMakeLists.txt`
-  `trantor_public_utils_headers`). A bounded ring belongs there or in a
+  `ultrantor_public_utils_headers`). A bounded ring belongs there or in a
   sibling header, because `EventLoop` functor queues and `TcpClient`
   connect queues consume it.
 - The load-shedding decision must live at the submit site, not inside
@@ -125,11 +125,11 @@ counter increment, mirroring `http1_server.hpp:710-711`.
 
 What main already has (do not re-port):
 
-- `trantor/trantor/utils/ThreadAffinity.h:79` `pinCurrentThreadToCpu`,
+- `ultrantor/ultrantor/utils/ThreadAffinity.h:79` `pinCurrentThreadToCpu`,
   `:56` `onlineCpuIds()` (from `sched_getaffinity`), `:93`
   `clearCurrentThreadAffinity`, and `:21`
   `affinityDisabledByEnvironment()` (`TRANTOR_NO_AFFINITY`).
-- `trantor/trantor/net/EventLoopThreadPool.cc:13` `start()` applies
+- `ultrantor/ultrantor/net/EventLoopThreadPool.cc:13` `start()` applies
   affinity on Linux when not configured and not disabled by the
   environment (`:19` `setCpuAffinity(true)`), with the public setters
   at `:51` and `:63`. Loop creation/indexing happens in
@@ -145,7 +145,7 @@ Gaps worth porting from DrogonX:
   (`experimental/drogonx/include/drogonx/http/http1_server_group.hpp:70-100`).
   Main currently pins by plain index order over `onlineCpuIds()`. Port
   shape: compute the ordered CPU list once in
-  `EventLoopThreadPool::start()` (trantor domain), keep the existing
+  `EventLoopThreadPool::start()` (ultrantor domain), keep the existing
   environment opt-out and the `setCpuAffinityMask` override winning
   over discovery.
 - Memory binding. DrogonX `NumaArena`
@@ -153,7 +153,7 @@ Gaps worth porting from DrogonX:
   allocations with `mbind` under a `NumaBindPolicy`
   (`best_effort` vs `require_bound`). Main has no NUMA memory policy at
   all. This is the largest and riskiest port: it touches allocation
-  sites across trantor buffers and the JSON arena, so it should land
+  sites across ultrantor buffers and the JSON arena, so it should land
   as an opt-in `std::pmr` resource behind a CMake option (default off),
   never as a default allocator change.
 - Pinned-worker primitive: DrogonX `PinnedWorker`
@@ -161,7 +161,7 @@ Gaps worth porting from DrogonX:
   `pin_current_thread`, `cpu_topology.hpp:90`, using
   `pthread_setaffinity_np` at `:124`) and reports an `AffinityResult`.
   Main equivalent is `pinCurrentThreadToCpu` returning `bool`; the port
-  value is only the structured result, and only if trantor adopts it
+  value is only the structured result, and only if ultrantor adopts it
   for the pool-start path. Low priority.
 
 Invariant: affinity stays best-effort and Linux-only at runtime;
@@ -171,13 +171,13 @@ behavior to today when NUMA data is absent.
 
 ## 4. Sequencing and ownership
 
-1. Bounded queue (section 1) first: trantor domain, no behavior change
+1. Bounded queue (section 1) first: ultrantor domain, no behavior change
    until a caller opts in.
 2. Bounded pool + 503 (section 2): HTTP server domain, opt-in config,
    requires the queue. Depends on the B4-2 bounded-executor work in the
    NoSQL HTTP clients (M8 domain) sharing one executor type instead of
    growing a second one.
-3. NUMA CPU ordering (section 3, first gap): trantor domain, depends
+3. NUMA CPU ordering (section 3, first gap): ultrantor domain, depends
    on nothing above, measurable only on multi-socket hardware.
 4. NUMA memory binding: separate milestone, opt-in CMake option,
    needs its own benchmark evidence on multi-socket hardware before

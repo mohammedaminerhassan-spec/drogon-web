@@ -35,7 +35,18 @@ class DROGON_EXPORT SseParser
   public:
     SseParser() = default;
 
+    /// Feeds a chunk and collects dispatched events into \p eventsOut.
+    ///
+    /// View validity: the \p eventsOut views point into parser-owned
+    /// storage. The parser retains a bounded tail of recent events
+    /// (capped by event count and total bytes) and trims it at the start of
+    /// the NEXT feed() call, so views collected here stay valid until then;
+    /// anything that must outlive that window must be copied. Prefer the
+    /// callback overload when events are processed immediately.
     void feed(std::string_view chunk, std::vector<SseEventView> &eventsOut);
+    /// Feeds a chunk, invoking \p callback per dispatched event. The
+    /// \p SseEventView passed to the callback is only valid for the
+    /// duration of the callback; copy anything that must outlive it.
     void feed(std::string_view chunk,
               const std::function<void(const SseEventView &)> &callback);
 

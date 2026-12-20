@@ -110,7 +110,18 @@ void AresResolver::init()
 AresResolver::~AresResolver()
 {
     if (ctx_)
+    {
         ares_destroy(ctx_);
+        ctx_ = nullptr;
+    }
+    // If the event loop is gone, ~Channel would touch a dead poller through
+    // loop_->poller(); leak the DNS channels instead (bounded, exit-time
+    // only) rather than risk a use-after-free during static destruction.
+    if (loop_ == nullptr || !*loopValid_)
+    {
+        for (auto &entry : channels_)
+            entry.second.release();
+    }
 }
 
 void AresResolver::resolveInLoop(const std::string& hostname,
@@ -240,7 +251,8 @@ void AresResolver::onSockStateChange(int sockfd, bool read, bool write)
     {
         loop_->assertInLoopThread();
         ChannelList::iterator it = channels_.find(sockfd);
-        assert(it != channels_.end());
+        if (it == channels_.end())
+            return; // runtime guard: must not dereference end() in release
         it->second->disableAll();
         it->second->remove();
         channels_.erase(it);

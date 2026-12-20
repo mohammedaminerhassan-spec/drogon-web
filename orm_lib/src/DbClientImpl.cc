@@ -626,6 +626,9 @@ void DbClientImpl::handleNewTask(const DbConnectionPtr &connPtr)
             else
             {
                 eraseConnection(busyConnections_, connPtr);
+                // Let the driver restore per-connection state (e.g. ODBC
+                // autocommit) before this connection is shared again.
+                connPtr->onConnectionReleased();
                 readyConnections_.push_back(connPtr);
             }
         }
@@ -808,6 +811,10 @@ bool DbClientImpl::hasAvailableConnections() const noexcept
     return (!readyConnections_.empty()) || (!busyConnections_.empty());
 }
 
+// NOTE: this client-side timeout only stops waiting for the result; it does
+// NOT cancel the statement server-side (unlike the Deadline path, which
+// cancels via PQcancel / KILL QUERY). A write that times out here may still
+// commit on the server.
 void DbClientImpl::execSqlWithTimeout(
     const char *sql,
     size_t sqlLength,

@@ -1513,6 +1513,12 @@ int http2OnDataChunkRecv(nghttp2_session *session,
     auto state = impl->findStream(streamId);
     if (!state)
     {
+        // nghttp2 already consumed connection-level flow-control window for
+        // this DATA (auto window updates are disabled), so credit it here or
+        // the connection window drains permanently and the connection
+        // stalls. Mirrors the Http2Client handling.
+        impl->connWindowPending += len;
+        impl->maybeFlushWindow(nullptr, false);
         return 0;
     }
     state->windowPending += len;

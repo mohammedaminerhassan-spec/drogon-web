@@ -2,7 +2,9 @@
 #include <drogon/config.h>
 #include <fcntl.h>
 #include <ultrantor/utils/Logger.h>
+#include <algorithm>
 #include <future>
+#include <stdexcept>
 #include "HttpAppFrameworkImpl.h"
 #include "HttpServer.h"
 #ifndef _WIN32
@@ -19,16 +21,29 @@ class DrogonFileLocker : public ultrantor::NonCopyable
     DrogonFileLocker()
     {
         fd_ = open("/tmp/drogon.lock", O_TRUNC | O_CREAT, 0666);
+        if (fd_ < 0)
+        {
+            // Best-effort cross-process lock. If it cannot be opened, the
+            // port probe below may race another instance, but we must not
+            // call flock(-1)/close(-1).
+            LOG_WARN << "DrogonFileLocker: could not open /tmp/drogon.lock; "
+                        "instance port lock not held";
+            return;
+        }
         flock(fd_, LOCK_EX);
     }
 
     ~DrogonFileLocker()
     {
-        close(fd_);
+        if (fd_ >= 0)
+        {
+            close(fd_);
+            fd_ = -1;
+        }
     }
 
   private:
-    int fd_{0};
+    int fd_{-1};
 };
 
 #endif
@@ -46,7 +61,13 @@ void ListenerManager::addListener(
     const std::vector<std::pair<std::string, std::string>> &sslConfCmds)
 {
     if (useSSL && !utils::supportsTls())
+    {
+        // Fail loudly at configuration time: silently downgrading to a
+        // plaintext listener on an intended HTTPS port is a security hazard.
         LOG_ERROR << "Can't use SSL without OpenSSL found in your system";
+        throw std::runtime_error(
+            "addListener(): SSL requested but TLS support is unavailable");
+    }
     listeners_.emplace_back(
         ip, port, useSSL, certFile, keyFile, sslConfCmds);
 }
@@ -164,10 +185,23 @@ void ListenerManager::createListeners(
                     exit(1);
                 }
                 auto cmds = sslConfCmds;
+                std::copy(listener.sslConfCmds_.begin(),
+                          listener.sslConfCmds_.end(),
+                          std::back_inserter(cmds));
                 auto policy =
                     ultrantor::TLSPolicy::defaultServerPolicy(cert, key);
                 policy->setConfCmds(cmds);
                 serverPtr->enableSSL(std::move(policy));
+            }
+            if (beforeListenSetSockOptCallback_)
+            {
+                serverPtr->setBeforeListenSockOptCallback(
+                    beforeListenSetSockOptCallback_);
+            }
+            if (afterAcceptSetSockOptCallback_)
+            {
+                serverPtr->setAfterAcceptSockOptCallback(
+                    afterAcceptSetSockOptCallback_);
             }
             serverPtr->setIoLoops(ioLoops);
             if (connectionCallback_)

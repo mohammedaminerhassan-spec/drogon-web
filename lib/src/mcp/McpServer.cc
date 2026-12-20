@@ -522,6 +522,40 @@ void McpServer::handleHttpRequest(
 
 void McpServer::registerHttpHandler(const std::string &path)
 {
+    const std::weak_ptr<McpServer> weakSelf = weak_from_this();
+    if (!weakSelf.expired())
+    {
+        // Shared-managed server: capture weakly so a destroyed server
+        // yields 503 instead of a use-after-free.
+        app().registerHandler(
+            path,
+            [weakSelf](
+                const HttpRequestPtr &req,
+                std::function<void(const HttpResponsePtr &)> &&callback) {
+                auto self = weakSelf.lock();
+                if (!self)
+                {
+                    auto resp = HttpResponse::newHttpJsonResponse(
+                        makeError(JsonValue(),
+                                  -32603,
+                                  "MCP server is no longer available"));
+                    resp->setStatusCode(k503ServiceUnavailable);
+                    callback(resp);
+                    return;
+                }
+                self->handleHttpRequest(req, callback);
+            },
+            {internal::HttpConstraint(drogon::Post)});
+        return;
+    }
+    // Not shared_ptr-managed (e.g. stack-constructed): weak_from_this()
+    // is empty, so fall back to a raw 'this' capture. The application
+    // is then responsible for keeping the server alive until the route
+    // is torn down.
+    LOG_WARN << "McpServer::registerHttpHandler: the server is not managed "
+                "by std::shared_ptr; the registered handler captures 'this' "
+                "and the application must keep the server alive while the "
+                "route is registered";
     app().registerHandler(
         path,
         [this](const HttpRequestPtr &req,

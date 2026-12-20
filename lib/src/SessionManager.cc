@@ -213,11 +213,17 @@ void SessionManager::changeSessionId(const SessionPtr &sessionPtr)
     sessionPtr->setSessionId(newId);
     if (!persisted)
     {
-        sessionPtr->hasSet();
+        sessionPtr->markSet();
         LOG_WARN << "Session ID rotation requested on a non-persisted "
                     "session; rotation ignored";
         return;
     }
     sessionMapPtr_->insert(newId, sessionPtr, timeout_);
+    // Rotation re-keys the live Session: start advice fires for newId and
+    // destroy advice for oldId, symmetrically. (Audit AG3-17 considered
+    // suppressing the destroy advice, but doing so while start(newId) still
+    // fires would leak refcount/state in apps that track sessions via these
+    // callbacks; the symmetric behavior matches upstream drogon. The old id
+    // mapping genuinely goes away, so destroy(oldId) is meaningful.)
     sessionMapPtr_->erase(oldId);
 }

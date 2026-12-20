@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cmath>
 #include <coroutine>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -135,6 +136,9 @@ struct Http3RequestState
     std::string host;
     uint16_t port{0};
     double timeoutSec{0.0};
+    // Snapshot of the caller's SSRF policy (nullptr = guard disabled);
+    // enforced against the resolved address before any QUIC I/O.
+    std::shared_ptr<const security::SsrfPolicy> ssrfPolicy;
     std::coroutine_handle<> handle{};
     HttpResponsePtr result;
     bool done{false};
@@ -1169,7 +1173,8 @@ bool submitRequestOnConn(Http3ClientConn &conn,
         failRequest(requestState, "submit request failed");
         return false;
     }
-    armRequestTimeout(requestState);
+    // Timeout was already armed in startScheduledRequest for the whole
+    // request lifetime (including time spent queued behind other streams).
     return true;
 }
 
@@ -1340,16 +1345,12 @@ void clientRand(uint8_t *dest, std::size_t destlen,
     (void)randCtx;
     if (!fillRandom(dest, destlen))
     {
-        static thread_local uint64_t state = 0;
-        if (state == 0)
-            state = nowNs() ^ 0x9e3779b97f4a7c15ull;
-        for (std::size_t i = 0; i < destlen; ++i)
-        {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            dest[i] = static_cast<uint8_t>(state >> 56);
-        }
+        // Fail closed: the ngtcp2 rand callback cannot report failure (void
+        // return) and predictable randomness would weaken QUIC key material.
+        // fillRandom only fails when both getrandom(2) and /dev/urandom are
+        // unavailable - an unrecoverable system state.
+        LOG_FATAL << "Http3Client: entropy source unavailable; aborting";
+        abort();
     }
 }
 
@@ -1840,8 +1841,18 @@ int clientEndStream(nghttp3_conn *conn,
     if (!contentLength.empty())
     {
         std::size_t declared = 0;
-        if (!parseContentLength(contentLength, declared) ||
-            declared != state->bodyBytes)
+        if (!parseContentLength(contentLength, declared))
+        {
+            failRequest(state->requestState, "invalid content-length");
+            return 0;
+        }
+        // HEAD responses legitimately carry the would-be body's
+        // content-length while the body itself is never delivered
+        // (clientRecvData skips it), so only equality is waived.
+        const bool isHeadReq =
+            state->requestState && state->requestState->req &&
+            state->requestState->req->method() == Head;
+        if (!isHeadReq && declared != state->bodyBytes)
         {
             failRequest(state->requestState, "content-length mismatch");
             return 0;
@@ -2102,6 +2113,13 @@ void startClientConnection(const std::shared_ptr<Http3RequestState> &state,
     state->conn = conn;
     core->conns.emplace(conn->connId, conn);
     core->reusableConns[poolKey] = conn;
+    // Every setup failure below must tear the connection down here; leaving
+    // it in core->conns would pin the UDP fd, channel, and any partial
+    // gnutls/QUIC state until the Http3Client itself is destroyed.
+    auto failAndDestroy = [conn](const char *reason) {
+        failPendingRequests(*conn, reason);
+        destroyClientConnection(conn);
+    };
     {
         sockaddr_storage local{};
         socklen_t localLen = sizeof(local);
@@ -2109,7 +2127,7 @@ void startClientConnection(const std::shared_ptr<Http3RequestState> &state,
                           &localLen) < 0 ||
             localLen == 0 || localLen > sizeof(conn->localRaw))
         {
-            failPendingRequests(*conn, "UDP local address lookup failed");
+            failAndDestroy("UDP local address lookup failed");
             return;
         }
         std::memcpy(conn->localRaw, &local, localLen);
@@ -2123,6 +2141,15 @@ void startClientConnection(const std::shared_ptr<Http3RequestState> &state,
                                             sizeof(sockaddr_in));
         std::memcpy(conn->peerRaw, addr.getSockAddr(), peerLen);
         conn->peerRawLen = static_cast<unsigned int>(peerLen);
+    }
+    // Connect the UDP socket so the kernel discards datagrams arriving from
+    // any other source; sendmsg still carries an explicit destination.
+    if (::connect(fd,
+                  reinterpret_cast<const struct sockaddr *>(conn->peerRaw),
+                  static_cast<socklen_t>(conn->peerRawLen)) < 0)
+    {
+        LOG_TRACE << "Http3Client connect(UDP) failed: "
+                  << std::strerror(errno);
     }
     conn->channel = std::make_unique<ultrantor::Channel>(core->loop, fd);
     std::weak_ptr<Http3ClientConn> weakSelf = conn;
@@ -2181,7 +2208,7 @@ void startClientConnection(const std::shared_ptr<Http3RequestState> &state,
         LOG_ERROR << "Http3Client TLS credentials setup failed: " << rc;
         if (cred != nullptr)
             gnutls_certificate_free_credentials(cred);
-        failPendingRequests(*conn, "TLS credentials setup failed");
+        failAndDestroy("TLS credentials setup failed");
         return;
     }
 
@@ -2190,7 +2217,7 @@ void startClientConnection(const std::shared_ptr<Http3RequestState> &state,
     if (rc < 0 || tls == nullptr)
     {
         LOG_ERROR << "Http3Client gnutls_init failed: " << rc;
-        failPendingRequests(*conn, "TLS session init failed");
+        failAndDestroy("TLS session init failed");
         return;
     }
     conn->tlsSession = tls;
@@ -2209,7 +2236,7 @@ void startClientConnection(const std::shared_ptr<Http3RequestState> &state,
     if (rc < 0)
     {
         LOG_ERROR << "Http3Client setting TLS priority failed: " << rc;
-        failPendingRequests(*conn, "TLS priority setup failed");
+        failAndDestroy("TLS priority setup failed");
         return;
     }
     {
@@ -2221,7 +2248,7 @@ void startClientConnection(const std::shared_ptr<Http3RequestState> &state,
         if (rc < 0)
         {
             LOG_ERROR << "Http3Client setting ALPN failed: " << rc;
-            failPendingRequests(*conn, "TLS ALPN setup failed");
+            failAndDestroy("TLS ALPN setup failed");
             return;
         }
     }
@@ -2231,14 +2258,14 @@ void startClientConnection(const std::shared_ptr<Http3RequestState> &state,
     if (rc < 0)
     {
         LOG_ERROR << "Http3Client setting SNI failed: " << rc;
-        failPendingRequests(*conn, "TLS SNI setup failed");
+        failAndDestroy("TLS SNI setup failed");
         return;
     }
     rc = gnutls_credentials_set(tls, GNUTLS_CRD_CERTIFICATE, cred);
     if (rc < 0)
     {
         LOG_ERROR << "Http3Client setting credentials failed: " << rc;
-        failPendingRequests(*conn, "TLS credentials attach failed");
+        failAndDestroy("TLS credentials attach failed");
         return;
     }
     rc = ngtcp2_crypto_gnutls_configure_client_session(tls);
@@ -2246,7 +2273,7 @@ void startClientConnection(const std::shared_ptr<Http3RequestState> &state,
     {
         LOG_ERROR << "Http3Client configuring GnuTLS QUIC session failed: "
                   << rc;
-        failPendingRequests(*conn, "TLS QUIC session setup failed");
+        failAndDestroy("TLS QUIC session setup failed");
         return;
     }
 
@@ -2333,8 +2360,7 @@ void startClientConnection(const std::shared_ptr<Http3RequestState> &state,
     ngtcp2_cid scid{};
     if (!fillRandom(dcid.data, kDcidLen) || !fillRandom(scid.data, kScidLen))
     {
-        failPendingRequests(*conn,
-                            "entropy failure generating connection ids");
+        failAndDestroy("entropy failure generating connection ids");
         return;
     }
     dcid.datalen = kDcidLen;
@@ -2347,7 +2373,7 @@ void startClientConnection(const std::shared_ptr<Http3RequestState> &state,
     {
         LOG_ERROR << "Http3Client ngtcp2_conn_client_new failed: " << rc;
         conn->quicConn = nullptr;
-        failPendingRequests(*conn, "QUIC connection creation failed");
+        failAndDestroy("QUIC connection creation failed");
         return;
     }
     ngtcp2_conn_set_tls_native_handle(conn->quicConn, tls);
@@ -2388,7 +2414,7 @@ void startClientConnection(const std::shared_ptr<Http3RequestState> &state,
     {
         LOG_ERROR << "Http3Client nghttp3_conn_client_new failed: " << rc;
         conn->http3Conn = nullptr;
-        failPendingRequests(*conn, "HTTP/3 connection creation failed");
+        failAndDestroy("HTTP/3 connection creation failed");
         return;
     }
     nghttp3_conn_set_max_client_streams_bidi(conn->http3Conn, 16);
@@ -2475,6 +2501,10 @@ void startScheduledRequest(const std::shared_ptr<Http3RequestState> &state)
         failRequest(state, "invalid request or target");
         return;
     }
+    // Arm the timeout for the request's whole lifetime (DNS, queueing behind
+    // in-flight streams, handshake, and response) so requests that never get
+    // submitted cannot hang forever. completeRequest disarms it.
+    armRequestTimeout(state);
     auto core = state->core;
     if (!core || core->destroyed || !core->loop)
     {
@@ -2498,6 +2528,16 @@ void startScheduledRequest(const std::shared_ptr<Http3RequestState> &state)
             if (ip.empty() || ip == "0.0.0.0" || ip == "::")
             {
                 failRequest(state, "host resolution failed");
+                return;
+            }
+            if (state->ssrfPolicy &&
+                security::SsrfGuard::isBlocked(addr, *state->ssrfPolicy,
+                                               state->host))
+            {
+                LOG_WARN << "Http3Client: SSRF guard blocked destination "
+                         << addr.toIpPort() << " for host '" << state->host
+                         << "'";
+                failRequest(state, "SSRF guard blocked destination");
                 return;
             }
             auto resolved = addr;
@@ -2568,7 +2608,8 @@ utils::Task<HttpResponsePtr> Http3Client::sendRequest(
     const HttpRequestPtr &req,
     std::string host,
     uint16_t port,
-    double timeoutSec)
+    double timeoutSec,
+    std::shared_ptr<const security::SsrfPolicy> ssrfPolicy)
 {
     auto state = std::make_shared<Http3RequestState>();
     state->core = impl_;
@@ -2576,6 +2617,7 @@ utils::Task<HttpResponsePtr> Http3Client::sendRequest(
     state->host = std::move(host);
     state->port = port;
     state->timeoutSec = timeoutSec;
+    state->ssrfPolicy = std::move(ssrfPolicy);
     co_return co_await Http3ClientAwaiter{state};
 }
 

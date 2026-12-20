@@ -79,6 +79,13 @@ bool containsHttpToken(std::string_view value, std::string_view token)
 }
 
 static std::unordered_map<std::string, std::string> customMime;
+// Guards customMime against concurrent registration (setup-time API, but it
+// is public and may be called after startup) racing with reader threads.
+static std::mutex &customMimeMutex()
+{
+    static std::mutex mtx;
+    return mtx;
+}
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
@@ -668,12 +675,40 @@ ContentType parseContentType(const std::string_view &contentType)
     const auto mediaType = internal::headerValueBeforeParameters(contentType);
     if (mediaType.size() != contentType.size())
         return parseContentType(mediaType);
-    if (contentType == "application/x-www-form-urlencoded")
+    // MIME types are case-insensitive (RFC 9110 §8.3.1). Normalize into a
+    // small stack buffer; the database keys are already lowercase.
+    char loweredBuf[128];
+    std::string_view lowered = contentType;
+    if (contentType.size() <= sizeof(loweredBuf))
+    {
+        for (size_t i = 0; i < contentType.size(); ++i)
+        {
+            loweredBuf[i] = static_cast<char>(
+                tolower(static_cast<unsigned char>(contentType[i])));
+        }
+        lowered = std::string_view(loweredBuf, contentType.size());
+    }
+    if (lowered == "application/x-www-form-urlencoded")
         return CT_APPLICATION_X_FORM;
-    if (contentType == "multipart/form-data")
+    if (lowered == "multipart/form-data")
         return CT_MULTIPART_FORM_DATA;
-    auto it = contentTypeMap_.find(contentType);
-    return (it == contentTypeMap_.end()) ? CT_CUSTOM : it->second;
+    auto it = contentTypeMap_.find(lowered);
+    if (it != contentTypeMap_.end())
+        return it->second;
+    if (contentType.size() > sizeof(loweredBuf))
+    {
+        // Over-long media type: case-insensitive linear scan over the small
+        // database instead of misclassifying a valid type as CT_CUSTOM.
+        for (const auto &entry : contentTypeMap_)
+        {
+            if (entry.first.size() == contentType.size() &&
+                internal::startsWithIgnoreCase(entry.first, contentType))
+            {
+                return entry.second;
+            }
+        }
+    }
+    return CT_CUSTOM;
 }
 
 FileType parseFileType(const std::string_view &fileExtension)
@@ -715,6 +750,7 @@ void registerCustomExtensionMime(const std::string &ext,
 {
     if (ext.empty())
         return;
+    std::lock_guard<std::mutex> lock(customMimeMutex());
     auto &mimeStr = customMime[ext];
     if (!mimeStr.empty())
     {
@@ -740,10 +776,17 @@ const std::string_view fileNameToMime(const std::string &fileName)
                   extName.begin(),
                   [](unsigned char c) { return tolower(c); });
     }
-    auto it = customMime.find(extName);
-    if (it == customMime.end())
-        return "";
-    return it->second;
+    // The returned view points at node-stable map storage; the lock only has
+    // to shield the lookup from a concurrent (re)registration rehash.
+    std::string_view result;
+    {
+        std::lock_guard<std::mutex> lock(customMimeMutex());
+        auto it = customMime.find(extName);
+        if (it == customMime.end())
+            return {};
+        result = it->second;
+    }
+    return result;
 }
 
 std::pair<ContentType, const std::string_view> fileNameToContentTypeAndMime(
@@ -763,10 +806,15 @@ std::pair<ContentType, const std::string_view> fileNameToContentTypeAndMime(
                   extName.begin(),
                   [](unsigned char c) { return tolower(c); });
     }
-    auto it = customMime.find(extName);
-    if (it == customMime.end())
-        return {CT_NONE, ""};
-    return {CT_CUSTOM, it->second};
+    std::pair<ContentType, std::string_view> result{CT_NONE, {}};
+    {
+        std::lock_guard<std::mutex> lock(customMimeMutex());
+        auto it = customMime.find(extName);
+        if (it == customMime.end())
+            return {CT_NONE, {}};
+        result = {CT_CUSTOM, it->second};
+    }
+    return result;
 }
 
 const std::vector<std::string_view> &getFileExtensions(ContentType contentType)

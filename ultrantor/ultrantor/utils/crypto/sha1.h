@@ -5,7 +5,11 @@
 typedef struct
 {
     uint32_t state[5];
-    size_t count[2];
+    // MUST be 32-bit: the carry logic in ultrantor_sha1_update relies on
+    // count[0] wrapping at 2^32 bits into count[1]. A 64-bit count[0]
+    // (e.g. size_t on x64) never wraps while count[1] += len >> 29 still
+    // fires, double-counting the length for inputs >= 2^29 bytes.
+    uint32_t count[2];
     unsigned char buffer[64];
 } SHA1_CTX;
 

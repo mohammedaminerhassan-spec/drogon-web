@@ -86,7 +86,7 @@ if(MYSQL_INCLUDE_DIRS AND MYSQL_LIBRARIES)
 elseif(MySQL_FIND_REQUIRED)
   message(
     FATAL_ERROR
-      "Cannot find MySQL. Include dir: ${MYSQL_INCLUDE_DIRS}  library dir: ${MYSQL_LIBRARIES_DIR}"
+      "Cannot find MySQL. Include dir: ${MYSQL_INCLUDE_DIRS}  libraries: ${MYSQL_LIBRARIES}"
     )
 endif(MYSQL_INCLUDE_DIRS AND MYSQL_LIBRARIES)
 

@@ -1,6 +1,21 @@
 #include <drogon/utils/monitoring/Histogram.h>
+#include <mutex>
 using namespace drogon;
 using namespace drogon::monitoring;
+
+ultrantor::EventLoop *Histogram::sharedRotationLoop()
+{
+    // One process-lifetime loop thread shared by every Histogram that was
+    // constructed without an explicit loop. Intentionally leaked (never
+    // destroyed): destroying it during static destruction could race with
+    // Histograms that outlive main(), whose ~Histogram invalidates a timer
+    // on this loop.
+    static ultrantor::EventLoopThread *const thread =
+        new ultrantor::EventLoopThread();
+    static std::once_flag once;
+    std::call_once(once, [thread] { thread->run(); });
+    return thread->getLoop();
+}
 
 void Histogram::observe(double value)
 {

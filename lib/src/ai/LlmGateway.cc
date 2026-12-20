@@ -202,7 +202,12 @@ bool hasControlChar(const std::string &s)
     return false;
 }
 
-void sleepBackoff(const LlmClientOptions &options, int attempt)
+// Computes the jittered exponential backoff for a retry attempt.
+// The delay is returned instead of slept: callers schedule the retry
+// on a timer so the small fixed worker pool of the task queue is not
+// blocked while waiting (a provider 429/5xx storm would otherwise
+// park every worker for seconds per attempt).
+double backoffDelaySeconds(const LlmClientOptions &options, int attempt)
 {
     double base = options.retryBaseDelaySeconds;
     if (!(base > 0) || !std::isfinite(base))
@@ -217,10 +222,11 @@ void sleepBackoff(const LlmClientOptions &options, int attempt)
     {
         delay = kMaxRetryDelaySeconds;
     }
-    if (delay > 0)
+    if (delay < 0.0)
     {
-        std::this_thread::sleep_for(std::chrono::duration<double>(delay));
+        delay = 0.0;
     }
+    return delay;
 }
 
 struct BuiltRequest
@@ -371,9 +377,41 @@ class ProviderBase : public LlmClient,
               ChatCallback &&resultCallback,
               LlmExceptionCallback &&exceptionCallback) override
     {
-        launch(
-            [this, request]() { return doChat(request); },
-            std::move(resultCallback), std::move(exceptionCallback));
+        auto self = shared_from_this();
+        auto queue = taskQueue_;
+        try
+        {
+            if (!queue)
+            {
+                throw llmError(LlmErrorCode::kInternalError, provider_,
+                               "no task queue available");
+            }
+            std::function<void()> task =
+                [self, queue, request,
+                 resultCallback = std::move(resultCallback),
+                 exceptionCallback =
+                     std::move(exceptionCallback)]() mutable {
+                    self->runChatWithRetries(request, 0,
+                                             std::move(resultCallback),
+                                             std::move(exceptionCallback));
+                };
+            queue->runTaskInQueue(std::move(task));
+        }
+        catch (const std::exception &e)
+        {
+            invokeLlmError(
+                std::move(exceptionCallback),
+                llmError(LlmErrorCode::kInternalError, provider_,
+                         std::string("failed to queue worker task: ") +
+                             e.what()));
+        }
+        catch (...)
+        {
+            invokeLlmError(
+                std::move(exceptionCallback),
+                llmError(LlmErrorCode::kInternalError, provider_,
+                         "failed to queue worker task"));
+        }
     }
 
     void chatStream(const ChatRequest &request,
@@ -532,75 +570,167 @@ class ProviderBase : public LlmClient,
         }
     }
 
-    ChatResponse doChat(const ChatRequest &request)
+    // Performs ONE chat attempt. Returns true and fills responseOut on
+    // success. Returns false (retryable failure) and fills delayOut
+    // with the backoff delay when another attempt is allowed. Throws
+    // LlmException on final or non-retryable failure. Runs on a task
+    // queue worker; never sleeps.
+    bool chatAttempt(const BuiltRequest &built,
+                     const std::string &serializedBody,
+                     int attempt,
+                     bool lastAttempt,
+                     ChatResponse &responseOut,
+                     double &delayOut)
     {
-        if (!breakerAllows())
+        auto req = makeHttpRequest(built, serializedBody);
+        auto [res, resp] = http_->sendRequest(req, options_.timeout);
+        if (res != ReqResult::Ok || !resp)
         {
-            throw llmError(LlmErrorCode::kCircuitOpen, provider_,
-                           "circuit breaker is open");
+            if (!lastAttempt)
+            {
+                delayOut = backoffDelaySeconds(options_, attempt);
+                return false;
+            }
+            breakerFailure();
+            throw transportError(
+                res == ReqResult::Ok ? ReqResult::NetworkFailure : res,
+                provider_);
         }
-        const int attempts = options_.maxRetries + 1;
-        BuiltRequest built = buildRequest(request, false);
-        const std::string serializedBody = jsonText(built.body);
-        for (int attempt = 0; attempt < attempts; ++attempt)
+        const int status = static_cast<int>(resp->statusCode());
+        if (status >= 200 && status < 300)
         {
-            const bool lastAttempt = attempt + 1 == attempts;
-            auto req = makeHttpRequest(built, serializedBody);
-            auto [res, resp] = http_->sendRequest(req, options_.timeout);
-            if (res != ReqResult::Ok || !resp)
-            {
-                if (!lastAttempt)
-                {
-                    sleepBackoff(options_, attempt);
-                    continue;
-                }
-                breakerFailure();
-                throw transportError(
-                    res == ReqResult::Ok ? ReqResult::NetworkFailure : res,
-                    provider_);
-            }
-            const int status = static_cast<int>(resp->statusCode());
-            if (status >= 200 && status < 300)
-            {
-                breakerSuccess();
-                JsonValue root;
-                const std::string_view body = resp->body();
-                std::string errs;
-                if (body.empty() ||
-                    !JsonValue::tryParse(body, root, &errs))
-                {
-                    breakerFailure();
-                    throw llmError(
-                        LlmErrorCode::kConversionError, provider_,
-                        "invalid JSON in response: " + excerpt(errs));
-                }
-                ChatResponse response = parseResponse(root, status);
-                response.raw = std::move(root);
-                response.httpStatus = status;
-                response.ok = true;
-                return response;
-            }
-            const bool retryable = status == 429 || status >= 500;
-            if (retryable && !lastAttempt)
-            {
-                sleepBackoff(options_, attempt);
-                continue;
-            }
-            if (retryable)
+            breakerSuccess();
+            JsonValue root;
+            const std::string_view body = resp->body();
+            std::string errs;
+            if (body.empty() ||
+                !JsonValue::tryParse(body, root, &errs))
             {
                 breakerFailure();
+                throw llmError(
+                    LlmErrorCode::kConversionError, provider_,
+                    "invalid JSON in response: " + excerpt(errs));
             }
-            else
-            {
-                breakerSuccess();
-            }
-            throw llmError(LlmErrorCode::kServerError, provider_,
-                           "HTTP " + std::to_string(status) + ": " +
-                               excerpt(resp->body()),
-                           status);
+            ChatResponse response = parseResponse(root, status);
+            response.raw = std::move(root);
+            response.httpStatus = status;
+            response.ok = true;
+            responseOut = std::move(response);
+            return true;
         }
-        throw llmError(LlmErrorCode::kInternalError, provider_,
-                       "chat retry loop exited unexpectedly");
+        const bool retryable = status == 429 || status >= 500;
+        if (retryable && !lastAttempt)
+        {
+            delayOut = backoffDelaySeconds(options_, attempt);
+            return false;
+        }
+        if (retryable)
+        {
+            breakerFailure();
+        }
+        else
+        {
+            breakerSuccess();
+        }
+        throw llmError(LlmErrorCode::kServerError, provider_,
+                       "HTTP " + std::to_string(status) + ": " +
+                           excerpt(resp->body()),
+                       status);
+    }
+
+    // Runs one attempt of the chat retry chain on a worker thread.
+    // Retryable failures are rescheduled through a loop timer instead
+    // of sleeping, so the bounded worker pool stays available for
+    // other requests while an upstream is degraded.
+    void runChatWithRetries(const ChatRequest &request,
+                            int attempt,
+                            ChatCallback resultCallback,
+                            LlmExceptionCallback exceptionCallback)
+    {
+        try
+        {
+            // The breaker is consulted once per chain (as before);
+            // individual attempts keep recording success/failure.
+            if (attempt == 0 && !breakerAllows())
+            {
+                throw llmError(LlmErrorCode::kCircuitOpen, provider_,
+                               "circuit breaker is open");
+            }
+            const int attempts = options_.maxRetries + 1;
+            BuiltRequest built = buildRequest(request, false);
+            const std::string serializedBody = jsonText(built.body);
+            ChatResponse response;
+            double delaySeconds = 0.0;
+            const bool retry = !chatAttempt(
+                built, serializedBody, attempt, attempt + 1 == attempts,
+                response, delaySeconds);
+            if (!retry)
+            {
+                invokeChat(std::move(resultCallback), response);
+                return;
+            }
+            scheduleChatRetry(request, attempt + 1, delaySeconds,
+                              std::move(resultCallback),
+                              std::move(exceptionCallback));
+        }
+        catch (const LlmException &e)
+        {
+            invokeLlmError(std::move(exceptionCallback), e);
+        }
+        catch (const std::exception &e)
+        {
+            invokeLlmError(
+                std::move(exceptionCallback),
+                llmError(LlmErrorCode::kInternalError, provider_, e.what()));
+        }
+        catch (...)
+        {
+            invokeLlmError(
+                std::move(exceptionCallback),
+                llmError(LlmErrorCode::kInternalError, provider_,
+                         "unknown error"));
+        }
+    }
+
+    void scheduleChatRetry(const ChatRequest &request,
+                           int nextAttempt,
+                           double delaySeconds,
+                           ChatCallback resultCallback,
+                           LlmExceptionCallback exceptionCallback)
+    {
+        auto self = shared_from_this();
+        auto queue = taskQueue_;
+        auto runNext =
+            [self, queue, request, nextAttempt,
+             resultCallback = std::move(resultCallback),
+             exceptionCallback = std::move(exceptionCallback)]() mutable {
+                if (!queue)
+                {
+                    invokeLlmError(
+                        std::move(exceptionCallback),
+                        llmError(LlmErrorCode::kInternalError,
+                                 self->provider(),
+                                 "no task queue available"));
+                    return;
+                }
+                std::function<void()> task =
+                    [self, queue, request, nextAttempt,
+                     resultCallback,
+                     exceptionCallback]() mutable {
+                        self->runChatWithRetries(
+                            request, nextAttempt,
+                            std::move(resultCallback),
+                            std::move(exceptionCallback));
+                    };
+                queue->runTaskInQueue(std::move(task));
+            };
+        auto *loop = http_ ? http_->getLoop() : nullptr;
+        if (loop != nullptr && delaySeconds > 0.0)
+        {
+            loop->runAfter(delaySeconds, std::move(runNext));
+            return;
+        }
+        runNext();
     }
 
     struct StreamState

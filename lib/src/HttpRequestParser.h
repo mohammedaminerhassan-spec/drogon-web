@@ -60,11 +60,24 @@ class HttpRequestParser : public ultrantor::NonCopyable,
     {
         websockConnPtr_ = conn;
     }
+    // Result of storing a response into the pipelining deque. Responses may
+    // complete out of order (e.g. an async handler finishing after a later
+    // request that answered synchronously); only a missing slot is an error.
+    // A response stored in a non-front slot is successfully queued and will
+    // be sent, in order, once the earlier requests have been answered.
+    enum class PipeliningPushResult
+    {
+        kMismatch,  // no pipelining slot matches the request
+        kStored,    // queued behind earlier requests; send later
+        kReady      // queued at the front; ready to send now
+    };
+
     uint64_t pushRequestToPipelining(const HttpRequestPtr &, bool isHeadMethod);
-    bool pushResponseToPipelining(const HttpRequestPtr &, HttpResponsePtr);
-    bool pushResponseToPipeliningAt(uint64_t seq,
-                                    const HttpRequestPtr &,
-                                    HttpResponsePtr);
+    PipeliningPushResult pushResponseToPipelining(const HttpRequestPtr &,
+                                                  HttpResponsePtr);
+    PipeliningPushResult pushResponseToPipeliningAt(uint64_t seq,
+                                                    const HttpRequestPtr &,
+                                                    HttpResponsePtr);
     void popReadyResponses(std::vector<std::pair<HttpResponsePtr, bool>> &);
 
     size_t numberOfRequestsInPipelining() const

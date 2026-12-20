@@ -65,7 +65,15 @@ struct S3PartInfo
     int partNumber{0};
     std::string eTag;
 };
-class DROGON_EXPORT S3Client
+/// S3-compatible object storage client.
+///
+/// NOTE: uploadObjectMultipart() runs an asynchronous chain of signed
+/// requests and keeps the client alive for its duration by capturing a
+/// shared_ptr to itself, so it requires an instance managed by
+/// std::shared_ptr (e.g. S3Client::create()). Calling it on a
+/// stack- or value-constructed client reports a validation error
+/// instead of risking a use-after-free.
+class DROGON_EXPORT S3Client : public std::enable_shared_from_this<S3Client>
 {
   public:
     explicit S3Client(S3Config config);
@@ -140,6 +148,11 @@ class DROGON_EXPORT S3Client
 #endif
     static std::string extractXmlText(std::string_view xml,
                                       std::string_view tag);
+    /// Decodes XML entity references (&amp; &lt; &gt; &quot; &apos;
+    /// and numeric character references) from a text-node value, e.g.
+    /// object keys or blob names returned by list operations. Text
+    /// without '&' is returned unchanged.
+    static std::string xmlUnescape(std::string_view text);
 
   private:
     S3Client(S3Config config, HttpClientPtr defaultClient);

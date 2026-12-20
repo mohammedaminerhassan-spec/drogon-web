@@ -49,10 +49,23 @@ static int safeExec(const std::vector<std::string> &args)
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
-static void forEachFileIn(
-    const std::string &path,
-    const std::function<void(const std::string &, const struct stat &)> &cb)
+namespace
 {
+// Bounds recursive directory walks: stat() follows symlinks, so a symlinked
+// directory loop would otherwise recurse until the stack overflows.
+constexpr int kMaxScanDepth = 32;
+
+void forEachFileInImpl(
+    const std::string &path,
+    const std::function<void(const std::string &, const struct stat &)> &cb,
+    int depth,
+    std::unordered_set<std::pair<dev_t, ino_t>> &visited)
+{
+    if (depth > kMaxScanDepth)
+    {
+        LOG_ERROR << "forEachFileIn: scan depth limit exceeded at " << path;
+        return;
+    }
     DIR *dp;
     struct dirent *dirp;
     struct stat st;
@@ -76,7 +89,12 @@ static void forEachFileIn(
         }
         if (S_ISDIR(st.st_mode))
         {
-            forEachFileIn(fullname, cb);
+            // Skip directories already visited (symlink cycles or shared
+            // subtrees) to keep recursive walks terminating.
+            const std::pair<dev_t, ino_t> key{st.st_dev, st.st_ino};
+            if (!visited.insert(key).second)
+                continue;
+            forEachFileInImpl(fullname, cb, depth + 1, visited);
         }
         else
         {
@@ -85,6 +103,18 @@ static void forEachFileIn(
     }
     closedir(dp);
     return;
+}
+}  // namespace
+
+static void forEachFileIn(
+    const std::string &path,
+    const std::function<void(const std::string &, const struct stat &)> &cb)
+{
+    std::unordered_set<std::pair<dev_t, ino_t>> visited;
+    struct stat rootSt;
+    if (stat(path.c_str(), &rootSt) == 0)
+        visited.insert({rootSt.st_dev, rootSt.st_ino});
+    forEachFileInImpl(path, cb, 0, visited);
 }
 
 using namespace drogon;
@@ -361,14 +391,11 @@ void *SharedLibManager::loadLib(const std::string &soFile, void *oldHld)
         return oldHld;
     }
     LOG_TRACE << "hot reload: staged library loaded from " << stagingPath;
-    if (dlclose(oldHld) == 0)
-    {
-        LOG_TRACE << "Successfully closed dynamic library:" << oldHld;
-    }
-    else
-    {
-        LOG_TRACE << dlerror();
-    }
+    // Never dlclose the previously loaded library: request threads may still
+    // be executing view code inside it, and unmapping it would be a
+    // use-after-free. Retire the handle instead (the mapping is kept until
+    // process exit; acceptable for the dev-only hot-reload feature).
+    retiredHandles_.push_back(oldHld);
     unlink(stagingPath.c_str());
     return handle;
 }

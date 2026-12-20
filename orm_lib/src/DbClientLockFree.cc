@@ -67,59 +67,69 @@ DbClientLockFree::~DbClientLockFree() noexcept
 
 void DbClientLockFree::closeAll()
 {
-    std::deque<std::shared_ptr<SqlCmd>> commands;
-    commands.swap(sqlCmdBuffer_);
-    queuedCmdBytes_ = 0;
-    std::deque<TransCallbackEntry> transactions;
-    transactions.swap(transCallbacks_);
-    for (auto &conn : connections_)
-    {
-        conn->disconnect();
-    }
-    connections_.clear();
-    const auto error = std::make_exception_ptr(BrokenConnection());
-    for (const auto &command : commands)
-    {
-        if (command->exceptionCallback_)
+    // This client is loop-confined everywhere else; marshal the teardown
+    // onto the loop so the pool structures are not touched from another
+    // thread, and so pending loop tasks observe a consistent state.
+    std::promise<void> pro;
+    auto f = pro.get_future();
+    loop_->runInLoop([this, &pro]() {
+        closed_ = true;
+        std::deque<std::shared_ptr<SqlCmd>> commands;
+        commands.swap(sqlCmdBuffer_);
+        queuedCmdBytes_ = 0;
+        std::deque<TransCallbackEntry> transactions;
+        transactions.swap(transCallbacks_);
+        for (auto &conn : connections_)
         {
-            try
+            conn->disconnect();
+        }
+        connections_.clear();
+        const auto error = std::make_exception_ptr(BrokenConnection());
+        for (const auto &command : commands)
+        {
+            if (command->exceptionCallback_)
             {
-                command->exceptionCallback_(error);
-            }
-            catch (const std::exception &e)
-            {
-                LOG_ERROR << "Queued command callback threw during "
-                             "closeAll: "
-                          << e.what();
-            }
-            catch (...)
-            {
-                LOG_ERROR << "Queued command callback threw an unknown "
-                             "exception during closeAll";
+                try
+                {
+                    command->exceptionCallback_(error);
+                }
+                catch (const std::exception &e)
+                {
+                    LOG_ERROR << "Queued command callback threw during "
+                                 "closeAll: "
+                              << e.what();
+                }
+                catch (...)
+                {
+                    LOG_ERROR << "Queued command callback threw an unknown "
+                                 "exception during closeAll";
+                }
             }
         }
-    }
-    for (const auto &transaction : transactions)
-    {
-        if (transaction.first && *transaction.first)
+        for (const auto &transaction : transactions)
         {
-            try
+            if (transaction.first && *transaction.first)
             {
-                (*transaction.first)(nullptr);
-            }
-            catch (const std::exception &e)
-            {
-                LOG_ERROR << "Transaction waiter callback threw during "
-                             "closeAll: "
-                          << e.what();
-            }
-            catch (...)
-            {
-                LOG_ERROR << "Transaction waiter callback threw an unknown "
-                             "exception during closeAll";
+                try
+                {
+                    (*transaction.first)(nullptr);
+                }
+                catch (const std::exception &e)
+                {
+                    LOG_ERROR << "Transaction waiter callback threw during "
+                                 "closeAll: "
+                              << e.what();
+                }
+                catch (...)
+                {
+                    LOG_ERROR << "Transaction waiter callback threw an "
+                                 "unknown exception during closeAll";
+                }
             }
         }
-    }
+        pro.set_value();
+    });
+    f.get();
 }
 
 void DbClientLockFree::execSql(
@@ -309,8 +319,11 @@ std::shared_ptr<Transaction> DbClientLockFree::newTransaction(
     LOG_ERROR
         << "You can't use the synchronous interface in the fast Database "
            "client, please use the asynchronous version (newTransactionAsync)";
-    assert(0);
-    return nullptr;
+    // Throw instead of returning nullptr: the interface is declared
+    // noexcept(false), and a silent nullptr would null-deref at the call
+    // site in release builds.
+    throw Failure("Synchronous newTransaction() is not supported by the "
+                  "fast (lock-free) database client; use newTransactionAsync()");
 }
 
 void DbClientLockFree::newTransactionAsync(
@@ -593,6 +606,12 @@ void DbClientLockFree::handleNewTask(const DbConnectionPtr &conn)
 
 DbConnectionPtr DbClientLockFree::newConnection()
 {
+    if (closed_)
+    {
+        // closeAll() ran (possibly via a reconnect timer): do not resurrect
+        // the pool.
+        return nullptr;
+    }
     DbConnectionPtr connPtr;
     if (type_ == ClientType::PostgreSQL)
     {
@@ -653,6 +672,13 @@ DbConnectionPtr DbClientLockFree::newConnection()
         auto thisPtr = weakPtr.lock();
         if (!thisPtr)
             return;
+        if (thisPtr->closed_)
+        {
+            // The client was closed while this connection was handshaking;
+            // drop it instead of putting it to work. It stays owned by
+            // connectionHolders_ until the client is destroyed.
+            return;
+        }
         thisPtr->connections_.push_back(okConnPtr);
         thisPtr->handleNewTask(okConnPtr);
     });

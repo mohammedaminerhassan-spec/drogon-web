@@ -37,6 +37,27 @@ DROGON_EXPORT std::optional<Deadline> deadlineFromRequest(
 
 namespace plugin
 {
+/// Propagates configured request headers (plus trace context and
+/// deadline) to outbound HTTP client requests made while handling an
+/// inbound request, via a thread-local context.
+///
+/// Lifecycle: the context is installed by the pre-routing advice and
+/// removed by the pre-sending advice (matched by a per-request
+/// generation counter, so nested/overlapping handling on one thread
+/// cannot clear another request's context). The pre-routing advice
+/// also clears unconditionally before installing, which bounds any
+/// residue to a single request.
+///
+/// KNOWN LIMITATION (abort window): if an inbound request is aborted
+/// before a response is sent (client disconnect), the pre-sending
+/// advice never runs and the thread-local context survives until the
+/// next request is routed on that same thread. Background tasks
+/// (timers, resumed coroutines) executing outbound client calls on
+/// that thread in between may therefore see the previous request's
+/// propagated headers. The framework exposes no request-abort/
+/// connection-close hook, so this cannot be closed plugin-side; the
+/// window is bounded to one request per thread and only affects the
+/// app-configured propagated header set.
 class DROGON_EXPORT HeaderPropagator
     : public drogon::Plugin<HeaderPropagator>,
       public std::enable_shared_from_this<HeaderPropagator>

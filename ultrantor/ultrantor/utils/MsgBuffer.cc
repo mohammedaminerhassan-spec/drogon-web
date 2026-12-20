@@ -279,7 +279,12 @@ ssize_t MsgBuffer::readFd(int fd, int *retErrno)
         ensureWritableBytes(8192);
         writable = writableBytes();
     }
-    int n = ::recv(fd, begin() + tail_, static_cast<int>(writable), 0);
+    // Clamp to INT_MAX: recv's len parameter is int, and a huge writable
+    // size would wrap negative through the cast.
+    const int toRead = static_cast<int>(
+        (std::min)(writable,
+                   static_cast<size_t>((std::numeric_limits<int>::max)())));
+    int n = ::recv(fd, begin() + tail_, toRead, 0);
     if (n < 0)
     {
         *retErrno = WSAGetLastError();

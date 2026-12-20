@@ -73,15 +73,27 @@ void TimerQueue::handleRead()
     expiredScratch_.clear();
     getExpired(now, expiredScratch_);
 
-    callingExpiredTimers_ = true;
     for (auto const &timerPtr : expiredScratch_)
     {
         if (timerIdContains(timerPtr->id()))
         {
-            timerPtr->run();
+            // A throwing callback must not skip reset() below: otherwise the
+            // timerfd is never re-armed and every later timer on this loop
+            // silently stops firing. Log and keep going instead.
+            try
+            {
+                timerPtr->run();
+            }
+            catch (const std::exception &e)
+            {
+                LOG_ERROR << "Exception in timer callback: " << e.what();
+            }
+            catch (...)
+            {
+                LOG_ERROR << "Unknown exception in timer callback";
+            }
         }
     }
-    callingExpiredTimers_ = false;
 
     reset(expiredScratch_, now);
 }
@@ -105,15 +117,26 @@ void TimerQueue::processTimers()
     expiredScratch_.clear();
     getExpired(now, expiredScratch_);
 
-    callingExpiredTimers_ = true;
+    // See handleRead(): a throwing callback must not skip reset(), which
+    // here would leak the expired timer slots.
     for (auto const &timerPtr : expiredScratch_)
     {
         if (timerIdContains(timerPtr->id()))
         {
-            timerPtr->run();
+            try
+            {
+                timerPtr->run();
+            }
+            catch (const std::exception &e)
+            {
+                LOG_ERROR << "Exception in timer callback: " << e.what();
+            }
+            catch (...)
+            {
+                LOG_ERROR << "Unknown exception in timer callback";
+            }
         }
     }
-    callingExpiredTimers_ = false;
 
     reset(expiredScratch_, now);
 }
@@ -124,8 +147,7 @@ TimerQueue::TimerQueue(EventLoop *loop)
       timerfd_(createTimerfd()),
       timerfdChannelPtr_(new Channel(loop, timerfd_)),
 #endif
-      timers_(),
-      callingExpiredTimers_(false)
+      timers_()
 {
 #ifdef __linux__
     timerfdChannelPtr_->setReadCallback(

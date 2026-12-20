@@ -50,9 +50,10 @@ optional simdjson DOM adapter. It is not yet a complete production framework.
   for unknown paths. `Http1Server` can be constructed directly from the router.
 - HTTP request/response views point into caller/connection-owned buffers and expire
   when those buffers are moved, mutated or released.
-- Optional `set_idle_timeout()` closes inactive keep-alive and WebSocket connections;
-  zero disables it. Connections with an active async handler are not reclaimed while
-  worker code owns their request views.
+- `set_idle_timeout()` closes inactive keep-alive and WebSocket connections; the
+  default is 60 s (so idle peers cannot hold fixed connection slots forever) and
+  zero disables it (call before start). Connections with an active async handler
+  are not reclaimed while worker code owns their request views.
 - `stats()` returns relaxed atomic counters for accepted/rejected/closed/active
   connections, parsed/malformed requests, overload responses, bytes in/out, TLS
   handshakes and WebSocket activity. Fields are independently sampled, not a
@@ -176,7 +177,6 @@ With Clang and libFuzzer installed:
     ./build/drogonx-fuzz/drogonx_fuzz_http_response -runs=10000
     ./build/drogonx-fuzz/drogonx_fuzz_chunked_body -runs=10000
     ./build/drogonx-fuzz/drogonx_fuzz_websocket_frame -runs=10000
-    ./build/drogonx-fuzz/drogonx_fuzz_websocket_session -runs=10000
     ./build/drogonx-fuzz/drogonx_fuzz_websocket_session -runs=10000
 
 Dedicated CI jobs compile the benchmark, run a small loopback smoke test and execute

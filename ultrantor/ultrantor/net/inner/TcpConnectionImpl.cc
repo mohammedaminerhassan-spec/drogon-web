@@ -69,9 +69,14 @@ constexpr size_t kMaxPooledMemBufferNodes = 64;
 constexpr size_t kMaxPooledNodeBytes = 64 * 1024;
 #ifndef _WIN32
 #ifdef IOV_MAX
-constexpr size_t kMaxWritevGather = static_cast<size_t>(IOV_MAX);
+// Cap the gather width so the on-stack iovec/IoSlice arrays in the write
+// path stay small (~4 KiB each instead of ~16 KiB at IOV_MAX=1024). 256
+// vectors per writev far exceeds any realistic queue; excess slices are
+// queued via queueSlicesInLoop() and sent on subsequent writeCallback turns.
+constexpr size_t kMaxWritevGather =
+    (std::min)(static_cast<size_t>(IOV_MAX), static_cast<size_t>(256));
 #else
-constexpr size_t kMaxWritevGather = 1024;
+constexpr size_t kMaxWritevGather = 256;
 #endif
 #endif
 std::vector<BufferNodePtr> &memBufferNodePool()
@@ -983,7 +988,11 @@ void TcpConnectionImpl::sendInLoop(const char *buffer, size_t length)
         sendLen = writeInLoop(buffer, length);
         if (sendLen < 0)
         {
+            // Fatal (non-EAGAIN) write error: the socket is broken and the
+            // payload cannot be queued. Close the connection instead of
+            // silently dropping the data and leaving a dead socket open.
             LOG_TRACE << "write error";
+            deferForceClose();
             return;
         }
         length -= sendLen;
@@ -1249,7 +1258,10 @@ void TcpConnectionImpl::sendvInLoop(const IoSlice *slices, std::size_t count)
             }
             if (nWritten < 0 && !isEAGAIN())
             {
+                // Fatal (non-EAGAIN) writev error: see sendInLoop(). Close
+                // rather than drop the slices and keep a dead socket open.
                 LOG_TRACE << "writev error in sendvInLoop";
+                deferForceClose();
                 return;
             }
         }

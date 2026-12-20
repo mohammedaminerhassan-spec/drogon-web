@@ -1,6 +1,7 @@
 #include "create_view.h"
 #include "extension.h"
 #include "cmd.h"
+#include "name_validation.h"
 #include <drogon/utils/Utilities.h>
 #include <iostream>
 #include <fstream>
@@ -414,6 +415,9 @@ void create_view::handleCommand(std::vector<std::string> &parameters)
             if (iter != parameters.end())
             {
                 namespaces_ = drogon::utils::splitString(*iter, "::");
+                for (const auto &ns : namespaces_)
+                    name_validation::requireValidQualifiedName("create view",
+                                                              ns);
                 iter = parameters.erase(iter);
             }
             continue;
@@ -507,6 +511,7 @@ int create_view::createViewFile(const std::string &script_filename)
     }
 
     std::string className = inputPath.stem().string();
+    name_validation::requireValidQualifiedName("create view", className);
     std::cout << "className=" << className << std::endl;
 
     auto headerPath =

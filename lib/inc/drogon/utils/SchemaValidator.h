@@ -165,6 +165,15 @@ struct SchemaValidator
                 try
                 {
                     const std::string text = value.asString();
+                    // Pattern cache: thread-local, bounded to 64 compiled
+                    // regexes (flushed wholesale on overflow - not an LRU,
+                    // which would need per-entry recency tracking). NOTE:
+                    // std::regex is a backtracking engine, so a malicious
+                    // pattern combined with crafted input can cause
+                    // catastrophic backtracking (ReDoS / CPU DoS). If schema
+                    // patterns can ever be influenced by untrusted input,
+                    // switch to a linear-time engine (RE2 / PCRE2) instead
+                    // of std::regex.
                     thread_local std::map<std::string, std::regex>
                         patternCache;
                     auto cacheIt = patternCache.find(*rule.pattern);

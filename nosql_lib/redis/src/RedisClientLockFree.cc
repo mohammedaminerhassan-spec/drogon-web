@@ -92,7 +92,14 @@ RedisConnectionPtr RedisClientLockFree::newConnection(
                     nextReconnectBackoffSeconds(attempt);
                 thisPtr->loop_->runAfter(
                     delaySeconds,
-                    [thisPtr, conn, attempts]() {
+                    [thisWeakPtr, attempts]() {
+                        // Capture weakly: a pending reconnect must not keep
+                        // a client the user already destroyed alive (which
+                        // would also re-arm the timer forever while the
+                        // server stays down).
+                        auto thisPtr = thisWeakPtr.lock();
+                        if (!thisPtr)
+                            return;
                         thisPtr->connections_.insert(
                             thisPtr->newConnection(attempts));
                     });
@@ -160,7 +167,16 @@ RedisConnectionPtr RedisClientLockFree::newSubscribeConnection(
             const double delaySeconds = nextReconnectBackoffSeconds(attempt);
             thisPtr->loop_->runAfter(
                 delaySeconds,
-                [thisPtr, subPtr, attempts]() {
+                [weakThis, weakSub, attempts]() {
+                    // Capture weakly (see newConnection): a pending
+                    // subscribe reconnect must not keep a destroyed client
+                    // or subscriber alive, and must not resurrect either.
+                    auto thisPtr = weakThis.lock();
+                    if (!thisPtr)
+                        return;
+                    auto subPtr = weakSub.lock();
+                    if (!subPtr)
+                        return;
                     thisPtr->connections_.insert(
                         thisPtr->newSubscribeConnection(subPtr, attempts));
                 });

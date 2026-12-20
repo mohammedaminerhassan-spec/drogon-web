@@ -63,5 +63,8 @@ class press : public DrObject<press>, public CommandHandler
     std::unique_ptr<ultrantor::EventLoopThreadPool> loopPool_;
     std::vector<HttpClientPtr> clients_;
     Statistics statistics_;
+    // Guards against outputResults() running more than once when the final
+    // responses complete concurrently on different event loops.
+    std::atomic<bool> resultsReported_{false};
 };
 }

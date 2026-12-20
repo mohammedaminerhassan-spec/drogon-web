@@ -8,7 +8,9 @@
 #include <sys/event.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include <algorithm>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 
 namespace ultrantor
@@ -56,14 +58,21 @@ void KqueuePoller::resetAfterFork()
     valid_ = kq_ >= 0;
     if (!valid_)
     {
-        LOG_ERROR << "KqueuePoller::resetAfterFork: kqueue() failed: "
+        // Without a kqueue the child cannot perform any I/O and poll()
+        // would silently sleep forever. Fail closed rather than hang.
+        LOG_FATAL << "KqueuePoller: failed to re-create kqueue after fork; "
+                     "the event loop cannot continue: "
                   << std::strerror(errno);
-        return;
+        std::abort();
     }
+    // Any updates deferred by the parent were never applied; re-register
+    // every channel directly and drop the stale dirty bookkeeping.
+    dirtyChannels_.clear();
     for (auto &entry : channels_)
     {
         ChannelState &state = entry.second;
         state.registeredEvents = 0;
+        state.channel->pollerDirty_ = false;
         applyFilters(state.channel,
                      wantsRead(state.channel->events()),
                      wantsWrite(state.channel->events()),
@@ -221,6 +230,9 @@ void KqueuePoller::poll(int timeoutMs, ChannelList *activeChannels)
 void KqueuePoller::fillActiveChannels(int numEvents,
                                        ChannelList *activeChannels) const
 {
+    // batchSeen_ gives O(1) dedup/merge per channel; the previous linear
+    // scan over *activeChannels was O(n^2) for batches with many ready fds.
+    batchSeen_.clear();
     for (int i = 0; i < numEvents; ++i)
     {
         const struct kevent &ev = events_[static_cast<size_t>(i)];
@@ -253,21 +265,14 @@ void KqueuePoller::fillActiveChannels(int numEvents,
             continue;
         if ((ev.flags & EV_EOF) != 0)
             revents |= POLLHUP;
-        bool merged = false;
-        for (auto *active : *activeChannels)
+        if (batchSeen_.count(channel) != 0)
         {
-            if (active == channel)
-            {
-                channel->setRevents(channel->revents() | revents);
-                merged = true;
-                break;
-            }
+            channel->setRevents(channel->revents() | revents);
+            continue;
         }
-        if (!merged)
-        {
-            channel->setRevents(revents);
-            activeChannels->push_back(channel);
-        }
+        batchSeen_.insert(channel);
+        channel->setRevents(revents);
+        activeChannels->push_back(channel);
     }
 }
 
@@ -307,6 +312,16 @@ void KqueuePoller::updateChannel(Channel *channel)
         assert(it != channels_.end() && it->second.channel == channel);
         if (it == channels_.end())
             return;
+        if (ownerLoop()->isRunning())
+        {
+            // Coalesce enable/disable toggles within one loop turn (mirrors
+            // EpollPoller::updateChannel): flush() at the end of the
+            // iteration applies only the final event mask with a single
+            // kevent() per channel instead of one syscall per toggle.
+            // Registrations (kNew/kDeleted above) stay immediate.
+            markDirty(channel);
+            return;
+        }
         ChannelState &state = it->second;
         if (channel->isNoneEvent())
         {
@@ -332,6 +347,69 @@ void KqueuePoller::updateChannel(Channel *channel)
     }
 }
 
+void KqueuePoller::markDirty(Channel *channel)
+{
+    if (!channel->pollerDirty_)
+    {
+        channel->pollerDirty_ = true;
+        dirtyChannels_.push_back(channel);
+    }
+}
+
+void KqueuePoller::clearDirty(Channel *channel)
+{
+    if (channel->pollerDirty_)
+    {
+        channel->pollerDirty_ = false;
+        // Order-insensitive: flush() processes every remaining entry and
+        // skips ones whose pollerDirty_ flag was cleared.
+        const auto it = std::find(dirtyChannels_.begin(),
+                                  dirtyChannels_.end(),
+                                  channel);
+        if (it != dirtyChannels_.end())
+        {
+            *it = dirtyChannels_.back();
+            dirtyChannels_.pop_back();
+        }
+    }
+}
+
+void KqueuePoller::flush()
+{
+    if (dirtyChannels_.empty())
+    {
+        return;
+    }
+    std::vector<Channel *> pending;
+    pending.swap(dirtyChannels_);
+    for (Channel *channel : pending)
+    {
+        if (!channel->pollerDirty_)
+        {
+            continue;
+        }
+        channel->pollerDirty_ = false;
+        const int fd = channel->fd();
+        auto it = channels_.find(fd);
+        if (it == channels_.end() || it->second.channel != channel)
+        {
+            continue;
+        }
+        ChannelState &state = it->second;
+        const bool wantRead = wantsRead(channel->events());
+        const bool wantWrite = wantsWrite(channel->events());
+        if (!applyFilters(channel, wantRead, wantWrite, state))
+        {
+            LOG_ERROR << "KqueuePoller: modification failed for fd = " << fd;
+            channel->setIndex(kDeleted);
+        }
+        else if (!wantRead && !wantWrite)
+        {
+            channel->setIndex(kDeleted);
+        }
+    }
+}
+
 void KqueuePoller::removeChannel(Channel *channel, bool fdClosed)
 {
     assertInLoopThread();
@@ -339,6 +417,7 @@ void KqueuePoller::removeChannel(Channel *channel, bool fdClosed)
     const int index = channel->index();
     assert(index == kAdded || index == kDeleted);
     const int fd = channel->fd();
+    clearDirty(channel);
     liveChannels_.erase(channel);
     const auto it = channels_.find(fd);
     if (it == channels_.end() || it->second.channel != channel)
@@ -357,7 +436,12 @@ void KqueuePoller::removeChannel(Channel *channel, bool fdClosed)
 void KqueuePoller::onChannelDestroyed(Channel *channel)
 {
     if (channel != nullptr)
+    {
+        // Must drop any pending deferred update: flush() would otherwise
+        // touch the destroyed Channel through applyFilters().
+        clearDirty(channel);
         liveChannels_.erase(channel);
+    }
 }
 
 }

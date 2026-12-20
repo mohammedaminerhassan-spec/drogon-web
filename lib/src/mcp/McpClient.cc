@@ -593,11 +593,16 @@ void McpClient::Impl::doRequest(const std::string &method,
     rpc.insertOrAssign("params", params.isNull()
                                      ? JsonValue(JsonValue::Type::Object)
                                      : params);
+    // Both transport callbacks need the error callback. Copy it into a
+    // local first and let each lambda capture its own copy: the argument
+    // evaluation order of send() is unspecified, so moving the same
+    // callback into two init-captures would leave one of them empty.
+    const McpExceptionCallback errorCallback = std::move(exceptionCallback);
     impl->transport->send(
         rpc,
         [impl, isNotification, requestId,
          resultCallback = std::move(resultCallback),
-         exceptionCallback = std::move(exceptionCallback)](
+         exceptionCallback = errorCallback](
             const JsonValue &response) mutable {
             auto fail = [&exceptionCallback](McpErrorCode code,
                                              const std::string &message,
@@ -669,7 +674,7 @@ void McpClient::Impl::doRequest(const std::string &method,
             invokeResult(resultCallback, result);
             (void)impl;
         },
-        [exceptionCallback = std::move(exceptionCallback)](
+        [exceptionCallback = errorCallback](
             const McpException &e) mutable {
             invokeError(exceptionCallback, e);
         });

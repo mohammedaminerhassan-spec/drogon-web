@@ -1,5 +1,6 @@
 #include "extension.h"
 #include "cmd.h"
+#include "name_validation.h"
 #include <string>
 #include <vector>
 #include <iostream>
@@ -58,6 +59,25 @@ int main(int argc, char *argv[])
                 ++iter;
             }
         }
+    }
+
+    // Extension values are appended to generated file names and CMake
+    // content; reject anything that is not a plain identifier (this also
+    // rejects flag-shaped values swallowed by the -se/-he parsing above,
+    // e.g. '-he').
+    if (!sourceExtension.empty() &&
+        !drogon_ctl::name_validation::isPlainIdentifier(sourceExtension))
+    {
+        std::cerr << "Invalid source extension '" << sourceExtension << "'"
+                  << std::endl;
+        return 1;
+    }
+    if (!headerExtension.empty() &&
+        !drogon_ctl::name_validation::isPlainIdentifier(headerExtension))
+    {
+        std::cerr << "Invalid header extension '" << headerExtension << "'"
+                  << std::endl;
+        return 1;
     }
 
     exeCommand(args);

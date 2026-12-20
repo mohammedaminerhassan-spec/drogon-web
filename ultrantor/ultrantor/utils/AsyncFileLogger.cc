@@ -498,6 +498,53 @@ void AsyncFileLogger::LoggerFile::initFilenameQueue()
     }
     closedir(dp);
 #else
+    // Windows: enumerate pre-existing rotated files so maxFiles_ cleanup
+    // also covers files left behind by previous runs (the POSIX branch
+    // scans with opendir/readdir; mirror it with FindFirstFileW).
+    WIN32_FIND_DATAW findData{};
+    const std::wstring pattern =
+        utils::toNativePath(filePath_ + fileBaseName_ + "*");
+    const HANDLE hFind = ::FindFirstFileW(pattern.c_str(), &findData);
+    if (hFind == INVALID_HANDLE_VALUE)
+    {
+        fprintf(stderr,
+                "Can't open dir %s: error %lu\n",
+                filePath_.c_str(),
+                static_cast<unsigned long>(::GetLastError()));
+        return;
+    }
+    do
+    {
+        if (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+        {
+            continue;
+        }
+        const std::string name = utils::fromNativePath(findData.cFileName);
+        if (name.size() != fileBaseName_.size() + 21 + fileExtName_.size() ||
+            name.compare(0, fileBaseName_.size(), fileBaseName_) != 0 ||
+            name.compare(name.size() - fileExtName_.size(),
+                         fileExtName_.size(),
+                         fileExtName_) != 0)
+        {
+            continue;
+        }
+        const std::string fullname = filePath_ + name;
+        filenameQueue_.push_back(fullname);
+        std::push_heap(filenameQueue_.begin(),
+                       filenameQueue_.end(),
+                       std::greater<>());
+        if (filenameQueue_.size() > maxFiles_)
+        {
+            std::pop_heap(filenameQueue_.begin(),
+                          filenameQueue_.end(),
+                          std::greater<>());
+            auto fileToRemove = std::move(filenameQueue_.back());
+            filenameQueue_.pop_back();
+            const auto wName = utils::toNativePath(fileToRemove);
+            ::_wremove(wName.c_str());
+        }
+    } while (::FindNextFileW(hFind, &findData));
+    ::FindClose(hFind);
 #endif
 
     std::sort(filenameQueue_.begin(), filenameQueue_.end(), std::less<>());

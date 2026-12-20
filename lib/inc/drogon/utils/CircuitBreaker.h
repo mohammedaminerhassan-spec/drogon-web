@@ -189,13 +189,34 @@ class CircuitBreaker : public ultrantor::NonCopyable
 
     void refreshLocked() const
     {
+        const auto now = std::chrono::steady_clock::now();
         if (state_ == CircuitState::Open &&
-            std::chrono::steady_clock::now() - openedAt_ >=
-                config_.resetTimeout)
+            now - openedAt_ >= config_.resetTimeout)
         {
             state_ = CircuitState::HalfOpen;
             halfOpenInFlight_ = 0;
             halfOpenSuccesses_ = 0;
+            // openedAt_ doubles as the Half-Open episode start; it is unused
+            // while Half-Open (openLocked() refreshes it when re-opening).
+            openedAt_ = now;
+        }
+        else if (state_ == CircuitState::HalfOpen && halfOpenInFlight_ > 0)
+        {
+            // Reclaim Half-Open probes that allow() granted but that were
+            // never reported back (e.g., async callers that drop their
+            // completion). Without this, a single leaked probe can wedge the
+            // breaker in permanent reject once halfOpenInFlight_ reaches
+            // successThreshold. Legitimately slow probes may be
+            // over-admitted after a reclaim; recordSuccess()/recordFailure()
+            // are guarded against underflow, so late reports stay benign.
+            auto probeWindow = config_.resetTimeout;
+            if (probeWindow < std::chrono::milliseconds{100})
+                probeWindow = std::chrono::milliseconds{100};
+            if (now - openedAt_ >= probeWindow)
+            {
+                halfOpenInFlight_ = 0;
+                openedAt_ = now;  // restart the reclaim window
+            }
         }
     }
 

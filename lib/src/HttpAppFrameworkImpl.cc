@@ -789,7 +789,7 @@ HttpResponsePtr HttpAppFrameworkImpl::handleSessionForResponse(
                 if (sessionMaxAge_ >= 0)
                     sessionid.setMaxAge(sessionMaxAge_);
                 newResp->addCookie(std::move(sessionid));
-                sessionPtr->hasSet();
+                sessionPtr->markSet();
 
                 return newResp;
             }
@@ -806,7 +806,7 @@ HttpResponsePtr HttpAppFrameworkImpl::handleSessionForResponse(
                 if (sessionMaxAge_ >= 0)
                     sessionid.setMaxAge(sessionMaxAge_);
                 resp->addCookie(std::move(sessionid));
-                sessionPtr->hasSet();
+                sessionPtr->markSet();
 
                 return resp;
             }
@@ -1128,15 +1128,23 @@ void HttpAppFrameworkImpl::drainRequests()
 {
     auto ioLoops = ioLoopThreadPool_->getLoops();
     auto pending = std::make_shared<std::atomic<size_t>>(ioLoops.size());
+    // Grace period for in-flight requests during shutdown. Once it elapses,
+    // HttpServer::drainRequests() force-closes the remaining connections so
+    // a stuck handler cannot block quit() forever.
+    static constexpr auto kDrainDeadline = std::chrono::seconds(30);
+    const auto deadline = std::chrono::steady_clock::now() + kDrainDeadline;
     for (auto *loop : ioLoops)
     {
-        loop->queueInLoop([this, loop, pending]() {
-            HttpServer::drainRequests(loop, [this, pending]() {
-                if (pending->fetch_sub(1) == 1)
-                {
-                    getLoop()->queueInLoop([this]() { stopListeners(); });
-                }
-            });
+        loop->queueInLoop([this, loop, pending, deadline]() {
+            HttpServer::drainRequests(
+                loop,
+                [this, pending]() {
+                    if (pending->fetch_sub(1) == 1)
+                    {
+                        getLoop()->queueInLoop([this]() { stopListeners(); });
+                    }
+                },
+                deadline);
         });
     }
 }
@@ -1211,6 +1219,15 @@ HttpAppFramework &HttpAppFrameworkImpl::addALocation(
     bool isRecursive,
     const std::vector<std::string> &middlewareNames)
 {
+    if (routersInit_)
+    {
+        // Locations are snapshotted into per-IO-thread storage during
+        // StaticFileRouter::init(); adding one afterwards would be silently
+        // ignored. Surface the misuse instead.
+        LOG_ERROR << "addALocation() called after run(); the location '"
+                  << uriPrefix << "' is ignored";
+        return *this;
+    }
     StaticFileRouter::instance().addALocation(uriPrefix,
                                               defaultContentType,
                                               alias,

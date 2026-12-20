@@ -230,6 +230,10 @@ class GrpcServerStreamCallState final
     std::unique_ptr<::grpc::ClientAsyncReaderWriter<::grpc::ByteBuffer,
                                                      ::grpc::ByteBuffer>>
         stream_;
+    // Owns the request payload that requestBuffer_ views into. The request
+    // is written asynchronously after start() returns, so the bytes must
+    // outlive start() (see GrpcServerStreamCallState::start).
+    std::string requestBytes_;
     ::grpc::ByteBuffer requestBuffer_;
     ::grpc::ByteBuffer currentBuffer_;
     ::grpc::Status status_;
@@ -301,6 +305,12 @@ class GrpcClientStreamCallState final
     std::mutex mutex_;
     std::deque<std::string> pendingWrites_;
     std::size_t pendingWriteBytes_{0};
+    // Holds the payload of the in-flight Write() so those bytes outlive the
+    // drive() call frame (the ByteBuffer passed to Write is a view into it).
+    // Only overwritten by a later drive(), which runs after this write's
+    // completion cleared writeOutstanding_; never cleared from the poll
+    // thread, so the unlocked read in drive() cannot race.
+    std::string writeBytesOutstanding_;
     bool writesDoneRequested_{false};
     bool writesDoneIssued_{false};
     bool writeOutstanding_{false};
@@ -374,6 +384,12 @@ class GrpcBidiStreamCallState final
     std::optional<GrpcException> terminalError_;
     std::deque<std::string> pendingWrites_;
     std::size_t pendingWriteBytes_{0};
+    // Holds the payload of the in-flight Write() so those bytes outlive the
+    // driveWrite() call frame (the ByteBuffer passed to Write is a view into
+    // it). Only overwritten by a later driveWrite(), which runs after this
+    // write's completion cleared writeOutstanding_; never cleared from the
+    // poll thread, so the unlocked read in driveWrite() cannot race.
+    std::string writeBytesOutstanding_;
     bool started_{false};
     bool readOutstanding_{false};
     bool writeOutstanding_{false};

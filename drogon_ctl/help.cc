@@ -38,6 +38,15 @@ void help::handleCommand(std::vector<std::string> &parameters)
                     {
                         className = className.substr(pos + 2);
                     }
+                    // Top-level commands are invoked with hyphens
+                    // (create-client-sdk); cmd.cc maps '-' back to '_' for
+                    // class lookup, so print the hyphenated spelling the
+                    // usage strings use.
+                    for (auto &ch : className)
+                    {
+                        if (ch == '_')
+                            ch = '-';
+                    }
                     while (className.length() < 24)
                         className.append(" ");
                     std::cout << className << cmdHdlPtr->script() << std::endl;

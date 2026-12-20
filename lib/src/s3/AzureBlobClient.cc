@@ -314,13 +314,22 @@ std::vector<std::string> extractListNames(std::string_view xml)
             break;
         const std::string_view block =
             xml.substr(begin + 6, end - (begin + 6));
-        std::string name = S3Client::extractXmlText(block, "Name");
+        // Blob names are XML-escaped (&amp; &lt; ... and numeric
+        // character references); decode them so callers see the real
+        // names.
+        std::string name =
+            S3Client::xmlUnescape(S3Client::extractXmlText(block, "Name"));
         if (!name.empty())
             names.push_back(std::move(name));
         pos = end + 7;
     }
     return names;
 }
+
+// Safety valve for the pagination chain: at the service's default
+// page size (5000 blobs) this allows up to 5M names before giving
+// up.
+constexpr size_t kMaxListPages = 1000;
 
 }
 
@@ -418,21 +427,34 @@ HttpRequestPtr AzureBlobClient::buildSignedRequest(
     if (method == Put && !blob.empty())
         msHeaders.emplace_back("x-ms-blob-type", "BlockBlob");
 
+    // Azure SharedKey string-to-sign (service version 2018-11-09+):
+    //   Verb \n Content-Encoding \n Content-Language \n
+    //   Content-Length \n Content-MD5 \n Content-Type \n Date \n
+    //   If-Modified-Since \n If-Match \n If-None-Match \n
+    //   If-Unmodified-Since \n Range \n CanonicalizedHeaders \n
+    //   CanonicalizedResource
+    // All eleven header fields must be present even when empty; the
+    // previously missing Range line made every signature mismatch.
+    // Per the SharedKey spec ("If you set x-ms-date, construct the
+    // signature with an empty value for the Date header"), the Date
+    // field stays empty because this client authenticates with
+    // x-ms-date instead of a Date header.
     std::string stringToSign;
     stringToSign.append(verb);
     stringToSign.push_back('\n');
-    stringToSign.push_back('\n');
-    stringToSign.push_back('\n');
+    stringToSign.push_back('\n');  // Content-Encoding
+    stringToSign.push_back('\n');  // Content-Language
     stringToSign.append(contentLength);
     stringToSign.push_back('\n');
-    stringToSign.push_back('\n');
+    stringToSign.push_back('\n');  // Content-MD5
     stringToSign.append(contentType);
     stringToSign.push_back('\n');
-    stringToSign.push_back('\n');
-    stringToSign.push_back('\n');
-    stringToSign.push_back('\n');
-    stringToSign.push_back('\n');
-    stringToSign.push_back('\n');
+    stringToSign.push_back('\n');  // Date (empty: x-ms-date is used)
+    stringToSign.push_back('\n');  // If-Modified-Since
+    stringToSign.push_back('\n');  // If-Match
+    stringToSign.push_back('\n');  // If-None-Match
+    stringToSign.push_back('\n');  // If-Unmodified-Since
+    stringToSign.push_back('\n');  // Range
     stringToSign.append(canonicalizedHeaders(msHeaders));
     stringToSign.append(
         canonicalResource(config_.accountName, container, blob, query));
@@ -583,23 +605,86 @@ void AzureBlobClient::listObjects(const std::string &container,
                                   const std::string &prefix,
                                   AzureListCallback callback)
 {
+    std::shared_ptr<AzureBlobClient> self;
+    try
+    {
+        self = shared_from_this();
+    }
+    catch (const std::bad_weak_ptr &)
+    {
+        // Not shared_ptr-managed: the pagination chain could not keep
+        // the client alive across pages, so list a single page only.
+        std::vector<std::pair<std::string, std::string>> query = {
+            {"resttype", "container"}, {"comp", "list"}};
+        if (!prefix.empty())
+            query.emplace_back("prefix", prefix);
+        sendSigned(
+            Get,
+            container,
+            "",
+            std::move(query),
+            {},
+            {},
+            [callback = std::move(callback)](const S3Result &result) mutable {
+                std::vector<std::string> names;
+                if (result.response)
+                    names = extractListNames(result.response->getBody());
+                if (callback)
+                    callback(result, std::move(names));
+            });
+        return;
+    }
+    auto state = std::make_shared<ListState>();
+    state->container = container;
+    state->prefix = prefix;
+    state->callback = std::move(callback);
+    listNextPage(self, state);
+}
+
+void AzureBlobClient::listNextPage(
+    const std::shared_ptr<AzureBlobClient> &self,
+    const std::shared_ptr<ListState> &state)
+{
     std::vector<std::pair<std::string, std::string>> query = {
         {"resttype", "container"}, {"comp", "list"}};
-    if (!prefix.empty())
-        query.emplace_back("prefix", prefix);
+    if (!state->prefix.empty())
+        query.emplace_back("prefix", state->prefix);
+    if (!state->marker.empty())
+        query.emplace_back("marker", state->marker);
     sendSigned(
         Get,
-        container,
+        state->container,
         "",
-        query,
+        std::move(query),
         {},
         {},
-        [callback = std::move(callback)](const S3Result &result) mutable {
-            std::vector<std::string> names;
-            if (result.response)
-                names = extractListNames(result.response->getBody());
-            if (callback)
-                callback(result, std::move(names));
+        [self, state](const S3Result &result) mutable {
+            if (!result.ok() || !result.response)
+            {
+                if (state->callback)
+                    state->callback(result, std::move(state->names));
+                return;
+            }
+            const std::string_view body = result.response->getBody();
+            const std::vector<std::string> pageNames =
+                extractListNames(body);
+            for (const std::string &name : pageNames)
+                state->names.push_back(name);
+            const std::string nextMarker =
+                S3Client::extractXmlText(body, "NextMarker");
+            if (!nextMarker.empty() && nextMarker != state->marker &&
+                state->pages < kMaxListPages)
+            {
+                // Guard: a repeated marker means the service is not
+                // advancing; stop instead of looping forever. Azure
+                // only includes <NextMarker> when more pages exist.
+                state->marker = nextMarker;
+                ++state->pages;
+                self->listNextPage(self, state);
+                return;
+            }
+            if (state->callback)
+                state->callback(result, std::move(state->names));
         });
 }
 
@@ -625,23 +710,37 @@ std::string AzureBlobClient::generateSasUrl(
     const std::string resource = "/blob/" + config_.accountName + "/" +
                                  container + "/" + blob;
 
+    // Service SAS string-to-sign for sv=2018-11-09 (Blob), per the
+    // "Create a service SAS" specification:
+    //   sp \n st \n se \n canonicalizedResource \n signedIdentifier \n
+    //   signedIP \n spr \n sv \n sr \n signedSnapshotTime \n
+    //   rscc \n rscd \n rsce \n rscl \n rsct
+    // Optional fields that are not set are empty strings, but their
+    // newline separators are still required; the final field (rsct)
+    // has no trailing newline.
     std::string stringToSign;
-    stringToSign.append(options.permissions);
+    stringToSign.append(options.permissions);  // sp
     stringToSign.push_back('\n');
-    stringToSign.append(startText);
+    stringToSign.append(startText);  // st
     stringToSign.push_back('\n');
-    stringToSign.append(expiryText);
+    stringToSign.append(expiryText);  // se
     stringToSign.push_back('\n');
-    stringToSign.append(resource);
+    stringToSign.append(resource);  // canonicalizedResource
     stringToSign.push_back('\n');
+    stringToSign.push_back('\n');  // signedIdentifier (empty)
+    stringToSign.push_back('\n');  // signedIP (empty)
+    stringToSign.append(options.protocol);  // spr
     stringToSign.push_back('\n');
+    stringToSign.append(signedVersion);  // sv
     stringToSign.push_back('\n');
-    stringToSign.append(options.protocol);
+    stringToSign.push_back('b');  // sr (blob)
     stringToSign.push_back('\n');
-    stringToSign.append(signedVersion);
-    stringToSign.push_back('\n');
-    stringToSign.push_back('b');
-    stringToSign.push_back('\n');
+    stringToSign.push_back('\n');  // signedSnapshotTime (empty)
+    stringToSign.push_back('\n');  // rscc (empty)
+    stringToSign.push_back('\n');  // rscd (empty)
+    stringToSign.push_back('\n');  // rsce (empty)
+    stringToSign.push_back('\n');  // rscl (empty)
+    // rsct (empty) is the final field: no trailing newline.
 
     if (accountKeyBytes_.empty())
         return {};

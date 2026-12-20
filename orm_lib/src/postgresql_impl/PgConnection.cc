@@ -141,6 +141,14 @@ void PgConnection::disconnect()
     loop_->runInLoop([thisPtr, &pro]() {
         thisPtr->status_ = ConnectStatus::Bad;
         thisPtr->removeChannel(thisPtr->channel_);
+        if (thisPtr->isWorking_)
+        {
+            // Fail the pending query instead of silently dropping its
+            // callbacks; a blocked execSqlSync caller would hang forever.
+            thisPtr->isWorking_ = false;
+            thisPtr->handleFatalError();
+            thisPtr->callback_ = nullptr;
+        }
         thisPtr->connectionPtr_.reset();
         pro.set_value(1);
     });
@@ -563,7 +571,18 @@ void PgConnection::handleFatalError(PGresult *result)
                                : std::make_exception_ptr(Failure(
                                      PQerrorMessage(connectionPtr_.get())));
         }
-        exceptionCallback_(exceptPtr);
+        try
+        {
+            exceptionCallback_(exceptPtr);
+        }
+        catch (const std::exception &e)
+        {
+            LOG_ERROR << "PG exception callback threw: " << e.what();
+        }
+        catch (...)
+        {
+            LOG_ERROR << "PG exception callback threw an unknown exception";
+        }
     }
     clearDeadlineState();
 

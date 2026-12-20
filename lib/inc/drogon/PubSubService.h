@@ -1,7 +1,9 @@
 #pragma once
 
 #include <drogon/utils/Utilities.h>
+#include <ultrantor/utils/Logger.h>
 #include <ultrantor/utils/NonCopyable.h>
+#include <exception>
 #include <functional>
 #include <mutex>
 #include <shared_mutex>
@@ -31,7 +33,21 @@ class Topic : public ultrantor::NonCopyable
         }
         for (const auto &pair : *handlers)
         {
-            (*pair.second)(message);
+            // Isolate subscriber failures: one throwing handler must not
+            // skip the remaining subscribers or poison the publisher.
+            try
+            {
+                (*pair.second)(message);
+            }
+            catch (const std::exception &e)
+            {
+                LOG_ERROR << "PubSubService: subscriber threw: " << e.what();
+            }
+            catch (...)
+            {
+                LOG_ERROR << "PubSubService: subscriber threw an unknown "
+                             "exception";
+            }
         }
     }
     SubscriberID subscribe(const MessageHandler &handler)
@@ -182,7 +198,6 @@ class PubSubService : public ultrantor::NonCopyable
   private:
     SafeStringMap<std::shared_ptr<Topic<MessageType>>> topicMap_;
     mutable SharedMutex mutex_;
-    SubscriberID subID_ = 0;
 
     SubscriberID subscribeToTopic(
         const std::string &topicName,

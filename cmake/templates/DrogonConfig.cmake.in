@@ -35,6 +35,13 @@ elseif(NOT ${CMAKE_SYSTEM_NAME} STREQUAL "FreeBSD"
     find_dependency(UUID REQUIRED)
 endif()
 find_dependency(ZLIB REQUIRED)
+# drogon links OpenSSL::Crypto (PRIVATE; exported as $<LINK_ONLY:...> for the
+# default static build) and, with USE_SPDLOG=ON, PUBLIC spdlog::spdlog_header_only.
+# Consumers must resolve these imported targets, so find them here.
+find_dependency(OpenSSL REQUIRED)
+if(@USE_SPDLOG@)
+    find_dependency(spdlog CONFIG REQUIRED)
+endif()
 if(@pg_FOUND@)
 find_dependency(pg)
 endif()

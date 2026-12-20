@@ -10,7 +10,10 @@
 
 namespace ultrantor
 {
-constexpr size_t kResolveBufferLength{16 * 1024};
+// Blocking getaddrinfo(3) resolver. NOTE: unlike AresResolver (which delivers
+// results on its event-loop thread), the callbacks here run on background
+// "Dns Queue" worker threads; user callbacks must be thread-safe and must not
+// touch loop-affine state directly.
 class NormalResolver : public Resolver,
                        public NonCopyable,
                        public std::enable_shared_from_this<NormalResolver>
@@ -20,8 +23,7 @@ class NormalResolver : public Resolver,
                          const Callback& callback) override;
     virtual void resolve(const std::string& hostname,
                          const ResolverResultsCallback& callback) override;
-    explicit NormalResolver(size_t timeout)
-        : timeout_(timeout), resolveBuffer_(kResolveBufferLength)
+    explicit NormalResolver(size_t timeout) : timeout_(timeout)
     {
     }
     virtual ~NormalResolver()
@@ -89,6 +91,5 @@ class NormalResolver : public Resolver,
         return queue;
     }
     const size_t timeout_;
-    std::vector<char> resolveBuffer_;
 };
 }

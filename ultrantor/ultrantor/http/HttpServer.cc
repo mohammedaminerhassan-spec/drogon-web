@@ -120,6 +120,33 @@ constexpr std::size_t kWriteHighWaterMarkBytes = 256 * 1024;
 // small responses.
 constexpr std::size_t kMaxDeferredBodyBytes = 32 * 1024;
 
+// True if sv contains CR, LF or NUL - characters that would allow
+// response splitting if they reached an outbound header field.
+inline bool hasHeaderCtl(std::string_view sv) noexcept
+{
+    return sv.find_first_of("\r\n") != std::string_view::npos ||
+           sv.find('\0') != std::string_view::npos;
+}
+
+// Appends sv to buf, stripping CR/LF/NUL only when needed (the common
+// clean path stays allocation-free).
+void appendHeaderSafe(MsgBuffer &buf, std::string_view sv)
+{
+    if (!hasHeaderCtl(sv))
+    {
+        buf.append(sv);
+        return;
+    }
+    std::string cleaned;
+    cleaned.reserve(sv.size());
+    for (const char c : sv)
+    {
+        if (c != '\r' && c != '\n' && c != '\0')
+            cleaned.push_back(c);
+    }
+    buf.append(cleaned);
+}
+
 }
 
 void HttpResponseWriter::writeStatus(int statusCode, std::string_view reason)
@@ -140,7 +167,7 @@ void HttpResponseWriter::writeStatus(int statusCode, std::string_view reason)
     outBuf_.append("HTTP/1.1 ", 9);
     appendUint(outBuf_, static_cast<std::size_t>(statusCode));
     outBuf_.append(" ", 1);
-    outBuf_.append(reason);
+    appendHeaderSafe(outBuf_, reason);
     outBuf_.append("\r\n", 2);
 }
 
@@ -156,9 +183,9 @@ void HttpResponseWriter::addHeader(std::string_view name,
                                    std::string_view value)
 {
     ensureStatusWritten(200);
-    outBuf_.append(name);
+    appendHeaderSafe(outBuf_, name);
     outBuf_.append(": ", 2);
-    outBuf_.append(value);
+    appendHeaderSafe(outBuf_, value);
     outBuf_.append("\r\n", 2);
 }
 
@@ -203,7 +230,8 @@ void HttpResponseWriter::send(int statusCode,
 {
     if (sent_)
         return;
-    if (!statusWritten_ && contentType.size() <= 128)
+    if (!statusWritten_ && contentType.size() <= 128 &&
+        !hasHeaderCtl(contentType))
     {
         const auto fast = fastStatusLine(statusCode);
         if (!fast.empty())
@@ -264,7 +292,7 @@ void HttpResponseWriter::send(int statusCode,
     if (!contentType.empty())
     {
         outBuf_.append("Content-Type: ", 14);
-        outBuf_.append(contentType);
+        appendHeaderSafe(outBuf_, contentType);
         outBuf_.append("\r\n", 2);
     }
     send(body);
@@ -430,8 +458,16 @@ void HttpServer::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf)
         {
             handler_(req, writer);
         }
+        else
+        {
+            // No routes and no fallback handler: this is a configuration
+            // error, not an empty-but-valid 204 response.
+            writer.sendText("Not Found", 404);
+        }
         if (!writer.sent())
         {
+            // A handler ran but produced no response: 204 is a reasonable
+            // default for that case.
             writer.sendEmpty(204);
         }
         if (writer.hasDeferredBody() && !writer.deferredBody().empty())

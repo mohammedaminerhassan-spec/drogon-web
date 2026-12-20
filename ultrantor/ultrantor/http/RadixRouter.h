@@ -158,6 +158,14 @@ class RadixRouter
         bool hasHandler{false};
     };
 
+    // Comparator keeping Node::staticChildren sorted by segment for
+    // binary-search matching (insertion preserves uniqueness).
+    static bool childSegmentLess(const std::unique_ptr<Node> &child,
+                                 std::string_view seg) noexcept
+    {
+        return child->segment < seg;
+    }
+
     static std::string_view nextSegment(std::string_view &path) noexcept
     {
         while (!path.empty() && path.front() == '/')
@@ -213,21 +221,23 @@ class RadixRouter
                 continue;
             }
 
+            // staticChildren is kept sorted by segment so matching can
+            // binary-search instead of scanning every sibling linearly.
             Node *next = nullptr;
-            for (const auto &child : cur->staticChildren)
+            auto it = std::lower_bound(cur->staticChildren.begin(),
+                                       cur->staticChildren.end(),
+                                       seg,
+                                       childSegmentLess);
+            if (it != cur->staticChildren.end() && (*it)->segment == seg)
             {
-                if (child->segment == seg)
-                {
-                    next = child.get();
-                    break;
-                }
+                next = it->get();
             }
-            if (!next)
+            else
             {
                 auto child = std::make_unique<Node>();
                 child->segment = std::string{seg};
                 next = child.get();
-                cur->staticChildren.push_back(std::move(child));
+                cur->staticChildren.insert(it, std::move(child));
             }
             cur = next;
         }
@@ -259,13 +269,16 @@ class RadixRouter
             slash == std::string_view::npos ? std::string_view{}
                                             : rest.substr(slash + 1);
 
-        for (const auto &child : node->staticChildren)
+        // staticChildren is sorted by segment (see insertRadix).
+        auto staticIt = std::lower_bound(node->staticChildren.begin(),
+                                         node->staticChildren.end(),
+                                         seg,
+                                         childSegmentLess);
+        if (staticIt != node->staticChildren.end() &&
+            (*staticIt)->segment == seg)
         {
-            if (child->segment == seg)
-            {
-                if (matchRadix(child.get(), nextRest, out))
-                    return true;
-            }
+            if (matchRadix(staticIt->get(), nextRest, out))
+                return true;
         }
 
         if (node->paramChild)

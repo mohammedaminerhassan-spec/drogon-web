@@ -1149,10 +1149,12 @@ bool HttpControllersRouter::radixRegisterRoute(size_t ctrlIndex,
 bool HttpControllersRouter::radixLookup(std::string_view path,
                                         HttpMethod method,
                                         size_t &winnerCtrlIndex,
-                                        int32_t &winnerRouteIndex)
+                                        int32_t &winnerRouteIndex,
+                                        bool &anyCandidate)
 {
     winnerCtrlIndex = ctrlVector_.size();
     winnerRouteIndex = -1;
+    anyCandidate = false;
     if (radixNodes_.empty() || path.size() > 0xffffffffULL)
         return false;
     struct Frame
@@ -1254,6 +1256,10 @@ bool HttpControllersRouter::radixLookup(std::string_view path,
     }
     if (overflow)
         return true;
+    // The path structurally matched at least one radix route even if none of
+    // them carries a binder for `method`; route() uses this to answer 405
+    // instead of 404.
+    anyCandidate = (candidateCount > 0);
     for (size_t i = 0; i < candidateCount; ++i)
     {
         const int32_t routeIdx = candidates[i];
@@ -1300,6 +1306,7 @@ RouteResult HttpControllersRouter::route(const HttpRequestImplPtr &req)
     std::smatch result;
     bool radixSelected = false;
     int32_t radixWinnerRoute = -1;
+    bool radixAnyCandidate = false;
     if (auto *staticItem = findStaticCtrl(path))
         routerItemPtr = staticItem;
     if (!routerItemPtr)
@@ -1326,7 +1333,8 @@ RouteResult HttpControllersRouter::route(const HttpRequestImplPtr &req)
         const bool radixOverflow = radixLookup(path,
                                                 req->method(),
                                                 radixWinnerIndex,
-                                                radixWinnerRoute);
+                                                radixWinnerRoute,
+                                                radixAnyCandidate);
         const size_t scanLimit =
             radixOverflow ? ctrlVector_.size() : radixWinnerIndex;
         for (size_t i = 0; i < scanLimit; ++i)
@@ -1354,6 +1362,11 @@ RouteResult HttpControllersRouter::route(const HttpRequestImplPtr &req)
     }
     if (!routerItemPtr) [[unlikely]]
     {
+        // The path structurally matched a radix route template, but that
+        // route carries no handler for this method: 405 is more accurate
+        // than 404 (matches the simple/static map behavior).
+        if (radixAnyCandidate)
+            return {RouteResult::MethodNotAllowed, nullptr};
         return {RouteResult::NotFound, nullptr};
     }
     HttpControllerRouterItem &routerItem = *routerItemPtr;

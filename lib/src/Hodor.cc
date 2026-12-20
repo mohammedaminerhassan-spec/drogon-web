@@ -75,6 +75,9 @@ void Hodor::initAndStart(const JsonValue &config)
     multiThreads_ = config.get("multi_threads", true).asBool();
 
     useRealIpResolver_ = config.get("use_real_ip_resolver", false).asBool();
+    // Prototype only: never sent and never mutated. Each rejection builds a
+    // fresh response from it, because a single shared HttpResponse mutated
+    // by preSending advices would race across event loop threads.
     rejectResponse_ = HttpResponse::newHttpResponse();
     rejectResponse_->setStatusCode(k429TooManyRequests);
     rejectResponse_->setBody(
@@ -268,7 +271,14 @@ void Hodor::onHttpRequest(const drogon::HttpRequestPtr &req,
             }
             else
             {
-                adviceCallback(rejectResponse_);
+                // Fresh response per rejection: the prototype is read-only
+                // and must never be shared into the send pipeline, where
+                // advices could mutate it concurrently on other threads.
+                auto resp = HttpResponse::newHttpResponse();
+                resp->setStatusCode(k429TooManyRequests);
+                resp->setBody(std::string(rejectResponse_->getBody()));
+                resp->setCloseConnection(true);
+                adviceCallback(std::move(resp));
             }
             return;
         }

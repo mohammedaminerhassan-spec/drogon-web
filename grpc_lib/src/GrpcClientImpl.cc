@@ -847,7 +847,15 @@ void GrpcServerStreamCallState::finishLocally(GrpcException &&error)
 
 bool GrpcServerStreamCallState::start(std::string requestBytes)
 {
-    requestBuffer_ = byteBufferFromBytes(requestBytes);
+    // Own the request payload in a member: requestBuffer_ below is a view
+    // into it, and the request is written asynchronously after start()
+    // returns (on the kStart completion on the poll thread), so the bytes
+    // must outlive this stack frame. Mirrors GrpcUnaryCallState::start.
+    requestBytes_ = std::move(requestBytes);
+    ::grpc::Slice requestSlice(requestBytes_.data(),
+                               requestBytes_.size(),
+                               ::grpc::Slice::STATIC_SLICE);
+    requestBuffer_ = ::grpc::ByteBuffer(&requestSlice, 1);
     context_ = makeGrpcClientContext(options_, defaultTimeout_);
     ::grpc::GenericStub stub(channel_);
     stream_ = stub.PrepareCall(context_.get(),
@@ -1110,9 +1118,9 @@ void GrpcClientStreamCallState::drive()
     {
         return;
     }
-    std::string nextBytes;
     bool doWrite = false;
     bool doWritesDone = false;
+    ::grpc::ByteBuffer writeBuffer;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!started_ || writeOutstanding_ || finishIssued_ ||
@@ -1123,9 +1131,15 @@ void GrpcClientStreamCallState::drive()
         if (!pendingWrites_.empty())
         {
             pendingWriteBytes_ -= pendingWrites_.front().size();
-            nextBytes = std::move(pendingWrites_.front());
+            // Keep the payload alive in a member until the write completes:
+            // writeBuffer below is a view into writeBytesOutstanding_, and
+            // grpc references it until the kWrite completion. The next drive()
+            // only overwrites it after this write's completion cleared
+            // writeOutstanding_, so the view never dangles.
+            writeBytesOutstanding_ = std::move(pendingWrites_.front());
             pendingWrites_.pop_front();
             writeOutstanding_ = true;
+            writeBuffer = byteBufferFromBytes(writeBytesOutstanding_);
             doWrite = true;
         }
         else if (writesDoneRequested_ && !writesDoneIssued_)
@@ -1141,7 +1155,7 @@ void GrpcClientStreamCallState::drive()
     }
     if (doWrite)
     {
-        stream_->Write(byteBufferFromBytes(nextBytes),
+        stream_->Write(writeBuffer,
                        makeGrpcOpTag(GrpcOpKind::kWrite, shared_from_this()));
     }
     else if (doWritesDone)
@@ -1409,9 +1423,9 @@ void GrpcBidiStreamCallState::driveWrite()
     {
         return;
     }
-    std::string nextBytes;
     bool doWrite = false;
     bool doWritesDone = false;
+    ::grpc::ByteBuffer writeBuffer;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!started_ || writeOutstanding_ || finishIssued_ ||
@@ -1423,9 +1437,15 @@ void GrpcBidiStreamCallState::driveWrite()
         if (!pendingWrites_.empty())
         {
             pendingWriteBytes_ -= pendingWrites_.front().size();
-            nextBytes = std::move(pendingWrites_.front());
+            // Keep the payload alive in a member until the write completes:
+            // writeBuffer below is a view into writeBytesOutstanding_, and
+            // grpc references it until the kWrite completion. The next
+            // driveWrite() only overwrites it after this write's completion
+            // cleared writeOutstanding_, so the view never dangles.
+            writeBytesOutstanding_ = std::move(pendingWrites_.front());
             pendingWrites_.pop_front();
             writeOutstanding_ = true;
+            writeBuffer = byteBufferFromBytes(writeBytesOutstanding_);
             doWrite = true;
         }
         else if (writesDoneRequested_ && !writesDoneIssued_)
@@ -1441,7 +1461,7 @@ void GrpcBidiStreamCallState::driveWrite()
     }
     if (doWrite)
     {
-        stream_->Write(byteBufferFromBytes(nextBytes),
+        stream_->Write(writeBuffer,
                        makeGrpcOpTag(GrpcOpKind::kWrite, shared_from_this()));
     }
     else if (doWritesDone)

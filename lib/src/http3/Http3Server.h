@@ -18,6 +18,18 @@
 
 namespace drogon
 {
+/// \note HTTP/3 support is experimental and is NOT wired into
+/// HttpAppFramework/ListenerManager: `app().listen(...)` never creates an
+/// Http3Server. Applications must instantiate and start() this class
+/// manually on an event loop (Linux only; requires DROGON_USE_HTTP3=ON at
+/// configure time plus ngtcp2/nghttp3/GnuTLS). Framework-level integration
+/// (Alt-Svc emission on the HTTP/1.1 listener, shared listener config,
+/// zero-RTT) is roadmap work.
+///
+/// \note Threading: start()/stop() and all connection state are
+/// loop-affine. Call stop() on the same event loop that owns the server;
+/// destroying a started server off its loop thread cannot run the
+/// loop-affine teardown safely.
 class Http3Server : public ultrantor::NonCopyable
 {
   public:

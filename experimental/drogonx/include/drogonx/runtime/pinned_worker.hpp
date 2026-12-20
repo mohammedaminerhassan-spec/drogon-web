@@ -39,6 +39,10 @@ class PinnedWorker final
     PinnedWorker(PinnedWorker &&) = delete;
     PinnedWorker &operator=(PinnedWorker &&) = delete;
 
+    // Single-producer contract: one thread submits at a time. The worker
+    // drains the queue after leaving its wait loop (see run()), so tasks
+    // accepted before stopping_ is observed are executed before exit; a
+    // submit() racing stop() itself is outside this contract.
     [[nodiscard]] bool submit(Task task) noexcept
     {
         if (task.function == nullptr || stopping_.load(std::memory_order_acquire))

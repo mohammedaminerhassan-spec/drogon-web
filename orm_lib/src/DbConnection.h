@@ -177,6 +177,12 @@ class DbConnection : public ultrantor::NonCopyable
 
     virtual void disconnect() = 0;
 
+    // Called when the connection is about to be returned to the ready pool
+    // (DbClientImpl::handleNewTask). Drivers may use it to restore
+    // per-connection state (e.g. ODBC autocommit) before the connection
+    // serves another borrower. Must not throw.
+    virtual void onConnectionReleased() {}
+
     bool isWorking() const
     {
         return isWorking_;

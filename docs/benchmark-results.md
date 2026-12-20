@@ -499,7 +499,7 @@ experimental tree at this tip.
 | # | Suite | Covers |
 |---|---|---|
 | 1 | phase3_tests | Full framework: JSON, HTTP, WS, ORM, security hardening, integration |
-| 2 | phase_b42_m1_tests | Trantor loop: bounded MPMC ring, fairness budget, timer slab, affinity, fork safety |
+| 2 | phase_b42_m1_tests | Ultrantor loop: bounded MPMC ring, fairness budget, timer slab, affinity, fork safety |
 | 3 | phase_b42_m2_tests | Buffers: slab nodes, zerocopy serialization, io_uring dup guard, sendfile offsets, SPEC-C sendv, SPEC-D pendingBytes |
 | 4 | phase_b42_m3_tests | HTTP server: header arena views, binder `from_chars`, router prefix skip, stack slices, static known-size |
 | 5 | phase_b42_m4_tests | HttpClient: deadline heap, stream deadlines, redirects, SSL cache behavior, cookie/DNS bounds, H3 cache |
@@ -618,12 +618,13 @@ warnings in the Release job). One ASan m4 first-request flake
 # Full benchmark on GitHub Actions: push a commit whose subject starts
 # with [full-benchmark] and that touches a path-filtered file.
 # Locally (any Linux box):
-./drogon_bench-linux-x64 server --threads 4 &
-./drogon_bench-linux-x64 client --loops 4 --url http://127.0.0.1:8912/json
+./drogon_bench-linux-x64 server --threads=4 &
+./drogon_bench-linux-x64 client --host=127.0.0.1 --port=8912 --path=/json --loops=4
 ```
 
-See `benchmarks/README.md` for all modes (client, wsclient, db, redis)
-and the nginx comparison recipe.
+See `benchmarks/README.md` for all modes (server, ultrantor_server,
+client, ultrantor_client, wsclient, db, redis) and the nginx comparison
+recipe.
 
 ## Remaining known limits (documented, not hidden)
 

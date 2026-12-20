@@ -34,22 +34,37 @@ constexpr std::array<std::uint32_t, 8> kIv = {
 constexpr std::array<std::size_t, 16> kMsgPermutation = {
     2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8};
 
-inline std::uint32_t load32Le(const std::uint8_t *p) noexcept
+// Byte-swap only on big-endian hosts. The guard must test that
+// __BYTE_ORDER__ is *defined* first: on MSVC neither it nor
+// __ORDER_BIG_ENDIAN__ exists, and a bare
+// `#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__` evaluates as 0 == 0 ->
+// true, which would swap words on little-endian MSVC and produce
+// non-spec digests. The portable fallback avoids __builtin_bswap32,
+// which is not available on MSVC.
+inline std::uint32_t bswap32IfBigEndian(std::uint32_t v) noexcept
 {
-    std::uint32_t v = 0;
-    std::memcpy(&v, p, 4);
-#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+#if defined(__GNUC__) || defined(__clang__)
     v = __builtin_bswap32(v);
+#else
+    v = ((v & 0xFF000000U) >> 24) | ((v & 0x00FF0000) >> 8) |
+        ((v & 0x0000FF00) << 8) | ((v & 0x000000FF) << 24);
+#endif
 #endif
     return v;
 }
 
+inline std::uint32_t load32Le(const std::uint8_t *p) noexcept
+{
+    std::uint32_t v = 0;
+    std::memcpy(&v, p, 4);
+    return bswap32IfBigEndian(v);
+}
+
 inline void store32Le(std::uint8_t *p, std::uint32_t v) noexcept
 {
-#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-    v = __builtin_bswap32(v);
-#endif
-    std::memcpy(p, &v, 4);
+    const std::uint32_t swapped = bswap32IfBigEndian(v);
+    std::memcpy(p, &swapped, 4);
 }
 
 inline std::uint32_t rotr32(std::uint32_t x, unsigned n) noexcept

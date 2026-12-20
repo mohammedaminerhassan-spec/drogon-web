@@ -23,6 +23,62 @@ bool isPlaceholderWordChar(char c)
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
            (c >= '0' && c <= '9') || c == '_';
 }
+
+// Scans a '...' or "..." region starting at `start` (the opening quote);
+// returns the index just past the closing quote. Doubled quotes ('' / "")
+// are treated as escapes; an unterminated region runs to the end.
+size_t scanSqlQuotedRegion(std::string_view sql, size_t start, char quote)
+{
+    const size_t n = sql.size();
+    size_t i = start + 1;
+    while (i < n)
+    {
+        if (sql[i] == quote)
+        {
+            if (i + 1 < n && sql[i + 1] == quote)
+            {
+                i += 2;
+                continue;
+            }
+            return i + 1;
+        }
+        ++i;
+    }
+    return n;
+}
+
+// Scans a $tag$...$tag$ region starting at `start`; returns the index just
+// past the closing tag, or `start` when `start` does not open a dollar
+// quote (e.g. a $1 placeholder). Tags must start with a letter or underscore
+// per the PostgreSQL lexer; $$ (empty tag) is allowed.
+size_t scanDollarQuotedRegion(std::string_view sql, size_t start)
+{
+    const size_t n = sql.size();
+    size_t j = start + 1;
+    if (j < n && sql[j] != '$')
+    {
+        if (!((sql[j] >= 'a' && sql[j] <= 'z') ||
+              (sql[j] >= 'A' && sql[j] <= 'Z') || sql[j] == '_'))
+        {
+            return start;
+        }
+        while (j < n && isPlaceholderWordChar(sql[j]))
+        {
+            ++j;
+        }
+    }
+    if (j >= n || sql[j] != '$')
+    {
+        return start;
+    }
+    const std::string_view delimiter = sql.substr(start, j - start + 1);
+    const size_t close = sql.find(delimiter, j + 1);
+    if (close == std::string_view::npos)
+    {
+        return n;
+    }
+    return close + delimiter.size();
+}
 }
 
 void SqlBinder::exec()
@@ -396,6 +452,45 @@ SqlBinder &SqlBinder::operator<<(DefaultValue dv)
         while (i < n)
         {
             const char c = sqlView[i];
+            // Copy comments, quoted identifiers, string literals and
+            // dollar-quoted strings verbatim: a "$N" inside any of them is
+            // not a parameter placeholder and must not be rewritten.
+            if (c == '-' && i + 1 < n && sqlView[i + 1] == '-')
+            {
+                const size_t end = sqlView.find('\n', i);
+                const size_t stop =
+                    end == std::string_view::npos ? n : end + 1;
+                rewritten.append(sqlView.data() + i, stop - i);
+                i = stop;
+                continue;
+            }
+            if (c == '/' && i + 1 < n && sqlView[i + 1] == '*')
+            {
+                const size_t end = sqlView.find("*/", i + 2);
+                const size_t stop =
+                    end == std::string_view::npos ? n : end + 2;
+                rewritten.append(sqlView.data() + i, stop - i);
+                i = stop;
+                continue;
+            }
+            if (c == '"' || c == '\'')
+            {
+                const size_t stop = scanSqlQuotedRegion(sqlView, i, c);
+                rewritten.append(sqlView.data() + i, stop - i);
+                i = stop;
+                continue;
+            }
+            if (c == '$')
+            {
+                const size_t stop = scanDollarQuotedRegion(sqlView, i);
+                if (stop > i)
+                {
+                    rewritten.append(sqlView.data() + i, stop - i);
+                    i = stop;
+                    continue;
+                }
+                // Not a dollar quote; fall through to placeholder handling.
+            }
             if (c == '$' && i + 1 < n && sqlView[i + 1] >= '0' &&
                 sqlView[i + 1] <= '9')
             {

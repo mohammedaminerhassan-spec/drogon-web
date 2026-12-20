@@ -42,8 +42,16 @@ class OpenApiGenerator
     {
         return routes_.size();
     }
-    static JsonValue schemaFromRule(const SchemaValidator::Rule &rule)
+    // `depth` guards against cyclic or pathologically deep Rule graphs
+    // (e.g., rule->items pointing back at the rule, or a field cycle):
+    // without the limit the recursion would run until the stack overflows.
+    // Beyond kMaxSchemaDepth, nested items/properties are omitted, which
+    // yields a truncated-but-valid schema and breaks the cycle. Additive
+    // defaulted parameter; existing single-argument calls are unaffected.
+    static JsonValue schemaFromRule(const SchemaValidator::Rule &rule,
+                                    int depth = 0)
     {
+        constexpr int kMaxSchemaDepth = 32;
         JsonValue schema(JsonValue::Type::Object);
         const char *typeName = nullptr;
         switch (rule.type)
@@ -96,15 +104,18 @@ class OpenApiGenerator
                 values.append(value);
             schema["enum"] = std::move(values);
         }
-        if (rule.type == SchemaValidator::Type::Array && rule.items)
-            schema["items"] = schemaFromRule(*rule.items);
-        if (rule.type == SchemaValidator::Type::Object)
+        if (rule.type == SchemaValidator::Type::Array && rule.items &&
+            depth < kMaxSchemaDepth)
+            schema["items"] = schemaFromRule(*rule.items, depth + 1);
+        if (rule.type == SchemaValidator::Type::Object &&
+            depth < kMaxSchemaDepth)
         {
             JsonValue properties(JsonValue::Type::Object);
             JsonValue required(JsonValue::Type::Array);
             for (const auto &field : rule.fields)
             {
-                properties[field.first] = schemaFromRule(field.second);
+                properties[field.first] =
+                    schemaFromRule(field.second, depth + 1);
                 if (field.second.required)
                     required.append(JsonValue(field.first));
             }

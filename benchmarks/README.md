@@ -1,6 +1,8 @@
 # drogon_bench
 
-Reproducible benchmark driver for drogon-web. One binary, five modes.
+Reproducible benchmark driver for drogon-web. One binary, seven modes:
+the five drogon targets (`server`, `client`, `wsclient`, `db`, `redis`)
+plus the dedicated `ultrantor_server`/`ultrantor_client` pair.
 Every mode prints `key=value` summary lines (throughput, latency
 percentiles for network modes, peak RSS and CPU seconds on Linux) so
 runs can be captured, diffed and published with the exact command used.
@@ -38,6 +40,12 @@ Terminal 2:
 Vary one dimension at a time: `--concurrency` (in-flight window),
 `--path=/` (smallest response), `--path=/big --body-size=0` with
 `--path=/big?bytes=65536`, and `--threads` on the server.
+
+The `ultrantor_server` and `ultrantor_client` modes accept the same
+`--host/--port/--path/--method/--body-size/--requests/--concurrency/
+--loops/--timeout/--warmup/--threads` flags and drive the pure-ultrantor
+HTTP server/client exercised by the TechEmpower-style CI jobs and the
+FULL benchmark run.
 
 ## HTTP client throughput
 

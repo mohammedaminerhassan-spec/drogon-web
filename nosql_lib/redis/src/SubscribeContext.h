@@ -97,7 +97,10 @@ class SubscribeContext
     std::string unsubscribeCommand_;
     std::mutex mutex_;
     std::list<RedisMessageCallback> messageCallbacks_;
-    bool disabled_{false};
+    // alive() reads this without holding mutex_ (called from the I/O loop
+    // thread), while disable() writes it under mutex_ — it must be atomic to
+    // avoid a data race.
+    std::atomic<bool> disabled_{false};
     std::atomic<bool> subscribeSent_{false};
     std::atomic<bool> subscribed_{false};
 };

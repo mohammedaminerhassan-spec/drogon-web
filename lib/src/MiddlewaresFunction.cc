@@ -18,6 +18,12 @@ struct FilterChainContext
 {
     std::atomic<bool> answered{false};
     std::function<void(const HttpResponsePtr &)> callback;
+    // Heap-owned chain state: a filter (notably HttpCoroFilter) may invoke
+    // the chain callback long after doFilterChains() has returned, so no
+    // stack-local or by-reference state may be captured by the continuation.
+    std::shared_ptr<const std::vector<std::shared_ptr<HttpFilterBase>>> filters;
+    std::shared_ptr<std::atomic<bool>> handedOff{
+        std::make_shared<std::atomic<bool>>(false)};
 };
 
 struct MiddlewareGate
@@ -41,16 +47,14 @@ void failMiddlewareWithException(const std::shared_ptr<MiddlewareGate> &gate,
 }
 }
 
-static void doFilterChains(
-    const std::vector<std::shared_ptr<HttpFilterBase>> &filters,
-    size_t index,
-    const HttpRequestImplPtr &req,
-    std::shared_ptr<FilterChainContext> &&context)
+static void doFilterChains(size_t index,
+                           const HttpRequestImplPtr &req,
+                           std::shared_ptr<FilterChainContext> context)
 {
+    const auto &filters = *context->filters;
     if (index < filters.size())
     {
         auto &filter = filters[index];
-        bool handedOff = false;
         try
         {
             filter->doFilter(
@@ -59,39 +63,34 @@ static void doFilterChains(
                     if (!context->answered.exchange(true))
                         context->callback(resp);
                 },
-                [index, req, context, &filters, &handedOff]() mutable {
+                // The continuation captures only heap-owned state: filters
+                // using coroutines or async I/O may call it after this stack
+                // frame is gone.
+                [index, req, context]() mutable {
                     if (context->answered.load())
                         return;
-                    handedOff = true;
+                    context->handedOff->store(true, std::memory_order_relaxed);
                     auto ioLoop = req->getLoop();
                     if (ioLoop && !ioLoop->isInLoopThread())
                     {
-                        auto filtersCopy =
-                            std::make_shared<const std::vector<
-                                std::shared_ptr<HttpFilterBase>>>(filters);
                         ioLoop->queueInLoop(
-                            [filtersCopy,
-                             index,
-                             req,
-                             context = std::move(context)]() mutable {
-                                doFilterChains(*filtersCopy,
-                                               index + 1,
+                            [index, req, context = std::move(context)]()
+                            mutable {
+                                doFilterChains(index + 1,
                                                req,
                                                std::move(context));
                             });
                     }
                     else
                     {
-                        doFilterChains(filters,
-                                       index + 1,
-                                       req,
-                                       std::move(context));
+                        doFilterChains(index + 1, req, std::move(context));
                     }
                 });
         }
         catch (const std::exception &e)
         {
-            if (!context->answered.exchange(true) && !handedOff)
+            if (!context->answered.exchange(true) &&
+                !context->handedOff->load(std::memory_order_relaxed))
             {
                 internal::handleException(
                     e,
@@ -103,7 +102,8 @@ static void doFilterChains(
         }
         catch (...)
         {
-            if (!context->answered.exchange(true) && !handedOff)
+            if (!context->answered.exchange(true) &&
+                !context->handedOff->load(std::memory_order_relaxed))
             {
                 internal::handleException(
                     std::runtime_error(
@@ -127,7 +127,9 @@ void doFilters(const std::vector<std::shared_ptr<HttpFilterBase>> &filters,
 {
     auto context = std::make_shared<FilterChainContext>();
     context->callback = std::move(callback);
-    doFilterChains(filters, 0, req, std::move(context));
+    context->filters = std::make_shared<const std::vector<
+        std::shared_ptr<HttpFilterBase>>>(filters);
+    doFilterChains(0, req, std::move(context));
 }
 
 static void passMiddlewareChains(

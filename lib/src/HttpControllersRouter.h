@@ -66,7 +66,8 @@ class HttpControllersRouter : public ultrantor::NonCopyable
     bool radixLookup(std::string_view path,
                      HttpMethod method,
                      size_t &winnerCtrlIndex,
-                     int32_t &winnerRouteIndex);
+                     int32_t &winnerRouteIndex,
+                     bool &anyCandidate);
 
     struct SimpleControllerRouterItem
     {

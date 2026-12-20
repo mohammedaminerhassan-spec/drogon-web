@@ -62,6 +62,19 @@ std::string trimTrailingSlash(std::string path)
     return path;
 }
 
+// True when `path` is the base path itself or lies under it as a
+// path segment. A raw string-prefix match would also capture sibling
+// paths such as "/__devtoolsX" for base "/__devtools", exempting
+// them from instrumentation.
+bool isDevToolsPath(const std::string &path, const std::string &basePath)
+{
+    if (path.size() < basePath.size())
+        return false;
+    if (path.compare(0, basePath.size(), basePath) != 0)
+        return false;
+    return path.size() == basePath.size() || path[basePath.size()] == '/';
+}
+
 std::string truncateBytes(std::string text, size_t limit)
 {
     if (text.size() > limit)
@@ -470,7 +483,7 @@ void DevTools::onPreRouting(const HttpRequestPtr &req)
 {
     if (!req)
         return;
-    if (req->getPath().compare(0, basePath_.size(), basePath_) == 0)
+    if (isDevToolsPath(req->getPath(), basePath_))
         return;
     req->attributes()->insert(
         kStartKey,
@@ -486,7 +499,7 @@ void DevTools::onPostHandling(const HttpRequestPtr &req,
 {
     if (!req)
         return;
-    if (req->getPath().compare(0, basePath_.size(), basePath_) == 0)
+    if (isDevToolsPath(req->getPath(), basePath_))
         return;
     recordObserved(req);
     requestCount_.fetch_add(1, std::memory_order_relaxed);

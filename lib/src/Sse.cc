@@ -37,6 +37,17 @@ void appendFieldLine(std::string &out,
     out.append("\r\n");
 }
 
+// Caps on the event tail retained by the vector-feed overload so the views
+// handed to the caller stay valid for a while without allowing
+// remote-content-driven memory growth (count- and byte-capped).
+constexpr std::size_t kMaxRetainedSseEvents = 1024;
+constexpr std::size_t kMaxRetainedSseEventBytes = 4 * 1024 * 1024;
+
+// Hard ceiling on SseEmitter's internal buffer for the highWaterMark == 0
+// ("unbounded") semantics, so a persistently failing sink cannot grow the
+// buffer without limit.
+constexpr std::size_t kSseHardBufferCap = 16 * 1024 * 1024;
+
 bool parseRetryValue(std::string_view value, int64_t &out)
 {
     if (value.empty())
@@ -82,8 +93,21 @@ void SseParser::setLastEventId(std::string_view id)
 void SseParser::feed(std::string_view chunk,
                      std::vector<SseEventView> &eventsOut)
 {
-    while (completed_.size() > 1024)
+    // Trim the retained tail BEFORE feeding so events emitted by this call
+    // are never invalidated underneath eventsOut; cap by count and bytes.
+    std::size_t retainedBytes = 0;
+    for (const auto &event : completed_)
+        retainedBytes +=
+            event.event.size() + event.id.size() + event.data.size();
+    while (!completed_.empty() &&
+           (completed_.size() > kMaxRetainedSseEvents ||
+            retainedBytes > kMaxRetainedSseEventBytes))
+    {
+        const auto &front = completed_.front();
+        retainedBytes -=
+            front.event.size() + front.id.size() + front.data.size();
         completed_.pop_front();
+    }
     feedInternal(
         chunk, [this, &eventsOut](const SseEventView &event) {
             completed_.push_back(SseEvent{std::string(event.event),
@@ -439,6 +463,10 @@ bool SseEmitter::writeFrame(std::string frame)
             return true;
         if (highWaterMark != 0 && frame.size() > highWaterMark)
             return false;
+        // Hard safety cap for the highWaterMark == 0 ("unbounded") mode so a
+        // persistently failing sink cannot grow the buffer without limit.
+        if (highWaterMark == 0 && frame.size() > kSseHardBufferCap)
+            return false;
         buffer_.append(frame);
         return false;
     }
@@ -446,6 +474,10 @@ bool SseEmitter::writeFrame(std::string frame)
         saturatedAdd(saturatedAdd(underlying,
                                   buffer_.size() - bufferOffset_),
                      frame.size()) > highWaterMark)
+        return false;
+    if (highWaterMark == 0 &&
+        saturatedAdd(buffer_.size() - bufferOffset_, frame.size()) >
+            kSseHardBufferCap)
         return false;
     buffer_.append(frame);
     return flushLocked();

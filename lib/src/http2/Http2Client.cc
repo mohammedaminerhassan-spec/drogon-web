@@ -26,6 +26,15 @@
 
 namespace drogon
 {
+
+namespace
+{
+// Cap on informational (1xx) header blocks per stream: each block resets the
+// header counters, so without a cap a malicious server could keep a request
+// alive indefinitely by streaming 1xx blocks.
+constexpr size_t kMaxInterimHeaderBlocks = 8;
+}  // namespace
+
 struct Http2RequestHolder
 {
     HttpRequestPtr req;
@@ -55,6 +64,7 @@ struct Http2ClientStreamState
     size_t trailerCount{0};
     size_t trailerBytes{0};
     size_t streamedBytes{0};
+    size_t interimBlockCount{0};
     size_t windowPending{0};
     std::string body;
     ultrantor::TimerId timerId{ultrantor::InvalidTimerId};
@@ -281,6 +291,35 @@ struct Http2ClientSession::Impl
         completeStream(state, result, nullptr);
         requestFlush();
         return true;
+    }
+
+    // Terminates every in-flight stream and notifies the client callbacks.
+    // Used on fatal session errors: waiting for the TCP close callback to
+    // arrive can stall requests indefinitely (e.g. black-holing peer), and
+    // the per-stream timers must not be the only safety net.
+    void failStreamsAndNotify(ReqResult result)
+    {
+        std::vector<std::shared_ptr<Http2ClientStreamState>> states;
+        states.reserve(streams.size());
+        for (auto &kv : streams)
+            states.push_back(kv.second);
+        streams.clear();
+        for (auto &state : states)
+        {
+            disarmTimer(state);
+            if (state->completed)
+                continue;
+            state->completed = true;
+            auto onComplete = clientCallbacks.onComplete;
+            if (onComplete)
+            {
+                onComplete(state->streamId,
+                           result,
+                           nullptr,
+                           state->responseStarted,
+                           state->streamedBytes);
+            }
+        }
     }
 
     void onStreamTimeout(int32_t streamId, uint64_t generation)
@@ -848,6 +887,12 @@ int http2ClientOnFrameRecv(nghttp2_session *session,
             state->responseStarted = true;
         }
         const bool wasInterim = state->blockDiscarding;
+        if (wasInterim &&
+            ++state->interimBlockCount > kMaxInterimHeaderBlocks)
+        {
+            impl->failBadResponse(state);
+            return 0;
+        }
         state->blockFinalStatus = false;
         state->blockDiscarding = false;
         state->ambiguousBlock = false;
@@ -1116,10 +1161,10 @@ void drogon::Http2ClientSession::onMessage(ultrantor::MsgBuffer *buf)
             LOG_ERROR << "nghttp2_session_mem_recv (client) failed: "
                       << consumed << ", closing HTTP/2 connection";
             impl->closed = true;
-            for (auto &kv : impl->streams)
-            {
-                impl->disarmTimer(kv.second);
-            }
+            // Fail every in-flight stream now instead of waiting for the TCP
+            // close callback (which a black-holing peer can delay
+            // indefinitely); failStreamsAndNotify also disarms the timers.
+            impl->failStreamsAndNotify(ReqResult::NetworkFailure);
             impl->destroySession();
             buf->retrieveAll();
             if (impl->conn && impl->conn->connected())
@@ -1238,7 +1283,8 @@ std::shared_ptr<drogon::Http2ClientSession> drogon::Http2ClientSession::create(
     std::call_once(once, []() {
         LOG_ERROR << "HttpClient http2 enabled but drogon was built "
                      "without libnghttp2 (USE_HTTP2 undefined); HTTP/2 "
-                     "requests fall back to HTTP/1.1";
+                     "connections will fail - rebuild with libnghttp2 or "
+                     "leave setHttp2Enabled(false) to use HTTP/1.1 only";
     });
     return nullptr;
 }

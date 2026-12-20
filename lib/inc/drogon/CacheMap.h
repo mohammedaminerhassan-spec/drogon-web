@@ -29,12 +29,23 @@ class CallbackEntry
 
     ~CallbackEntry()
     {
-        if (cb_)
+        if (cb_ && !disarmed_)
             cb_();
+    }
+
+    // Prevents the callback from firing when this entry is destroyed.
+    // Used by ~CacheMap: firing wheel callbacks during destruction would
+    // re-enter (via the chained time-wheel reinsert lambdas) wheels_ and
+    // bucketMutex_ while they are being torn down. noexcept: only sets a
+    // flag; the stored std::function is destroyed without being invoked.
+    void disarm() noexcept
+    {
+        disarmed_ = true;
     }
 
   private:
     std::function<void()> cb_;
+    bool disarmed_{false};
 };
 
 using CallbackEntryPtr = std::shared_ptr<CallbackEntry>;
@@ -105,10 +116,36 @@ class CacheMap
     {
         std::lock_guard<std::mutex> lock(ctrlBlockPtr_->mtx);
         ctrlBlockPtr_->destructed = true;
+        // Hold mtx_ and bucketMutex_ for the whole teardown so concurrent
+        // insert/find/runAfter cannot interleave with the disarm/clear
+        // below. Lock order ctrlBlockPtr_->mtx -> mtx_ -> bucketMutex_ is
+        // consistent with every acquisition path in this class (tick timer,
+        // onWheelEntryFired, refreshTimeoutLocked); no path takes them in
+        // the reverse order, so this cannot deadlock.
+        std::lock_guard<std::mutex> mapLock(mtx_);
         map_.clear();
         if (!ctrlBlockPtr_->loopEnded)
         {
             loop_->invalidateTimer(timerId_);
+        }
+        std::lock_guard<std::mutex> bucketLock(bucketMutex_);
+        // Disarm every pending entry before clearing. ~CallbackEntry fires
+        // the callback, and the chained time-wheel lambdas would reinsert
+        // into wheels_ during teardown - possibly into an already-destroyed
+        // bucket, or after bucketMutex_ has been destroyed as a member
+        // (UB). Pending tasks are deliberately dropped at destruction.
+        for (auto &wheel : wheels_)
+        {
+            for (auto &bucket : wheel)
+            {
+                for (auto &entryPtr : bucket)
+                {
+                    if (entryPtr)
+                    {
+                        entryPtr->disarm();
+                    }
+                }
+            }
         }
         for (auto iter = wheels_.rbegin(); iter != wheels_.rend(); ++iter)
         {
@@ -342,6 +379,20 @@ class CacheMap
             {
                 entryPtr = std::make_shared<CallbackEntry>(
                     [this, delay, i, t, entryPtr]() {
+                        if (ctrlBlockPtr_->destructed)
+                        {
+                            // Teardown in progress: never resurrect this
+                            // entry into the wheels. ~CacheMap holds
+                            // bucketMutex_ while clearing, so re-locking it
+                            // here would self-deadlock; and the captured
+                            // entry must be disarmed so it is not fired when
+                            // this callback's shared_ptr is released during
+                            // chain unwinding. destructed is read under
+                            // ctrlBlockPtr_->mtx (held by the tick timer or
+                            // by ~CacheMap), so this read is race-free.
+                            entryPtr->disarm();
+                            return;
+                        }
                         if (delay > 0)
                         {
                             std::lock_guard<std::mutex> lock(bucketMutex_);

@@ -1022,70 +1022,24 @@ std::string gzipCompress(const char *data, const size_t ndata)
     return std::string{};
 }
 
+namespace
+{
+// Hard ceiling (in bytes) for the unbounded decompression helpers below: a
+// small compressed payload must not be able to expand into unbounded memory
+// (zip bomb). Callers that need a different limit should call the
+// *Limited() variants directly.
+constexpr std::size_t kDefaultMaxDecompressedBytes = 256ull * 1024 * 1024;
+}  // namespace
+
 std::string gzipDecompress(const char *data, const size_t ndata)
 {
-    if (ndata == 0)
-        return std::string(data, ndata);
-
-    auto full_length = ndata;
-
-    auto decompressed = std::string(full_length * 2, 0);
-    bool done = false;
-
-    z_stream strm = {nullptr,
-                     0,
-                     0,
-                     nullptr,
-                     0,
-                     0,
-                     nullptr,
-                     nullptr,
-                     nullptr,
-                     nullptr,
-                     nullptr,
-                     0,
-                     0,
-                     0};
-    strm.next_in = (Bytef *)data;
-    strm.avail_in = static_cast<uInt>(ndata);
-    strm.total_out = 0;
-    strm.zalloc = Z_NULL;
-    strm.zfree = Z_NULL;
-    if (inflateInit2(&strm, (15 + 32)) != Z_OK)
-    {
-        LOG_ERROR << "inflateInit2 error!";
+    // Route through the bounded implementation with a hard ceiling. The
+    // previous unbounded growth loop had no output limit (and dereferenced a
+    // null pointer when data == nullptr with ndata > 0).
+    std::string out;
+    if (!gzipDecompressLimited(data, ndata, kDefaultMaxDecompressedBytes, out))
         return std::string{};
-    }
-    while (!done)
-    {
-        if (strm.total_out >= decompressed.length())
-        {
-            decompressed.resize(decompressed.length() * 2);
-        }
-        strm.next_out = (Bytef *)decompressed.data() + strm.total_out;
-        strm.avail_out =
-            static_cast<uInt>(decompressed.length() - strm.total_out);
-        int status = inflate(&strm, Z_SYNC_FLUSH);
-        if (status == Z_STREAM_END)
-        {
-            done = true;
-        }
-        else if (status != Z_OK)
-        {
-            break;
-        }
-    }
-    if (inflateEnd(&strm) != Z_OK)
-        return std::string{};
-    if (done)
-    {
-        decompressed.resize(strm.total_out);
-        return decompressed;
-    }
-    else
-    {
-        return std::string{};
-    }
+    return out;
 }
 std::string gzipCompressStreaming(const char *data, const size_t ndata)
 {
@@ -1461,41 +1415,14 @@ std::string brotliCompress(const char *data, const size_t ndata)
 
 std::string brotliDecompress(const char *data, const size_t ndata)
 {
-    if (ndata == 0)
-        return std::string(data, ndata);
-
-    size_t availableIn = ndata;
-    auto nextIn = (const uint8_t *)(data);
-    auto decompressed = std::string(availableIn * 3, 0);
-    size_t availableOut = decompressed.size();
-    auto nextOut = (uint8_t *)(decompressed.data());
-    size_t totalOut{0};
-    bool done = false;
-    auto s = BrotliDecoderCreateInstance(nullptr, nullptr, nullptr);
-    while (!done)
-    {
-        auto result = BrotliDecoderDecompressStream(
-            s, &availableIn, &nextIn, &availableOut, &nextOut, &totalOut);
-        if (result == BROTLI_DECODER_RESULT_SUCCESS)
-        {
-            decompressed.resize(totalOut);
-            done = true;
-        }
-        else if (result == BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT)
-        {
-            assert(totalOut == decompressed.size());
-            decompressed.resize(totalOut * 2);
-            nextOut = (uint8_t *)(decompressed.data() + totalOut);
-            availableOut = totalOut;
-        }
-        else
-        {
-            decompressed.resize(0);
-            done = true;
-        }
-    }
-    BrotliDecoderDestroyInstance(s);
-    return decompressed;
+    // Route through the bounded implementation with a hard ceiling (the
+    // previous loop grew output without limit and used the decoder state
+    // without a null check).
+    std::string out;
+    if (!brotliDecompressLimited(data, ndata, kDefaultMaxDecompressedBytes,
+                                 out))
+        return std::string{};
+    return out;
 }
 
 bool brotliDecompressLimited(const char *data,
@@ -1608,43 +1535,12 @@ std::string zstdCompress(const char *data, const size_t ndata)
 
 std::string zstdDecompress(const char *data, const size_t ndata)
 {
-    if (ndata == 0)
-        return std::string(data, ndata);
-
-    auto stream = ZSTD_createDStream();
-    if (!stream)
-        return std::string();
-    ZSTD_DCtx_setParameter(stream, ZSTD_d_windowLogMax, 23);
-
-    std::string decompressed;
-    std::string buffer(ZSTD_DStreamOutSize(), 0);
-    ZSTD_inBuffer input = {data, ndata, 0};
-    while (true)
-    {
-        ZSTD_outBuffer output = {buffer.data(), buffer.size(), 0};
-        const size_t result = ZSTD_decompressStream(stream, &output, &input);
-        if (ZSTD_isError(result))
-        {
-            decompressed.resize(0);
-            break;
-        }
-        decompressed.append(buffer.data(), output.pos);
-        if (input.pos < input.size)
-        {
-            continue;
-        }
-        if (result == 0)
-        {
-            break;
-        }
-        if (output.pos < output.size)
-        {
-            decompressed.resize(0);
-            break;
-        }
-    }
-    ZSTD_freeDStream(stream);
-    return decompressed;
+    // Route through the bounded implementation with a hard ceiling (the
+    // previous loop appended output without limit).
+    std::string out;
+    if (!zstdDecompressLimited(data, ndata, kDefaultMaxDecompressedBytes, out))
+        return std::string{};
+    return out;
 }
 
 bool zstdDecompressLimited(const char *data,

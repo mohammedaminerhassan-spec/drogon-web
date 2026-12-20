@@ -689,7 +689,16 @@ void Tracing::initAndStart(const JsonValue &config)
 {
     const auto readBool = [&config](const char *key, bool fallback) {
         const JsonValue *value = config.find(key);
-        return value != nullptr ? value->asBool() : fallback;
+        if (value == nullptr)
+            return fallback;
+        if (!value->isBool())
+        {
+            LOG_ERROR << "Tracing: '" << key
+                      << "' must be a boolean; using default "
+                      << (fallback ? "true" : "false");
+            return fallback;
+        }
+        return value->asBool();
     };
     generateRootContext_ = readBool("generate_root_context", true);
     rootSampled_ = readBool("root_sampled", true);

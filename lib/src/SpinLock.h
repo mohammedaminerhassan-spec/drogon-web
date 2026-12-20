@@ -1,4 +1,15 @@
 #pragma once
+// STATUS: currently DEAD CODE - no translation unit in the repository
+// includes or uses SpinLock/SimpleSpinLock (only CMakeLists.txt lists this
+// header as a source). Recommended cleanup: remove this file and its
+// CMakeLists.txt entry centrally (build files are out of scope for this
+// audit's edits). Caveats if it is ever adopted:
+//   - <emmintrin.h>/_mm_pause() are x86/x86-64 only; this will not compile
+//     on ARM without an arch guard + yield() fallback.
+//   - The lock objects are copyable/movable (no = delete), so a copied
+//     guard would double-release the flag.
+//   - Both spin without an exception-safety or priority-inheritance story;
+//     SimpleSpinLock spins with no yield (livelock-prone under contention).
 #include <atomic>
 #include <emmintrin.h>
 #include <thread>

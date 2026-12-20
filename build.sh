@@ -8,7 +8,6 @@ fi
 build_drogon() {
     local mode="${1:-0}"
 
-    rm -f lib/inc/drogon/config.h
     local current_dir="${PWD}"
     local build_dir="./build"
 
@@ -45,9 +44,9 @@ build_drogon() {
     fi
 
     echo "Start building web-drogon (Linux Release) ..."
-    cmake .. "${cmake_gen[@]}" "${cmake_args[@]}"
+    cmake .. ${cmake_gen[@]+"${cmake_gen[@]}"} "${cmake_args[@]}"
 
-    "$make_program" "${make_flags[@]}"
+    "$make_program" ${make_flags[@]+"${make_flags[@]}"}
 
     if [ "${SKIP_INSTALL:-0}" != "1" ]; then
         echo "Installing ..."

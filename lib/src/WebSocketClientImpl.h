@@ -69,6 +69,9 @@ class WebSocketClientImpl
     bool useSSL_{false};
     bool validateCert_{true};
     bool upgraded_{false};
+    // True once serverAddr_ holds a DNS-resolved IP; cleared on reconnect so
+    // the domain is re-resolved (DNS changes take effect on reconnect).
+    bool dnsResolved_{false};
     std::atomic<bool> stop_{false};
     std::atomic<size_t> reconnectAttempt_{0};
     std::atomic<bool> reconnectScheduled_{false};
@@ -91,6 +94,7 @@ class WebSocketClientImpl
     WebSocketConnectionImplPtr websockConnPtr_;
 
     void connectToServerInLoop();
+    void stopInLoop();
     void sendReq(const ultrantor::TcpConnectionPtr &connPtr);
     void onRecvMessage(const ultrantor::TcpConnectionPtr &, ultrantor::MsgBuffer *);
     void onRecvWsMessage(const ultrantor::TcpConnectionPtr &,

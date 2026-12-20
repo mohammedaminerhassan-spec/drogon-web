@@ -1287,7 +1287,10 @@ private:
     void *websocket_context_{nullptr};
 #endif
     int listener_fd_{-1};
-    std::chrono::milliseconds idle_timeout_{0};
+    // 60 s default: idle keep-alive peers must not be able to hold fixed
+    // connection slots forever (slot-exhaustion DoS vector). Explicitly
+    // calling set_idle_timeout(0) still disables the reaper.
+    std::chrono::milliseconds idle_timeout_{60000};
     bool reuse_port_{false};
     net::EpollReactor::Registration listener_registration_{};
     std::atomic<bool> stop_requested_{false};

@@ -138,13 +138,21 @@ std::vector<std::string> extractListKeys(std::string_view xml)
             break;
         const std::string_view block =
             xml.substr(begin + 10, end - (begin + 10));
-        std::string key = S3Client::extractXmlText(block, "Key");
+        // Object keys are XML-escaped (&amp; &lt; ... and numeric
+        // character references); decode them so callers see the real
+        // key names.
+        std::string key =
+            S3Client::xmlUnescape(S3Client::extractXmlText(block, "Key"));
         if (!key.empty())
             keys.push_back(std::move(key));
         pos = end + 11;
     }
     return keys;
 }
+
+// Safety valve for the pagination chain: at the service's default
+// page size this allows up to ~1M keys before giving up.
+constexpr size_t kMaxListPages = 1000;
 
 }
 
@@ -398,22 +406,84 @@ void GcsClient::listObjects(const std::string &bucket,
                             const std::string &prefix,
                             GcsListCallback callback)
 {
+    std::shared_ptr<GcsClient> self;
+    try
+    {
+        self = shared_from_this();
+    }
+    catch (const std::bad_weak_ptr &)
+    {
+        // Not shared_ptr-managed: the pagination chain could not keep
+        // the client alive across pages, so list a single page only.
+        std::vector<std::pair<std::string, std::string>> query;
+        if (!prefix.empty())
+            query.emplace_back("prefix", prefix);
+        sendSigned(
+            Get,
+            bucket,
+            "",
+            std::move(query),
+            {},
+            {},
+            [callback = std::move(callback)](const S3Result &result) mutable {
+                std::vector<std::string> keys;
+                if (result.response)
+                    keys = extractListKeys(result.response->getBody());
+                if (callback)
+                    callback(result, std::move(keys));
+            });
+        return;
+    }
+    auto state = std::make_shared<ListState>();
+    state->bucket = bucket;
+    state->prefix = prefix;
+    state->callback = std::move(callback);
+    listNextPage(self, state);
+}
+
+void GcsClient::listNextPage(const std::shared_ptr<GcsClient> &self,
+                             const std::shared_ptr<ListState> &state)
+{
     std::vector<std::pair<std::string, std::string>> query;
-    if (!prefix.empty())
-        query.emplace_back("prefix", prefix);
+    if (!state->prefix.empty())
+        query.emplace_back("prefix", state->prefix);
+    if (!state->marker.empty())
+        query.emplace_back("marker", state->marker);
     sendSigned(
         Get,
-        bucket,
+        state->bucket,
         "",
-        query,
+        std::move(query),
         {},
         {},
-        [callback = std::move(callback)](const S3Result &result) mutable {
-            std::vector<std::string> keys;
-            if (result.response)
-                keys = extractListKeys(result.response->getBody());
-            if (callback)
-                callback(result, std::move(keys));
+        [self, state](const S3Result &result) mutable {
+            if (!result.ok() || !result.response)
+            {
+                if (state->callback)
+                    state->callback(result, std::move(state->keys));
+                return;
+            }
+            const std::string_view body = result.response->getBody();
+            const std::vector<std::string> pageKeys =
+                extractListKeys(body);
+            for (const std::string &key : pageKeys)
+                state->keys.push_back(key);
+            const std::string nextMarker =
+                S3Client::extractXmlText(body, "NextMarker");
+            const bool truncated =
+                S3Client::extractXmlText(body, "IsTruncated") == "true";
+            if (truncated && !nextMarker.empty() &&
+                nextMarker != state->marker && state->pages < kMaxListPages)
+            {
+                // Guard: a repeated marker means the service is not
+                // advancing; stop instead of looping forever.
+                state->marker = nextMarker;
+                ++state->pages;
+                self->listNextPage(self, state);
+                return;
+            }
+            if (state->callback)
+                state->callback(result, std::move(state->keys));
         });
 }
 

@@ -20,26 +20,24 @@ ConcurrentTaskQueue::ConcurrentTaskQueue(size_t threadNum,
 void ConcurrentTaskQueue::runTaskInQueue(const std::function<void()> &task)
 {
     LOG_TRACE << "copy task into queue";
-    bool wasEmpty;
     {
         std::lock_guard<std::mutex> lock(taskMutex_);
-        wasEmpty = taskQueue_.empty();
         taskQueue_.push(task);
     }
-    if (wasEmpty)
-        taskCond_.notify_one();
+    // Notify on every push: notifying only on the empty->non-empty
+    // transition lets one worker chew through an entire burst while the
+    // remaining workers stay asleep (they are only woken by a transition
+    // that never comes while the queue stays non-empty).
+    taskCond_.notify_one();
 }
 void ConcurrentTaskQueue::runTaskInQueue(std::function<void()> &&task)
 {
     LOG_TRACE << "move task into queue";
-    bool wasEmpty;
     {
         std::lock_guard<std::mutex> lock(taskMutex_);
-        wasEmpty = taskQueue_.empty();
         taskQueue_.push(std::move(task));
     }
-    if (wasEmpty)
-        taskCond_.notify_one();
+    taskCond_.notify_one();
 }
 void ConcurrentTaskQueue::queueFunc(int queueNum)
 {

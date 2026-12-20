@@ -34,9 +34,11 @@ class DROGON_EXPORT Histogram : public Metric
     {
         if (loop == nullptr)
         {
-            loopThreadPtr_ = std::make_unique<ultrantor::EventLoopThread>();
-            loopPtr_ = loopThreadPtr_->getLoop();
-            loopThreadPtr_->run();
+            // Share one process-wide rotation loop instead of spawning a
+            // dedicated EventLoopThread per Histogram: with a Collector,
+            // metrics are created per label-value set, so the old behavior
+            // made the thread count scale with label cardinality.
+            loopPtr_ = sharedRotationLoop();
         }
         else
         {
@@ -79,8 +81,13 @@ class DROGON_EXPORT Histogram : public Metric
     }
 
   private:
+    // Process-wide rotation loop for Histograms constructed without an
+    // explicit loop. Defined in Histogram.cc; process-lifetime (intentionally
+    // not destroyed at static-destruction time, so ~Histogram invalidating a
+    // timer on it after main() stays safe).
+    static ultrantor::EventLoop *sharedRotationLoop();
+
     std::deque<TimeBucket> timeBuckets_;
-    std::unique_ptr<ultrantor::EventLoopThread> loopThreadPtr_;
     ultrantor::EventLoop *loopPtr_{nullptr};
     mutable std::mutex mutex_;
     std::chrono::duration<double> maxAge_;
@@ -96,7 +103,6 @@ class DROGON_EXPORT Histogram : public Metric
         timeBuckets_.emplace_back(std::move(bucket));
         if (timeBuckets_.size() > timeBucketCount_)
         {
-            auto expiredTimeBucket = timeBuckets_.front();
             timeBuckets_.erase(timeBuckets_.begin());
         }
     }

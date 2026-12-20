@@ -28,6 +28,47 @@ bool isSqlWordChar(char c)
            (c >= '0' && c <= '9') || c == '_';
 }
 
+void invokeExceptionCallbackSafely(const ExceptPtrCallback &cb,
+                                   const std::exception_ptr &err)
+{
+    if (!cb)
+    {
+        return;
+    }
+    try
+    {
+        cb(err);
+    }
+    catch (const std::exception &e)
+    {
+        LOG_ERROR << "PG exception callback threw: " << e.what();
+    }
+    catch (...)
+    {
+        LOG_ERROR << "PG exception callback threw an unknown exception";
+    }
+}
+
+void invokeResultCallbackSafely(const QueryCallback &cb, const Result &r)
+{
+    if (!cb)
+    {
+        return;
+    }
+    try
+    {
+        cb(r);
+    }
+    catch (const std::exception &e)
+    {
+        LOG_ERROR << "PG result callback threw: " << e.what();
+    }
+    catch (...)
+    {
+        LOG_ERROR << "PG result callback threw an unknown exception";
+    }
+}
+
 bool checkSql(const std::string_view &sql_)
 {
     if (sql_.length() > 1024)
@@ -201,6 +242,14 @@ void PgConnection::disconnect()
     loop_->runInLoop([thisPtr, &pro]() {
         thisPtr->status_ = ConnectStatus::Bad;
         thisPtr->removeChannel(thisPtr->channel_);
+        if (!thisPtr->batchCommandsForWaitingResults_.empty() ||
+            !thisPtr->batchSqlCommands_.empty() || thisPtr->isWorking_)
+        {
+            // Fail every pending command instead of silently dropping its
+            // callbacks; a blocked execSqlSync caller would hang forever.
+            thisPtr->isWorking_ = false;
+            thisPtr->handleFatalError(true);
+        }
         thisPtr->connectionPtr_.reset();
         pro.set_value(1);
     });
@@ -417,6 +466,11 @@ void PgConnection::onBatchDeadlineFired()
         }
         cancelExecuting = true;
     }
+    // NOTE: PQcancel aborts the entire pipeline, not just the expired
+    // statement: sibling queries batched in the same pipeline fail with an
+    // abort error instead of completing. This is inherent to libpq pipeline
+    // mode; the collateral is reported as a generic Failure while the
+    // expired head command gets a TimeoutError.
     if (cancelExecuting && connectionPtr_ &&
         !batchCommandsForWaitingResults_.empty())
     {
@@ -728,13 +782,17 @@ void PgConnection::handleRead()
             {
                 clearDeadlineState();
             }
-            cmd->callback_(r);
+            invokeResultCallbackSafely(cmd->callback_, r);
             batchCommandsForWaitingResults_.pop_front();
             refreshBatchDeadlineTimer();
             continue;
         }
-        assert(!batchSqlCommands_.empty());
-        assert(!batchSqlCommands_.front()->preparingStatement_.empty());
+        if (batchSqlCommands_.empty())
+        {
+            // Unexpected result with no command waiting (protocol anomaly);
+            // ignore it rather than dereferencing an empty deque.
+            continue;
+        }
         auto &cmd = batchSqlCommands_.front();
         if (!cmd->preparingStatement_.empty())
         {
@@ -792,18 +850,12 @@ void PgConnection::handleFatalError(bool clearAll,
         for (auto &cmd : batchCommandsForWaitingResults_)
         {
             cmd->completed_ = true;
-            if (cmd->exceptionCallback_)
-            {
-                cmd->exceptionCallback_(exceptPtr);
-            }
+            invokeExceptionCallbackSafely(cmd->exceptionCallback_, exceptPtr);
         }
         for (auto &cmd : batchSqlCommands_)
         {
             cmd->completed_ = true;
-            if (cmd->exceptionCallback_)
-            {
-                cmd->exceptionCallback_(exceptPtr);
-            }
+            invokeExceptionCallbackSafely(cmd->exceptionCallback_, exceptPtr);
         }
         batchCommandsForWaitingResults_.clear();
         batchSqlCommands_.clear();
@@ -825,7 +877,8 @@ void PgConnection::handleFatalError(bool clearAll,
                         : (result && !isAbortPipeline
                                ? detail::makePgError(result, cmd->sql_)
                                : exceptPtr);
-                cmd->exceptionCallback_(commandError);
+                invokeExceptionCallbackSafely(cmd->exceptionCallback_,
+                                              commandError);
             }
             if (result && !isAbortPipeline && cmd->preparingStatement_.empty() &&
                 detail::pgResultIsMissingPreparedStatement(result))
@@ -855,7 +908,8 @@ void PgConnection::handleFatalError(bool clearAll,
                         : (result && !isAbortPipeline
                                ? detail::makePgError(result, command->sql_)
                                : exceptPtr);
-                command->exceptionCallback_(commandError);
+                invokeExceptionCallbackSafely(command->exceptionCallback_,
+                                              commandError);
             }
             subBatchQueuedBytes(*batchSqlCommands_.front());
             batchSqlCommands_.front()->completed_ = true;

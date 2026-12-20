@@ -4,6 +4,7 @@
 #include <ultrantor/utils/Logger.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -28,6 +29,11 @@ struct AsyncFile::Impl
     std::queue<std::function<void()>> jobs;
     bool stopping{false};
     std::vector<std::thread> workers;
+    // Hard ceiling for readAll/readRange payloads so a huge or
+    // attacker-influenced size cannot exhaust memory from a worker thread
+    // (bad_alloc escaping the thread entry function would terminate).
+    // Default 1 GiB; adjustable via AsyncFile::setMaxReadBytes.
+    std::atomic<std::size_t> maxReadBytes{1ull << 30};
 
     bool enqueue(std::function<void()> &job)
     {
@@ -54,7 +60,21 @@ struct AsyncFile::Impl
                 job = std::move(jobs.front());
                 jobs.pop();
             }
-            job();
+            // An exception escaping a thread entry function calls
+            // std::terminate; jobs run user callbacks and may throw
+            // (bad_alloc, user code), so contain them here.
+            try
+            {
+                job();
+            }
+            catch (const std::exception &e)
+            {
+                LOG_ERROR << "AsyncFile worker job threw: " << e.what();
+            }
+            catch (...)
+            {
+                LOG_ERROR << "AsyncFile worker job threw an unknown exception";
+            }
         }
     }
     void deliver(std::function<void()> deliver)
@@ -95,6 +115,11 @@ AsyncFile::~AsyncFile()
     }
 }
 
+void AsyncFile::setMaxReadBytes(std::size_t bytes)
+{
+    impl_->maxReadBytes.store(bytes, std::memory_order_relaxed);
+}
+
 void AsyncFile::readAll(std::string path, ReadCallback callback)
 {
     auto callbackCopy = callback;
@@ -110,19 +135,45 @@ void AsyncFile::readAll(std::string path, ReadCallback callback)
             }
             else
             {
+                const std::size_t maxBytes =
+                    impl_->maxReadBytes.load(std::memory_order_relaxed);
+                bool tooLarge = false;
                 if (std::fseek(fp, 0, SEEK_END) == 0)
                 {
                     const long size = std::ftell(fp);
                     if (size > 0)
-                        data.reserve(static_cast<size_t>(size));
-                    std::rewind(fp);
+                    {
+                        if (static_cast<std::size_t>(size) > maxBytes)
+                            tooLarge = true;
+                        else
+                            data.reserve(static_cast<std::size_t>(size));
+                    }
                 }
-                char buffer[8192];
-                size_t n = 0;
-                while ((n = std::fread(buffer, 1, sizeof(buffer), fp)) > 0)
-                    data.append(buffer, n);
-                if (std::ferror(fp) != 0)
+                if (!tooLarge)
+                {
+                    std::rewind(fp);
+                    char buffer[8192];
+                    size_t n = 0;
+                    while ((n = std::fread(buffer, 1, sizeof(buffer), fp)) > 0)
+                    {
+                        // The file may have grown since the size probe.
+                        if (data.size() + n > maxBytes)
+                        {
+                            tooLarge = true;
+                            break;
+                        }
+                        data.append(buffer, n);
+                    }
+                }
+                if (tooLarge)
+                {
+                    error = "file exceeds the max read limit of " +
+                            std::to_string(maxBytes) + " bytes: " + path;
+                }
+                else if (std::ferror(fp) != 0)
+                {
                     error = "read failed: " + path;
+                }
                 std::fclose(fp);
             }
             impl_->deliver(
@@ -152,10 +203,19 @@ void AsyncFile::readRange(std::string path,
          callback = std::move(callback)]() mutable {
         std::string data;
         std::string error;
+        const std::size_t maxBytes =
+            impl_->maxReadBytes.load(std::memory_order_relaxed);
         std::ifstream in(path, std::ios::binary);
         if (!in)
         {
             error = "cannot open file: " + path;
+        }
+        else if (length > maxBytes)
+        {
+            // Refuse absurd ranges instead of attempting a huge resize,
+            // which would throw bad_alloc on the worker thread.
+            error = "range length exceeds the max read limit of " +
+                    std::to_string(maxBytes) + " bytes";
         }
         else
         {

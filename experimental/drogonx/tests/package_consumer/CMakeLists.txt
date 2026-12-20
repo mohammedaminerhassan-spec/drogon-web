@@ -15,5 +15,8 @@ target_link_libraries(drogonx_package_consumer PRIVATE
     DrogonX::DB
     DrogonX::SQLite
     DrogonX::Postgres
-    DrogonX::Json
-    DrogonX::IoUring)
+    DrogonX::Json)
+# DrogonX::IoUring is only created/exported on Linux installs.
+if(TARGET DrogonX::IoUring)
+    target_link_libraries(drogonx_package_consumer PRIVATE DrogonX::IoUring)
+endif()

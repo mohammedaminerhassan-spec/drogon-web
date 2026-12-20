@@ -296,7 +296,16 @@ set(ultrantor_private_headers
     ${ULTRANTOR_DIR}/ultrantor/net/inner/poller/PollPoller.h
     ${ULTRANTOR_DIR}/ultrantor/net/inner/poller/KqueuePoller.h
 )
-set(ULTRANTOR_SOURCES ${ULTRANTOR_SOURCES} ${ULTRANTOR_DIR}/ultrantor/net/inner/FileBufferNodeUnix.cc)
+if(NOT WIN32)
+    set(ULTRANTOR_SOURCES ${ULTRANTOR_SOURCES} ${ULTRANTOR_DIR}/ultrantor/net/inner/FileBufferNodeUnix.cc)
+else()
+    # FileBufferNodeUnix.cc is POSIX-only (unistd.h/fcntl.h/sendfile). On
+    # Windows the wchar_t newFileBufferNode overload declared in
+    # BufferNode.h still has no definition in-tree, so TcpConnectionImpl's
+    # Windows sendFile() path will not link until a Windows FileBufferNode
+    # (overlapped I/O) is added. Surface that gap loudly at configure time.
+    message(WARNING "WIN32: excluding FileBufferNodeUnix.cc; BufferNode::newFileBufferNode has no Windows definition yet and sendFile() will fail to link")
+endif()
 if(DROGON_USE_IO_URING)
     if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
         message(WARNING "DROGON_USE_IO_URING requires Linux (got ${CMAKE_SYSTEM_NAME}); disabling the io_uring poller")
@@ -1652,13 +1661,45 @@ foreach(_phase_ub_test_source IN LISTS _phase_ub_test_sources)
     set_property(TARGET ${_phase_ub_test_name} PROPERTY CXX_EXTENSIONS OFF)
     drogon_apply_strict_warnings(${_phase_ub_test_name})
     enable_testing()
-    add_test(NAME ${_phase_ub_test_name} COMMAND ${_phase_ub_test_name})
-    set_tests_properties(${_phase_ub_test_name} PROPERTIES TIMEOUT 600)
+    # phase_ub14_grpc/kafka tests compile to no-op stubs unless the feature
+    # deps are present (the USE_GRPC/USE_KAFKA add_definitions above); do not
+    # register them as green-but-empty tests in that case.
+    set(_phase_ub_test_runs TRUE)
+    if(_phase_ub_test_name STREQUAL "phase_ub14_grpc_tests" AND
+       NOT (DROGON_BUILD_GRPC AND GRPCPP_FOUND AND PROTOBUF_FOUND))
+        set(_phase_ub_test_runs FALSE)
+    elseif(_phase_ub_test_name STREQUAL "phase_ub14_kafka_tests" AND
+           NOT (BUILD_KAFKA AND RDKAFKA_FOUND))
+        set(_phase_ub_test_runs FALSE)
+    endif()
+    if(_phase_ub_test_runs)
+        add_test(NAME ${_phase_ub_test_name} COMMAND ${_phase_ub_test_name})
+        set_tests_properties(${_phase_ub_test_name} PROPERTIES TIMEOUT 600)
+    else()
+        message(STATUS "ctest: skipping ${_phase_ub_test_name} (feature deps absent; the binary would run zero assertions)")
+    endif()
 endforeach()
 
 if(DROGON_BUILD_BENCHMARKS AND
    EXISTS ${PROJECT_SOURCE_DIR}/benchmarks/CMakeLists.txt)
     add_subdirectory(benchmarks)
+    # DROGON_PERF_NATIVE/LTO above only cover the library targets
+    # (_drogon_flag_targets); benchmark executables must get the same
+    # codegen or CI comparisons mix native/non-native builds.
+    if(DROGON_PERF_NATIVE AND NOT MSVC)
+        target_compile_options(drogon_bench PRIVATE -march=native -O3)
+        if(TARGET tfb_server)
+            target_compile_options(tfb_server PRIVATE -march=native -O3)
+        endif()
+    endif()
+    if(DROGON_LTO)
+        set_property(TARGET drogon_bench PROPERTY
+                     INTERPROCEDURAL_OPTIMIZATION TRUE)
+        if(TARGET tfb_server)
+            set_property(TARGET tfb_server PROPERTY
+                         INTERPROCEDURAL_OPTIMIZATION TRUE)
+        endif()
+    endif()
 endif()
 
 if(DROGON_BUILD_FUZZ AND
@@ -1675,6 +1716,7 @@ if (COZ_PROFILING)
     find_package(coz-profiler REQUIRED)
     target_compile_definitions(${PROJECT_NAME} PRIVATE COZ_PROFILING=1)
     target_include_directories(${PROJECT_NAME} PUBLIC ${COZ_INCLUDE_DIRS})
+    target_link_libraries(${PROJECT_NAME} PRIVATE coz::coz)
 endif (COZ_PROFILING)
 
 if (BUILD_ORM)

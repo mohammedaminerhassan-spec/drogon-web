@@ -544,7 +544,14 @@ class HttpAppFrameworkImpl final : public HttpAppFramework
     HttpAppFramework &setServerHeaderField(const std::string &server) override
     {
         assert(!running_);
-        assert(server.find("\r\n") == std::string::npos);
+        // Runtime check (not assert): a CR/LF here would be injected into
+        // every response's headers. Reject instead of corrupting output.
+        if (server.find_first_of("\r\n") != std::string::npos)
+        {
+            LOG_ERROR << "Invalid characters (CR/LF) in server header field, "
+                         "ignored";
+            return *this;
+        }
         serverHeader_ = "server: " + server + "\r\n";
         return *this;
     }

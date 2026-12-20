@@ -11,6 +11,14 @@ namespace drogon
 {
 namespace security
 {
+/// Thread-local tenant id context used for multi-tenancy key scoping.
+///
+/// Threading model: all state is thread_local. Code that sets the tenant
+/// (filters, middleware, scopes) must restore or clear it on the *same*
+/// thread; completing such work on a different thread would leave the
+/// tenant id behind in that thread's context. Sample currentGeneration()
+/// together with an id and re-check it with currentId(expectedGeneration)
+/// before acting on a possibly stale value.
 class TenantContext
 {
   public:
@@ -20,22 +28,26 @@ class TenantContext
         bumpGeneration();
     }
 
+    /// Returns the tenant id set on this thread, or an empty view if none
+    /// is set.
     static std::string_view currentId() noexcept
     {
-        return tenantGeneration_ == generation_
-                   ? std::string_view(storage_)
-                   : std::string_view();
+        return std::string_view(storage_);
     }
 
+    /// Monotonic counter bumped by every set/clear/Scope change. Pair it
+    /// with currentId(expectedGeneration) to detect changes since it was
+    /// sampled.
     static uint64_t currentGeneration() noexcept
     {
         return generation_;
     }
 
+    /// Returns the current tenant id only if the context generation has
+    /// not changed since expectedGeneration was sampled; otherwise empty.
     static std::string_view currentId(uint64_t expectedGeneration) noexcept
     {
-        return expectedGeneration == generation_ &&
-                       tenantGeneration_ == generation_
+        return expectedGeneration == generation_
                    ? std::string_view(storage_)
                    : std::string_view();
     }
@@ -138,12 +150,10 @@ class TenantContext
     static void bumpGeneration() noexcept
     {
         ++generation_;
-        tenantGeneration_ = generation_;
     }
 
     inline static thread_local std::string storage_;
     inline static thread_local uint64_t generation_{0};
-    inline static thread_local uint64_t tenantGeneration_{0};
 };
 
 }

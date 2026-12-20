@@ -5,6 +5,7 @@
 #include <drogon/HttpResponse.h>
 #include <drogon/JsonValue.h>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -52,7 +53,14 @@ struct McpServerInfoDef
     std::string name{"drogon-mcp"};
     std::string version{"1.0"};
 };
+/// JSON-RPC/MCP server. registerHttpHandler() captures a weak_ptr to
+/// the server when it is managed by std::shared_ptr, so a destroyed
+/// server answers 503 instead of dereferencing freed memory. A
+/// stack- (or otherwise non-shared) constructed server falls back to
+/// a raw 'this' capture: the application must then keep the server
+/// alive for as long as the route is registered.
 class DROGON_EXPORT McpServer
+    : public std::enable_shared_from_this<McpServer>
 {
   public:
     explicit McpServer(McpServerInfoDef info = {});

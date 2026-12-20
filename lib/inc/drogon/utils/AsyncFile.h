@@ -53,6 +53,12 @@ class DROGON_EXPORT AsyncFile
         return workerCount_;
     }
 
+    // Hard ceiling (in bytes) for readAll/readRange payloads. Reads that
+    // would exceed it fail through the callback's error string instead of
+    // allocating unbounded memory. Default: 1 GiB. Additive API; stored
+    // atomically, safe to call while reads are in flight.
+    void setMaxReadBytes(std::size_t bytes);
+
   private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

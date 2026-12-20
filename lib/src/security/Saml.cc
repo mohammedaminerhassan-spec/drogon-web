@@ -741,6 +741,36 @@ void appendC14nAttributeValue(std::string &out, std::string_view value)
     }
 }
 
+// KNOWN DEVIATION (audit AG6-07): this hand-rolled canonicalizer is NOT
+// spec-exact XML-DSig inclusive C14N
+// (http://www.w3.org/TR/2001/REC-xml-c14n-20010315). Two known
+// differences from standard implementations:
+//
+// 1. Namespace rendering: at the apex we render every in-scope namespace
+//    declaration with a non-empty URI (see the `apex` branch below),
+//    whereas inclusive C14N renders only *visibly utilized* namespace
+//    nodes (those used by element/attribute names within the subtree,
+//    plus declarations inherited from outside the subtree that are used
+//    inside it, hoisted to the apex). Documents carrying unused
+//    declarations (e.g. xmlns:xsi emitted by many IdPs) therefore
+//    canonicalize differently here than in the signer's stack.
+//
+// 2. Line endings: an XML processor normalizes literal CR/CRLF in element
+//    content to LF *before* canonicalization; this parser keeps CR and
+//    appendC14nText re-escapes it as &#xD;.
+//
+// Both deviations fail CLOSED: a mismatch with the signer's digest or
+// signature simply fails verification (legitimate assertions may be
+// rejected), never accepts an attacker-chosen canonical form, because the
+// digest/signature are recomputed over the actual document content and
+// compared against values bound inside the signed SignedInfo.
+//
+// TODO(security): replace with spec-exact C14N (or a vetted library):
+// compute visibly-utilized namespaces per node, render only those at their
+// declaration nodes, hoist inherited-but-used declarations to the apex,
+// and normalize line endings in the parser. Add test vectors cross-checked
+// against a reference C14N implementation and a known-good signed SAML
+// fixture before changing the fail-closed behavior.
 bool canonicalizeNode(const XmlNode &node,
                       const NsContext &parentContext,
                       bool apex,

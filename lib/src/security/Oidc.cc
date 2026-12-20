@@ -593,6 +593,10 @@ JwtVerifyResult validateIdToken(std::string_view idToken,
         effective.allowedAlgorithms = std::move(effectiveAlgorithms);
         if (effective.issuer.empty())
             effective.issuer = discovery.issuer;
+        // OIDC ID tokens must be audience-bound (OpenID Core §3.1.3.7).
+        // Never silently skip the aud check: fail closed instead.
+        if (effective.audience.empty())
+            return failedVerify("audience is not configured");
         JwtVerifyResult verified =
             decodeAndVerify(idToken, resolver, effective);
         if (!verified)
@@ -1448,6 +1452,13 @@ void OidcClient::validateIdTokenAsync(std::string idToken,
 {
     if (!callback)
         return;
+    // The audience binding for ID tokens is this client's client_id; refuse
+    // to validate tokens without it rather than skipping aud checks.
+    if (config_.clientId.empty())
+    {
+        callback(failedVerify("client id is not configured"));
+        return;
+    }
     const auto header = readUnverifiedHeader(idToken);
     if (!header)
     {

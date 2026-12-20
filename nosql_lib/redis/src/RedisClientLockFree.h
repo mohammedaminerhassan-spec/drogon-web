@@ -51,8 +51,13 @@ class RedisClientLockFree final
             << "You can't use the synchronous interface in the fast redis "
                "client, please use the asynchronous version "
                "(newTransactionAsync)";
-        assert(0);
-        return nullptr;
+        // The base contract is noexcept(false): throw rather than returning
+        // nullptr, which in NDEBUG builds (assert compiled out) silently
+        // handed callers a null transaction.
+        throw RedisException(
+            RedisErrorCode::kInternalError,
+            "synchronous newTransaction() is not supported by the fast "
+            "(lock-free) redis client; use newTransactionAsync() instead");
     }
 
     void newTransactionAsync(

@@ -35,29 +35,80 @@ std::string simdErrorString(jsonic::error_code error)
     message.append(text != nullptr ? text : "unknown");
     return message;
 }
+// Detects whether the standard library provides std::from_chars for a
+// floating-point type. The MSVC STL does not, so calling
+// std::from_chars(first, last, doubleValue) there is a compile error; this
+// concept lets parseBigIntToken() fall back to a portable parser instead.
+template <typename T>
+concept CanFromChars = requires(const char *f, const char *l, T &v) {
+    { std::from_chars(f, l, v) };
+};
+
+// Portable fallback for std::from_chars on floating-point types. BigInt
+// tokens are decimal integers (optional leading sign, then digits only), so
+// digit accumulation is sufficient; rounding differences versus from_chars
+// are irrelevant for the already-lossy bigint->double conversion. Overflow
+// saturates to infinity, mirroring the from_chars result_out_of_range path.
+bool parseBigIntTokenPortable(std::string_view token, double &out) noexcept
+{
+    const char *p = token.data();
+    const char *end = p + token.size();
+    bool negative = false;
+    if (p < end && (*p == '-' || *p == '+'))
+    {
+        negative = (*p == '-');
+        ++p;
+    }
+    if (p >= end)
+        return false;
+    double value = 0.0;
+    for (; p < end; ++p)
+    {
+        const char c = *p;
+        if (c < '0' || c > '9')
+            return false;
+        value = value * 10.0 + static_cast<double>(c - '0');
+    }
+    if (!std::isfinite(value))
+    {
+        out = negative ? -std::numeric_limits<double>::infinity()
+                       : std::numeric_limits<double>::infinity();
+        return true;
+    }
+    out = negative ? -value : value;
+    return true;
+}
+
 bool parseBigIntToken(std::string_view token, double &out) noexcept
 {
     if (token.empty())
     {
         return false;
     }
-    const char *first = token.data();
-    const char *last = first + token.size();
-    double value = 0.0;
-    const auto result = std::from_chars(first, last, value);
-    if (result.ec == std::errc::result_out_of_range)
+    if constexpr (CanFromChars<double>)
     {
-        out = token.front() == '-'
-                  ? -std::numeric_limits<double>::infinity()
-                  : std::numeric_limits<double>::infinity();
+        const char *first = token.data();
+        const char *last = first + token.size();
+        double value = 0.0;
+        const auto result = std::from_chars(first, last, value);
+        if (result.ec == std::errc::result_out_of_range)
+        {
+            out = token.front() == '-'
+                      ? -std::numeric_limits<double>::infinity()
+                      : std::numeric_limits<double>::infinity();
+            return true;
+        }
+        if (result.ec != std::errc{} || result.ptr != last)
+        {
+            return false;
+        }
+        out = value;
         return true;
     }
-    if (result.ec != std::errc{} || result.ptr != last)
+    else
     {
-        return false;
+        return parseBigIntTokenPortable(token, out);
     }
-    out = value;
-    return true;
 }
 bool convertElementToOwn(const jsonic::dom::element &element,
                          JsonValue &out,
@@ -1689,6 +1740,22 @@ bool openJsonReader(std::string_view utf8Json,
         jsonic::padded_string(utf8Json.data(), utf8Json.size()),
         bridgeOptions);
     onDemandReaderActive = true;
+    // RAII: if this function exits abnormally (an exception) before the
+    // reader takes ownership, clear the thread-local flag so the thread is
+    // not permanently poisoned ("nested JsonReader is not supported"). On
+    // the success path the guard is disarmed below and the JsonReader
+    // clears the flag on close; the failOpen paths clear it via
+    // closeAndTrim() (the guard then observes it already false), and the
+    // guard also covers an exception thrown inside closeAndTrim().
+    struct OnDemandFlagGuard
+    {
+        bool *flag;
+        ~OnDemandFlagGuard()
+        {
+            if (flag != nullptr && *flag)
+                *flag = false;
+        }
+    } flagGuard{&onDemandReaderActive};
     const auto failOpen = [&]() {
         impl->closeAndTrim();
         return false;
@@ -1758,6 +1825,8 @@ bool openJsonReader(std::string_view utf8Json,
         impl->setCurrent(root, kind, 0);
     }
     reader.impl_ = std::move(impl);
+    // Success: the reader now owns the flag (cleared on close/disarm).
+    flagGuard.flag = nullptr;
     return true;
 }
 

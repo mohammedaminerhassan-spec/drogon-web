@@ -349,6 +349,16 @@ void ErrorInjection::onPreRouting(const HttpRequestPtr &req,
                    chain = std::move(chain)]() mutable {
         if (rule.abortConnection)
         {
+            // ABORT SEMANTICS (deliberate): after forceClose() we call
+            // NEITHER callback NOR chain(). The AOP advice chain keeps
+            // the framework continuation (request + connection reply
+            // callback) alive only inside the callback/chain closures
+            // handed to this advice (see AOPAdvice.cc doAdviceChain);
+            // when `finish` returns those closures are destroyed and
+            // the request is released, so abandoning the chain here
+            // leaks nothing. Do NOT "fix" this by also invoking
+            // callback(): the connection is already closed and the
+            // framework would attempt a send on a dead socket.
             bool closed = false;
             if (auto conn = req->getConnectionPtr().lock())
             {

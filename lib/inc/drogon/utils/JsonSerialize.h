@@ -333,18 +333,28 @@ inline void stripTrailingDecimalZerosInBuffer(char *buffer,
                                               std::size_t &len,
                                               unsigned precision) noexcept
 {
-    std::size_t end = len;
-    while (end > 0 && buffer[end - 1] == '0')
+    // Only strip zeros that appear AFTER a decimal point. The previous
+    // implementation fell through to a bare decrement whenever the dot
+    // guard did not match, which corrupted integer-formatted buffers
+    // (precision == 0 fixed formatting emits no dot): "10" became "1" and
+    // "0" became "" - empty output is invalid JSON. With a dot present,
+    // keep at least one digit after it ("10.00" -> "10.0"), matching the
+    // previous precision > 0 behavior.
+    (void)precision;
+    std::size_t dot = len;
+    for (std::size_t i = 0; i < len; ++i)
     {
-        if (end >= 2 && end - 2 > 0 && buffer[end - 2] == '.')
+        if (buffer[i] == '.')
         {
-            if (precision > 0)
-            {
-                break;
-            }
-            end -= 2;
+            dot = i;
             break;
         }
+    }
+    if (dot == len)
+        return;  // no decimal point: nothing to strip
+    std::size_t end = len;
+    while (end > dot + 1 && buffer[end - 1] == '0')
+    {
         --end;
     }
     len = end;

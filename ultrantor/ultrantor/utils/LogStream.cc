@@ -60,7 +60,6 @@ size_t convertHex(char buf[], uintptr_t value)
 }
 
 template class FixedBuffer<kSmallBuffer>;
-template class FixedBuffer<kLargeBuffer>;
 
 }
 }

@@ -140,6 +140,10 @@ FrameParseStatus WebSocketCodec::parseFrame(MsgBuffer &buf,
             return FrameParseStatus::kIncomplete;
         payloadLen = (static_cast<std::uint64_t>(p[2]) << 8) |
                      static_cast<std::uint64_t>(p[3]);
+        // RFC 6455 5.2: the minimal number of bytes must be used; reject
+        // non-minimal 16-bit encodings to avoid strict-peer differentials.
+        if (payloadLen <= 125)
+            return FrameParseStatus::kError;
         headerLen = 4;
     }
     else if (len7 == 127)
@@ -152,6 +156,8 @@ FrameParseStatus WebSocketCodec::parseFrame(MsgBuffer &buf,
             payloadLen = (payloadLen << 8) | p[2 + i];
         }
         if ((payloadLen & (1ULL << 63)) != 0)
+            return FrameParseStatus::kError;
+        if (payloadLen <= 0xFFFF)
             return FrameParseStatus::kError;
         headerLen = 10;
     }
@@ -234,6 +240,10 @@ FrameParseStatus WebSocketCodec::parseFrame(TemporaryBuffer &input,
             return FrameParseStatus::kIncomplete;
         payloadLen = (static_cast<std::uint64_t>(p[2]) << 8) |
                      static_cast<std::uint64_t>(p[3]);
+        // RFC 6455 5.2: the minimal number of bytes must be used; reject
+        // non-minimal 16-bit encodings to avoid strict-peer differentials.
+        if (payloadLen <= 125)
+            return FrameParseStatus::kError;
         headerLen = 4;
     }
     else if (len7 == 127)
@@ -246,6 +256,8 @@ FrameParseStatus WebSocketCodec::parseFrame(TemporaryBuffer &input,
             payloadLen = (payloadLen << 8) | p[2 + i];
         }
         if ((payloadLen & (1ULL << 63)) != 0)
+            return FrameParseStatus::kError;
+        if (payloadLen <= 0xFFFF)
             return FrameParseStatus::kError;
         headerLen = 10;
     }
@@ -280,8 +292,14 @@ FrameParseStatus WebSocketCodec::parseFrame(TemporaryBuffer &input,
     }
     else
     {
+        // Copy rather than share + unmask in place: applyMask would mutate
+        // memory shared with `input`, which any other holder of a share
+        // over the same accumulation buffer could still observe.
         outFrame.payload =
-            input.share(headerLen, static_cast<std::size_t>(payloadLen));
+            TemporaryBuffer(static_cast<std::size_t>(payloadLen));
+        std::memcpy(outFrame.payload.getWrite(),
+                    input.get() + headerLen,
+                    static_cast<std::size_t>(payloadLen));
         if (masked)
         {
             applyMask(outFrame.payload.getWrite(),
@@ -300,7 +318,10 @@ void WebSocketCodec::encodeFrame(MsgBuffer &outBuf,
                                  std::uint32_t maskKey,
                                  bool forceMask)
 {
-    const bool masked = forceMask || (maskKey != 0);
+    // Masking is controlled solely by forceMask: a legitimate all-zero
+    // mask key must still produce a masked frame when masking is
+    // requested (the key bytes are written regardless of their value).
+    const bool masked = forceMask;
     std::uint8_t header[14];
     std::size_t hlen = 2;
     header[0] = static_cast<std::uint8_t>(

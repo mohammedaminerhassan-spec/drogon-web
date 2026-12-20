@@ -73,6 +73,15 @@ struct EngineOptions
     std::size_t maxPendingSegmentBytes{16ull << 20};
     std::string contentType{"application/octet-stream"};
     std::string defaultChannelName{"default"};
+    /// Upper bound on simultaneously live channels. Channels are
+    /// auto-created on first publish/switch, so an unbounded count
+    /// lets a hostile or buggy ingest stream grow RSS without limit
+    /// (each channel holds a segment ring buffer). When the bound is
+    /// reached, publishing to / switching to a NEW channel fails
+    /// (publishFrameTo returns false, switchSource returns 0,
+    /// registerChannel returns false); existing channels are
+    /// unaffected. 0 means unlimited.
+    std::size_t maxChannels{1024};
 };
 
 struct SubscriberOptions

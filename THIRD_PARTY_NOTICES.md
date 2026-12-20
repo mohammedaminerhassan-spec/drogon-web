@@ -4,7 +4,7 @@ This project (`web-drogon`) is built on permissive open-source foundations and i
 
 ## Bundled / Core Components
 
-1. **Drogon & Trantor**
+1. **Drogon & Ultrantor** (networking vendored under `ultrantor/`)
    - **License:** MIT License
    - **Copyright:** Copyright (c) 2018 An Tao
    - **Notes:** See [LICENSE](LICENSE) and [orm_lib/COPYING](orm_lib/COPYING).
@@ -14,12 +14,12 @@ This project (`web-drogon`) is built on permissive open-source foundations and i
    - **Copyright:** Copyright (c) 2001-2017 Jeroen T. Vermeulen
    - **Notes:** Full notice preserved in [orm_lib/COPYING](orm_lib/COPYING).
 
-3. **simdjson (`simdjson/`)**
-   - **License:** Apache License 2.0 (dual-licensed Apache-2.0 / MIT)
-   - **Copyright:** The simdjson authors
+3. **jsonic (`lib/third_party/jsonic/`)**
+   - **License:** license-TODO — the vendored jsonic sources carry no license or copyright header; identify and record jsonic's upstream license before redistribution.
+   - **Copyright:** unknown (no header present in tree)
 
 4. **JSON handling**
-   - **Notes:** JSON values use the in-tree `drogon::JsonValue` backed by the bundled simdjson above. No other JSON library is used or linked; earlier releases required one, and no such code is shipped or linked now.
+   - **Notes:** JSON values use the in-tree `drogon::JsonValue` backed by the bundled jsonic above. No other JSON library is used or linked by the main framework; an experimental, optional simdjson adapter exists under `experimental/drogonx/` (not built by default). Earlier releases required jsoncpp; no such code is shipped or linked now.
 
 ## Optional External System Dependencies (Linked via CMake)
 

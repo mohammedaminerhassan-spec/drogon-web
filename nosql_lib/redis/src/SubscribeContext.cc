@@ -1,6 +1,7 @@
 #include "SubscribeContext.h"
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <string>
 #include <utility>
 
@@ -88,30 +89,60 @@ void SubscribeContext::onMessage(const std::string &channel,
         std::lock_guard<std::mutex> lock(mutex_);
         callbacks.splice(callbacks.begin(), messageCallbacks_);
     }
-    try
+    // messageCallbacks_ is a persistent registry: every registered callback
+    // must be invoked for every message and must remain registered afterwards
+    // (the splice-out above only stabilizes iteration against re-entrant
+    // addMessageCallback/disable). Deliver to all callbacks even if one
+    // throws, so a single misbehaving handler cannot permanently starve the
+    // callbacks queued after it; rethrow the first failure so the caller
+    // still observes it, and log any later ones so nothing is lost.
+    std::exception_ptr firstError;
+    for (auto &callback : callbacks)
     {
-        for (auto &callback : callbacks)
+        if (!callback)
         {
-            if (callback)
+            continue;
+        }
+        try
+        {
+            callback(channel, message);
+        }
+        catch (const std::exception &e)
+        {
+            if (!firstError)
             {
-                callback(channel, message);
+                firstError = std::current_exception();
+            }
+            else
+            {
+                LOG_ERROR
+                    << "Redis subscribe message callback threw (suppressed "
+                       "after an earlier failure): "
+                    << e.what();
             }
         }
-    }
-    catch (...)
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!disabled_)
+        catch (...)
         {
-            messageCallbacks_.splice(messageCallbacks_.begin(),
-                                     callbacks);
+            if (!firstError)
+            {
+                firstError = std::current_exception();
+            }
+            else
+            {
+                LOG_ERROR << "Redis subscribe message callback threw "
+                             "(suppressed after an earlier failure): "
+                             "unknown exception";
+            }
         }
-        throw;
     }
     std::lock_guard<std::mutex> lock(mutex_);
     if (!disabled_)
     {
         messageCallbacks_.splice(messageCallbacks_.begin(), callbacks);
+    }
+    if (firstError)
+    {
+        std::rethrow_exception(firstError);
     }
 }
 

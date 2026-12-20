@@ -87,9 +87,34 @@ void PromExporter::initAndStart(const JsonValue &config)
             {
                 if (collector.isObject())
                 {
-                    auto name = collector["name"].asString();
-                    auto type = collector["type"].asString();
-                    auto help = collector["help"].asString();
+                    // Validate types before asString(): a non-string
+                    // value would otherwise throw out of initAndStart
+                    // and abort plugin startup. A missing member reads
+                    // as null, which asString() maps to "".
+                    const JsonValue &nameValue = collector["name"];
+                    const JsonValue &typeValue = collector["type"];
+                    const JsonValue &helpValue = collector["help"];
+                    if (!nameValue.isString() ||
+                        nameValue.asString().empty())
+                    {
+                        LOG_ERROR
+                            << "collector name must be a non-empty "
+                               "string!";
+                        continue;
+                    }
+                    if (!typeValue.isString())
+                    {
+                        LOG_ERROR << "collector type must be a string!";
+                        continue;
+                    }
+                    if (!helpValue.isNull() && !helpValue.isString())
+                    {
+                        LOG_ERROR << "collector help must be a string!";
+                        continue;
+                    }
+                    auto name = nameValue.asString();
+                    auto type = typeValue.asString();
+                    auto help = helpValue.asString();
                     auto labels = collector["labels"];
                     if (labels.isArray())
                     {

@@ -31,11 +31,19 @@ struct SsrfPolicy
 class DROGON_EXPORT SsrfGuard
 {
   public:
+    /// Currently returns the single default policy (all block flags enabled
+    /// except CGNAT). Per-route tiering is not implemented; the name is
+    /// kept for API compatibility.
     static SsrfPolicy tieredDefaultPolicy();
 
     static bool isBlocked(const ultrantor::InetAddress &address,
                           const SsrfPolicy &policy,
                           std::string_view configuredHost = {});
+    /// Checks an IP-literal or hostname string. Fails closed: inputs that
+    /// contain IP syntax characters (':', '[', '%') but cannot be parsed
+    /// (e.g. bracketed IPv6 such as "[::1]" or zone-suffixed "fe80::1%eth0")
+    /// are reported as blocked. Plain hostnames are not blocked here; they
+    /// must be checked after resolution via isBlocked(InetAddress, ...).
     static bool isBlockedIpString(std::string_view ip,
                                   const SsrfPolicy &policy,
                                   std::string_view configuredHost = {});

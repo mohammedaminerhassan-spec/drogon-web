@@ -133,9 +133,21 @@ class DROGON_EXPORT Criteria
              const std::vector<T> &args)
     {
         const auto argsSize = args.size();
-        assert(((opera == CompareOperator::In) ||
-                (opera == CompareOperator::NotIn)) &&
-               (argsSize > 0));
+        // Runtime checks (not just asserts): an empty IN list would produce
+        // invalid SQL ("col in ()"), and a non-IN operator with a vector
+        // argument would silently yield an empty condition (no WHERE at
+        // all). Both are programming errors — fail loudly.
+        if (argsSize == 0)
+        {
+            throw UsageError(
+                "Criteria: IN/NOT IN requires at least one value");
+        }
+        if (opera != CompareOperator::In && opera != CompareOperator::NotIn)
+        {
+            throw UsageError(
+                "Criteria: a vector argument requires the In or NotIn "
+                "operator");
+        }
         validateColumnName(colName);
         conditionString_.reserve(colName.size() + argsSize * 3 + 16);
         if (opera == CompareOperator::In)
@@ -168,9 +180,18 @@ class DROGON_EXPORT Criteria
              std::vector<T> &&args)
     {
         const auto argsSize = args.size();
-        assert(((opera == CompareOperator::In) ||
-                (opera == CompareOperator::NotIn)) &&
-               (argsSize > 0));
+        // Runtime checks — see the const-reference overload above.
+        if (argsSize == 0)
+        {
+            throw UsageError(
+                "Criteria: IN/NOT IN requires at least one value");
+        }
+        if (opera != CompareOperator::In && opera != CompareOperator::NotIn)
+        {
+            throw UsageError(
+                "Criteria: a vector argument requires the In or NotIn "
+                "operator");
+        }
         validateColumnName(colName);
         conditionString_.reserve(colName.size() + argsSize * 3 + 16);
         if (opera == CompareOperator::In)

@@ -165,6 +165,11 @@ ApiKeyAuthResult ApiKeyManager::authenticate(
 {
     try
     {
+        // Fixed-length dummy for the miss-path constant-time compares; a
+        // function-local static avoids a per-request allocation. Declared
+        // inside the try so a throwing initialization is caught like any
+        // other allocation failure (the function is noexcept).
+        static const std::string kDummyDigest(64, '0');
         if (!store_)
             return authFailure();
         auto parts = splitApiKeyPresented(presentedKey);
@@ -179,13 +184,13 @@ ApiKeyAuthResult ApiKeyManager::authenticate(
         const auto record = store_->findByKeyId(parts->first);
         if (!record || record->revoked)
         {
-            (void)constantTimeEqual(computed, std::string(64, '0'));
+            (void)constantTimeEqual(computed, kDummyDigest);
             return authFailure();
         }
         const int64_t now = nowUnixSeconds();
         if (record->expiresAtUnix > 0 && now >= record->expiresAtUnix)
         {
-            (void)constantTimeEqual(computed, std::string(64, '0'));
+            (void)constantTimeEqual(computed, kDummyDigest);
             return authFailure();
         }
         bool usedPrevious = false;
@@ -225,6 +230,9 @@ std::optional<std::string> ApiKeyManager::rotate(
     {
         if (!store_)
             return std::nullopt;
+        // Serialize the find-modify-put sequence against concurrent
+        // rotate/revoke calls on this manager.
+        std::lock_guard<std::mutex> lock(opMutex_);
         auto record = store_->findByKeyId(keyId);
         if (!record || record->revoked)
             return std::nullopt;
@@ -253,6 +261,9 @@ bool ApiKeyManager::revoke(std::string_view keyId)
     {
         if (!store_)
             return false;
+        // Serialize against rotate so a rotation cannot overwrite the
+        // revoked flag (which would resurrect the key).
+        std::lock_guard<std::mutex> lock(opMutex_);
         auto record = store_->findByKeyId(keyId);
         if (!record)
             return false;

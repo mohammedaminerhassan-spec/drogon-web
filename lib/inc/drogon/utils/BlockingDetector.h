@@ -51,14 +51,17 @@ class StallGuard
     {
     }
 
-    explicit StallGuard(std::chrono::milliseconds threshold) noexcept
+    // Not noexcept: registration pushes onto a std::vector, which can throw
+    // std::bad_alloc. Marking these noexcept would turn that into a
+    // std::terminate instead of a catchable error.
+    explicit StallGuard(std::chrono::milliseconds threshold)
         : StallGuard(threshold, {})
     {
     }
 
     StallGuard(
         std::chrono::milliseconds threshold,
-        std::function<void(std::chrono::milliseconds)> callback) noexcept
+        std::function<void(std::chrono::milliseconds)> callback)
     {
         auto *loop = ultrantor::EventLoop::getEventLoopOfCurrentThread();
         if (loop == nullptr)
@@ -128,7 +131,9 @@ class StallGuard
     uint64_t id_{0};
     bool active_{false};
 };
-inline void checkForStalledEventLoops() noexcept
+// Not noexcept: building the due-list allocates (std::vector::push_back can
+// throw std::bad_alloc).
+inline void checkForStalledEventLoops()
 {
     struct Due
     {

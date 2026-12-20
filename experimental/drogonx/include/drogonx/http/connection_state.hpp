@@ -94,6 +94,11 @@ public:
     [[nodiscard]] static constexpr std::size_t transmit_capacity() noexcept { return TxCapacity; }
 
 private:
+    // NOTE: the parse is stateless across reads: every call re-parses the
+    // entire rx_ buffer (and re-decodes any chunked body from body_offset),
+    // so incremental arrival of a large body is O(n^2) in received bytes,
+    // bounded by RxCapacity/max_body. An incremental parse/decode state
+    // machine would be required to remove the quadratic behavior.
     [[nodiscard]] ConnectionStatus parse_current() noexcept {
         parse_ = parse_request<MaxHeaders, MaxHeaderBytes, max_body>(
             std::string_view{rx_.data(), rx_size_});

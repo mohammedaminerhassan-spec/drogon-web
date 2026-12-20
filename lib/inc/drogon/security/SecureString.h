@@ -14,6 +14,12 @@ namespace drogon
 namespace security
 {
 
+/// Owns a secret byte buffer that is zeroized on destruction/clear.
+///
+/// The owned buffer is always NUL-terminated (the terminator is not part of
+/// size()/view()), so data() is safe to pass to C APIs expecting a C string.
+/// Copies of the underlying bytes must go through toStdString()/view() and
+/// the caller remains responsible for wiping those copies.
 class SecureString
 {
   public:
@@ -23,10 +29,11 @@ class SecureString
     {
         if (!bytes.empty())
         {
-            data_ = new char[bytes.size()];
-            capacity_ = bytes.size();
+            data_ = new char[bytes.size() + 1];
+            capacity_ = bytes.size() + 1;
             size_ = bytes.size();
             copyBytes(bytes);
+            data_[size_] = '\0';
         }
     }
 
@@ -66,15 +73,16 @@ class SecureString
         char *next = nullptr;
         if (!bytes.empty())
         {
-            next = new char[bytes.size()];
+            next = new char[bytes.size() + 1];
             for (std::size_t i = 0; i < bytes.size(); ++i)
             {
                 next[i] = bytes[i];
             }
+            next[bytes.size()] = '\0';
         }
         release();
         data_ = next;
-        capacity_ = bytes.size();
+        capacity_ = bytes.empty() ? 0 : bytes.size() + 1;
         size_ = bytes.size();
         return *this;
     }
@@ -84,8 +92,8 @@ class SecureString
         SecureString out;
         if (byteCount != 0)
         {
-            out.data_ = new char[byteCount];
-            out.capacity_ = byteCount;
+            out.data_ = new char[byteCount + 1];
+            out.capacity_ = byteCount + 1;
             out.size_ = byteCount;
             if (!secureRandomBytes(out.data_, byteCount))
             {
@@ -93,6 +101,7 @@ class SecureString
                 throw std::runtime_error(
                     "SecureString: failed to generate random bytes");
             }
+            out.data_[byteCount] = '\0';
         }
         return out;
     }
@@ -103,6 +112,9 @@ class SecureString
                                 : std::string_view(data_, size_);
     }
 
+    /// Returns the buffer as a NUL-terminated C string ("" when empty).
+    /// The terminator lives outside size()/view(); prefer view() unless a
+    /// C API requires NUL termination.
     const char *data() const noexcept
     {
         return data_ == nullptr ? "" : data_;

@@ -42,8 +42,12 @@ class HttpServer : ultrantor::NonCopyable
 
     void start();
     void stop();
+    // Waits until no request is in flight on `loop`, then invokes `drained`.
+    // If `deadline` passes first, remaining connections are force-closed so a
+    // stuck handler cannot block shutdown indefinitely.
     static void drainRequests(ultrantor::EventLoop *loop,
-                              std::function<void()> drained);
+                              std::function<void()> drained,
+                              std::chrono::steady_clock::time_point deadline);
 
     void enableSSL(ultrantor::TLSPolicyPtr policy);
 

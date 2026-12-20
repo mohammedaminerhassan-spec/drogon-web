@@ -137,7 +137,9 @@ class Session
         : sessionId_(id), needToSet_(needToSet)
     {
     }
-    void hasSet()
+    // Marks the session cookie as already sent to the client, so it will not
+    // be re-issued on subsequent responses. (Formerly misnamed "hasSet".)
+    void markSet()
     {
         needToSet_ = false;
     }

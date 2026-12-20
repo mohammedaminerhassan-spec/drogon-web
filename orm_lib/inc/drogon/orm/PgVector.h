@@ -109,6 +109,14 @@ class DROGON_EXPORT PgVector
         return checkedColumn(column) + " <#> " + checkedPlaceholder(placeholder) +
                "::vector";
     }
+    // Builds "SELECT * FROM <table> [WHERE <whereClause>] ORDER BY
+    // <distanceExpr> LIMIT <limit>".
+    //
+    // SECURITY: `table` is validated, but `distanceExpr` and `whereClause`
+    // are appended verbatim. They MUST be developer-controlled fragments
+    // (e.g. built from cosineDistanceExpr()/l2DistanceExpr()/innerProductExpr()
+    // and bound-parameter placeholders) — never pass request/user input into
+    // them, or the result is SQL injection.
     static std::string knnSql(std::string_view table,
                               std::string_view distanceExpr,
                               size_t limit,

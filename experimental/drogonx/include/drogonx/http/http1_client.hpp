@@ -40,8 +40,13 @@ enum class ClientStatus {
     protocol_error
 };
 
+// Per-client footprint is (MaxRequestBytes + MaxResponseBytes +
+// (MaxResponseBytes - MaxHeaderBytes)) of in-class buffers, ~2 MB by
+// default; a pool of N clients therefore pins ~N x 2 MB regardless of use.
+// Shrink the template parameters for memory-constrained embedders, or
+// instantiate clients on demand.
 template <std::size_t MaxRequestBytes = 16 * 1024,
-          std::size_t MaxResponseBytes = 4 * 1024 * 1024,
+          std::size_t MaxResponseBytes = 1024 * 1024,
           std::size_t MaxHeaders = 64,
           std::size_t MaxHeaderBytes = 32 * 1024>
 class Http1Client final {
@@ -201,6 +206,19 @@ private:
             return ClientStatus::write_failed;
         request_size_ = writer.size();
 
+        // Stale-reuse retry: a keep-alive connection the peer already closed
+        // fails the first exchange with write/read/EOF errors before any
+        // response byte arrives. Those cases set stale_reuse_eof and the
+        // exchange is redone once on a fresh connection (the failed
+        // attempt's close_transport() cleared persistent_fd_, so the second
+        // attempt reconnects). Only idempotent methods are replayed. The
+        // lambda body below is one exchange attempt; its early returns now
+        // return from the lambda (body indentation is unchanged).
+        const bool replayable = method == "GET" || method == "HEAD" ||
+                                method == "OPTIONS" || method == "TRACE" ||
+                                method == "PUT" || method == "DELETE";
+        bool stale_reuse_eof = false;
+        auto exchange = [&]() noexcept -> ClientStatus {
         const auto deadline = std::chrono::steady_clock::now() + timeout;
         bool reuse_existing = keep_alive && persistent_fd_ >= 0 &&
             persistent_port_ == port &&
@@ -322,6 +340,8 @@ private:
                         readiness = POLLOUT;
                     else {
                         close_transport();
+                        if (reuse_existing && replayable)
+                            stale_reuse_eof = true;
                         return ClientStatus::protocol_error;
                     }
                     if (!wait_ready(fd, readiness, deadline)) {
@@ -352,10 +372,17 @@ private:
 #endif
         if (sent != ClientStatus::complete) {
             close_transport();
+            if (reuse_existing && sent != ClientStatus::timeout && replayable)
+                stale_reuse_eof = true;
             return sent;
         }
 
         bool eof = false;
+        // NOTE: each iteration re-parses the whole response_buffer_ (and
+        // re-decodes any chunked body from body_offset), so a large body
+        // arriving incrementally costs O(n^2) in received bytes, bounded by
+        // max_response_body. An incremental parse/decode state machine
+        // would be required to remove the quadratic behavior.
         for (;;) {
             const auto parsed = parse_response<
                 MaxHeaders, MaxHeaderBytes, max_response_body>(
@@ -447,6 +474,8 @@ private:
             }
             if (eof) {
                 close_transport();
+                if (reuse_existing && response_size_ == 0 && replayable)
+                    stale_reuse_eof = true;
                 return ClientStatus::protocol_error;
             }
             if (response_size_ == response_buffer_.size()) {
@@ -498,6 +527,8 @@ private:
                     continue;
                 else {
                     close_transport();
+                    if (reuse_existing && response_size_ == 0 && replayable)
+                        stale_reuse_eof = true;
                     return ClientStatus::read_failed;
                 }
             }
@@ -512,6 +543,15 @@ private:
             close_transport();
             return ClientStatus::read_failed;
         }
+        };
+
+        ClientStatus status = exchange();
+        if (stale_reuse_eof)
+        {
+            stale_reuse_eof = false;
+            status = exchange();
+        }
+        return status;
     }
 
 public:

@@ -245,6 +245,29 @@ class RedisSentinelClient
             },
             command,
             std::forward<Args>(args)...);
+        // Bound the wait: with deadline=none the underlying command has no
+        // deadline to fire an exception, so an unresponsive master/sentinel
+        // would hang this sync call forever. Mirrors RedisClient::
+        // execCommandSync (the deadline, when present, normally fires the
+        // exception earlier; this is the safety bound).
+        double boundSeconds = RedisClient::kDefaultSyncWaitSeconds;
+        if (!deadline.isNone())
+        {
+            const double remainingSeconds =
+                std::chrono::duration<double>(deadline.remaining()).count();
+            if (remainingSeconds + 1.0 > boundSeconds)
+            {
+                boundSeconds = remainingSeconds + 1.0;
+            }
+        }
+        if (fut.wait_for(std::chrono::duration<double>(boundSeconds)) ==
+            std::future_status::timeout)
+        {
+            throw RedisException(
+                RedisErrorCode::kTimeout,
+                "execCommandSync(): timed out waiting for the reply; the "
+                "command was NOT cancelled and a late reply is discarded");
+        }
         return fut.get();
     }
 
@@ -953,18 +976,22 @@ class RedisSentinelClient
             options_.sentinelPassword,
             0,
             options_.sentinelUsername);
-        sentinelClient->setTimeout(options_.discoveryTimeoutSeconds);
+        // Floor the discovery timeout to a positive value: a non-positive
+        // setting would disable both the client timeout and the deadline,
+        // letting a black-hole sentinel hang discovery (and every command
+        // queued behind it via discoveryInFlight_) forever. 5.0 matches the
+        // Options() default.
+        const double discoveryTimeoutSeconds =
+            options_.discoveryTimeoutSeconds > 0.0
+                ? options_.discoveryTimeoutSeconds
+                : 5.0;
+        sentinelClient->setTimeout(discoveryTimeoutSeconds);
         sentinelClient->setPendingLimits(options_.maxPendingCommands,
                                          options_.maxQueuedBytes,
                                          options_.maxCommandBytes);
-        Deadline deadline = options_.discoveryTimeoutSeconds > 0.0
-                                ? Deadline::after(
-                                      std::chrono::duration_cast<
-                                          std::chrono::milliseconds>(
-                                          std::chrono::duration<double>(
-                                              options_
-                                                  .discoveryTimeoutSeconds)))
-                                : Deadline::none();
+        Deadline deadline = Deadline::after(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::duration<double>(discoveryTimeoutSeconds)));
         std::weak_ptr<RedisSentinelClient> weakSelf = weak_from_this();
         sentinelClient->execCommandAsyncWithDeadline(
             deadline,

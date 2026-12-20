@@ -57,6 +57,23 @@ class DROGON_EXPORT CongestionControl
     {
         std::atomic<bool> released{false};
         std::chrono::steady_clock::time_point admittedAt;
+        // RAII backstop for the in-flight counter. The token is owned
+        // by the request attributes; if the request is destroyed before
+        // the pre-sending advice runs (e.g. the client disconnects
+        // mid-request and no response is ever sent), releaseToken()
+        // never fires and the counter would leak forever, eventually
+        // rejecting every request. The destructor and releaseToken()
+        // race on `released`, so the counter is decremented exactly
+        // once. `owner` is weak so a token outliving its plugin is a
+        // no-op.
+        std::weak_ptr<CongestionControl> owner;
+        ~AdmissionToken()
+        {
+            if (released.exchange(true))
+                return;
+            if (auto ownerPtr = owner.lock())
+                ownerPtr->tokenDestroyed();
+        }
     };
 
     static const char *tokenAttributeKey()
@@ -70,6 +87,9 @@ class DROGON_EXPORT CongestionControl
     void onComplete(const HttpRequestPtr &req);
     void releaseToken(const std::shared_ptr<AdmissionToken> &token,
                       bool recordSample);
+    // Called from ~AdmissionToken when the token is destroyed without
+    // having been released; returns the in-flight count exactly once.
+    void tokenDestroyed();
     std::shared_ptr<AdmissionToken> tokenFrom(
         const HttpRequestPtr &req) const;
     void recordSampleLocked(

@@ -9,6 +9,7 @@
 #endif
 #include <openssl/bio.h>
 #include <openssl/bn.h>
+#include <openssl/ec.h>
 #include <openssl/rsa.h>
 #include <algorithm>
 #include <limits>
@@ -56,9 +57,25 @@ struct EvpPkeyCtxDeleter
         EVP_PKEY_CTX_free(p);
     }
 };
+struct BnDeleter
+{
+    void operator()(BIGNUM *p) const noexcept
+    {
+        BN_free(p);
+    }
+};
+struct EcdsaSigDeleter
+{
+    void operator()(ECDSA_SIG *p) const noexcept
+    {
+        ECDSA_SIG_free(p);
+    }
+};
 using EvpPkeyPtr = std::unique_ptr<EVP_PKEY, EvpPkeyDeleter>;
 using EvpMdCtxPtr = std::unique_ptr<EVP_MD_CTX, EvpMdCtxDeleter>;
 using EvpPkeyCtxPtr = std::unique_ptr<EVP_PKEY_CTX, EvpPkeyCtxDeleter>;
+using BnPtr = std::unique_ptr<BIGNUM, BnDeleter>;
+using EcdsaSigPtr = std::unique_ptr<ECDSA_SIG, EcdsaSigDeleter>;
 
 std::optional<std::string> sha256Bytes(std::string_view data) noexcept
 {
@@ -626,6 +643,45 @@ bool verifyCoseSignature(const CosePublicKey &key,
 {
     if (signature.empty() || signature.size() > kMaxSignatureLength)
         return false;
+    // COSE ECDSA signatures are the raw concatenation of the big-endian r
+    // and s values (RFC 8152 section 8.1); for ES256 (alg -7) on P-256 the
+    // fixed length is 64 bytes. OpenSSL's EVP verification expects DER, so
+    // convert exactly like the JWT ES256 verifier does.
+    std::string derSignature;
+    const unsigned char *sigData =
+        reinterpret_cast<const unsigned char *>(signature.data());
+    std::size_t sigLen = signature.size();
+    if (key.algorithm == -7)
+    {
+        if (signature.size() != 64)
+            return false;
+        BnPtr r(BN_bin2bn(sigData, 32, nullptr));
+        BnPtr s(BN_bin2bn(sigData + 32, 32, nullptr));
+        EcdsaSigPtr ecdsaSig(ECDSA_SIG_new());
+        if (!r || !s || !ecdsaSig ||
+            ECDSA_SIG_set0(ecdsaSig.get(), r.release(), s.release()) != 1)
+        {
+            ERR_clear_error();
+            return false;
+        }
+        const int derLength = i2d_ECDSA_SIG(ecdsaSig.get(), nullptr);
+        if (derLength <= 0)
+        {
+            ERR_clear_error();
+            return false;
+        }
+        derSignature.resize(static_cast<std::size_t>(derLength), '\0');
+        unsigned char *derPtr =
+            reinterpret_cast<unsigned char *>(derSignature.data());
+        if (i2d_ECDSA_SIG(ecdsaSig.get(), &derPtr) != derLength)
+        {
+            ERR_clear_error();
+            return false;
+        }
+        sigData = reinterpret_cast<const unsigned char *>(
+            derSignature.data());
+        sigLen = derSignature.size();
+    }
     EvpPkeySharedPtr pkey = coseToEvpCached(key);
     if (!pkey)
         return false;
@@ -651,11 +707,7 @@ bool verifyCoseSignature(const CosePublicKey &key,
         ERR_clear_error();
         return false;
     }
-    const unsigned char *signatureBytes =
-        reinterpret_cast<const unsigned char *>(signature.data());
-    const int rc = EVP_DigestVerifyFinal(ctx.get(),
-                                         signatureBytes,
-                                         signature.size());
+    const int rc = EVP_DigestVerifyFinal(ctx.get(), sigData, sigLen);
     if (rc != 1)
         ERR_clear_error();
     return rc == 1;

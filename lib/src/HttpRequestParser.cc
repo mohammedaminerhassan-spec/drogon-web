@@ -938,9 +938,10 @@ uint64_t HttpRequestParser::pushRequestToPipelining(const HttpRequestPtr &req,
     requestPipelining_.push_back({req, {nullptr, isHeadMethod}});
     return seq;
 }
-bool HttpRequestParser::pushResponseToPipeliningAt(uint64_t seq,
-                                                   const HttpRequestPtr &req,
-                                                   HttpResponsePtr resp)
+HttpRequestParser::PipeliningPushResult
+HttpRequestParser::pushResponseToPipeliningAt(uint64_t seq,
+                                              const HttpRequestPtr &req,
+                                              HttpResponsePtr resp)
 {
     assert(loop_->isInLoopThread());
     if (seq >= pipeliningBase_)
@@ -951,13 +952,15 @@ bool HttpRequestParser::pushResponseToPipeliningAt(uint64_t seq,
             requestPipelining_[idx].first == req)
         {
             requestPipelining_[idx].second.first = std::move(resp);
-            return idx == 0;
+            return idx == 0 ? PipeliningPushResult::kReady
+                            : PipeliningPushResult::kStored;
         }
     }
     return pushResponseToPipelining(req, std::move(resp));
 }
-bool HttpRequestParser::pushResponseToPipelining(const HttpRequestPtr &req,
-                                                 HttpResponsePtr resp)
+HttpRequestParser::PipeliningPushResult
+HttpRequestParser::pushResponseToPipelining(const HttpRequestPtr &req,
+                                            HttpResponsePtr resp)
 {
     assert(loop_->isInLoopThread());
     for (size_t i = 0; i != requestPipelining_.size(); ++i)
@@ -965,11 +968,12 @@ bool HttpRequestParser::pushResponseToPipelining(const HttpRequestPtr &req,
         if (requestPipelining_[i].first == req)
         {
             requestPipelining_[i].second.first = std::move(resp);
-            return i == 0;
+            return i == 0 ? PipeliningPushResult::kReady
+                          : PipeliningPushResult::kStored;
         }
     }
     assert(false);
-    return false;
+    return PipeliningPushResult::kMismatch;
 }
 
 void HttpRequestParser::popReadyResponses(

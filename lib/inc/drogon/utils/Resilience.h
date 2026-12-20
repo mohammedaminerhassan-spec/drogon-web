@@ -431,13 +431,19 @@ struct HedgedAwaiter : public CallbackAwaiter<std::optional<T>>
         auto *loop = state_->loop != nullptr
                          ? state_->loop
                          : ultrantor::EventLoop::getEventLoopOfCurrentThread();
-        state_->loop = loop;
-        state_->parent = handle;
-        if (loop == nullptr)
         {
+            // Publish loop/parent under the state mutex: onValue/onFailure
+            // read parent under this same mutex, and an attempt launched
+            // below may complete (and read parent/loop) on another thread.
+            // Writing them unlocked here was a data race.
             std::lock_guard<std::mutex> lock(state_->mutex);
-            state_->done = true;
-            return false;
+            state_->loop = loop;
+            state_->parent = handle;
+            if (loop == nullptr)
+            {
+                state_->done = true;
+                return false;
+            }
         }
 
         state_->launchAttempt(false);

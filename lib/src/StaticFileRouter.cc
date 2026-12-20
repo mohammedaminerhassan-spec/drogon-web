@@ -1694,7 +1694,29 @@ void StaticFileRouter::sendStaticFileResponse(
                       << " seconds";
             resp->setExpiredTime(staticFilesCacheTime_);
             static constexpr size_t kMaxCachedStaticResponses = 1024;
-            if (cacheMap.size() < kMaxCachedStaticResponses)
+            // fd-carrying responses keep a file descriptor open while cached;
+            // bound them separately (lower) so that many distinct files cannot
+            // exhaust the process fd limit per IO thread.
+            static constexpr size_t kMaxCachedFdResponses = 128;
+            const auto fdCarryingCachedCount = [&cacheMap]() {
+                size_t count = 0;
+                for (const auto &entry : cacheMap)
+                {
+                    if (entry.second.response_ &&
+                        static_cast<const HttpResponseImpl *>(
+                            entry.second.response_.get())
+                                ->sendfileFd() >= 0)
+                    {
+                        ++count;
+                    }
+                }
+                return count;
+            };
+            const bool respHoldsFd =
+                static_cast<HttpResponseImpl *>(resp.get())->sendfileFd() >= 0;
+            if (cacheMap.size() < kMaxCachedStaticResponses &&
+                (!respHoldsFd ||
+                 fdCarryingCachedCount() < kMaxCachedFdResponses))
             {
                 CachedStaticResponse cached;
                 cached.response_ = resp;

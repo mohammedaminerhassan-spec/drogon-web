@@ -28,7 +28,10 @@ Connector::~Connector()
 void Connector::start()
 {
     connect_ = true;
-    loop_->runInLoop([this]() { startInLoop(); });
+    // Keep the Connector alive until the loop runs startInLoop(); a raw
+    // `this` capture would dangle if the Connector is destroyed first
+    // (restart()/stop() already use shared_from_this() for this reason).
+    loop_->runInLoop([self = shared_from_this()]() { self->startInLoop(); });
 }
 void Connector::restart()
 {

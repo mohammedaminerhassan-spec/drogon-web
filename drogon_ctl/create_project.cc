@@ -1,5 +1,6 @@
 #include "create_project.h"
 #include "extension.h"
+#include "name_validation.h"
 #include <drogon/DrTemplateBase.h>
 #include <drogon/utils/Utilities.h>
 #include <iostream>
@@ -23,6 +24,7 @@ void create_project::handleCommand(std::vector<std::string> &parameters)
         exit(1);
     }
     auto pName = parameters[0];
+    name_validation::requirePathSafeName("create project", pName);
     createProject(pName);
 }
 
@@ -105,7 +107,12 @@ void create_project::createProject(const std::string &projectName)
 #else
     auto r = chdir(projectName.data());
 #endif
-    (void)(r);
+    if (r != 0)
+    {
+        std::cerr << "Failed to enter project directory '" << projectName
+                  << "'" << std::endl;
+        exit(1);
+    }
     std::ofstream cmakeFile("CMakeLists.txt", std::ofstream::out);
     newCmakeFile(cmakeFile, projectName);
     std::ofstream mainFile("main." + sourceExtension, std::ofstream::out);

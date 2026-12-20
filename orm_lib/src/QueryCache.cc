@@ -272,56 +272,123 @@ bool startsWithKeyword(std::string_view sql, std::string_view keyword)
            !isIdentChar(sql[keyword.size()]);
 }
 
-bool containsWriteKeyword(std::string_view sql)
+// If sql[i] opens a literal/comment region, returns the index just past its
+// end (or sql.size() when unterminated); otherwise returns i unchanged.
+// Handles '...' / "..." / `...` with doubled-quote escapes, -- line
+// comments, /* */ block comments and $tag$...$tag$ dollar-quoted strings.
+size_t skipLiteralRegion(std::string_view sql, size_t i)
 {
-    static constexpr std::string_view kWrites[] = {
-        "insert", "update", "delete", "merge",   "replace", "drop",
-        "alter",  "truncate", "grant", "revoke",
-    };
-    bool inSingle = false;
-    bool inDouble = false;
-    for (size_t i = 0; i < sql.size();)
+    const size_t n = sql.size();
+    const char c = sql[i];
+    if (c == '\'' || c == '"' || c == '`')
     {
-        const char c = sql[i];
-        if (inSingle)
+        ++i;
+        while (i < n)
         {
-            if (c == '\'')
+            if (sql[i] == c)
             {
-                if (i + 1 < sql.size() && sql[i + 1] == '\'')
+                if (i + 1 < n && sql[i + 1] == c)
                 {
                     i += 2;
                     continue;
                 }
-                inSingle = false;
+                return i + 1;
             }
             ++i;
-            continue;
         }
-        if (inDouble)
+        return n;
+    }
+    if (c == '$')
+    {
+        size_t j = i + 1;
+        if (j < n && sql[j] != '$')
         {
-            if (c == '"')
+            if (!((sql[j] >= 'a' && sql[j] <= 'z') ||
+                  (sql[j] >= 'A' && sql[j] <= 'Z') || sql[j] == '_'))
             {
-                inDouble = false;
+                return i;  // not a dollar quote (e.g. a $1 placeholder)
             }
-            ++i;
-            continue;
+            // NB: not isIdentChar() — that includes '$' and would swallow
+            // the closing delimiter.
+            while (j < n && ((sql[j] >= 'a' && sql[j] <= 'z') ||
+                             (sql[j] >= 'A' && sql[j] <= 'Z') ||
+                             (sql[j] >= '0' && sql[j] <= '9') ||
+                             sql[j] == '_'))
+            {
+                ++j;
+            }
         }
-        if (c == '\'')
+        if (j >= n || sql[j] != '$')
         {
-            inSingle = true;
-            ++i;
-            continue;
+            return i;  // not a dollar quote
         }
-        if (c == '"')
+        const std::string_view delimiter = sql.substr(i, j - i + 1);
+        const size_t close = sql.find(delimiter, j + 1);
+        return close == std::string_view::npos ? n : close + delimiter.size();
+    }
+    if (c == '-' && i + 1 < n && sql[i + 1] == '-')
+    {
+        const size_t end = sql.find('\n', i);
+        return end == std::string_view::npos ? n : end + 1;
+    }
+    if (c == '/' && i + 1 < n && sql[i + 1] == '*')
+    {
+        const size_t end = sql.find("*/", i + 2);
+        return end == std::string_view::npos ? n : end + 2;
+    }
+    return i;
+}
+
+bool startsLiteralRegion(std::string_view sql, size_t i)
+{
+    const size_t n = sql.size();
+    const char c = sql[i];
+    return c == '\'' || c == '"' || c == '`' || c == '$' ||
+           (c == '-' && i + 1 < n && sql[i + 1] == '-') ||
+           (c == '/' && i + 1 < n && sql[i + 1] == '*');
+}
+
+// Index of the first ';' outside literals/comments, or npos.
+size_t findTopLevelSemicolon(std::string_view sql)
+{
+    const size_t n = sql.size();
+    for (size_t i = 0; i < n;)
+    {
+        if (startsLiteralRegion(sql, i))
         {
-            inDouble = true;
-            ++i;
+            const size_t next = skipLiteralRegion(sql, i);
+            i = (next > i) ? next : i + 1;
             continue;
         }
-        if (isIdentChar(c))
+        if (sql[i] == ';')
+        {
+            return i;
+        }
+        ++i;
+    }
+    return std::string_view::npos;
+}
+
+bool containsWriteKeyword(std::string_view sql)
+{
+    static constexpr std::string_view kWrites[] = {
+        "insert",  "update",   "delete", "merge",    "replace",
+        "drop",    "alter",    "truncate", "grant",  "revoke",
+        "outfile", "dumpfile",
+    };
+    const size_t n = sql.size();
+    for (size_t i = 0; i < n;)
+    {
+        if (startsLiteralRegion(sql, i))
+        {
+            const size_t next = skipLiteralRegion(sql, i);
+            i = (next > i) ? next : i + 1;
+            continue;
+        }
+        if (isIdentChar(sql[i]))
         {
             size_t j = i + 1;
-            while (j < sql.size() && isIdentChar(sql[j]))
+            while (j < n && isIdentChar(sql[j]))
             {
                 ++j;
             }
@@ -536,27 +603,22 @@ void recordEntryTags(const std::shared_ptr<QueryCache::Impl> &impl,
                      const std::string &key,
                      const std::vector<std::string> &tags)
 {
+    // Union semantics: the cache key is hash(tenant, sql, params) and does
+    // NOT include the tags, so the same entry can be stored by callers that
+    // use different tag sets. Replacing the tag set would silently drop the
+    // old associations and make invalidateTag(oldTag) miss the entry;
+    // merging keeps every tag able to invalidate it (over-invalidation is
+    // safe, under-invalidation serves stale rows).
     std::lock_guard<std::mutex> lock(impl->mutex);
-    auto previous = impl->keyToTags.find(key);
-    if (previous != impl->keyToTags.end())
-    {
-        for (const auto &oldTag : previous->second)
-        {
-            auto tagIt = impl->tagToKeys.find(oldTag);
-            if (tagIt != impl->tagToKeys.end())
-            {
-                tagIt->second.erase(key);
-                if (tagIt->second.empty())
-                {
-                    impl->tagToKeys.erase(tagIt);
-                }
-            }
-        }
-    }
-    impl->keyToTags[key] = tags;
+    std::vector<std::string> &existing = impl->keyToTags[key];
     for (const auto &tag : tags)
     {
-        impl->tagToKeys[tag].insert(key);
+        if (std::find(existing.begin(), existing.end(), tag) ==
+            existing.end())
+        {
+            existing.push_back(tag);
+            impl->tagToKeys[tag].insert(key);
+        }
     }
 }
 
@@ -803,13 +865,19 @@ void storeEntry(const std::shared_ptr<QueryCache::Impl> &impl,
     {
         return;
     }
-    if (impl->l1.put(key, result, ttl))
-        recordEntryTags(impl, key, tags);
-    impl->puts.fetch_add(1, std::memory_order_relaxed);
+    const bool l1Stored = impl->l1.put(key, result, ttl);
     nosql::RedisClientPtr redis;
     {
         std::lock_guard<std::mutex> lock(impl->mutex);
         redis = impl->redis;
+    }
+    const bool anyStored = l1Stored || static_cast<bool>(redis);
+    if (anyStored)
+    {
+        // Record tags even when L1 rejects the entry (oversized): the Redis
+        // copy is still stored and must remain invalidatable by tag.
+        recordEntryTags(impl, key, tags);
+        impl->puts.fetch_add(1, std::memory_order_relaxed);
     }
     if (redis)
     {
@@ -935,7 +1003,9 @@ bool QueryCache::isSelectOnlySql(std::string_view sql)
     {
         return false;
     }
-    const size_t semicolon = sql.find(';');
+    // Literal-aware: a ';' inside a string literal, quoted identifier,
+    // comment or dollar-quoted string is not a statement separator.
+    const size_t semicolon = findTopLevelSemicolon(sql);
     if (semicolon != std::string_view::npos)
     {
         std::string_view rest = sql.substr(semicolon + 1);
@@ -1169,8 +1239,8 @@ void QueryCache::execSelectAsyncImpl(
                         auto shared =
                             std::make_shared<const CachedQueryResult>(
                                 std::move(*parsed));
-                        if (impl->l1.put(key, shared, ttlValue))
-                            recordEntryTags(impl, key, tags);
+                        impl->l1.put(key, shared, ttlValue);
+                        recordEntryTags(impl, key, tags);
                         completeInFlightQuery(impl,
                                               key,
                                               isInitiator,
@@ -1250,8 +1320,8 @@ CachedQueryResult QueryCache::execSelectSync(
                         auto shared =
                             std::make_shared<const CachedQueryResult>(
                                 std::move(*parsed));
-                        if (impl->l1.put(key, shared, ttlValue))
-                            recordEntryTags(impl, key, tags);
+                        impl->l1.put(key, shared, ttlValue);
+                        recordEntryTags(impl, key, tags);
                         return *shared;
                     }
                 }

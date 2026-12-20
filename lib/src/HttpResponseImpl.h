@@ -242,6 +242,7 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
     {
         if (!isValidHeader("location", url))
             return;
+        invalidateRenderCache();
         headers_["location"] = url;
     }
 
@@ -439,8 +440,11 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
     {
         int statusCode =
             customStatusCode_ >= 0 ? customStatusCode_ : statusCode_;
+        // 1xx (neither >=200 nor <100) and 204/304 carry no body; RFC 9110
+        // also forbids Content-Length on 304.
         return (statusCode >= k200OK || statusCode < k100Continue) &&
-               statusCode != k204NoContent;
+               statusCode != k204NoContent &&
+               statusCode != k304NotModified;
     }
 #ifdef USE_BROTLI
     void brDecompress()

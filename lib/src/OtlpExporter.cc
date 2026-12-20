@@ -265,7 +265,9 @@ void OtlpExporter::initAndStart(const JsonValue &config)
         endpoint_.pop_back();
     serviceName_ = readString(config, "service_name", "drogon-app");
     serviceVersion_ = readString(config, "service_version", "");
-    logsEnabled_ = readBool(config, "enable_logs", true);
+    // Default false: see the logsEnabled_ note in OtlpExporter.h —
+    // records only arrive via explicit logRecord()/logMessage() calls.
+    logsEnabled_ = readBool(config, "enable_logs", false);
     const int minSeverity =
         severityFromName(readString(config, "log_level", "info"));
     minSeverityNumber_ = minSeverity < 0 ? 9 : minSeverity;

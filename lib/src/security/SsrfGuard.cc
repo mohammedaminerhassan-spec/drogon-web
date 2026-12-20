@@ -23,6 +23,8 @@ namespace
 
 constexpr const char kMetadataReason[] = "cloud metadata address";
 constexpr const char kLinkLocalReason[] = "link-local address";
+constexpr const char kEncodedIpReason[] = "encoded IP address";
+constexpr const char kMalformedIpReason[] = "malformed IP address";
 
 bool trustsRebinding(std::string_view configuredHost,
                      const SsrfPolicy &policy)
@@ -69,6 +71,12 @@ std::optional<std::array<std::uint8_t, 4>> parseV4(std::string_view ip)
             (part < 3) ? ip.substr(partStart, dot - partStart)
                        : ip.substr(partStart);
         if (token.empty() || token.size() > 3)
+            return std::nullopt;
+        // Reject leading zeros: inet_pton (and the resolver semantics we
+        // must not diverge from) treats "010" as octal 10 / invalid, while
+        // a decimal parse would silently read it as 10 and could mask a
+        // loopback or private address such as "0177.0.0.1".
+        if (token.size() > 1 && token[0] == '0')
             return std::nullopt;
         unsigned value = 0;
         for (const char c : token)
@@ -239,7 +247,14 @@ const char *reasonForIpString(std::string_view ip, const SsrfPolicy &policy)
     if (auto v6 = parseV6(ip))
         return v6BlockReason(*v6, policy);
     if (looksLikeEncodedIp(ip))
-        return "encoded IP address";
+        return kEncodedIpReason;
+    // Fail closed: any input carrying IP-only syntax (':' for IPv6, '[' for
+    // bracketed literals, '%' for zone ids) that we could not parse is
+    // treated as blocked rather than allowed. Hostnames contain none of
+    // these characters and still fall through unblocked, so callers may
+    // pass either a canonical IP or a hostname.
+    if (ip.find_first_of(":[%") != std::string_view::npos)
+        return kMalformedIpReason;
     return "";
 }
 
@@ -263,7 +278,8 @@ bool allowListBypasses(std::string_view ipToCheck,
         return true;
     const char *reason = reasonForIpString(ipToCheck, policy);
     const std::string_view reasonView(reason);
-    if (reasonView == kMetadataReason || reasonView == kLinkLocalReason)
+    if (reasonView == kMetadataReason || reasonView == kLinkLocalReason ||
+        reasonView == kEncodedIpReason || reasonView == kMalformedIpReason)
         return false;
     return true;
 }

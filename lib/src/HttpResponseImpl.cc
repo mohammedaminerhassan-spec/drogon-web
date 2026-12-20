@@ -19,6 +19,8 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <cerrno>
+#else
+#include <io.h>  // _close()
 #endif
 #include <ultrantor/utils/Logger.h>
 #include <ultrantor/net/TcpConnection.h>
@@ -563,7 +565,12 @@ HttpResponsePtr HttpResponse::newFileResponseFromFd(
         typeString,
         req);
 #else
-    (void)fd;
+    // Take ownership of fd (as the POSIX path does) and close it; returning a
+    // 404 without closing would leak the caller's descriptor.
+    if (fd >= 0)
+    {
+        _close(fd);
+    }
     (void)offset;
     (void)length;
     (void)setContentRange;
@@ -598,7 +605,11 @@ HttpResponsePtr HttpResponse::newFileResponseFromFd(
                                            typeString,
                                            req);
 #else
-    (void)fd;
+    // Take ownership of fd (as the POSIX path does) and close it.
+    if (fd >= 0)
+    {
+        _close(fd);
+    }
     (void)fileSize;
     (void)offset;
     (void)length;
@@ -1472,6 +1483,23 @@ HttpResponseImpl &HttpResponseImpl::operator=(const HttpResponseImpl &other)
     return *this;
 }
 
+#ifndef _WIN32
+namespace
+{
+// Path that re-opens an already-open descriptor for sendfile(). Linux exposes
+// fds under /proc/self/fd; other POSIX systems (macOS/BSD) use /dev/fd. The
+// previous hard-coded /proc path broke fd-based static responses on macOS.
+std::string sendfileFdPath(int fd)
+{
+#if defined(__linux__)
+    return "/proc/self/fd/" + std::to_string(fd);
+#else
+    return "/dev/fd/" + std::to_string(fd);
+#endif
+}
+}  // namespace
+#endif
+
 void HttpResponseImpl::dupSendfileFdFrom(const HttpResponseImpl &other)
 {
 #ifndef _WIN32
@@ -1491,7 +1519,7 @@ void HttpResponseImpl::dupSendfileFdFrom(const HttpResponseImpl &other)
         return;
     }
     sendfileFd_ = dupFd;
-    sendfileName_ = "/proc/self/fd/" + std::to_string(dupFd);
+    sendfileName_ = sendfileFdPath(dupFd);
 #else
     (void)other;
     sendfileFd_ = -1;
@@ -1522,7 +1550,7 @@ void HttpResponseImpl::setSendfileFd(int fd)
     closeSendfileFd();
     sendfileFd_ = fd;
 #ifndef _WIN32
-    sendfileName_ = "/proc/self/fd/" + std::to_string(fd);
+    sendfileName_ = sendfileFdPath(fd);
 #else
     sendfileName_.clear();
 #endif
@@ -1570,6 +1598,31 @@ void HttpResponseImpl::clear()
     flagForParsingJson_ = false;
 }
 
+namespace
+{
+// Bounded, log-safe preview of a response body for diagnostics: truncated and
+// with control characters (including CR/LF) replaced by spaces, so a malformed
+// body cannot forge log lines, flood the log, or exfiltrate its full contents.
+std::string logBodyPreview(std::string_view body)
+{
+    constexpr size_t kMaxPreviewBytes = 256;
+    const size_t n =
+        body.size() < kMaxPreviewBytes ? body.size() : kMaxPreviewBytes;
+    std::string out;
+    out.reserve(n + 16);
+    for (size_t i = 0; i < n; ++i)
+    {
+        const unsigned char c = static_cast<unsigned char>(body[i]);
+        out.push_back((c < 0x20 || c == 0x7F) ? ' ' : static_cast<char>(c));
+    }
+    if (body.size() > kMaxPreviewBytes)
+    {
+        out.append("...(truncated)");
+    }
+    return out;
+}
+}  // namespace
+
 void HttpResponseImpl::parseJson() const
 {
     if (bodyPtr_)
@@ -1593,7 +1646,7 @@ void HttpResponseImpl::parseJson() const
             return;
         }
         LOG_ERROR << error;
-        LOG_ERROR << "body: " << bodyPtr_->getString();
+        LOG_ERROR << "body: " << logBodyPreview(bodyPtr_->getString());
         jsonPtr_.reset();
         jsonParsingErrorPtr_ =
             std::make_shared<std::string>(std::move(error));

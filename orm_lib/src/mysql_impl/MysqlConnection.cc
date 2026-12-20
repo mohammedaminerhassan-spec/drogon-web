@@ -15,6 +15,7 @@
 #define POLLPRI (1U << 1)
 #define POLLOUT (1U << 2)
 #endif
+#include <mutex>
 #include <regex>
 #include <thread>
 
@@ -39,6 +40,18 @@ Result makeResult(std::shared_ptr<MYSQL_RES> &&r = nullptr,
 
 namespace
 {
+void logCharacterSetRejection(const std::string &charset)
+{
+    static std::once_flag logFlag;
+    std::call_once(logFlag, [charset]() {
+        LOG_ERROR << "The MySQL server rejected the configured character "
+                     "set '"
+                  << charset
+                  << "'; connections will keep failing until it is fixed "
+                     "(check server support / client_encoding).";
+    });
+}
+
 void scanPlaceholders(std::string_view sql,
                       std::vector<size_t> &positions,
                       size_t &quotedQuestionMarks)
@@ -538,6 +551,32 @@ MysqlConnection::MysqlConnection(ultrantor::EventLoop *loop,
             characterSet_ = value;
         }
     }
+    if (!characterSet_.empty())
+    {
+        // MySQL character set names are alphanumeric/underscore. An invalid
+        // name can never succeed, so fail fast at connect time instead of
+        // looping through connect -> set-character-set -> fail forever.
+        bool valid = characterSet_.size() <= 64;
+        for (char c : characterSet_)
+        {
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_'))
+            {
+                valid = false;
+                break;
+            }
+        }
+        if (!valid)
+        {
+            static std::once_flag logFlag;
+            std::call_once(logFlag, []() {
+                LOG_ERROR
+                    << "Invalid character set in the MySQL connection info; "
+                       "MySQL connections will fail until it is corrected.";
+            });
+            characterSetRejected_ = true;
+        }
+    }
 }
 
 void MysqlConnection::init()
@@ -547,6 +586,16 @@ void MysqlConnection::init()
         auto thisPtr = weakThis.lock();
         if (!thisPtr)
             return;
+        if (thisPtr->characterSetRejected_)
+        {
+            // Misconfigured character set: fail fast instead of repeating
+            // the connect -> set-character-set -> fail cycle.
+            if (thisPtr->closeCallback_)
+            {
+                thisPtr->closeCallback_(thisPtr);
+            }
+            return;
+        }
         MYSQL *ret;
         thisPtr->status_ = ConnectStatus::Connecting;
         thisPtr->closeAllCachedStmts();
@@ -636,6 +685,38 @@ void MysqlConnection::disconnect()
         {
             thisPtr->channelPtr_->disableAll();
             thisPtr->channelPtr_->remove();
+        }
+        if (thisPtr->isWorking_)
+        {
+            // Fail the pending query instead of silently dropping its
+            // callbacks; a blocked execSqlSync caller would hang forever.
+            thisPtr->isWorking_ = false;
+            if (thisPtr->exceptionCallback_)
+            {
+                auto exceptionCallback =
+                    std::move(thisPtr->exceptionCallback_);
+                thisPtr->exceptionCallback_ = nullptr;
+                thisPtr->callback_ = nullptr;
+                try
+                {
+                    exceptionCallback(std::make_exception_ptr(
+                        drogon::orm::BrokenConnection()));
+                }
+                catch (const std::exception &e)
+                {
+                    LOG_ERROR << "MySQL disconnect callback threw: "
+                              << e.what();
+                }
+                catch (...)
+                {
+                    LOG_ERROR << "MySQL disconnect callback threw an unknown "
+                                 "exception";
+                }
+            }
+            else
+            {
+                thisPtr->callback_ = nullptr;
+            }
         }
         if (thisPtr->stmtPtr_ && !thisPtr->stmtFromCache_)
         {
@@ -893,6 +974,7 @@ void MysqlConnection::continueSetCharacterSet(int status)
             LOG_ERROR << "Error(" << err << ") \""
                       << mysql_error(mysqlPtr_.get()) << "\"";
             LOG_ERROR << "Failed to mysql_set_character_set_cont()";
+            logCharacterSetRejection(characterSet_);
             handleClosed();
             return;
         }
@@ -919,6 +1001,7 @@ void MysqlConnection::startSetCharacterSet()
             LOG_ERROR << "Error(" << err << ") \""
                       << mysql_error(mysqlPtr_.get()) << "\"";
             LOG_ERROR << "Failed to mysql_set_character_set_start()";
+            logCharacterSetRejection(characterSet_);
             handleClosed();
             return;
         }
@@ -1239,7 +1322,17 @@ void MysqlConnection::cancelCurrentQueryViaKill()
                               sizeof(killSql),
                               "KILL QUERY %lu",
                               threadId);
-                mysql_query(killConn, killSql);
+                if (mysql_query(killConn, killSql) != 0)
+                {
+                    // KILL QUERY needs PROCESS/SUPER (or same-user); when it
+                    // fails the statement keeps running server-side and the
+                    // connection stays busy until it finishes.
+                    LOG_WARN << "MySQL deadline cancellation failed: could "
+                                "not KILL QUERY "
+                             << threadId << ": " << mysql_error(killConn)
+                             << " (the statement may keep running "
+                                "server-side)";
+                }
             }
             mysql_close(killConn);
         }).detach();

@@ -27,11 +27,11 @@ class ULTRANTOR_EXPORT InetAddress
                 bool ipv6 = false);
     InetAddress(const std::string &ip, uint16_t port, bool ipv6 = false);
     explicit InetAddress(const struct sockaddr_in &addr)
-        : addr_(addr), isUnspecified_(false)
+        : addr_(addr), isUnspecified_(addr.sin_family == 0)
     {
     }
     explicit InetAddress(const struct sockaddr_in6 &addr)
-        : addr6_(addr), isIpV6_(true), isUnspecified_(false)
+        : addr6_(addr), isIpV6_(true), isUnspecified_(addr.sin6_family == 0)
     {
     }
     sa_family_t family() const

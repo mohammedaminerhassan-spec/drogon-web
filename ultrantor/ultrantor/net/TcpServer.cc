@@ -4,6 +4,9 @@
 #include <sys/socket.h>
 #endif
 #include <functional>
+#include <future>
+#include <map>
+#include <set>
 #include <vector>
 #include "Acceptor.h"
 #include "inner/TcpConnectionImpl.h"
@@ -34,63 +37,116 @@ TcpServer::TcpServer(EventLoop *loop,
 TcpServer::~TcpServer()
 {
     LOG_TRACE << "TcpServer::~TcpServer [" << serverName_ << "] destructing";
-    if (loop_ != nullptr && loop_->isInLoopThread())
-    {
-        if (acceptorPtr_)
-            loop_->releaseAfterEventHandling(acceptorPtr_);
-        for (size_t i = 0; i < ioAcceptors_.size(); ++i)
+
+    // Stop accepting synchronously so that no new-connection callback (which
+    // captures `this`) can fire after the destructor body runs. Blocking on a
+    // running loop follows the same shutdown contract TcpServer::stop()
+    // already uses; a server must not be destroyed from a thread that one of
+    // its IO loops is simultaneously blocked on.
+    const auto disableAcceptor = [](EventLoop *targetLoop,
+                                    Acceptor &acceptor) {
+        if (targetLoop == nullptr)
+            return;
+        if (targetLoop->isInLoopThread())
         {
-            std::unique_ptr<Acceptor> &acceptor = ioAcceptors_[i];
-            if (!acceptor)
-                continue;
-            EventLoop *ioLoop =
-                i < ioLoops_.size() ? ioLoops_[i] : loop_;
-            if (ioLoop->isInLoopThread())
-                ioLoop->releaseAfterEventHandling(acceptor);
-            else
+            acceptor.disableAccepting();
+        }
+        else if (targetLoop->isRunning())
+        {
+            std::promise<void> pro;
+            auto future = pro.get_future();
+            targetLoop->runInLoop([&acceptor, &pro]() {
+                acceptor.disableAccepting();
+                pro.set_value();
+            });
+            future.get();
+        }
+        else
+        {
+            // Loop is not running: best-effort direct disable.
+            acceptor.disableAccepting();
+        }
+    };
+
+    if (acceptorPtr_ != nullptr)
+        disableAcceptor(loop_, *acceptorPtr_);
+    for (size_t i = 0; i < ioAcceptors_.size(); ++i)
+    {
+        if (!ioAcceptors_[i])
+            continue;
+        EventLoop *ioLoop = i < ioLoops_.size() ? ioLoops_[i] : loop_;
+        disableAcceptor(ioLoop, *ioAcceptors_[i]);
+    }
+    acceptorPtr_.reset();
+    ioAcceptors_.clear();
+
+    // Force-close every connection on its owning loop and detach the
+    // server-owned callbacks first, so that nothing referencing `this` can
+    // run afterwards (previously live connections were simply abandoned by
+    // the member destructors, leaving close callbacks pointing at freed
+    // memory or tearing connections down on the wrong thread).
+    const auto teardownConnections =
+        [](std::set<TcpConnectionPtr> &connSet) {
+            if (connSet.empty())
+                return;
+            std::map<EventLoop *, std::vector<TcpConnectionPtr>> byLoop;
+            for (const auto &conn : connSet)
             {
-                auto holder = std::make_shared<std::unique_ptr<Acceptor>>(
-                    std::move(acceptor));
-                ioLoop->queueInLoop([holder]() {
-                    if (*holder)
-                        (*holder)->disableAccepting();
-                });
+                if (conn != nullptr)
+                    byLoop[conn->getLoop()].push_back(conn);
             }
-        }
-        ioAcceptors_.clear();
-    }
-    else if (loop_ != nullptr && loop_->isRunning())
-    {
-        if (acceptorPtr_)
-        {
-            auto holder = std::make_shared<std::unique_ptr<Acceptor>>(
-                std::move(acceptorPtr_));
-            loop_->queueInLoop([holder]() {
-                if (*holder)
-                    (*holder)->disableAccepting();
-            });
-        }
-        for (size_t i = 0; i < ioAcceptors_.size(); ++i)
-        {
-            std::unique_ptr<Acceptor> &acceptor = ioAcceptors_[i];
-            if (!acceptor)
-                continue;
-            EventLoop *ioLoop =
-                i < ioLoops_.size() ? ioLoops_[i] : loop_;
-            auto holder = std::make_shared<std::unique_ptr<Acceptor>>(
-                std::move(acceptor));
-            ioLoop->queueInLoop([holder]() {
-                if (*holder)
-                    (*holder)->disableAccepting();
-            });
-        }
-        ioAcceptors_.clear();
-    }
-    else
-    {
-        acceptorPtr_.reset();
-        ioAcceptors_.clear();
-    }
+            const auto detachCallbacks = [](const TcpConnectionPtr &conn) {
+                conn->setConnectionCallback(nullptr);
+                conn->setWriteCompleteCallback(nullptr);
+                conn->setCloseCallback(nullptr);
+            };
+            const auto closeOne = [](const TcpConnectionPtr &conn) {
+                conn->setConnectionCallback(nullptr);
+                conn->setWriteCompleteCallback(nullptr);
+                conn->setCloseCallback(nullptr);
+                conn->forceClose();
+                conn->connectDestroyed();
+            };
+            for (auto &entry : byLoop)
+            {
+                EventLoop *connLoop = entry.first;
+                std::vector<TcpConnectionPtr> conns =
+                    std::move(entry.second);
+                if (connLoop == nullptr)
+                    continue;
+                if (connLoop->isInLoopThread())
+                {
+                    for (const auto &conn : conns)
+                        closeOne(conn);
+                }
+                else if (connLoop->isRunning())
+                {
+                    std::promise<void> pro;
+                    auto future = pro.get_future();
+                    connLoop->runInLoop(
+                        [conns = std::move(conns), &pro, closeOne]() {
+                            for (const auto &conn : conns)
+                                closeOne(conn);
+                            pro.set_value();
+                        });
+                    future.get();
+                }
+                else
+                {
+                    // Loop is not running: only detach callbacks (no
+                    // concurrency, so this is safe). Full teardown is left
+                    // to member destruction; if the EventLoop object itself
+                    // is already gone this path is best-effort.
+                    for (const auto &conn : conns)
+                        detachCallbacks(conn);
+                }
+            }
+        };
+    teardownConnections(connSet_);
+    for (auto &shard : shardConnSets_)
+        teardownConnections(shard);
+    connSet_.clear();
+    shardConnSets_.clear();
 }
 
 void TcpServer::setBeforeListenSockOptCallback(SockOptCallback cb)
@@ -364,7 +420,10 @@ void TcpServer::stop()
         });
         f.get();
     }
-    loopPoolPtr_.reset();
+    // Tear the timing wheels down BEFORE resetting the loop pool: the wheels
+    // are torn down on their IO loops, and loopPoolPtr_.reset() destroys
+    // those loops (when this server owns the pool), which would leave
+    // timingWheelMap_ holding dangling EventLoop pointers.
     for (auto &iter : timingWheelMap_)
     {
         std::promise<void> pro;
@@ -375,6 +434,7 @@ void TcpServer::stop()
         });
         f.get();
     }
+    loopPoolPtr_.reset();
 }
 void TcpServer::handleCloseInLoop(const TcpConnectionPtr &connectionPtr)
 {

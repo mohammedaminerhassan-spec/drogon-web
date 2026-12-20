@@ -457,6 +457,9 @@ std::string jobIdOfMember(std::string_view member)
     return std::string(member.substr(second + 1));
 }
 
+// Score (ARGV[4]) is the run time in epoch milliseconds; the priority
+// prefix in the member name only orders jobs with identical scores.
+// See the RedisJobStore class documentation in JobQueue.h.
 constexpr const char *kEnqueueScript =
     "local seq = redis.call('INCR', KEYS[3]) "
     "local seqStr = tostring(seq) "
@@ -531,7 +534,12 @@ Task<void> evalScript(const nosql::RedisClientPtr &client,
                       const std::vector<std::string> &args,
                       nosql::RedisResult *out)
 {
-    std::string format = "EVAL %b %d %d";
+    // RESP wire layout: EVAL <script> <numkeys> <keys...> <args...>.
+    // Each %b consumes two varargs (pointer, length) and %d consumes
+    // one, so the format must match the argument list exactly: one
+    // extra specifier here would shift the whole vararg stream and
+    // make the formatter read past the supplied arguments.
+    std::string format = "EVAL %b %d";
     std::string scriptStr(script);
     std::vector<std::string> flat;
     flat.reserve(keys.size() + args.size());
@@ -551,7 +559,20 @@ Task<void> evalScript(const nosql::RedisClientPtr &client,
         return std::pair<const char *, size_t>(flat[i].data(),
                                                flat[i].size());
     };
-    if (total == 4)
+    if (total == 3)
+    {
+        // RedisJobStore::renew: one key plus two arguments.
+        result = co_await client->execCommandCoro(
+            format.c_str(),
+            scriptStr.data(),
+            scriptStr.size(),
+            static_cast<int>(keys.size()),
+            arg2(0).first,
+            arg2(0).second,
+            arg2(1).first,
+            arg2(1).second);
+    }
+    else if (total == 4)
     {
         result = co_await client->execCommandCoro(
             format.c_str(),
@@ -631,6 +652,9 @@ Task<void> evalScript(const nosql::RedisClientPtr &client,
     }
     else if (total == 9)
     {
+        // RedisJobStore::nack: five keys plus four arguments. All nine
+        // flat entries must be forwarded; dropping the last pair would
+        // leave the final %b specifier reading past the argument list.
         result = co_await client->execCommandCoro(
             format.c_str(),
             scriptStr.data(),
@@ -651,7 +675,9 @@ Task<void> evalScript(const nosql::RedisClientPtr &client,
             arg2(6).first,
             arg2(6).second,
             arg2(7).first,
-            arg2(7).second);
+            arg2(7).second,
+            arg2(8).first,
+            arg2(8).second);
     }
     else
     {

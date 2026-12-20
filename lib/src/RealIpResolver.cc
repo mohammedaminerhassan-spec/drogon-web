@@ -3,6 +3,7 @@
 #include <drogon/plugins/RealIpResolver.h>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 
 using namespace drogon;
 using namespace drogon::plugin;
@@ -46,7 +47,31 @@ struct XForwardedForParser : public ultrantor::NonCopyable
     const char *start_;
     size_t len_;
 };
-static ultrantor::InetAddress parseAddress(const std::string &addr)
+// Strict port parsing: non-empty, digits only, 1..65535. The previous
+// strtoul + uint16_t cast silently wrapped out-of-range ports and accepted
+// garbage; a bad port now invalidates the whole address so callers fall
+// back to the peer address.
+static bool parsePortField(std::string_view text, uint16_t &port)
+{
+    if (text.empty() || text.size() > 5)
+        return false;
+    unsigned value = 0;
+    for (const char ch : text)
+    {
+        if (ch < '0' || ch > '9')
+            return false;
+        value = value * 10 + static_cast<unsigned>(ch - '0');
+        if (value > 65535)
+            return false;
+    }
+    if (value < 1)
+        return false;
+    port = static_cast<uint16_t>(value);
+    return true;
+}
+
+static std::optional<ultrantor::InetAddress>
+parseAddress(const std::string &addr)
 {
     std::string ip = addr;
     uint16_t port = 0;
@@ -59,10 +84,13 @@ static ultrantor::InetAddress parseAddress(const std::string &addr)
             return ultrantor::InetAddress(ip, 0, true);
         }
         std::string host = ip.substr(1, close - 1);
-        if (close + 1 < ip.size() && ip[close + 1] == ':')
+        if (close + 1 < ip.size())
         {
-            port = static_cast<uint16_t>(
-                std::strtoul(ip.c_str() + close + 2, nullptr, 10));
+            if (ip[close + 1] != ':')
+                return std::nullopt;
+            if (!parsePortField(std::string_view(ip).substr(close + 2),
+                                port))
+                return std::nullopt;
         }
         return ultrantor::InetAddress(host, port, true);
     }
@@ -70,8 +98,9 @@ static ultrantor::InetAddress parseAddress(const std::string &addr)
     auto firstColon = ip.find(':');
     if (firstColon != std::string::npos && firstColon == ip.rfind(':'))
     {
-        port = static_cast<uint16_t>(
-            std::strtoul(ip.c_str() + firstColon + 1, nullptr, 10));
+        if (!parsePortField(std::string_view(ip).substr(firstColon + 1),
+                            port))
+            return std::nullopt;
         ip.resize(firstColon);
     }
     else if (firstColon != std::string::npos)
@@ -136,14 +165,14 @@ void RealIpResolver::initAndStart(const JsonValue &config)
             const std::string &ipHeader = ipHeaderFind->second;
             if (!self->useXForwardedFor_)
             {
-                ultrantor::InetAddress addr = parseAddress(ipHeader);
-                if (addr.isUnspecified())
+                const auto addr = parseAddress(ipHeader);
+                if (!addr || addr->isUnspecified())
                 {
                     req->attributes()->insert(self->attributeKey_, peerAddr);
                 }
                 else
                 {
-                    req->attributes()->insert(self->attributeKey_, addr);
+                    req->attributes()->insert(self->attributeKey_, *addr);
                 }
                 return;
             }
@@ -151,13 +180,13 @@ void RealIpResolver::initAndStart(const JsonValue &config)
             std::string ip;
             while (!(ip = parser.getNext()).empty())
             {
-                ultrantor::InetAddress addr = parseAddress(ip);
-                if (addr.isUnspecified() ||
-                    matchCidr(addr, self->trustCIDRs_))
+                const auto addr = parseAddress(ip);
+                if (!addr || addr->isUnspecified() ||
+                    matchCidr(*addr, self->trustCIDRs_))
                 {
                     continue;
                 }
-                req->attributes()->insert(self->attributeKey_, addr);
+                req->attributes()->insert(self->attributeKey_, *addr);
                 return;
             }
             req->attributes()->insert(self->attributeKey_, peerAddr);

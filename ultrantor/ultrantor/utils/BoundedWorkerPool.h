@@ -83,6 +83,20 @@ class BoundedWorkerPool : public NonCopyable
         }
         submitted_.fetch_add(1, std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_seq_cst);
+        // A concurrent stop() may have set stopping_, joined the workers
+        // and drained the queue between the check above and this enqueue,
+        // which would strand the task forever (and wedge waitIdle()).
+        // Re-check and drain inline in that case; tryDequeue/executeTask
+        // are safe to run concurrently with stop()'s own drain loop.
+        if (stopping_.load(std::memory_order_acquire))
+        {
+            Task task;
+            while (queue_.tryDequeue(task))
+            {
+                executeTask(task);
+            }
+            return true;
+        }
         if (waitingWorkers_.load(std::memory_order_relaxed) > 0)
         {
             std::lock_guard<std::mutex> lock(wakeMutex_);

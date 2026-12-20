@@ -44,6 +44,10 @@ class SharedLibManager : public ultrantor::NonCopyable
     };
 
     std::unordered_map<std::string, DLStat> dlMap_;
+    // Hot-reload retirements: handles of superseded .so files that are
+    // deliberately never dlclose'd (in-flight view code may still reference
+    // them). Leaked until process exit by design.
+    std::vector<void *> retiredHandles_;
     void *compileAndLoadLib(const std::string &sourceFile, void *oldHld);
     void *loadLib(const std::string &soFile, void *oldHld);
     bool shouldCompileLib(const std::string &soFile,

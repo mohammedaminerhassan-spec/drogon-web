@@ -613,9 +613,10 @@ void Cors::onPreRouting(const HttpRequestPtr &req,
     }
     if (!methodAllowed(requestedMethod))
     {
+        // Fixed diagnostic: never reflect attacker-controlled request data
+        // back into response headers.
         auto resp = makePreflightRejection(
-            k405MethodNotAllowed,
-            "method not allowed: " + requestedMethod);
+            k405MethodNotAllowed, "method not allowed");
         if (!allowMethodsWildcard_)
             resp->addHeader("Allow", allowMethodsJoined_);
         callback(resp);
@@ -631,8 +632,10 @@ void Cors::onPreRouting(const HttpRequestPtr &req,
     std::string rejectedHeader;
     if (!headersAllowed(requestedHeaders, rejectedHeader))
     {
+        // Fixed diagnostic: never reflect the attacker-controlled header
+        // name back into the response.
         callback(makePreflightRejection(
-            k403Forbidden, "disallowed header: " + rejectedHeader));
+            k403Forbidden, "request header not allowed"));
         return;
     }
 

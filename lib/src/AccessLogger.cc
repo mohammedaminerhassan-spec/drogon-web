@@ -121,11 +121,64 @@ bool AccessLogger::useRealIp_ = false;
 
 void AccessLogger::initAndStart(const JsonValue &config)
 {
-    useLocalTime_ = config.get("use_local_time", true).asBool();
-    showMicroseconds_ = config.get("show_microseconds", true).asBool();
-    timeFormat_ = config.get("custom_time_format", "").asString();
+    // Typed config readers: validate the member's type before as*()
+    // so a wrong-typed value logs an error and falls back to the
+    // default instead of throwing out of plugin startup.
+    const auto readBool = [&config](const char *key, bool fallback) {
+        const JsonValue *value = config.find(key);
+        if (value == nullptr)
+            return fallback;
+        if (!value->isBool())
+        {
+            LOG_ERROR << "AccessLogger: '" << key
+                      << "' must be a boolean; using default";
+            return fallback;
+        }
+        return value->asBool();
+    };
+    const auto readString = [&config](const char *key,
+                                      const std::string &fallback) {
+        const JsonValue *value = config.find(key);
+        if (value == nullptr)
+            return fallback;
+        if (!value->isString())
+        {
+            LOG_ERROR << "AccessLogger: '" << key
+                      << "' must be a string; using default";
+            return fallback;
+        }
+        return value->asString();
+    };
+    const auto readInt = [&config](const char *key, int fallback) {
+        const JsonValue *value = config.find(key);
+        if (value == nullptr)
+            return fallback;
+        if (!value->isNumeric())
+        {
+            LOG_ERROR << "AccessLogger: '" << key
+                      << "' must be a number; using default";
+            return fallback;
+        }
+        return value->asInt();
+    };
+    const auto readUInt64 = [&config](const char *key,
+                                      uint64_t fallback) {
+        const JsonValue *value = config.find(key);
+        if (value == nullptr)
+            return fallback;
+        if (!value->isNumeric())
+        {
+            LOG_ERROR << "AccessLogger: '" << key
+                      << "' must be a number; using default";
+            return fallback;
+        }
+        return value->asUInt64();
+    };
+    useLocalTime_ = readBool("use_local_time", true);
+    showMicroseconds_ = readBool("show_microseconds", true);
+    timeFormat_ = readString("custom_time_format", "");
     useCustomTimeFormat_ = !timeFormat_.empty();
-    useRealIp_ = config.get("use_real_ip", false).asBool();
+    useRealIp_ = readBool("use_real_ip", false);
 
     logFunctionMap_ = {{"$request_path", outputReqPath},
                        {"$path", outputReqPath},
@@ -161,7 +214,7 @@ void AccessLogger::initAndStart(const JsonValue &config)
                        {"$processing_time", outputProcessingTime},
                        {"$upstream_http_content-type", outputRespContentType},
                        {"$upstream_http_content_type", outputRespContentType}};
-    auto format = config.get("log_format", "").asString();
+    auto format = readString("log_format", "");
     jsonAuditMode_ = format == "json";
     if (!jsonAuditMode_)
     {
@@ -174,7 +227,7 @@ void AccessLogger::initAndStart(const JsonValue &config)
         }
         createLogFunctions(format);
     }
-    auto logPath = config.get("log_path", "").asString();
+    auto logPath = readString("log_path", "");
 
     if (config.isMember("path_exempt"))
     {
@@ -191,7 +244,11 @@ void AccessLogger::initAndStart(const JsonValue &config)
             const auto &exempts = config["path_exempt"];
             for (const auto &exempt : exempts)
             {
-                assert(exempt.isString());
+                if (!exempt.isString())
+                {
+                    LOG_ERROR << "path_exempt entries must be strings!";
+                    continue;
+                }
                 addPattern(exempt.asString(), regexParts);
             }
         }
@@ -219,10 +276,10 @@ void AccessLogger::initAndStart(const JsonValue &config)
 
 #ifdef DROGON_SPDLOG_SUPPORT
     auto logWithSpdlog = ultrantor::Logger::hasSpdLogSupport() &&
-                         config.get("use_spdlog", false).asBool();
+                         readBool("use_spdlog", false);
     if (logWithSpdlog)
     {
-        logIndex_ = config.get("log_index", 0).asInt();
+        logIndex_ = readInt("log_index", 0);
         if (!ultrantor::Logger::getSpdLogger(logIndex_))
         {
             ultrantor::Logger::enableSpdLog(logIndex_);
@@ -245,17 +302,18 @@ void AccessLogger::initAndStart(const JsonValue &config)
                     break;
                 }
                 std::filesystem::path fileName(
-                    config.get("log_file", "access.log").asString());
+                    readString("log_file", "access.log"));
                 if (fileName.empty())
                     fileName = "access.log";
                 else
                     fileName.replace_extension(".log");
-                auto sizeLimit = config.get("log_size_limit", 0).asUInt64();
+                auto sizeLimit = readUInt64("log_size_limit", 0);
                 if (sizeLimit == 0)
-                    sizeLimit = config.get("size_limit", 0).asUInt64();
+                    sizeLimit = readUInt64("size_limit", 0);
                 if (sizeLimit == 0)
                     sizeLimit = std::numeric_limits<std::size_t>::max();
-                std::size_t maxFiles = config.get("max_files", 0).asUInt();
+                std::size_t maxFiles =
+                    static_cast<std::size_t>(readUInt64("max_files", 0));
                 sinks.push_back(
                     std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
                         (fsLogPath / fileName).string(),
@@ -278,7 +336,7 @@ void AccessLogger::initAndStart(const JsonValue &config)
 #endif
         if (!logPath.empty())
     {
-        auto fileName = config.get("log_file", "access.log").asString();
+        auto fileName = readString("log_file", "access.log");
         auto extension = std::string(".log");
         auto pos = fileName.rfind('.');
         if (pos != std::string::npos)
@@ -292,23 +350,23 @@ void AccessLogger::initAndStart(const JsonValue &config)
         }
         asyncFileLogger_.setFileName(fileName, extension, logPath);
         asyncFileLogger_.startLogging();
-        logIndex_ = config.get("log_index", 0).asInt();
+        logIndex_ = readInt("log_index", 0);
         ultrantor::Logger::setOutputFunction(
             [&](const char *msg, const uint64_t len) {
                 asyncFileLogger_.output(msg, len);
             },
             [&]() { asyncFileLogger_.flush(); },
             logIndex_);
-        auto sizeLimit = config.get("log_size_limit", 0).asUInt64();
+        auto sizeLimit = readUInt64("log_size_limit", 0);
         if (sizeLimit == 0)
         {
-            sizeLimit = config.get("size_limit", 0).asUInt64();
+            sizeLimit = readUInt64("size_limit", 0);
         }
         if (sizeLimit > 0)
         {
             asyncFileLogger_.setFileSizeLimit(sizeLimit);
         }
-        auto maxFiles = config.get("max_files", 0).asUInt();
+        auto maxFiles = static_cast<std::size_t>(readUInt64("max_files", 0));
         asyncFileLogger_.setMaxFiles(maxFiles);
     }
     drogon::app().registerPreSendingAdvice(

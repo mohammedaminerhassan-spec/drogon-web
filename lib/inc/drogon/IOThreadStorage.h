@@ -2,6 +2,8 @@
 
 #include <drogon/HttpAppFramework.h>
 #include <ultrantor/utils/NonCopyable.h>
+#include <ultrantor/utils/Logger.h>
+#include <atomic>
 #include <memory>
 #include <vector>
 #include <limits>
@@ -41,35 +43,30 @@ class IOThreadStorage : public ultrantor::NonCopyable
     }
     inline ValueType &getThreadData()
     {
-        size_t idx = app().getCurrentThreadIndex();
-        assert(idx < storage_.size());
+        size_t idx = validatedIndex();
         return storage_[idx];
     }
 
     inline const ValueType &getThreadData() const
     {
-        size_t idx = app().getCurrentThreadIndex();
-        assert(idx < storage_.size());
+        size_t idx = validatedIndex();
         return storage_[idx];
     }
     inline void setThreadData(const ValueType &newData)
     {
-        size_t idx = app().getCurrentThreadIndex();
-        assert(idx < storage_.size());
+        size_t idx = validatedIndex();
         storage_[idx] = newData;
     }
 
     inline void setThreadData(ValueType &&newData)
     {
-        size_t idx = app().getCurrentThreadIndex();
-        assert(idx < storage_.size());
+        size_t idx = validatedIndex();
         storage_[idx] = std::move(newData);
     }
 
     inline ValueType *operator->()
     {
-        size_t idx = app().getCurrentThreadIndex();
-        assert(idx < storage_.size());
+        size_t idx = validatedIndex();
         return &storage_[idx];
     }
 
@@ -80,8 +77,7 @@ class IOThreadStorage : public ultrantor::NonCopyable
 
     inline const ValueType *operator->() const
     {
-        size_t idx = app().getCurrentThreadIndex();
-        assert(idx < storage_.size());
+        size_t idx = validatedIndex();
         return &storage_[idx];
     }
 
@@ -91,6 +87,31 @@ class IOThreadStorage : public ultrantor::NonCopyable
     }
 
   private:
+    // Returns a valid index into storage_. Threads without an event loop
+    // (e.g. async-handler-pool workers) get SIZE_MAX from
+    // getCurrentThreadIndex(); indexing storage_ with that would be
+    // out-of-bounds UB in release builds (where the assert is compiled out).
+    // Fall back to the main-loop slot (last entry) and log once. That slot is
+    // still shared across such threads (a data race), but it is bounded and
+    // visible rather than corrupting memory. Legitimate I/O-thread and
+    // main-thread access always yields an in-range index and never hits this.
+    size_t validatedIndex() const
+    {
+        size_t idx = app().getCurrentThreadIndex();
+        if (idx < storage_.size())
+            return idx;
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true, std::memory_order_relaxed))
+        {
+            LOG_ERROR << "IOThreadStorage accessed from a non-I/O thread "
+                         "(thread index "
+                      << idx << ", storage has " << storage_.size()
+                      << " slots); falling back to the main-loop slot, which "
+                         "is racy if done concurrently";
+        }
+        return storage_.empty() ? 0 : storage_.size() - 1;
+    }
+
     std::vector<ValueType> storage_;
 };
 

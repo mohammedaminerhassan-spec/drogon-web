@@ -46,6 +46,11 @@ struct ApiKeyAuthResult
         return ok;
     }
 };
+/// Storage backend for API keys. Implementations must be thread-safe.
+/// Note: ApiKeyManager serializes its own rotate/revoke operations with an
+/// internal mutex, but that does not protect against a second manager
+/// instance sharing the same store; stores used by multiple managers need
+/// compare-and-swap style updates to be fully race-free.
 class ApiKeyStore
 {
   public:
@@ -102,6 +107,11 @@ class DROGON_EXPORT ApiKeyManager
     static std::string digestHexOfSecret(std::string_view secretBytes);
 
     std::shared_ptr<ApiKeyStore> store_;
+    // Serializes read-modify-write operations (rotate/revoke) on this
+    // manager so concurrent rotations cannot lose each other's updates or
+    // resurrect a revoked key. Does not cover multiple managers sharing one
+    // store (see ApiKeyStore documentation).
+    std::mutex opMutex_;
 };
 DROGON_EXPORT std::optional<std::pair<std::string, std::string>>
     splitApiKeyPresented(std::string_view presentedKey) noexcept;

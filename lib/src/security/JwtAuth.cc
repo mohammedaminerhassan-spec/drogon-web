@@ -6,6 +6,7 @@
 #include <ultrantor/utils/Logger.h>
 #include <any>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
@@ -114,6 +115,17 @@ std::atomic<std::size_t> &jwtVerifyInFlight()
 {
     static std::atomic<std::size_t> count{0};
     return count;
+}
+
+// Set during plugin shutdown so no new verification tasks are offloaded to
+// the worker queue; the shutdown path then drains jwtVerifyInFlight() to
+// zero. Seq-cst ordering on this flag together with the in-flight counter
+// guarantees that, once shutdown observes zero in-flight tasks, no worker
+// can still call loop->queueInLoop() afterwards.
+std::atomic<bool> &jwtVerifyOffloadDisabled()
+{
+    static std::atomic<bool> flag{false};
+    return flag;
 }
 
 void finishVerified(const HttpRequestPtr &req,
@@ -395,7 +407,9 @@ void JwtAuthFilter::doFilter(const HttpRequestPtr &req,
                          *peekedAlg != security::JwtAlgorithm::HS256 &&
                          cfg->expected.allowedAlgorithms.count(*peekedAlg) !=
                              0 &&
-                         loop != nullptr;
+                         loop != nullptr &&
+                         !jwtVerifyOffloadDisabled().load(
+                             std::memory_order_seq_cst);
     if (!offload)
     {
         security::JwtVerifyResult verified = security::decodeAndVerify(
@@ -403,8 +417,11 @@ void JwtAuthFilter::doFilter(const HttpRequestPtr &req,
         finishVerified(req, std::move(verified), fcb, fccb);
         return;
     }
+    // Seq-cst: pairs with the shutdown drain's flag store + counter load so
+    // a task submitted before shutdown is always counted before the drain
+    // can observe zero.
     const std::size_t claimed =
-        jwtVerifyInFlight().fetch_add(1, std::memory_order_relaxed) + 1;
+        jwtVerifyInFlight().fetch_add(1, std::memory_order_seq_cst) + 1;
     if (claimed > kMaxInFlightJwtVerify)
     {
         jwtVerifyInFlight().fetch_sub(1, std::memory_order_relaxed);
@@ -442,6 +459,8 @@ namespace plugin
 
 void JwtAuth::initAndStart(const JsonValue &config)
 {
+    // Restart-safe: re-enable offloading (a previous shutdown disabled it).
+    jwtVerifyOffloadDisabled().store(false, std::memory_order_seq_cst);
     const JsonValue emptyObject(JsonValue::Type::Object);
     const JsonValue &cfg = config.isObject() ? config : emptyObject;
     JwtAuthFilter::Config filterConfig;
@@ -473,8 +492,19 @@ void JwtAuth::initAndStart(const JsonValue &config)
                 LOG_ERROR << "JwtAuth plugin: unsupported alg '"
                           << value.asString() << "'";
         }
-        if (!allowed.empty())
+        if (allowed.empty())
+        {
+            // An explicitly configured 'algorithms' list that yields no
+            // supported algorithm must not fall back to the permissive
+            // default; reject every token instead (fail closed).
+            LOG_ERROR << "JwtAuth plugin: 'algorithms' yielded no supported "
+                         "algorithms; all tokens will be rejected";
+            filterConfig.expected.allowedAlgorithms.clear();
+        }
+        else
+        {
             filterConfig.expected.allowedAlgorithms = allowed;
+        }
     }
     if (cfg.isMember("exempt_path_prefixes") &&
         cfg["exempt_path_prefixes"].isArray())
@@ -547,6 +577,22 @@ void JwtAuth::initAndStart(const JsonValue &config)
 
 void JwtAuth::shutdown()
 {
+    // Stop offloading new verifications, then drain the tasks already in
+    // flight so that no worker thread can call loop->queueInLoop() after
+    // this point (the originating event loop may be destroyed during app
+    // shutdown). Bounded wait: worst case we log and proceed.
+    jwtVerifyOffloadDisabled().store(true, std::memory_order_seq_cst);
+    for (int i = 0; i < 200 &&
+              jwtVerifyInFlight().load(std::memory_order_seq_cst) > 0;
+         ++i)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    if (jwtVerifyInFlight().load(std::memory_order_seq_cst) > 0)
+    {
+        LOG_WARN << "JwtAuth plugin: timed out waiting for in-flight JWT "
+                    "verifications to drain";
+    }
     LOG_TRACE << "JwtAuth plugin is shutdown!";
 }
 

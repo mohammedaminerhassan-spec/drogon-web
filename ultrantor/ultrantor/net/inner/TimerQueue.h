@@ -52,7 +52,6 @@ class TimerQueue : NonCopyable
     std::priority_queue<Timer *, std::vector<Timer *>, TimerHeapComparer>
         timers_;
 
-    bool callingExpiredTimers_;
     bool insert(Timer *timer);
     void reset(const std::vector<Timer *> &expired, const TimePoint &now);
     void getExpired(const TimePoint &now, std::vector<Timer *> &expired);

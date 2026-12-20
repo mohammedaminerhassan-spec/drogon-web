@@ -30,6 +30,27 @@ void Sqlite3Connection::onError(
     const int &extendedErrcode)
 {
     int errcode = extendedErrcode & 0xFF;
+    // A throwing user exception callback must not escape into the event
+    // loop; contain and log it (same hardening as the MySQL/PG/ODBC paths).
+    auto report = [&exceptCallback](const std::exception_ptr &err) {
+        if (!exceptCallback)
+        {
+            return;
+        }
+        try
+        {
+            exceptCallback(err);
+        }
+        catch (const std::exception &e)
+        {
+            LOG_ERROR << "SQLite exception callback threw: " << e.what();
+        }
+        catch (...)
+        {
+            LOG_ERROR << "SQLite exception callback threw an unknown "
+                         "exception";
+        }
+    };
 #define ORM_ERR_CASE(code, type)                                    \
     case code:                                                      \
     {                                                               \
@@ -38,7 +59,7 @@ void Sqlite3Connection::onError(
                               std::string{sql},                     \
                               errcode,                              \
                               extendedErrcode));                    \
-        exceptCallback(exceptPtr);                                  \
+        report(exceptPtr);                                        \
         return;                                                     \
     };
     switch (extendedErrcode)
@@ -65,7 +86,7 @@ void Sqlite3Connection::onError(
                                          std::string{sql},
                                          errcode,
                                          extendedErrcode));
-    exceptCallback(exceptPtr);
+    report(exceptPtr);
 }
 
 Sqlite3Connection::Sqlite3Connection(
@@ -627,24 +648,6 @@ int Sqlite3Connection::stmtStep(
         }
     }
     return r;
-}
-
-bool Sqlite3Connection::hasActiveTransaction() const
-{
-    loop_->assertInLoopThread();
-    return connectionPtr_ && sqlite3_get_autocommit(connectionPtr_.get()) == 0;
-}
-
-void Sqlite3Connection::invalidate()
-{
-    loop_->assertInLoopThread();
-    if (status_ != ConnectStatus::Ok)
-        return;
-    status_ = ConnectStatus::Bad;
-    stmtsMap_.clear();
-    stmts_.clear();
-    stmtsLru_.clear();
-    closeCallback_(shared_from_this());
 }
 
 void Sqlite3Connection::disconnect()

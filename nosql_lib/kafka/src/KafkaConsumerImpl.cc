@@ -661,6 +661,13 @@ KafkaConsumerImpl::buildStoredOffsetList()
         {
             auto *tp = rd_kafka_topic_partition_list_add(
                 list.get(), topic.c_str(), partition);
+            if (!tp)
+            {
+                throw KafkaException(
+                    KafkaErrorCode::kInternalError,
+                    "rd_kafka_topic_partition_list_add failed (out of "
+                    "memory)");
+            }
             tp->offset = nextOffset;
         }
     }
@@ -698,6 +705,12 @@ void KafkaConsumerImpl::commit(const KafkaMessage &message)
     }
     auto *tp = rd_kafka_topic_partition_list_add(
         list.get(), message.topic.c_str(), message.partition);
+    if (!tp)
+    {
+        throw KafkaException(
+            KafkaErrorCode::kInternalError,
+            "rd_kafka_topic_partition_list_add failed (out of memory)");
+    }
     tp->offset = message.offset + 1;
     auto err = rd_kafka_commit(rk_.get(), list.get(), 0);
     if (err != RD_KAFKA_RESP_ERR_NO_ERROR)
@@ -755,6 +768,12 @@ void KafkaConsumerImpl::seek(const std::string &topic,
     }
     auto *tp = rd_kafka_topic_partition_list_add(list.get(),
                                                  topic.c_str(), partition);
+    if (!tp)
+    {
+        throw KafkaException(
+            KafkaErrorCode::kSeekError,
+            "rd_kafka_topic_partition_list_add failed (out of memory)");
+    }
     tp->offset = offset;
     if (auto *errObj =
             rd_kafka_seek_partitions(rk_.get(), list.get(), timeoutMs))
@@ -786,7 +805,14 @@ void KafkaConsumerImpl::pause(const std::string &topic, int32_t partition)
         throw KafkaException(KafkaErrorCode::kConsumerError,
                              "rd_kafka_topic_partition_list_new failed");
     }
-    rd_kafka_topic_partition_list_add(list.get(), topic.c_str(), partition);
+    if (!rd_kafka_topic_partition_list_add(list.get(),
+                                           topic.c_str(),
+                                           partition))
+    {
+        throw KafkaException(
+            KafkaErrorCode::kConsumerError,
+            "rd_kafka_topic_partition_list_add failed (out of memory)");
+    }
     auto err = rd_kafka_pause_partitions(rk_.get(), list.get());
     if (err != RD_KAFKA_RESP_ERR_NO_ERROR)
     {
@@ -809,7 +835,14 @@ void KafkaConsumerImpl::resume(const std::string &topic, int32_t partition)
         throw KafkaException(KafkaErrorCode::kConsumerError,
                              "rd_kafka_topic_partition_list_new failed");
     }
-    rd_kafka_topic_partition_list_add(list.get(), topic.c_str(), partition);
+    if (!rd_kafka_topic_partition_list_add(list.get(),
+                                           topic.c_str(),
+                                           partition))
+    {
+        throw KafkaException(
+            KafkaErrorCode::kConsumerError,
+            "rd_kafka_topic_partition_list_add failed (out of memory)");
+    }
     auto err = rd_kafka_resume_partitions(rk_.get(), list.get());
     if (err != RD_KAFKA_RESP_ERR_NO_ERROR)
     {

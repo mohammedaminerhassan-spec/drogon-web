@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -51,8 +52,18 @@ public:
     BoundedWorkerPool &operator=(BoundedWorkerPool &&) = delete;
 
     [[nodiscard]] bool submit(Task task) noexcept {
-        if (task.function == nullptr ||
-            stopping_.load(std::memory_order_acquire))
+        if (task.function == nullptr)
+            return false;
+
+        // Serialize submission against stop(): once stop() has set
+        // stopping_ under this mutex no new task can be pushed, and any
+        // task pushed before that has pending_ >= 1, so workers cannot
+        // exit before running it (they exit only when
+        // stopping_ && pending_ == 0). This closes the submit/stop TOCTOU
+        // that could otherwise lose a task and wedge wait_idle(). The
+        // queue itself stays lock-free; only this control path is mutexed.
+        std::lock_guard<std::mutex> control(control_mutex_);
+        if (stopping_.load(std::memory_order_acquire))
             return false;
 
         pending_.fetch_add(1, std::memory_order_acq_rel);
@@ -76,12 +87,15 @@ public:
     }
 
     void stop() noexcept {
-        if (stopped_)
-            return;
-        stopped_ = true;
-        stopping_.store(true, std::memory_order_release);
-        wake_sequence_.fetch_add(1, std::memory_order_release);
-        wake_sequence_.notify_all();
+        {
+            std::lock_guard<std::mutex> control(control_mutex_);
+            if (stopped_)
+                return;
+            stopped_ = true;
+            stopping_.store(true, std::memory_order_release);
+            wake_sequence_.fetch_add(1, std::memory_order_release);
+            wake_sequence_.notify_all();
+        }
         for (auto &worker : workers_)
             if (worker.joinable())
                 worker.join();
@@ -139,6 +153,7 @@ private:
 
     BoundedMpmcQueue<Task, QueueCapacity> queue_;
     std::vector<std::thread> workers_;
+    std::mutex control_mutex_;
     std::atomic<bool> stopping_{false};
     std::atomic<std::size_t> wake_sequence_{0};
     std::atomic<std::size_t> pending_{0};

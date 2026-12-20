@@ -1,6 +1,7 @@
 name: drogon-web framework CI
 
 on:
+  workflow_dispatch:
   push:
     paths:
       - "lib/**"
@@ -285,7 +286,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          cmake --build build --parallel --target fuzz_json_parse fuzz_http_request_parse -- -k 0 2>&1 | tee build.log
+          cmake --build build --parallel --target fuzz_json_parse fuzz_http_request_parse fuzz_http_parser_raw -- -k 0 2>&1 | tee build.log
       - name: Run fuzz smoke (30s per target)
         shell: bash
         env:
@@ -298,6 +299,9 @@ jobs:
               -max_total_time=30 -timeout=10
             ./build/benchmarks/fuzz/fuzz_http_request_parse \
               benchmarks/fuzz/corpus/http \
+              -max_total_time=30 -timeout=10
+            ./build/benchmarks/fuzz/fuzz_http_parser_raw \
+              benchmarks/fuzz/corpus/http_parser \
               -max_total_time=30 -timeout=10
           } 2>&1 | tee fuzz.log
       - name: Surface diagnostics (on failure)
@@ -327,6 +331,7 @@ jobs:
           path: |
             benchmarks/fuzz/corpus/json
             benchmarks/fuzz/corpus/http
+            benchmarks/fuzz/corpus/http_parser
             crash-*
           if-no-files-found: warn
           retention-days: 14
@@ -428,7 +433,7 @@ jobs:
 
   full-benchmark:
     name: FULL drogon_bench run (marker-gated)
-    if: github.event_name == 'push' && startsWith(github.event.head_commit.message, '[full-benchmark]')
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.event.head_commit.message, '[full-benchmark]'))
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -635,7 +640,7 @@ jobs:
 
   perf-profile:
     name: CPU profile + CPU-split baseline (marker-gated)
-    if: github.event_name == 'push' && startsWith(github.event.head_commit.message, '[perf-profile]')
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.event.head_commit.message, '[perf-profile]'))
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -771,7 +776,7 @@ jobs:
 
   bench-asan:
     name: drogon_bench ASan upload diagnosis (marker-gated)
-    if: github.event_name == 'push' && startsWith(github.event.head_commit.message, '[full-benchmark]')
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.event.head_commit.message, '[full-benchmark]'))
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:

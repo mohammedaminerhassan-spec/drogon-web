@@ -46,6 +46,10 @@ namespace
 
 using Clock = std::chrono::steady_clock;
 
+// The bench server accepts bodies up to 256 MiB; reject larger client-side
+// sizes instead of letting std::stoull wrap or attempt a huge allocation.
+constexpr size_t kMaxBenchBodyBytes = 256ULL * 1024 * 1024;
+
 struct Options
 {
     std::string mode{"client"};
@@ -84,7 +88,15 @@ Options parseOptions(int argc, char *argv[])
         if (key == "--host")
             setStr(opt.host);
         else if (key == "--port")
-            opt.port = static_cast<uint16_t>(std::stoul(std::string{value}));
+        {
+            const unsigned long parsedPort = std::stoul(std::string{value});
+            if (parsedPort == 0 || parsedPort > 65535)
+            {
+                std::fprintf(stderr, "drogon_bench: --port must be 1-65535\n");
+                std::exit(2);
+            }
+            opt.port = static_cast<uint16_t>(parsedPort);
+        }
         else if (key == "--path")
             setStr(opt.path);
         else if (key == "--method")
@@ -92,7 +104,17 @@ Options parseOptions(int argc, char *argv[])
         else if (key == "--body")
             setStr(opt.body);
         else if (key == "--body-size")
+        {
             opt.bodySize = std::stoull(std::string{value});
+            if (opt.bodySize > kMaxBenchBodyBytes)
+            {
+                std::fprintf(stderr,
+                             "drogon_bench: --body-size exceeds the %zu-byte "
+                             "cap\n",
+                             kMaxBenchBodyBytes);
+                std::exit(2);
+            }
+        }
         else if (key == "--warmup")
             opt.warmup = std::stoll(std::string{value});
         else if (key == "--requests")
@@ -115,6 +137,14 @@ Options parseOptions(int argc, char *argv[])
             opt.threads = std::stoull(std::string{value});
         else if (key == "--file" || key == "--db")
             setStr(opt.dbFile);
+    }
+    if (!opt.method.empty() && opt.method != "GET" && opt.method != "POST" &&
+        opt.method != "PUT" && opt.method != "DELETE" &&
+        opt.method != "HEAD")
+    {
+        std::fprintf(stderr, "drogon_bench: unsupported --method=%s\n",
+                     opt.method.c_str());
+        std::exit(2);
     }
     if (opt.bodySize > 0)
         opt.body.assign(opt.bodySize, 'x');
@@ -145,6 +175,7 @@ void printPercentiles(const char *label,
                       const std::vector<uint64_t> &latenciesUs,
                       double elapsedSeconds,
                       long long total,
+                      long long successes,
                       long long errors)
 {
     std::vector<uint64_t> sorted = latenciesUs;
@@ -156,12 +187,21 @@ void printPercentiles(const char *label,
                                               sorted.size() - 1));
         return sorted[idx];
     };
-    const double rps =
-        elapsedSeconds > 0 ? static_cast<double>(total) / elapsedSeconds : 0;
+    // requests_per_second counts successful responses only; failed attempts
+    // never reach a server, so reporting them as throughput is misleading.
+    const double rps = elapsedSeconds > 0
+                           ? static_cast<double>(successes) / elapsedSeconds
+                           : 0;
+    const double attemptsPerSecond = elapsedSeconds > 0
+                                         ? static_cast<double>(total) /
+                                               elapsedSeconds
+                                         : 0;
     std::printf("%s.requests=%lld\n", label, total);
+    std::printf("%s.successes=%lld\n", label, successes);
     std::printf("%s.errors=%lld\n", label, errors);
     std::printf("%s.elapsed_seconds=%.3f\n", label, elapsedSeconds);
     std::printf("%s.requests_per_second=%.1f\n", label, rps);
+    std::printf("%s.attempts_per_second=%.1f\n", label, attemptsPerSecond);
     std::printf("%s.latency_us.p50=%llu\n", label,
                 static_cast<unsigned long long>(pct(0.50)));
     std::printf("%s.latency_us.p95=%llu\n", label,
@@ -470,8 +510,10 @@ int runClient(const Options &opt)
                 benchPolicy.blockLoopback = false;
                 st->client->setSsrfPolicy(benchPolicy);
             }
-            st->client->setMaxIdleConnections((std::max)(size_t{4},
-                                                         pooled / 2));
+            // Keep the whole in-flight window reusable so measured runs do
+            // not inject artificial TCP churn (drogon drops idle connections
+            // beyond this cap).
+            st->client->setMaxIdleConnections(pooled);
             const auto runPhase = [st](long long quota) {
                 if (quota == 0)
                     return;
@@ -526,7 +568,7 @@ int runClient(const Options &opt)
         "client/server; same-host runs contend for cores - pin cores "
         "or use separate hosts for publication-grade numbers\n");
     printPercentiles("http.client", allLatencies, elapsed, opt.requests,
-                     errors);
+                     opt.requests - errors, errors);
     return errors == 0 ? 0 : 1;
 }
 
@@ -630,7 +672,8 @@ int runWsClient(const Options &opt)
             });
         auto req = drogon::HttpRequest::newHttpRequest();
         req->setMethod(drogon::Get);
-        req->setPath(opt.path.empty() ? "/echo" : opt.path);
+        req->setPath((opt.path.empty() || opt.path == "/") ? "/echo"
+                                                            : opt.path);
         wsClient->connectToServer(
             req,
             [cs, st](drogon::ReqResult result,
@@ -670,7 +713,8 @@ int runWsClient(const Options &opt)
     const double elapsed =
         std::chrono::duration<double>(Clock::now() - wallStart).count();
     auto latenciesUs = std::move(st->latenciesUs);
-    const long long total = static_cast<long long>(latenciesUs.size());
+    const long long total = opt.clients * opt.messages;
+    const long long successes = static_cast<long long>(latenciesUs.size());
     const long long errors = st->errors.load();
     for (auto &cs : allStates)
     {
@@ -685,7 +729,7 @@ int runWsClient(const Options &opt)
         "same-host runs contend for cores - pin cores or use "
         "separate hosts for publication-grade numbers\n");
     printPercentiles("websocket.client", latenciesUs, elapsed, total,
-                     errors);
+                     successes, errors);
     return errors == 0 ? 0 : 1;
 }
 
@@ -694,7 +738,8 @@ int runDb(const Options &opt)
 {
 #if USE_SQLITE3
     const auto wallStart = Clock::now();
-    auto client = drogon::orm::DbClient::newSqlite3Client(opt.dbFile, 1);
+    auto client =
+        drogon::orm::DbClient::newSqlite3Client("filename=" + opt.dbFile, 1);
     client->execSqlSync("DROP TABLE IF EXISTS drogon_bench");
     client->execSqlSync(
         "CREATE TABLE drogon_bench(id INTEGER PRIMARY KEY, v TEXT NOT NULL)");
@@ -755,6 +800,7 @@ int runDb(const Options &opt)
     const double totalSecs =
         std::chrono::duration<double>(Clock::now() - wallStart).count();
     std::printf("db.sqlite.elapsed_seconds=%.3f\n", totalSecs);
+    std::printf("db.sqlite.errors=%lld\n", opt.ops - found);
     printResourceUsage("db.sqlite");
     return found == opt.ops ? 0 : 1;
 #else
@@ -814,6 +860,7 @@ int runRedis([[maybe_unused]] const Options &opt)
     std::printf("redis.get.matched=%lld\n", matched);
     std::printf("redis.get.per_second=%.1f\n",
                 getSecs > 0 ? static_cast<double>(opt.ops) / getSecs : 0.0);
+    std::printf("redis.errors=%lld\n", opt.ops - matched);
     printResourceUsage("redis");
     return matched == opt.ops ? 0 : 1;
 #else
@@ -990,7 +1037,7 @@ int runUltrantorClient(const Options &opt)
                     ultrantor::http::ClientError err,
                     const ultrantor::http::HttpResponseView *resp) {
                     if (err != ultrantor::http::ClientError::kOk ||
-                        resp == nullptr || resp->statusCode >= 500)
+                        resp == nullptr || resp->statusCode != 200)
                     {
                         errs.fetch_add(1, std::memory_order_relaxed);
                     }
@@ -1034,7 +1081,8 @@ int runUltrantorClient(const Options &opt)
     runPhase(total, &latencies, errors);
     const double elapsed =
         std::chrono::duration<double>(Clock::now() - t0).count();
-    printPercentiles("ultrantor_client", latencies, elapsed, total, errors);
+    printPercentiles("ultrantor_client", latencies, elapsed, total,
+                     total - errors, errors);
     clients.clear();
     return errors == 0 ? 0 : 1;
 }

@@ -112,7 +112,7 @@ int main(int argc, char *argv[])
                 drogon::JsonValue list(drogon::JsonValue::Type::Array);
                 std::lock_guard<std::mutex> lock(store->mutex);
                 for (const auto &entry : store->items)
-                    list.append(JsonValue(entry.second));
+                    list.append(drogon::JsonValue(entry.second));
                 cb(drogon::HttpResponse::newHttpJsonResponse(std::move(list)));
                 return;
             }

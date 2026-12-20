@@ -35,10 +35,12 @@ Acceptor::~Acceptor()
     {
         disableAccepting();
     }
-    else
+    else if (!acceptChannel_.isNoneEvent())
     {
-        LOG_WARN << "Acceptor destroyed off its loop thread; "
-                    "skipping poller unregistration";
+        // Only warn when the accept channel was never unregistered; callers
+        // such as ~TcpServer disable acceptors before destruction.
+        LOG_WARN << "Acceptor destroyed off its loop thread with an active "
+                    "accept channel; skipping poller unregistration";
     }
 #ifndef _WIN32
     ::close(idleFd_);

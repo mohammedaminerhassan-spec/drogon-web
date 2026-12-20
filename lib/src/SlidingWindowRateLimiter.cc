@@ -17,45 +17,66 @@ SlidingWindowRateLimiter::SlidingWindowRateLimiter(
         throw std::invalid_argument(
             "SlidingWindowRateLimiter: timeUnit must be positive");
     }
+    timeUnitNs_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      timeUnit_)
+                      .count();
+    if (timeUnitNs_ < 1)
+    {
+        throw std::invalid_argument(
+            "SlidingWindowRateLimiter: timeUnit must be at least one "
+            "nanosecond");
+    }
 }
 bool SlidingWindowRateLimiter::isAllowed()
 {
-    auto now = std::chrono::steady_clock::now();
-    unitStartTime_ =
-        unitStartTime_ +
-        std::chrono::duration_cast<decltype(unitStartTime_)::duration>(
-            std::chrono::duration<double>(
-                static_cast<double>(
-                    (uint64_t)(std::chrono::duration_cast<
-                                   std::chrono::duration<double>>(
-                                   now - unitStartTime_)
-                                   .count() /
-                               timeUnit_.count())) *
-                timeUnit_.count()));
-
-    if (unitStartTime_ > lastTime_)
+    const auto now = std::chrono::steady_clock::now();
+    // All window arithmetic is done in integer nanoseconds. The previous
+    // double-based version could round the unit boundary such that the
+    // within-window fraction left [0, 1), skewing the weighted count.
+    auto elapsedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                         now - unitStartTime_)
+                         .count();
+    if (elapsedNs < 0)
+        elapsedNs = 0;
+    const int64_t wholeUnits = elapsedNs / timeUnitNs_;
+    if (wholeUnits > 0)
     {
-        auto duration =
-            std::chrono::duration_cast<std::chrono::duration<double>>(
-                unitStartTime_ - lastTime_);
-        if (duration >= timeUnit_)
+        // duration_cast to the clock's own duration type: on platforms
+        // where steady_clock has a coarser tick (e.g. 100ns on Windows),
+        // nanoseconds is not implicitly convertible to the clock duration.
+        unitStartTime_ += std::chrono::duration_cast<
+            std::chrono::steady_clock::duration>(
+            std::chrono::nanoseconds(wholeUnits * timeUnitNs_));
+        if (unitStartTime_ > lastTime_)
         {
-            previousRequests_ = 0;
-        }
-        else
-        {
-            previousRequests_ = currentRequests_;
+            const auto gapNs = std::chrono::duration_cast<
+                                   std::chrono::nanoseconds>(
+                                   unitStartTime_ - lastTime_)
+                                   .count();
+            if (gapNs >= timeUnitNs_)
+            {
+                previousRequests_ = 0;
+            }
+            else
+            {
+                previousRequests_ = currentRequests_;
+            }
         }
         currentRequests_ = 0;
     }
-    auto coef = std::chrono::duration_cast<std::chrono::duration<double>>(
-                    now - unitStartTime_) /
-                timeUnit_;
-    assert(coef <= 1.0);
-    auto count = previousRequests_ * (1.0 - coef) + currentRequests_;
-    if (count < capacity_)
+    const auto withinNs = std::chrono::duration_cast<
+                              std::chrono::nanoseconds>(
+                              now - unitStartTime_)
+                              .count();
+    // wholeUnits above guarantees 0 <= withinNs < timeUnitNs_.
+    const double coef = static_cast<double>(withinNs) /
+                        static_cast<double>(timeUnitNs_);
+    const double count = static_cast<double>(previousRequests_) *
+                             (1.0 - coef) +
+                         static_cast<double>(currentRequests_);
+    if (count < static_cast<double>(capacity_))
     {
-        currentRequests_++;
+        ++currentRequests_;
         lastTime_ = now;
         return true;
     }

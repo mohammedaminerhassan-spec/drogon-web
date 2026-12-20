@@ -83,7 +83,9 @@ void printTestStats()
     const size_t totalTests = internal::numTestCases;
 
     float ratio;
-    if (totalAssertions != 0)
+    // ratio is the test-case success rate; guard its own divisor (the old
+    // check tested totalAssertions, allowing a /0 when totalTests == 0).
+    if (totalTests != 0)
         ratio = (float)successTests / totalTests;
     else
         ratio = 1;

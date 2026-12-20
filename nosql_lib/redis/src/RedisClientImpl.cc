@@ -129,7 +129,15 @@ RedisConnectionPtr RedisClientImpl::newConnection(
                     nextReconnectBackoffSeconds(attempt);
                 loop->runAfter(
                     delaySeconds,
-                    [thisPtr, loop, conn, attempts]() {
+                    [thisWeakPtr, loop, attempts]() {
+                        // Capture weakly: a pending reconnect must not keep
+                        // a client the user already destroyed alive (that
+                        // would also re-arm the timer forever while the
+                        // server stays down). The dead connection is
+                        // deliberately not captured either.
+                        auto thisPtr = thisWeakPtr.lock();
+                        if (!thisPtr)
+                            return;
                         std::lock_guard<std::mutex> lock(
                             thisPtr->connectionsMutex_);
                         thisPtr->connections_.insert(
@@ -202,7 +210,16 @@ RedisConnectionPtr RedisClientImpl::newSubscribeConnection(
             const double delaySeconds = nextReconnectBackoffSeconds(attempt);
             loop->runAfter(
                 delaySeconds,
-                [thisPtr, loop, subPtr, attempts]() {
+                [weakThis, loop, weakSub, attempts]() {
+                    // Capture weakly (see newConnection): a pending
+                    // subscribe reconnect must not keep a destroyed client
+                    // or subscriber alive, and must not resurrect either.
+                    auto thisPtr = weakThis.lock();
+                    if (!thisPtr)
+                        return;
+                    auto subPtr = weakSub.lock();
+                    if (!subPtr)
+                        return;
                     std::lock_guard<std::mutex> lock(
                         thisPtr->connectionsMutex_);
                     thisPtr->connections_.insert(

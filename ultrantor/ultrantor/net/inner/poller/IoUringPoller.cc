@@ -315,6 +315,9 @@ IoUringPoller::IoUringSendStatus IoUringPoller::prepareIoUringSend(
     bool zeroCopy,
     SendCompletion completion)
 {
+    // Mutates ring/pending-send state; must be called on the loop thread
+    // (matches updateChannel/removeChannel contract enforcement).
+    assertInLoopThread();
     if (!ringValid_)
         return IoUringSendStatus::kUnavailable;
     if (fd < 0 || data == nullptr || len == 0)
@@ -481,6 +484,14 @@ void IoUringPoller::resetAfterFork()
         {
             multishotRecvEnabled_ = true;
         }
+    }
+    else
+    {
+        // Without a ring the child cannot perform any I/O and poll() would
+        // silently sleep forever. Fail closed rather than hang.
+        LOG_FATAL << "IoUringPoller: failed to re-initialize io_uring after "
+                     "fork; the event loop cannot continue";
+        std::abort();
     }
 }
 
@@ -906,7 +917,21 @@ void IoUringPoller::poll(int timeoutMs, ChannelList *activeChannels)
             Channel *mchannel = decodeChannel(userData);
 #if defined(IORING_CQE_F_BUFFER)
             const bool hadBuffer = (cqeFlags & IORING_CQE_F_BUFFER) != 0;
-            if (hadBuffer && res > 0 && bufRing_ != nullptr)
+            const bool moreComing =
+                (cqeFlags & IORING_CQE_F_MORE) != 0;
+#else
+            const bool hadBuffer = false;
+            const bool moreComing = false;
+#endif
+            // Resolve the channel before touching any per-channel map: a
+            // multishot CQE can arrive after the Channel was destroyed (for
+            // example when its cancel could not get an SQE), and staging
+            // data under a dangling pointer would leak or alias a recycled
+            // address.
+            auto mFdIt = fdByChannel_.find(mchannel);
+            const bool channelAlive = (mFdIt != fdByChannel_.end());
+#if defined(IORING_CQE_F_BUFFER)
+            if (hadBuffer && res > 0 && bufRing_ != nullptr && channelAlive)
             {
                 const unsigned bid = static_cast<unsigned>(cqeFlags >> 16);
                 if (bid < kBufRingEntries)
@@ -921,27 +946,26 @@ void IoUringPoller::poll(int timeoutMs, ChannelList *activeChannels)
                                       static_cast<std::size_t>(res));
                 }
             }
+#endif
             if (hadBuffer)
                 recycleBufRingBuffer(cqeFlags);
-            const bool moreComing =
-                (cqeFlags & IORING_CQE_F_MORE) != 0;
-#else
-            const bool moreComing = false;
-#endif
+            if (!channelAlive)
+            {
+                // The channel is gone: drop the data but recycle the buffer
+                // so the ring stays healthy. The kernel-side request ends
+                // when the fd is closed.
+                continue;
+            }
             if (multishotCancelAwaiting_.count(mchannel) != 0)
             {
                 multishotCancelAwaiting_.erase(mchannel);
                 continue;
             }
-            auto mFdIt = fdByChannel_.find(mchannel);
             if (res < 0)
             {
                 multishotArmed_.erase(mchannel);
-                if (mFdIt != fdByChannel_.end())
-                {
-                    multishotDisabledFds_.insert(mFdIt->second);
-                    markDirty(mchannel);
-                }
+                multishotDisabledFds_.insert(mFdIt->second);
+                markDirty(mchannel);
                 if (res != -ECANCELED)
                 {
                     LOG_TRACE << "IoUringPoller: multishot recv failed: "
@@ -953,11 +977,8 @@ void IoUringPoller::poll(int timeoutMs, ChannelList *activeChannels)
             if (!moreComing)
             {
                 multishotArmed_.erase(mchannel);
-                if (mFdIt != fdByChannel_.end())
-                    markDirty(mchannel);
+                markDirty(mchannel);
             }
-            if (mFdIt == fdByChannel_.end())
-                continue;
             auto mStateIt = channelsByFd_.find(mFdIt->second);
             if (mStateIt == channelsByFd_.end() ||
                 mStateIt->second.channel != mchannel)

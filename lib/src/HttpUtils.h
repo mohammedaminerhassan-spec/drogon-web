@@ -60,6 +60,34 @@ inline bool startsWithIgnoreCase(const std::string_view &a,
     }
     return true;
 }
+inline bool containsIgnoreCase(const std::string_view &haystack,
+                               const std::string_view &needle)
+{
+    if (needle.size() > haystack.size())
+    {
+        return false;
+    }
+    if (needle.empty())
+    {
+        return true;
+    }
+    for (size_t i = 0; i + needle.size() <= haystack.size(); ++i)
+    {
+        size_t j = 0;
+        while (j < needle.size() &&
+               asciiToLowerChar(static_cast<unsigned char>(haystack[i + j])) ==
+                   asciiToLowerChar(
+                       static_cast<unsigned char>(needle[j])))
+        {
+            ++j;
+        }
+        if (j == needle.size())
+        {
+            return true;
+        }
+    }
+    return false;
+}
 inline std::pair<std::string_view, std::string_view> parseLine(
     const char *begin,
     const char *end)

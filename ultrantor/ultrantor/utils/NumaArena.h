@@ -37,6 +37,11 @@ enum class NumaBindPolicy
 };
 
 #if defined(__linux__)
+// Single bump-pointer arena over one mmap'd region (optionally bound to a
+// NUMA node). Thread-safety: do_allocate() is safe for concurrent use -
+// the bump offset is advanced with a CAS loop, so each caller reserves a
+// distinct region; do_deallocate() is a no-op per the pmr contract.
+// Memory is reclaimed only by reset() or destruction. Linux only.
 class NumaArena final : public std::pmr::memory_resource
 {
   public:
@@ -121,12 +126,12 @@ class NumaArena final : public std::pmr::memory_resource
 
     std::size_t usedBytes() const noexcept
     {
-        return offset_;
+        return offset_.load(std::memory_order_relaxed);
     }
 
     std::size_t remainingBytes() const noexcept
     {
-        return capacity_ - offset_;
+        return capacity_ - offset_.load(std::memory_order_relaxed);
     }
 
     NumaBindingStatus bindingStatus() const noexcept
@@ -141,33 +146,50 @@ class NumaArena final : public std::pmr::memory_resource
 
     void reset() noexcept
     {
-        offset_ = 0;
+        offset_.store(0, std::memory_order_relaxed);
     }
 
   private:
     void *do_allocate(std::size_t bytes, std::size_t alignment) override
     {
-        if (offset_ > capacity_ || data_ == nullptr)
+        if (data_ == nullptr)
         {
             throw std::bad_alloc();
         }
         const std::size_t requested = bytes == 0 ? 1 : bytes;
-        void *candidate = data_ + offset_;
-        std::size_t space = capacity_ - offset_;
-        void *aligned = std::align(alignment, requested, candidate, space);
-        if (aligned == nullptr)
+        for (;;)
         {
-            throw std::bad_alloc();
+            const std::size_t offset = offset_.load(std::memory_order_relaxed);
+            if (offset > capacity_)
+            {
+                throw std::bad_alloc();
+            }
+            void *candidate = data_ + offset;
+            std::size_t space = capacity_ - offset;
+            void *aligned = std::align(alignment, requested, candidate, space);
+            if (aligned == nullptr)
+            {
+                throw std::bad_alloc();
+            }
+            const auto *base = data_;
+            const auto *result = static_cast<const std::byte *>(aligned);
+            const std::size_t start = static_cast<std::size_t>(result - base);
+            if (start > capacity_ || requested > capacity_ - start)
+            {
+                throw std::bad_alloc();
+            }
+            const std::size_t newOffset = start + requested;
+            // Reserve [start, newOffset) atomically. On contention
+            // compare_exchange_weak refreshes `offset` with the winning
+            // value and the loop retries from the updated cursor.
+            if (offset_.compare_exchange_weak(offset,
+                                              newOffset,
+                                              std::memory_order_acq_rel,
+                                              std::memory_order_relaxed))
+            {
+                return aligned;
+            }
         }
-        const auto *base = data_;
-        const auto *result = static_cast<const std::byte *>(aligned);
-        const std::size_t start = static_cast<std::size_t>(result - base);
-        if (start > capacity_ || requested > capacity_ - start)
-        {
-            throw std::bad_alloc();
-        }
-        offset_ = start + requested;
-        return aligned;
     }
 
     void do_deallocate(void *, std::size_t, std::size_t) override
@@ -181,7 +203,7 @@ class NumaArena final : public std::pmr::memory_resource
 
     std::byte *data_{nullptr};
     std::size_t capacity_{0};
-    std::size_t offset_{0};
+    std::atomic<std::size_t> offset_{0};
     NumaBindingStatus bindingStatus_{NumaBindingStatus::not_requested};
     int bindingError_{0};
 };

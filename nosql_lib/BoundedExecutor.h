@@ -21,11 +21,11 @@ class BoundedExecutor
 {
   public:
     BoundedExecutor(size_t workerCount, size_t maxQueued)
-        : maxQueued_(maxQueued == 0 ? 1 : maxQueued)
+        : maxQueued_(maxQueued == 0 ? 1 : maxQueued),
+          workerCountFixed_(workerCount == 0 ? 1 : workerCount)
     {
-        const size_t workers = workerCount == 0 ? 1 : workerCount;
-        workers_.reserve(workers);
-        for (size_t i = 0; i < workers; ++i)
+        workers_.reserve(workerCountFixed_);
+        for (size_t i = 0; i < workerCountFixed_; ++i)
         {
             workers_.emplace_back([this]() { workerLoop(); });
         }
@@ -140,7 +140,10 @@ class BoundedExecutor
 
     size_t workerCount() const
     {
-        return workers_.size();
+        // Returns the immutable worker count captured at construction rather
+        // than workers_.size(): shutdown() clears workers_ without holding
+        // mutex_, so reading the vector here would race with it.
+        return workerCountFixed_;
     }
 
     size_t maxQueued() const
@@ -192,6 +195,10 @@ class BoundedExecutor
     }
 
     const size_t maxQueued_;
+    // Immutable copy of the worker count, set at construction so workerCount()
+    // can be served without touching workers_ (which shutdown() mutates under
+    // no lock).
+    const size_t workerCountFixed_;
     std::atomic<size_t> maxQueuedBytes_{kDefaultMaxQueuedBytes};
     std::atomic<size_t> queuedBytes_{0};
     mutable std::mutex mutex_;

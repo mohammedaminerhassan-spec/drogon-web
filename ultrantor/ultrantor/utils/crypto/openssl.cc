@@ -12,8 +12,64 @@
 
 #include "sha3.h"
 #include "sha3.cc"
+#undef KECCAKF_ROUNDS
+#undef ROTL64
+
 #include "blake2.h"
 #include "blake2.cc"
+#undef ROTR64
+#undef LOAD64
+#undef G
+
+#if OPENSSL_VERSION_MAJOR >= 3
+// Bundled MD5/SHA-1/SHA-256 used as fallbacks when the OpenSSL 3 provider
+// lacks an algorithm (e.g. MD5 lives in the legacy provider). These .cc
+// files are only compiled into the library when no TLS provider is
+// configured; under USE_OPENSSL they are pulled in here (like sha3/blake2
+// above). Macros each file defines are #undef'd to keep this translation
+// unit clean - notably blake2's 6-arg G collides with md5's 3-arg G, and
+// md5/sha256 both define ROTLEFT with different bodies. The bundled
+// headers are included only for OpenSSL 3: on 1.x, openssl/md5.h and
+// openssl/sha.h (included above) already claim MD5_CTX/SHA256_CTX.
+#include "md5.h"
+#include "md5.cc"
+#undef ROTLEFT
+#undef F
+#undef G
+#undef H
+#undef I
+#undef FF
+#undef GG
+#undef HH
+#undef II
+
+#include "sha1.h"
+#include "sha1.cc"
+#undef SHA1HANDSOFF
+#undef rol
+#undef blk0
+#undef blk
+#undef R0
+#undef R1
+#undef R2
+#undef R3
+#undef R4
+#undef BYTE_ORDER
+#undef LITTLE_ENDIAN
+#undef BIG_ENDIAN
+#undef PDP_ENDIAN
+
+#include "sha256.h"
+#include "sha256.cc"
+#undef ROTLEFT
+#undef ROTRIGHT
+#undef CH
+#undef MAJ
+#undef EP0
+#undef EP1
+#undef SIG0
+#undef SIG1
+#endif
 
 namespace ultrantor
 {
@@ -21,6 +77,23 @@ namespace utils
 {
 namespace
 {
+// Per-thread EVP_MD_CTX that is actually freed at thread exit (the raw
+// thread_local pointer leaked one context per thread).
+struct MdCtxHolder
+{
+    EVP_MD_CTX *ctx{EVP_MD_CTX_new()};
+    ~MdCtxHolder()
+    {
+        if (ctx != nullptr)
+        {
+            EVP_MD_CTX_free(ctx);
+        }
+    }
+    MdCtxHolder() = default;
+    MdCtxHolder(const MdCtxHolder &) = delete;
+    MdCtxHolder &operator=(const MdCtxHolder &) = delete;
+};
+
 bool digestWithMd(const EVP_MD *md,
                   const void* data,
                   size_t len,
@@ -28,7 +101,8 @@ bool digestWithMd(const EVP_MD *md,
 {
     if (md == nullptr)
         return false;
-    thread_local EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    thread_local MdCtxHolder holder;
+    EVP_MD_CTX *ctx = holder.ctx;
     if (ctx == nullptr)
         return false;
     (void)EVP_MD_CTX_reset(ctx);
@@ -38,18 +112,58 @@ bool digestWithMd(const EVP_MD *md,
         return false;
     return EVP_DigestFinal_ex(ctx, out, nullptr) == 1;
 }
+
+#if OPENSSL_VERSION_MAJOR >= 3
+// Fetches an EVP_MD once per process and frees it at static-destruction
+// time (EVP_MD_fetch returns a reference that must be EVP_MD_free'd).
+class FetchedMd
+{
+  public:
+    explicit FetchedMd(const char *name)
+        : md_(EVP_MD_fetch(nullptr, name, nullptr))
+    {
+    }
+    ~FetchedMd()
+    {
+        if (md_ != nullptr)
+        {
+            EVP_MD_free(const_cast<EVP_MD *>(md_));
+        }
+    }
+    FetchedMd(const FetchedMd &) = delete;
+    FetchedMd &operator=(const FetchedMd &) = delete;
+    const EVP_MD *get() const noexcept
+    {
+        return md_;
+    }
+
+  private:
+    const EVP_MD *md_{nullptr};
+};
+#endif
 }
 
 Hash128 md5(const void* data, size_t len)
 {
 #if OPENSSL_VERSION_MAJOR >= 3
     Hash128 hash{};
-    static const EVP_MD *md = EVP_MD_fetch(nullptr, "MD5", nullptr);
-    if (!digestWithMd(md, data, len, (unsigned char*)&hash))
+    static const FetchedMd md("MD5");
+    if (md.get() != nullptr &&
+        digestWithMd(md.get(), data, len, (unsigned char*)&hash))
     {
-        LOG_FATAL << "OpenSSL MD5 digest computation failed";
-        abort();
+        return hash;
     }
+    if (md.get() != nullptr)
+    {
+        LOG_ERROR << "OpenSSL MD5 digest failed; using the bundled "
+                     "software implementation";
+    }
+    // Bundled fallback (provider lacks MD5, e.g. legacy provider not
+    // loaded on OpenSSL 3): never abort the process over this.
+    MD5_CTX ctx;
+    ultrantor_md5_init(&ctx);
+    ultrantor_md5_update(&ctx, (const unsigned char*)data, len);
+    ultrantor_md5_final(&ctx, (unsigned char*)&hash);
     return hash;
 #else
     Hash128 hash{};
@@ -68,12 +182,21 @@ Hash160 sha1(const void* data, size_t len)
 {
 #if OPENSSL_VERSION_MAJOR >= 3
     Hash160 hash{};
-    static const EVP_MD *md = EVP_MD_fetch(nullptr, "SHA1", nullptr);
-    if (!digestWithMd(md, data, len, (unsigned char*)&hash))
+    static const FetchedMd md("SHA1");
+    if (md.get() != nullptr &&
+        digestWithMd(md.get(), data, len, (unsigned char*)&hash))
     {
-        LOG_FATAL << "OpenSSL SHA-1 digest computation failed";
-        abort();
+        return hash;
     }
+    if (md.get() != nullptr)
+    {
+        LOG_ERROR << "OpenSSL SHA-1 digest failed; using the bundled "
+                     "software implementation";
+    }
+    SHA1_CTX ctx;
+    ultrantor_sha1_init(&ctx);
+    ultrantor_sha1_update(&ctx, (const unsigned char*)data, len);
+    ultrantor_sha1_final((unsigned char*)&hash, &ctx);
     return hash;
 #else
     Hash160 hash{};
@@ -92,12 +215,21 @@ Hash256 sha256(const void* data, size_t len)
 {
 #if OPENSSL_VERSION_MAJOR >= 3
     Hash256 hash{};
-    static const EVP_MD *md = EVP_MD_fetch(nullptr, "SHA256", nullptr);
-    if (!digestWithMd(md, data, len, (unsigned char*)&hash))
+    static const FetchedMd md("SHA256");
+    if (md.get() != nullptr &&
+        digestWithMd(md.get(), data, len, (unsigned char*)&hash))
     {
-        LOG_FATAL << "OpenSSL SHA-256 digest computation failed";
-        abort();
+        return hash;
     }
+    if (md.get() != nullptr)
+    {
+        LOG_ERROR << "OpenSSL SHA-256 digest failed; using the bundled "
+                     "software implementation";
+    }
+    SHA256_CTX ctx;
+    ultrantor_sha256_init(&ctx);
+    ultrantor_sha256_update(&ctx, (const unsigned char*)data, len);
+    ultrantor_sha256_final(&ctx, (unsigned char*)&hash);
     return hash;
 #else
     Hash256 hash{};
@@ -116,10 +248,10 @@ Hash256 sha3(const void* data, size_t len)
 {
     Hash256 hash{};
 #if OPENSSL_VERSION_MAJOR >= 3
-    static const EVP_MD *md = EVP_MD_fetch(nullptr, "SHA3-256", nullptr);
-    if (md != nullptr)
+    static const FetchedMd md("SHA3-256");
+    if (md.get() != nullptr)
     {
-        if (digestWithMd(md, data, len, (unsigned char*)&hash))
+        if (digestWithMd(md.get(), data, len, (unsigned char*)&hash))
             return hash;
         LOG_ERROR << "OpenSSL SHA3-256 digest failed; using the "
                      "bundled software implementation";
@@ -138,11 +270,10 @@ Hash256 blake2b(const void* data, size_t len)
 {
     Hash256 hash{};
 #if OPENSSL_VERSION_MAJOR >= 3
-    static const EVP_MD *md =
-        EVP_MD_fetch(nullptr, "BLAKE2b-256", nullptr);
-    if (md != nullptr)
+    static const FetchedMd md("BLAKE2b-256");
+    if (md.get() != nullptr)
     {
-        if (digestWithMd(md, data, len, (unsigned char*)&hash))
+        if (digestWithMd(md.get(), data, len, (unsigned char*)&hash))
             return hash;
         LOG_ERROR << "OpenSSL BLAKE2b-256 digest failed; using the "
                      "bundled software implementation";

@@ -1,5 +1,6 @@
 #pragma once
 #include <drogon/utils/monitoring/Metric.h>
+#include <atomic>
 #include <string_view>
 #include <mutex>
 
@@ -21,27 +22,21 @@ class Counter : public Metric
     {
         Sample s;
         s.name = name_;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            s.value = value_;
-        }
+        s.value = value_.load(std::memory_order_relaxed);
         return {s};
     }
     void increment()
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        value_++;
+        value_.fetch_add(1.0, std::memory_order_relaxed);
     }
     void increment(double value)
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        value_ += value;
+        value_.fetch_add(value, std::memory_order_relaxed);
     }
 
     void reset()
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        value_ = 0;
+        value_.store(0.0, std::memory_order_relaxed);
     }
 
     static std::string_view type()
@@ -50,8 +45,11 @@ class Counter : public Metric
     }
 
   private:
-    mutable std::mutex mutex_;
-    double value_{0};
+    // Lock-free monotonic accumulator: the previous per-operation
+    // std::mutex serialized every increment on the hot path; a relaxed
+    // atomic double is semantically equivalent for a counter. (Layout
+    // change: the mutex member was removed - rebuild all TUs.)
+    std::atomic<double> value_{0};
 };
 }
 }

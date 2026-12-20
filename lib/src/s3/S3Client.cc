@@ -266,6 +266,117 @@ std::string S3Client::extractXmlText(std::string_view xml,
     return std::string(xml.substr(valueBegin, end - valueBegin));
 }
 
+namespace
+{
+void appendCodepointAsUtf8(std::string &out, uint32_t cp)
+{
+    // Invalid code points become U+FFFD REPLACEMENT CHARACTER.
+    if (cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
+        cp = 0xFFFD;
+    if (cp < 0x80)
+    {
+        out.push_back(static_cast<char>(cp));
+    }
+    else if (cp < 0x800)
+    {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+    else if (cp < 0x10000)
+    {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+    else
+    {
+        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+}
+
+bool parseNumericEntity(std::string_view entity, uint32_t &cpOut)
+{
+    // entity is the text between '&' and ';', e.g. "#65" or "#x41".
+    if (entity.size() < 2 || entity[0] != '#')
+        return false;
+    const bool hex = entity.size() > 2 && (entity[1] == 'x' || entity[1] == 'X');
+    const size_t digitsBegin = hex ? 2 : 1;
+    if (entity.size() <= digitsBegin || entity.size() - digitsBegin > 8)
+        return false;
+    const unsigned base = hex ? 16u : 10u;
+    uint32_t value = 0;
+    for (size_t i = digitsBegin; i < entity.size(); ++i)
+    {
+        const char c = entity[i];
+        unsigned digit = 0;
+        if (c >= '0' && c <= '9')
+            digit = static_cast<unsigned>(c - '0');
+        else if (hex && c >= 'a' && c <= 'f')
+            digit = static_cast<unsigned>(c - 'a' + 10);
+        else if (hex && c >= 'A' && c <= 'F')
+            digit = static_cast<unsigned>(c - 'A' + 10);
+        else
+            return false;
+        value = value * base + digit;
+        if (value > 0x10FFFF)
+            return false;
+    }
+    cpOut = value;
+    return true;
+}
+}  // namespace
+
+std::string S3Client::xmlUnescape(std::string_view text)
+{
+    if (text.find('&') == std::string_view::npos)
+        return std::string(text);
+    std::string out;
+    out.reserve(text.size());
+    size_t i = 0;
+    while (i < text.size())
+    {
+        if (text[i] != '&')
+        {
+            out.push_back(text[i++]);
+            continue;
+        }
+        const size_t semi = text.find(';', i + 1);
+        if (semi == std::string_view::npos || semi - i > 12)
+        {
+            // Not a well-formed entity within a plausible length;
+            // emit the '&' literally and keep scanning.
+            out.push_back(text[i++]);
+            continue;
+        }
+        const std::string_view entity = text.substr(i + 1, semi - i - 1);
+        if (entity == "amp")
+            out.push_back('&');
+        else if (entity == "lt")
+            out.push_back('<');
+        else if (entity == "gt")
+            out.push_back('>');
+        else if (entity == "quot")
+            out.push_back('"');
+        else if (entity == "apos")
+            out.push_back('\'');
+        else
+        {
+            uint32_t cp = 0;
+            if (!parseNumericEntity(entity, cp))
+            {
+                out.push_back(text[i++]);
+                continue;
+            }
+            appendCodepointAsUtf8(out, cp);
+        }
+        i = semi + 1;
+    }
+    return out;
+}
+
 bool S3Client::useVirtualHosted(const std::string &bucket) const
 {
     if (config_.addressingStyle != AddressingStyle::kVirtualHosted)
@@ -650,6 +761,26 @@ void S3Client::uploadObjectMultipart(const std::string &bucket,
         std::vector<S3PartInfo> parts;
         S3Callback callback;
     };
+    // The multipart chain is asynchronous and calls member functions
+    // from HTTP callbacks. Capture a strong self-reference so the
+    // client cannot be destroyed mid-chain (use-after-free); the chain
+    // then completes or aborts cleanly. A client not managed by
+    // shared_ptr cannot provide one, so report that instead of
+    // risking dangling `this` captures.
+    std::shared_ptr<S3Client> self;
+    try
+    {
+        self = shared_from_this();
+    }
+    catch (const std::bad_weak_ptr &)
+    {
+        finishWithValidationError(
+            callback,
+            "uploadObjectMultipart requires an S3Client managed by "
+            "std::shared_ptr (use S3Client::create)");
+        return;
+    }
+
     auto state = std::make_shared<State>();
     state->bucket = bucket;
     state->key = key;
@@ -661,7 +792,7 @@ void S3Client::uploadObjectMultipart(const std::string &bucket,
     createMultipartUpload(
         bucket,
         key,
-        [this, state](const S3Result &result) {
+        [self, state](const S3Result &result) {
             if (!result.ok())
             {
                 if (state->callback)
@@ -686,25 +817,25 @@ void S3Client::uploadObjectMultipart(const std::string &bucket,
 
             auto step = std::make_shared<std::function<void()>>();
             std::weak_ptr<std::function<void()>> weakStep = step;
-            *step = [this, state, weakStep]() {
+            *step = [self, state, weakStep]() {
                 auto step = weakStep.lock();
                 if (!step)
                     return;
                 if (state->nextPart >= state->partCount)
                 {
-                    completeMultipartUpload(
+                    self->completeMultipartUpload(
                         state->bucket,
                         state->key,
                         state->uploadId,
                         state->parts,
-                        [this, state](const S3Result &completeResult) {
+                        [self, state](const S3Result &completeResult) {
                             if (completeResult.ok())
                             {
                                 if (state->callback)
                                     state->callback(completeResult);
                                 return;
                             }
-                            abortMultipartUpload(
+                            self->abortMultipartUpload(
                                 state->bucket,
                                 state->key,
                                 state->uploadId,
@@ -720,16 +851,16 @@ void S3Client::uploadObjectMultipart(const std::string &bucket,
                 const size_t length =
                     (std::min)(state->partSize, state->data.size() - offset);
                 const int partNumber = static_cast<int>(index + 1);
-                uploadPart(
+                self->uploadPart(
                     state->bucket,
                     state->key,
                     state->uploadId,
                     partNumber,
                     std::string_view(state->data).substr(offset, length),
-                    [this, state, step, partNumber](const S3Result &result) {
+                    [self, state, step, partNumber](const S3Result &result) {
                         if (!result.ok())
                         {
-                            abortMultipartUpload(
+                            self->abortMultipartUpload(
                                 state->bucket,
                                 state->key,
                                 state->uploadId,

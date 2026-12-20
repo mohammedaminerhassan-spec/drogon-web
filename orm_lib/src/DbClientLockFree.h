@@ -77,6 +77,9 @@ class DbClientLockFree : public DbClient,
     ultrantor::EventLoop *loop_;
     DbConnectionPtr newConnection();
     const size_t numberOfConnections_;
+    // Set by closeAll() (on the loop thread): stops reconnect timers and
+    // late-arriving connections from repopulating the pool.
+    bool closed_{false};
     std::vector<DbConnectionPtr> connections_;
     std::vector<DbConnectionPtr> connectionHolders_;
     std::unordered_set<DbConnectionPtr> transSet_;

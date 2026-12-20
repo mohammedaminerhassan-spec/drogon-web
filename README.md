@@ -5,10 +5,10 @@
 <p align="center">
   <a href="https://isocpp.org/"><img src="https://img.shields.io/badge/C%2B%2B-20%20%2F%2023%20Native-00599C?style=flat-square&logo=cplusplus&logoColor=white" alt="C++20/23" /></a>
   <a href="https://www.kernel.org/"><img src="https://img.shields.io/badge/Linux-Server%20Only-FCC624?style=flat-square&logo=linux&logoColor=black" alt="Linux Server Only" /></a>
-  <a href="https://github.com/drogonframework/drogon"><img src="https://img.shields.io/badge/Core-Drogon%20%2B%20Trantor-6E40C9?style=flat-square" alt="Drogon + Trantor" /></a>
+  <a href="https://github.com/drogonframework/drogon"><img src="https://img.shields.io/badge/Core-Drogon%20%2B%20Ultrantor-6E40C9?style=flat-square" alt="Drogon + Ultrantor" /></a>
   <a href="https://kernel.org/doc/html/latest/io_uring/"><img src="https://img.shields.io/badge/I%2FO-io__uring%20%2B%20epoll-10B981?style=flat-square" alt="io_uring + epoll" /></a>
   <a href="https://userver.tech/"><img src="https://img.shields.io/badge/Resilience-userver--inspired-FF6B00?style=flat-square" alt="userver-inspired" /></a>
-  <a href="https://simdjson.org/"><img src="https://img.shields.io/badge/JSON-simdjson%20%2B%20Zero--DOM-00B4D8?style=flat-square" alt="simdjson" /></a>
+  <img src="https://img.shields.io/badge/JSON-jsonic%20%2B%20Zero--DOM-00B4D8?style=flat-square" alt="jsonic" />
   <a href="https://developer.mozilla.org/en-US/docs/Web/HTTP"><img src="https://img.shields.io/badge/HTTP-1.1%20%7C%202%20%7C%203-2563EB?style=flat-square" alt="HTTP/1.1 HTTP/2 HTTP/3" /></a>
   <a href="https://developer.mozilla.org/en-US/docs/Web/API/WebSockets"><img src="https://img.shields.io/badge/WebSocket-AVX2%20SIMD-7C3AED?style=flat-square" alt="WebSocket AVX2" /></a>
   <a href="https://grpc.io/"><img src="https://img.shields.io/badge/gRPC-Client%20%2B%20Server-244C5A?style=flat-square&logo=grpc&logoColor=white" alt="gRPC" /></a>
@@ -56,9 +56,9 @@
 
 ## Introduction
 
-**drogon-web** is a native **C++20 (detection-gated) Linux-only backend framework** engineered by **Ghassan** and the **Ghassan AI Team**. Built by unifying and deeply hardening **Drogon**, **Trantor**, **simdjson**, and **`userver`-inspired** distributed systems primitives, it is designed from the ground up to replace garbage-collected runtimes and heavy microservice stacks with a single, deterministic, ultra-low-latency native engine.
+**drogon-web** is a native **C++20 (detection-gated) Linux-only backend framework** engineered by **Ghassan** and the **Ghassan AI Team**. Built by unifying and deeply hardening **Drogon**, **Ultrantor**, **jsonic**, and **`userver`-inspired** distributed systems primitives, it is designed from the ground up to replace garbage-collected runtimes and heavy microservice stacks with a single, deterministic, ultra-low-latency native engine.
 
-Rather than relying on per-request heap allocations or global locks, `drogon-web` runs on a **thread-per-core** architecture (`SO_REUSEPORT` + CPU affinity pinning) with **`io_uring`** available opt-in (`-DDROGON_USE_IO_URING=ON`; `epoll` is the default poller), **lazy zero-waste connection buffers**, **`MSG_ZEROCOPY`**, **AVX2-accelerated WebSockets & BLAKE3**, and **100% `simdjson` + zero-DOM `JsonSerialize`** (with `jsoncpp` completely eradicated).
+Rather than relying on per-request heap allocations or global locks, `drogon-web` runs on a **thread-per-core** architecture (`SO_REUSEPORT` + CPU affinity pinning) with **`io_uring`** available opt-in (`-DDROGON_USE_IO_URING=ON`; `epoll` is the default poller), **lazy zero-waste connection buffers**, **`MSG_ZEROCOPY`**, **AVX2-accelerated WebSockets & BLAKE3**, and **100% `jsonic` + zero-DOM `JsonSerialize`** (with `jsoncpp` completely eradicated).
 
 Whether you are building **infinite-scroll social feeds (Reels / Shorts)**, **live media streaming (LL-HLS / DASH)**, **real-time AI agent & LLM SSE pipelines**, or **financial-services APIs**, `drogon-web` provides the complete ecosystem out of the box.
 
@@ -72,13 +72,13 @@ Whether you are building **infinite-scroll social feeds (Reels / Shorts)**, **li
 └─────────────────────────────────────────┬──────────────────────────────────────────┘
                                           ▼
 ┌────────────────────────────────────────────────────────────────────────────────────┐
-│  LINUX EDGE TRANSPORT (trantor/)                                                   │
+│  LINUX EDGE TRANSPORT (ultrantor/)                                                 │
 │  io_uring (RECV_MULTISHOT + SEND_ZC) · kTLS · SO_REUSEPORT · HTTP/1.1 · HTTP/2 · 3 │
 └─────────────────────────────────────────┬──────────────────────────────────────────┘
                                           ▼
 ┌────────────────────────────────────────────────────────────────────────────────────┐
 │  CORE ENGINE (lib/)                                                                │
-│  AVX2/SWAR Parser · Radix Tree Router · Thread-Local Arena · simdjson · Zero-DOM   │
+│  AVX2/SWAR Parser · Radix Tree Router · Thread-Local Arena · jsonic   · Zero-DOM   │
 └──────────────┬──────────────────────────┼──────────────────────────┬───────────────┘
                │                          │                          │
                ▼                          ▼                          ▼
@@ -95,9 +95,9 @@ Whether you are building **infinite-scroll social feeds (Reels / Shorts)**, **li
 
 | Subsystem | Key Capabilities |
 | :--- | :--- |
-| **Trantor Networking (`trantor/`)** | Native C++20 event-loop engine with `IoUringPoller` (`IORING_SETUP_COOP_TASKRUN`, `IORING_OP_RECV_MULTISHOT`, `IORING_OP_SEND_ZC`, registered buffers) and `EpollPoller`, `ThreadAffinity` CPU pinning, `SO_REUSEPORT`, `alignas(64)` lock-free queues, lazy `MsgBuffer` (zero idle RAM), `sendfile`, `sendv`, kTLS (`SSL_OP_ENABLE_KTLS`), and opt-in `MSG_ZEROCOPY`. |
+| **Ultrantor Networking (`ultrantor/`)** | Native C++20 event-loop engine with `IoUringPoller` (`IORING_SETUP_COOP_TASKRUN`, `IORING_OP_RECV_MULTISHOT`, `IORING_OP_SEND_ZC`, registered buffers) and `EpollPoller`, `ThreadAffinity` CPU pinning, `SO_REUSEPORT`, `alignas(64)` lock-free queues, lazy `MsgBuffer` (zero idle RAM), `sendfile`, `sendv`, kTLS (`SSL_OP_ENABLE_KTLS`), and opt-in `MSG_ZEROCOPY`. |
 | **HTTP & `HttpClient` Core** | AVX2/SWAR zero-copy `std::string_view` request parsing, Compressed Radix Tree router, precomputed static HTTP status lines, `iovec` scatter-gather writes, `206 Partial Content` byte-range streaming, shared per-loop `HttpClient` connection pooling, HTTP/1.1 pipelining, HTTP/2 multiplexing (`libnghttp2`), HTTP/3 (`ngtcp2`/`nghttp3`), and `c-ares` async DNS caching. |
-| **JSON Engine (`simdjson`)** | `jsoncpp` completely removed. Unified `drogon::JsonValue` backed by `simdjson` (DOM + additive On-Demand, configurable anti-DoS caps) paired with `JsonSerialize.h` for zero-DOM, direct-to-`MsgBuffer`/`Arena` compile-time struct serialization using SWAR escaping and `std::to_chars`. |
+| **JSON Engine (`jsonic`)** | `jsoncpp` completely removed. Unified `drogon::JsonValue` backed by the vendored `jsonic` parser (`lib/third_party/jsonic/`) (DOM + additive On-Demand, configurable anti-DoS caps) paired with `JsonSerialize.h` for zero-DOM, direct-to-`MsgBuffer`/`Arena` compile-time struct serialization using SWAR escaping and `std::to_chars`. |
 | **Memory & Concurrency** | Thread-local `Arena` allocator (with Linux `MADV_HUGEPAGE` hints), `ObjectPool<T>`, `IOThreadStorage`, `RcuVariable<T>` lock-free read-mostly state, `SpinLock`, and optional `mimalloc` / `jemalloc` allocator support. |
 
 ---
@@ -108,7 +108,7 @@ Whether you are building **infinite-scroll social feeds (Reels / Shorts)**, **li
 - **HTTP/1.1** — Zero-copy parser, keep-alive pooling, pipelining, `206 Partial Content` range serving.
 - **HTTP/2** — Full server & client multiplexing (`libnghttp2`), including non-blocking async **SSE** streaming (`NGHTTP2_ERR_DEFERRED`).
 - **HTTP/3 (QUIC)** — Opt-in (`DROGON_USE_HTTP3`) `ngtcp2`/`nghttp3` transport seam with pooled client support; the HTTP/3 server is not yet wired into the framework listener manager.
-- **WebSockets** — Server & client with runtime-dispatched **AVX2** frame masking and `simdjson` UTF-8 validation.
+- **WebSockets** — Server & client with runtime-dispatched **AVX2** frame masking and `jsonic` UTF-8 validation.
 - **Server-Sent Events (SSE)** — Incremental zero-copy `SseParser` & backpressure-aware `SseEmitter` over HTTP/1.1 and HTTP/2.
 - **gRPC** — Native async `GrpcClient` and `GrpcServer` with deadline propagation and W3C `traceparent` metadata injection.
 - **GraphQL & MCP** — Schema-defined GraphQL server execution and client, plus a Model Context Protocol (MCP) SDK (streamable-HTTP client and stateless server handlers).
@@ -171,7 +171,7 @@ Whether you are building **infinite-scroll social feeds (Reels / Shorts)**, **li
 
 | # | Module | Capabilities | Header |
 | :---: | :--- | :--- | :--- |
-| 15 | **JsonValue** | `simdjson`-backed values, DOM parse and additive On-Demand parse | `#include <drogon/JsonValue.h>` |
+| 15 | **JsonValue** | `jsonic`-backed values, DOM parse and additive On-Demand parse | `#include <drogon/JsonValue.h>` |
 | 16 | **Zero-DOM serialization** | Serialize user types without building a DOM tree | `#include <drogon/utils/JsonSerialize.h>` |
 
 </details>

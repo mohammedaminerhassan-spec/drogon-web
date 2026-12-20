@@ -409,6 +409,29 @@ class RedisClusterClient
             },
             command,
             std::forward<Args>(args)...);
+        // Bound the wait: with deadline=none the underlying command has no
+        // deadline to fire an exception, so an unresponsive node would hang
+        // this sync call forever. Mirrors RedisClient::execCommandSync (the
+        // deadline, when present, normally fires the exception earlier; this
+        // is the safety bound).
+        double boundSeconds = RedisClient::kDefaultSyncWaitSeconds;
+        if (!deadline.isNone())
+        {
+            const double remainingSeconds =
+                std::chrono::duration<double>(deadline.remaining()).count();
+            if (remainingSeconds + 1.0 > boundSeconds)
+            {
+                boundSeconds = remainingSeconds + 1.0;
+            }
+        }
+        if (fut.wait_for(std::chrono::duration<double>(boundSeconds)) ==
+            std::future_status::timeout)
+        {
+            throw RedisException(
+                RedisErrorCode::kTimeout,
+                "execCommandOnKeySync(): timed out waiting for the reply; "
+                "the command was NOT cancelled and a late reply is discarded");
+        }
         return fut.get();
     }
 

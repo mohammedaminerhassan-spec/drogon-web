@@ -159,6 +159,10 @@ class MysqlConnection : public DbConnection,
     std::unique_ptr<ultrantor::Channel> channelPtr_;
     std::shared_ptr<MYSQL> mysqlPtr_;
     std::string characterSet_;
+    // Set when the configured character set is invalid (or the server keeps
+    // rejecting it); connections then fail fast instead of repeatedly
+    // connecting only to fail at the character-set step.
+    bool characterSetRejected_{false};
     void handleTimeout();
     void handleCmd(int status);
     void handleClosed();

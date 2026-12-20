@@ -98,6 +98,26 @@ std::string ApnsNotifier::cachedProviderToken(int64_t nowUnixSeconds,
     return token;
 }
 
+namespace
+{
+// Apple device tokens are hex strings. Validate the charset so a
+// hostile token can never alter the request path ("/3/device/<token>")
+// with '/', '?', '#', or control characters.
+bool isValidDeviceToken(const std::string &token)
+{
+    if (token.empty() || token.size() > 256)
+        return false;
+    for (const char c : token)
+    {
+        const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                        (c >= 'A' && c <= 'F');
+        if (!ok)
+            return false;
+    }
+    return true;
+}
+}  // namespace
+
 bool ApnsNotifier::extractTarget(const NotificationMessage &message,
                                  std::string &deviceToken,
                                  JsonValue &bodyOut)
@@ -115,6 +135,11 @@ bool ApnsNotifier::extractTarget(const NotificationMessage &message,
     }
     if (deviceToken.empty() || !bodyOut.isObject())
         return false;
+    if (!isValidDeviceToken(deviceToken))
+    {
+        deviceToken.clear();
+        return false;
+    }
     return true;
 }
 

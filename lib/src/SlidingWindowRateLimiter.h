@@ -1,6 +1,7 @@
 #pragma once
 #include <drogon/RateLimiter.h>
 #include <chrono>
+#include <cstdint>
 
 namespace drogon
 {
@@ -19,5 +20,8 @@ class SlidingWindowRateLimiter : public RateLimiter
     std::chrono::steady_clock::time_point unitStartTime_;
     std::chrono::steady_clock::time_point lastTime_;
     std::chrono::duration<double> timeUnit_;
+    // timeUnit_ expressed in whole nanoseconds (>= 1); window arithmetic
+    // is done in integers to avoid floating point drift.
+    int64_t timeUnitNs_{0};
 };
 }

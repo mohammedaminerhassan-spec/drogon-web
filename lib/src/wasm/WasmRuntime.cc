@@ -1122,6 +1122,14 @@ WasmStatus WasmtimeWasmRuntime::invoke(ModuleId moduleId,
 
     std::vector<wasmtime_val_t> callArgs;
     callArgs.reserve(paramKinds.size());
+    // Apply this module's memory limiter BEFORE marshaling arguments:
+    // scratch.writeString() below can grow guest linear memory, and
+    // without the limiter in place first it would be bounded only by
+    // whatever limiter the previous load/invoke left on the shared
+    // store (possibly unlimited).
+    wasmtime_store_limiter(impl_->store,
+                           limiterMemoryBytes(state->limits), -1, -1, -1,
+                           -1);
     MemoryScratch scratch;
     scratch.context = impl_->context;
     scratch.state = state;
@@ -1288,9 +1296,6 @@ WasmStatus WasmtimeWasmRuntime::invoke(ModuleId moduleId,
                 std::to_string(paramKinds.size()) + " parameters");
     }
 
-    wasmtime_store_limiter(impl_->store,
-                           limiterMemoryBytes(state->limits), -1, -1, -1,
-                           -1);
     const uint64_t fuel = state->limits.maxInstructions > 0
                               ? state->limits.maxInstructions
                               : kDefaultMaxInstructions;

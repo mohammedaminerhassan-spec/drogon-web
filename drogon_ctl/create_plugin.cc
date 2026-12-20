@@ -66,7 +66,8 @@ void create_plugin::handleCommand(std::vector<std::string> &parameters)
 {
     if (parameters.size() < 1)
     {
-        std::cout << "Invalid parameters!" << std::endl;
+        std::cerr << "Invalid parameters!" << std::endl;
+        exit(1);
     }
     for (auto className : parameters)
     {

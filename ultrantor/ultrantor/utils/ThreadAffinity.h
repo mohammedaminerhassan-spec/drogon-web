@@ -40,10 +40,6 @@ inline bool affinityDisabledByEnvironment()
              std::strcmp(lowered, "no") == 0 ||
              std::strcmp(lowered, "off") == 0);
 }
-inline unsigned hardwareConcurrencyPerCore()
-{
-    return std::thread::hardware_concurrency();
-}
 inline int currentCore()
 {
 #if defined(__linux__)

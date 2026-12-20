@@ -21,6 +21,7 @@ class KqueuePoller : public Poller
     explicit KqueuePoller(EventLoop *loop);
     ~KqueuePoller() override;
     void poll(int timeoutMs, ChannelList *activeChannels) override;
+    void flush() override;
     void updateChannel(Channel *channel) override;
     void removeChannel(Channel *channel, bool fdClosed) override;
     void resetAfterFork() override;
@@ -45,11 +46,17 @@ class KqueuePoller : public Poller
     std::vector<struct kevent> events_;
     std::unordered_map<int, ChannelState> channels_;
     std::unordered_set<Channel *> liveChannels_;
+    std::vector<Channel *> dirtyChannels_;
+    // O(1) dedup of channels already delivered in the current poll batch
+    // (mutable: fillActiveChannels is const but clears/refills per call).
+    mutable std::unordered_set<Channel *> batchSeen_;
     bool applyFilters(Channel *channel,
                       bool wantRead,
                       bool wantWrite,
                       ChannelState &state);
     void fillActiveChannels(int numEvents, ChannelList *activeChannels) const;
+    void markDirty(Channel *channel);
+    void clearDirty(Channel *channel);
 };
 
 }

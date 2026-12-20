@@ -38,7 +38,14 @@ class MigrationRunner
     }
     void ensureTable() const
     {
+        // The CREATE TABLE IF NOT EXISTS round-trip is paid once per runner;
+        // a failure leaves the flag unset so the next call retries.
+        if (tableEnsured_)
+        {
+            return;
+        }
         client_->execSqlSync(ensureTableSql());
+        tableEnsured_ = true;
     }
     void ensureTable(Deadline deadline) const
     {
@@ -248,6 +255,9 @@ class MigrationRunner
 
     DbClientPtr client_;
     mutable std::string lastError_;
+    // MigrationRunner is intended for single-threaded startup use; the flag
+    // avoids repeating CREATE TABLE IF NOT EXISTS on every check.
+    mutable bool tableEnsured_{false};
 
     static std::string_view trim(std::string_view text) noexcept
     {
@@ -499,6 +509,16 @@ class MigrationRunner
 
         try
         {
+            // NOTE: the advisory-lock guard below is PostgreSQL-only. MySQL
+            // and SQLite3 have no equivalent cross-connection guard here:
+            // SQLite serializes writers through its file lock, but concurrent
+            // MySQL runners (e.g. several app instances migrating at
+            // startup) can interleave. A GET_LOCK()-based guard was rejected
+            // because the lock is connection-scoped and non-transactional:
+            // releasing it reliably on every commit/rollback/error path of a
+            // pooled connection is error-prone, and a leaked lock would
+            // block other runners. Run migrations from a single process for
+            // those backends.
             if (client_->type() == ClientType::PostgreSQL)
             {
                 trans->execSqlSync(

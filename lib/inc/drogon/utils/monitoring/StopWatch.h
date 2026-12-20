@@ -42,7 +42,20 @@ class LifeTimeWatch
 
     ~LifeTimeWatch()
     {
-        callback_(stopWatch_.elapsed());
+        // The callback runs during destruction: guard against a null
+        // callback (the ctor assert is debug-only, so release builds would
+        // call a null std::function) and against a throwing callback (an
+        // exception escaping a destructor calls std::terminate).
+        if (callback_)
+        {
+            try
+            {
+                callback_(stopWatch_.elapsed());
+            }
+            catch (...)
+            {
+            }
+        }
     }
 
   private:

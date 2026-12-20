@@ -242,6 +242,16 @@ void CongestionControl::releaseToken(
     recordSampleLocked(rttMs, now);
 }
 
+void CongestionControl::tokenDestroyed()
+{
+    // RAII backstop (see ~AdmissionToken): the request died without
+    // the pre-sending advice ever releasing the token. Return the
+    // in-flight count; no RTT sample is meaningful for a request that
+    // never completed, so sampling is skipped.
+    decrementClamped(inFlight_);
+    setInflightGauge();
+}
+
 void CongestionControl::recordSampleLocked(
     double rttMs, std::chrono::steady_clock::time_point now)
 {
@@ -327,6 +337,9 @@ void CongestionControl::onPreRouting(const HttpRequestPtr &req,
     }
     auto token = std::make_shared<AdmissionToken>();
     token->admittedAt = std::chrono::steady_clock::now();
+    // RAII backstop: if this request is destroyed before any response
+    // is sent, ~AdmissionToken returns the in-flight count via owner.
+    token->owner = weak_from_this();
     attrs->insert(tokenAttributeKey(), token);
     {
         std::lock_guard<std::mutex> lock(tokensMutex_);
