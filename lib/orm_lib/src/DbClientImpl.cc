@@ -1,6 +1,6 @@
 #include "DbClientImpl.h"
 #include "DbConnection.h"
-#include "../../lib/src/TaskTimeoutFlag.h"
+#include "../../src/TaskTimeoutFlag.h"
 #include <drogon/config.h>
 #include <string_view>
 #if USE_POSTGRESQL

@@ -1,4 +1,4 @@
-#include "../../lib/src/RedisClientManager.h"
+#include "../../../../src/RedisClientManager.h"
 #include "RedisClientLockFree.h"
 #include "RedisClientImpl.h"
 

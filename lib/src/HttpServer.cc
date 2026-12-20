@@ -31,7 +31,7 @@
 #include "StaticFileRouter.h"
 #include "WebSocketConnectionImpl.h"
 #include "impl_forwards.h"
-#include "../../nosql_lib/BoundedExecutor.h"
+#include "../orm_lib/nosql_lib/BoundedExecutor.h"
 
 #if COZ_PROFILING
 #include <coz.h>

@@ -10,10 +10,17 @@ on:
         description: "wrk concurrent connections"
         default: "100"
   # Bootstrap trigger: the REST dispatch API only accepts workflows that are
-  # already on the default branch, so editing this file starts a run too.
+  # already on the default branch, so pushes that touch the benchmark inputs
+  # start a run too.
   push:
     paths:
       - ".github/workflows/benchmark.yml"
+      - "CMakeLists.txt"
+      - "benchmarks/**"
+      - "scripts/bench.sh"
+      - "lib/**"
+      - "networking/**"
+      - "drogon/**"
 
 permissions:
   contents: read

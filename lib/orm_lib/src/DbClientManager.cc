@@ -1,4 +1,4 @@
-#include "../../lib/src/DbClientManager.h"
+#include "../../src/DbClientManager.h"
 #include "DbClientLockFree.h"
 #include <drogon/orm/DbRouting.h>
 #include <drogon/config.h>

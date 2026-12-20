@@ -1,7 +1,7 @@
 #include "DbClientLockFree.h"
 #include "DbConnection.h"
 #include "TransactionImpl.h"
-#include "../../lib/src/TaskTimeoutFlag.h"
+#include "../../src/TaskTimeoutFlag.h"
 #include <drogon/config.h>
 #include <drogon/drogon.h>
 #include <drogon/orm/DbClient.h>
