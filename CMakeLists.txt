@@ -30,7 +30,7 @@ CMAKE_DEPENDENT_OPTION(BUILD_ORACLE "Build with Oracle support through ODBC" OFF
 CMAKE_DEPENDENT_OPTION(BUILD_MSSQL "Build with MSSQL support through ODBC" OFF "BUILD_ORM" OFF)
 CMAKE_DEPENDENT_OPTION(BUILD_REDIS "Build with redis support" ON "BUILD_ORM" OFF)
 option(USE_SPDLOG "Allow using the spdlog logging library" OFF)
-option(DROGON_BUILD_BENCHMARKS "Build the drogon_bench benchmark tool" OFF)
+option(DROGON_BUILD_BENCHMARKS "Build the benchmark server (benchmarks/bench_server.cc)" OFF)
 option(DROGON_BUILD_FUZZ "Build the libFuzzer smoke drivers in benchmarks/fuzz (requires Clang)" OFF)
 option(DROGON_BUILD_EXAMPLES "Build the example programs in examples/" OFF)
 option(DROGON_USE_IO_URING "Use the io_uring poller (Linux only, requires liburing)" OFF)
@@ -2534,24 +2534,22 @@ foreach(_phase_ub_test_source IN LISTS _phase_ub_test_sources)
 endforeach()
 
 if(DROGON_BUILD_BENCHMARKS AND
-   EXISTS ${PROJECT_SOURCE_DIR}/benchmarks/CMakeLists.txt)
-    add_subdirectory(benchmarks)
+   EXISTS ${PROJECT_SOURCE_DIR}/benchmarks/bench_server.cc)
+    add_executable(drogon_bench_server benchmarks/bench_server.cc)
+    target_link_libraries(drogon_bench_server PRIVATE ${PROJECT_NAME})
+    set_target_properties(drogon_bench_server PROPERTIES
+        CXX_STANDARD ${DROGON_CXX_STANDARD}
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF)
     # DROGON_PERF_NATIVE/LTO above only cover the library targets
-    # (_drogon_flag_targets); benchmark executables must get the same
-    # codegen or CI comparisons mix native/non-native builds.
+    # (_drogon_flag_targets); the benchmark server must get the same codegen
+    # or CI comparisons mix native/non-native builds.
     if(DROGON_PERF_NATIVE AND NOT MSVC)
-        target_compile_options(drogon_bench PRIVATE -march=native -O3)
-        if(TARGET tfb_server)
-            target_compile_options(tfb_server PRIVATE -march=native -O3)
-        endif()
+        target_compile_options(drogon_bench_server PRIVATE -march=native -O3)
     endif()
     if(DROGON_LTO)
-        set_property(TARGET drogon_bench PROPERTY
+        set_property(TARGET drogon_bench_server PROPERTY
                      INTERPROCEDURAL_OPTIMIZATION TRUE)
-        if(TARGET tfb_server)
-            set_property(TARGET tfb_server PROPERTY
-                         INTERPROCEDURAL_OPTIMIZATION TRUE)
-        endif()
     endif()
 endif()
 

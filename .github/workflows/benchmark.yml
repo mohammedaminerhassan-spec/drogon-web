@@ -1,0 +1,67 @@
+name: benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: "wrk duration per endpoint (e.g. 20s)"
+        default: "20s"
+      connections:
+        description: "wrk concurrent connections"
+        default: "100"
+
+permissions:
+  contents: read
+
+jobs:
+  drogon-vs-actix:
+    name: Drogon vs Actix Web
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout drogon-web
+        uses: actions/checkout@v4
+
+      - name: Checkout actix-server
+        uses: actions/checkout@v4
+        with:
+          repository: mohammedaminerhassan-spec/actix-server
+          path: actix-server
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build zlib1g-dev libssl-dev \
+            libargon2-dev uuid-dev
+          sudo apt-get install -y wrk || {
+            git clone --depth 1 https://github.com/wg/wrk /tmp/wrk
+            make -C /tmp/wrk -j"$(nproc)"
+            sudo cp /tmp/wrk/wrk /usr/local/bin/
+          }
+
+      - name: Build Drogon benchmark server
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_CTL=OFF \
+            -DBUILD_ORM=OFF \
+            -DDROGON_BUILD_BENCHMARKS=ON
+          cmake --build build --target drogon_bench_server -j"$(nproc)"
+
+      - name: Build Actix benchmark server
+        run: cargo build --release --manifest-path actix-server/Cargo.toml
+
+      - name: Run benchmark
+        env:
+          DURATION: ${{ inputs.duration }}
+          CONNECTIONS: ${{ inputs.connections }}
+        run: bash scripts/bench.sh
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results
+          path: results/
+          if-no-files-found: ignore
