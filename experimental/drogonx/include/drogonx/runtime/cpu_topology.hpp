@@ -10,6 +10,12 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+// Exclude the legacy winsock.h that windows.h would otherwise pull in:
+// it conflicts with the winsock2.h pulled in via ws2tcpip.h by net/tls.hpp
+// when both headers appear in one translation unit.
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #elif defined(__linux__)
 #include <algorithm>

@@ -10,6 +10,10 @@
 #include <utility>
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
@@ -178,7 +182,7 @@ public:
                                       SSL_get0_param(ssl_),
                                       ASN1_STRING_get0_data(ip_address),
                                       static_cast<std::size_t>(
-                                          ASN1_STRING_length(ip_address))) == 1
+                                          ASN1_STRING_get_length(ip_address))) == 1
                                 : X509_VERIFY_PARAM_set1_ip(
                                       SSL_get0_param(ssl_), ipv6_address,
                                       sizeof(ipv6_address)) == 1;
@@ -195,7 +199,9 @@ public:
                 } else {
                     ERR_clear_error();
                     if (SSL_set_tlsext_host_name(ssl_, host.c_str()) != 1 ||
-                        (verify_peer_ && SSL_set1_host(ssl_, host.c_str()) != 1)) {
+                        (verify_peer_ &&
+                         X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl_),
+                                                     host.c_str(), 0) != 1)) {
                         SSL_free(ssl_);
                         ssl_ = nullptr;
                         throw_ssl_error("configure TLS DNS peer name");

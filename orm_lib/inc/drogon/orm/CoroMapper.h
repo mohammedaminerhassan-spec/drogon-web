@@ -127,17 +127,17 @@ class CoroMapper : public Mapper<T>
                     {
                         // A throwing model conversion must not strand the
                         // awaiting coroutine: report it instead.
-                        T value;
+                        std::optional<T> value;
                         try
                         {
-                            value = T(r[0]);
+                            value.emplace(r[0]);
                         }
                         catch (...)
                         {
                             errCallback(std::current_exception());
                             return;
                         }
-                        callback(value);
+                        callback(*value);
                     }
                 };
                 binder >> std::move(errCallback);
@@ -334,18 +334,20 @@ class CoroMapper : public Mapper<T>
                     else
                     {
                         // A throwing model conversion must not strand the
-                        // awaiting coroutine: report it instead.
-                        T value;
+                        // awaiting coroutine: report it instead. Use
+                        // optional<T>: models are not required to be
+                        // default-constructible.
+                        std::optional<T> value;
                         try
                         {
-                            value = T(r[0]);
+                            value.emplace(r[0]);
                         }
                         catch (...)
                         {
                             errCallback(std::current_exception());
                             return;
                         }
-                        callback(value);
+                        callback(*value);
                     }
                 };
             binder >> std::move(errCallback);
@@ -480,17 +482,17 @@ class CoroMapper : public Mapper<T>
                         assert(r.size() == 1);
                         // A throwing model conversion must not strand the
                         // awaiting coroutine: report it instead.
-                        T value;
+                        std::optional<T> value;
                         try
                         {
-                            value = T(r[0]);
+                            value.emplace(r[0]);
                         }
                         catch (...)
                         {
                             errCallback(std::current_exception());
                             return;
                         }
-                        callback(value);
+                        callback(*value);
                     }
                     else
                     {

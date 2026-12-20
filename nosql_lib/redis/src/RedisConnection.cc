@@ -446,6 +446,10 @@ struct ReplyFrame
 struct ReplyFreeGuard
 {
     redisReply *reply{nullptr};
+    ReplyFreeGuard() = default;
+    explicit ReplyFreeGuard(redisReply *r) : reply(r)
+    {
+    }
     ~ReplyFreeGuard()
     {
         if (reply)
@@ -1409,7 +1413,7 @@ void RedisConnection::handleSubscribeResult(redisReply *result,
             // A pmessage reply carries 4 elements (pattern, channel,
             // message); without the elements >= 3 + isPattern check a
             // 3-element "pmessage" would read element[3] out of bounds.
-            if (result->elements < (3 + isPattern) ||
+            if (result->elements < static_cast<size_t>(3 + isPattern) ||
                 !result->element[1 + isPattern] ||
                 !result->element[2 + isPattern] ||
                 result->element[1 + isPattern]->type != REDIS_REPLY_STRING ||

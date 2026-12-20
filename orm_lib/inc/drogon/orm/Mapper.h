@@ -5,6 +5,7 @@
 #include <drogon/orm/DbRouting.h>
 #include <drogon/utils/Utilities.h>
 #include <limits>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -275,10 +276,10 @@ class Mapper
                 {
                     // A throwing model conversion must not strand the
                     // caller: report it through the exception callback.
-                    T value;
+                    std::optional<T> value;
                     try
                     {
-                        value = T(r[0]);
+                        value.emplace(r[0]);
                     }
                     catch (const std::exception &e)
                     {
@@ -291,7 +292,7 @@ class Mapper
                                     "result row"));
                         return;
                     }
-                    rcb(value);
+                    rcb(*value);
                 }
             };
             binder >> ecb;
@@ -931,10 +932,10 @@ inline void Mapper<T>::findOne(const Criteria &criteria,
         {
             // A throwing model conversion must not strand the caller:
             // report it through the exception callback.
-            T value;
+            std::optional<T> value;
             try
             {
-                value = T(r[0]);
+                value.emplace(r[0]);
             }
             catch (const std::exception &e)
             {
@@ -947,7 +948,7 @@ inline void Mapper<T>::findOne(const Criteria &criteria,
                             "row"));
                 return;
             }
-            rcb(value);
+            rcb(*value);
         }
     };
     binder >> ecb;
@@ -1369,10 +1370,10 @@ inline void Mapper<T>::insert(const T &obj,
                 assert(r.size() == 1);
                 // A throwing model conversion must not strand the caller:
                 // report it through the exception callback.
-                T value;
+                std::optional<T> value;
                 try
                 {
-                    value = T(r[0]);
+                    value.emplace(r[0]);
                 }
                 catch (const std::exception &e)
                 {
@@ -1385,7 +1386,7 @@ inline void Mapper<T>::insert(const T &obj,
                                 "result row"));
                     return;
                 }
-                rcb(value);
+                rcb(*value);
             }
             else
             {

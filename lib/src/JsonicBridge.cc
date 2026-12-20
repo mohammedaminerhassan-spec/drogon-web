@@ -49,7 +49,8 @@ concept CanFromChars = requires(const char *f, const char *l, T &v) {
 // digit accumulation is sufficient; rounding differences versus from_chars
 // are irrelevant for the already-lossy bigint->double conversion. Overflow
 // saturates to infinity, mirroring the from_chars result_out_of_range path.
-bool parseBigIntTokenPortable(std::string_view token, double &out) noexcept
+[[maybe_unused]] bool parseBigIntTokenPortable(std::string_view token,
+                                                double &out) noexcept
 {
     const char *p = token.data();
     const char *end = p + token.size();

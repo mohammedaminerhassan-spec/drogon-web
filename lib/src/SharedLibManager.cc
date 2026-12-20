@@ -6,6 +6,7 @@
 #include <fstream>
 #include <future>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -59,7 +60,7 @@ void forEachFileInImpl(
     const std::string &path,
     const std::function<void(const std::string &, const struct stat &)> &cb,
     int depth,
-    std::unordered_set<std::pair<dev_t, ino_t>> &visited)
+    std::set<std::pair<dev_t, ino_t>> &visited)
 {
     if (depth > kMaxScanDepth)
     {
@@ -110,7 +111,7 @@ static void forEachFileIn(
     const std::string &path,
     const std::function<void(const std::string &, const struct stat &)> &cb)
 {
-    std::unordered_set<std::pair<dev_t, ino_t>> visited;
+    std::set<std::pair<dev_t, ino_t>> visited;
     struct stat rootSt;
     if (stat(path.c_str(), &rootSt) == 0)
         visited.insert({rootSt.st_dev, rootSt.st_ino});

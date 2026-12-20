@@ -13,7 +13,9 @@ ultrantor::EventLoop *Histogram::sharedRotationLoop()
     static ultrantor::EventLoopThread *const thread =
         new ultrantor::EventLoopThread();
     static std::once_flag once;
-    std::call_once(once, [thread] { thread->run(); });
+    // `thread` has static storage duration, so it cannot be captured by
+    // copy; it is usable directly inside the lambda without a capture.
+    std::call_once(once, [] { thread->run(); });
     return thread->getLoop();
 }
 
