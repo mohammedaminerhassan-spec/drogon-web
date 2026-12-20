@@ -415,18 +415,20 @@ void WebSocketCodec::encodeFrame(MsgBuffer &outBuf,
         header[hlen++] = static_cast<std::uint8_t>(maskKey & 0xFF);
     }
 
-    outBuf.ensureWritableBytes(hlen + len);
-    char *dst = outBuf.beginWrite();
-    std::memcpy(dst, header, hlen);
+    // Copy through MsgBuffer's own append: a raw fortified memcpy into
+    // beginWrite() trips GCC's -Warray-bounds at -O3 (the dynamic object
+    // size of the buffer is not visible to the fortifier across the
+    // ensureWritableBytes call). Masking is applied in place on the
+    // appended payload afterwards.
+    outBuf.append(reinterpret_cast<const char *>(header), hlen);
     if (len > 0)
     {
-        std::memcpy(dst + hlen, payload.data(), len);
+        outBuf.append(payload.data(), len);
         if (masked)
         {
-            applyMask(dst + hlen, len, maskKey);
+            applyMask(outBuf.beginWrite() - len, len, maskKey);
         }
     }
-    outBuf.hasWritten(hlen + len);
 }
 
 bool WebSocketCodec::encodePing(MsgBuffer &outBuf,
