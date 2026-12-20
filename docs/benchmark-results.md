@@ -1,10 +1,11 @@
 # drogon-web — Test and Benchmark Results Record
 
 Last updated: 2026-12-19
-Benchmarked code tip: `7548b6a` on `codex/drogonx-runtime-foundation`
+Benchmarked code tip: `61c5413` on `codex/drogonx-runtime-foundation`
 (the docs commit recording these runs sits directly on top of it).
 Earlier records below (`584c97c`, `06c62d6`, `62a694b`, `c93fe92`).
-CI runs: **50539984671** (#150, all jobs green, final benchmark on
+CI runs: **50612482529** (#151, all jobs green, FULL benchmark on
+`61c5413`) and **50539984671** (#150, all jobs green, final benchmark on
 the complete optimization set) and **50532304743** (#149, all jobs green; the marker-gated
 FULL benchmark was skipped by design because the 8 retention/safety
 fixes in `90c89bf..f9df353` make no throughput claim) and
@@ -28,6 +29,48 @@ FULL drogon_bench green with errors=0) — **50085579059**, the scaled-up
 (3x workloads, ~5.4M operations) FULL benchmark run — and **50128255463**
 (the same scaled recipes after the hot-path allocation/copy removal
 audits, also fully green with errors=0; see the perf section below).
+
+## Run #151 (commit `61c5413`, CI run 50612482529)
+
+All jobs green; FULL drogon_bench succeeded. `61c5413` adds more
+optimizations on top of #150: 64 KiB readFd ext buffer with the iov_len
+fix, runtime AVX2 WebSocket masking, SWAR outbound control-byte scan,
+strict chunked trailers, a BoundedWorkerPool wakeup fence, and a native
+-O3 benchmark build.
+
+| Workload | #151 | p50 | #150 (ref) |
+|---|---:|---:|---:|
+| drogon /json c50 | 143,560 rps | 118 us | 182,780 |
+| drogon /json c200 | 150,811 rps | 956 us | 189,048 |
+| drogon /json c1000 | 138,755 rps | 6,103 us | 168,715 |
+| drogon GET / | 154,152 rps | 969 us | 193,446 |
+| drogon /big 64 KiB | 44,338 rps | 744 us | 37,565 |
+| drogon upload 64 KiB | 41,859 rps | 858 us | 47,317 |
+| drogon upload 1 MiB | 3,848 rps | 2,446 us | 3,446 |
+| drogon echo 1 KiB | 143,639 rps | 306 us | 182,488 |
+| drogon WebSocket | 101,054 msg/s | 189 us | 139,251 |
+| ultrantor /json c50 | 213,710 rps | 71 us | 271,103 |
+| ultrantor /json c200 | 212,697 rps | 932 us | 285,963 |
+| ultrantor GET / | 213,569 rps | 899 us | 297,833 |
+| ultrantor /big 64 KiB | 94,011 rps | 236 us | 98,885 |
+| ultrantor echo 1 KiB | 197,649 rps | 310 us | 267,734 |
+| ultrantor upload 64 KiB | 91,490 rps | 400 us | 99,733 |
+| ultrantor upload 1 MiB | 10,507 rps | 757 us | 7,118 |
+| SQLite insert/select/tx | 52,201 / 57,499 / 57,096 ops/s | - | 35,746 / 39,802 / 37,717 |
+| Redis SET/GET | 17,231 / 17,053 ops/s | - | 14,256 / 14,394 |
+
+RSS: drogon VmRSS 56,560 kB / VmHWM 58,856 kB; ultrantor
+49,720 / 58,668 kB. Chunked smokes 100,000 bytes on both servers.
+
+Honest reading: this is a mixed sample. The runner-speed proxy
+(SQLite/Redis, untouched by the commit) is *faster* than in #150, yet
+every small-response HTTP and WebSocket row is ~20-30% lower. Either
+the network path on this runner instance was slower (shared-runner
+variance documented at +/-40%) or the new commit regressed the HTTP hot
+path; a single sample cannot tell them apart, and no regression claim
+is made either way. A repeat FULL run on the same commit is needed to
+disambiguate. Bulk rows were not lower (/big 44,338 vs 37,565;
+ultrantor upload 1 MiB 10,507 vs 7,118).
 
 ## Final benchmark (commit `7548b6a`, CI run #150)
 
