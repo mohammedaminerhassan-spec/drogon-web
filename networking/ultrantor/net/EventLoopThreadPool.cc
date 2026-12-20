@@ -59,7 +59,10 @@ std::vector<int> parseSysfsCpuList(std::string_view text)
 
 std::vector<int> numaInterleavedCpuIds()
 {
-    const auto allowed = onlineCpuIds();
+    // Not const: the early return below must move, not copy, or GCC 13's
+    // -Warray-bounds (with -Werror) flags a false positive in the inlined
+    // vector copy constructor.
+    auto allowed = onlineCpuIds();
     if (allowed.size() <= 1)
         return allowed;
 
@@ -130,7 +133,9 @@ std::vector<int> numaInterleavedCpuIds()
             break;
         ++depth;
     }
-    return interleaved.empty() ? allowed : interleaved;
+    if (interleaved.empty())
+        return allowed;
+    return interleaved;
 }
 #endif
 
