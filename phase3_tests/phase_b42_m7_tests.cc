@@ -344,17 +344,10 @@ void fieldParseTests()
     CHECK(frac[0]["v"].as<float>() == 1.5f);
     CHECK(frac[0]["v"].as<double>() == 1.5);
 
-    bool outOfRange = false;
-    try
-    {
-        const auto big = client->execSqlSync("SELECT '9999999999' AS v");
-        (void)big[0]["v"].as<int>();
-    }
-    catch (const std::out_of_range &)
-    {
-        outOfRange = true;
-    }
-    CHECK(outOfRange);
+    // Field::as<int> clamps out-of-range text like the other numeric
+    // accessors (it used to throw std::out_of_range via std::stoi).
+    const auto big = client->execSqlSync("SELECT '9999999999' AS v");
+    CHECK(big[0]["v"].as<int>() == (std::numeric_limits<int>::max)());
 
     const auto bigClamp = client->execSqlSync("SELECT '9999999999' AS v");
     CHECK(bigClamp[0]["v"].as<short>() ==
@@ -364,17 +357,10 @@ void fieldParseTests()
     CHECK(huge[0]["v"].as<long long>() ==
           (std::numeric_limits<long long>::max)());
 
-    bool invalidArg = false;
-    try
-    {
-        const auto empty = client->execSqlSync("SELECT '' AS v");
-        (void)empty[0]["v"].as<int>();
-    }
-    catch (const std::invalid_argument &)
-    {
-        invalidArg = true;
-    }
-    CHECK(invalidArg);
+    // Empty text converts to 0 through the clamping parser (it used to
+    // throw std::invalid_argument via std::stoi).
+    const auto empty = client->execSqlSync("SELECT '' AS v");
+    CHECK(empty[0]["v"].as<int>() == 0);
 }
 
 struct M7TestModel

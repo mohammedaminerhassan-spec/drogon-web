@@ -176,13 +176,24 @@ public:
                     inet_pton(AF_INET6, host.c_str(), ipv6_address) == 1;
                 if (ip_address != nullptr || ipv6_literal) {
                     if (verify_peer_) {
+#if defined(OPENSSL_VERSION_NUMBER) && \
+    (OPENSSL_VERSION_NUMBER >= 0x30200000L)
+                        const auto ip_length =
+                            ip_address != nullptr
+                                ? ASN1_STRING_get_length(ip_address)
+                                : 0;
+#else
+                        const auto ip_length =
+                            ip_address != nullptr
+                                ? ASN1_STRING_length(ip_address)
+                                : 0;
+#endif
                         const bool ip_set =
                             ip_address != nullptr
                                 ? X509_VERIFY_PARAM_set1_ip(
                                       SSL_get0_param(ssl_),
                                       ASN1_STRING_get0_data(ip_address),
-                                      static_cast<std::size_t>(
-                                          ASN1_STRING_get_length(ip_address))) == 1
+                                      static_cast<std::size_t>(ip_length)) == 1
                                 : X509_VERIFY_PARAM_set1_ip(
                                       SSL_get0_param(ssl_), ipv6_address,
                                       sizeof(ipv6_address)) == 1;

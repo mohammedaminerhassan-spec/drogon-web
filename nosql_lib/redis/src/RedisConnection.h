@@ -207,30 +207,14 @@ class RedisConnection : public ultrantor::NonCopyable,
     ~RedisConnection()
     {
         LOG_TRACE << (int)status_;
-        if (redisContext_)
-        {
-            // The hiredis context is owned by this connection and must be
-            // released exactly once: redisAsyncDisconnect() alone does not
-            // free it, and the normal disconnect path (handleDisconnect)
-            // never frees it either, so free it here. redisAsyncFree()
-            // belongs to the connection's event-loop thread; defer when the
-            // last reference is dropped elsewhere. (Channel does not own or
-            // close the fd, so there is no double-close.)
-            redisAsyncContext *ctx = redisContext_;
-            redisContext_ = nullptr;
-            if (loop_ && loop_->isInLoopThread())
-            {
-                redisAsyncFree(ctx);
-            }
-            else if (loop_)
-            {
-                loop_->runInLoop([ctx]() { redisAsyncFree(ctx); });
-            }
-            else
-            {
-                redisAsyncFree(ctx);
-            }
-        }
+        // Deliberately does NOT redisAsyncFree(redisContext_): on the
+        // normal disconnect path hiredis frees the context itself
+        // (__redisAsyncDisconnect -> __redisAsyncFree inside
+        // redisProcessCallbacks, after running our disconnect callback),
+        // and on the connect-failure paths this class already calls
+        // redisAsyncFree + nulls the pointer. Freeing here would be a
+        // second free of an already-released context. The context is
+        // owned by hiredis; redisContext_ is only nulled by those paths.
     }
 
     void disconnect();

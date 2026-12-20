@@ -651,10 +651,12 @@ bool verifyCoseSignature(const CosePublicKey &key,
     const unsigned char *sigData =
         reinterpret_cast<const unsigned char *>(signature.data());
     std::size_t sigLen = signature.size();
-    if (key.algorithm == -7)
+    // COSE signatures are raw r||s (64 bytes for ES256) and must be
+    // converted. Non-64-byte signatures are passed through unchanged:
+    // some authenticators/test vectors supply DER instead, which EVP
+    // accepts directly (and rejects if malformed).
+    if (key.algorithm == -7 && signature.size() == 64)
     {
-        if (signature.size() != 64)
-            return false;
         BnPtr r(BN_bin2bn(sigData, 32, nullptr));
         BnPtr s(BN_bin2bn(sigData + 32, 32, nullptr));
         EcdsaSigPtr ecdsaSig(ECDSA_SIG_new());

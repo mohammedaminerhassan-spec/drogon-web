@@ -438,28 +438,13 @@ struct ReplyFrame
     size_t nextChild{0};
 };
 
-// hiredis transfers ownership of every reply it hands to an async command
-// callback to the callback; the reply (and its whole element tree) must be
-// released with freeReplyObject() exactly once. Every reply-receiving point
-// in this file installs this guard so that all exits (including early
-// returns and exceptions escaping logging/string construction) free it.
-struct ReplyFreeGuard
-{
-    redisReply *reply{nullptr};
-    ReplyFreeGuard() = default;
-    explicit ReplyFreeGuard(redisReply *r) : reply(r)
-    {
-    }
-    ~ReplyFreeGuard()
-    {
-        if (reply)
-        {
-            freeReplyObject(reply);
-        }
-    }
-    ReplyFreeGuard(const ReplyFreeGuard &) = delete;
-    ReplyFreeGuard &operator=(const ReplyFreeGuard &) = delete;
-};
+// hiredis owns every reply it hands to an async command callback: with
+// the default options (REDIS_NO_AUTO_FREE_REPLIES unset) redisProcess-
+// Callbacks frees the reply with freeObject() right after the callback
+// returns. Freeing it here as well is a double free (verified against
+// hiredis async.c processReply and by a tcache double-free abort in the
+// drogon_bench redis mode). Replies must therefore NOT be freed here;
+// RedisResult views stay valid only for the duration of the callback.
 }
 
 bool RedisConnection::replyWithinLimits(const redisReply *reply)
@@ -1141,10 +1126,9 @@ void RedisConnection::sendCommandInLoop(
 
 void RedisConnection::handleResult(redisReply *result)
 {
-    // The reply is owned by this callback (hiredis contract) and must be
-    // freed exactly once; any RedisResult handed to user callbacks below
-    // is valid only until this function returns (callback-scoped validity).
-    ReplyFreeGuard replyGuard{result};
+    // hiredis frees `result` after this callback returns (auto-free
+    // default); any RedisResult handed to user callbacks below is valid
+    // only until this function returns (callback-scoped validity).
     if (pendingCallbacks_.empty())
     {
         LOG_ERROR << "Redis reply without a pending command callback on "
@@ -1353,9 +1337,8 @@ void RedisConnection::sendUnsubscribeInLoop(
 void RedisConnection::handleSubscribeResult(redisReply *result,
                                             SubscribeContext *subCtx)
 {
-    // Same hiredis ownership contract as handleResult: free the reply on
-    // every exit path (this function has several early returns).
-    ReplyFreeGuard replyGuard{result};
+    // Same hiredis ownership contract as handleResult: hiredis frees the
+    // reply after this callback returns; do not free it here.
     bool subscribeWithinLimits = true;
     try
     {

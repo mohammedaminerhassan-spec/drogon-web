@@ -353,7 +353,9 @@ inline void stripTrailingDecimalZerosInBuffer(char *buffer,
     if (dot == len)
         return;  // no decimal point: nothing to strip
     std::size_t end = len;
-    while (end > dot + 1 && buffer[end - 1] == '0')
+    // dot + 2 (not dot + 1): keep at least one digit after the point, so
+    // "1.00" becomes "1.0", never the invalid "1.".
+    while (end > dot + 2 && buffer[end - 1] == '0')
     {
         --end;
     }

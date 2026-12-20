@@ -14,6 +14,13 @@ class ResourceQuota
   public:
     virtual ~ResourceQuota() = default;
 };
+// GrpcServer holds this in a unique_ptr member, so it must be complete
+// where ~GrpcServer is defined (incomplete-type sizeof is ill-formed).
+class ServerCompletionQueue
+{
+  public:
+    virtual ~ServerCompletionQueue() = default;
+};
 }
 
 namespace drogon
