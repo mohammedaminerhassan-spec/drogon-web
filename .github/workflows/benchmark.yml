@@ -9,6 +9,11 @@ on:
       connections:
         description: "wrk concurrent connections"
         default: "100"
+  # Bootstrap trigger: the REST dispatch API only accepts workflows that are
+  # already on the default branch, so editing this file starts a run too.
+  push:
+    paths:
+      - ".github/workflows/benchmark.yml"
 
 permissions:
   contents: read
