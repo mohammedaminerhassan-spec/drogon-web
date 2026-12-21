@@ -460,10 +460,10 @@ void HttpServer::onUltrantorRequest(
             req->setMethod(Patch);
             break;
         case ultrantor::http::HttpMethod::kConnect:
-            req->setMethod(Connect);
+            req->setMethod(Invalid);
             break;
         case ultrantor::http::HttpMethod::kTrace:
-            req->setMethod(Trace);
+            req->setMethod(Invalid);
             break;
         default:
             req->setMethod(Invalid);
@@ -836,6 +836,67 @@ void HttpServer::requestPreHandling(const HttpRequestImplPtr &req, Pack &&pack)
             }
         });
 }
+
+template <typename T>
+struct ThreadLocalPoolAllocator
+{
+    using value_type = T;
+    ThreadLocalPoolAllocator() = default;
+    template <typename U>
+    ThreadLocalPoolAllocator(const ThreadLocalPoolAllocator<U> &) noexcept
+    {
+    }
+    static constexpr std::size_t kMaxPooledObjectBytes = 4096;
+    static constexpr std::size_t kMaxPooledObjects = 8;
+    struct PoolSlots
+    {
+        void *slots[kMaxPooledObjects];
+        uint32_t count{0};
+    };
+    static PoolSlots &pool()
+    {
+        thread_local PoolSlots slots{};
+        return slots;
+    }
+    T *allocate(std::size_t n)
+    {
+        auto &p = pool();
+        if (p.count > 0)
+        {
+            void *mem = p.slots[--p.count];
+            return static_cast<T *>(mem);
+        }
+        return static_cast<T *>(::operator new(n * sizeof(T)));
+    }
+    void deallocate(T *ptr, std::size_t)
+    {
+        if constexpr (sizeof(T) <= kMaxPooledObjectBytes)
+        {
+            auto &p = pool();
+            if (p.count < kMaxPooledObjects)
+            {
+                p.slots[p.count++] = ptr;
+                return;
+            }
+        }
+        ::operator delete(ptr);
+    }
+    template <typename U>
+    struct rebind
+    {
+        using other = ThreadLocalPoolAllocator<U>;
+    };
+    template <typename U>
+    bool operator==(const ThreadLocalPoolAllocator<U> &) const noexcept
+    {
+        return true;
+    }
+    template <typename U>
+    bool operator!=(const ThreadLocalPoolAllocator<U> &) const noexcept
+    {
+        return false;
+    }
+};
 
 void HttpServer::httpRequestHandling(
     const HttpRequestImplPtr &req,
