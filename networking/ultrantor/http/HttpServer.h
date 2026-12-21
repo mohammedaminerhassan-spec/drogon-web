@@ -66,10 +66,9 @@ class ULTRANTOR_EXPORT HttpResponseWriter : NonCopyable
     void sendText(std::string_view textBody, int statusCode = 200);
     void sendEmpty(int statusCode = 204);
 
-    // TODO(networking-consolidation): async response completion
-    // (finishAsync + HttpServer::setAsyncHandler) is not implemented yet;
-    // it needs per-connection ordered response slots with owned buffers.
-    // Drogon's binding layer provides async handling today.
+    // Async completion: HttpServer::setAsyncHandler hands handlers a
+    // shared_ptr to this writer; completing it from any thread flushes the
+    // response through the server's per-connection ordered slots.
 
     // Backpressure hooks into the owning connection's read side (wired
     // by HttpServer). pauseReading() stops further request bytes from
@@ -94,6 +93,14 @@ class ULTRANTOR_EXPORT HttpResponseWriter : NonCopyable
     bool sent() const noexcept
     {
         return sent_;
+    }
+
+    // Async servers: fired exactly once when the response becomes complete
+    // (send/finishChunked/sendEmpty). May run on any thread; the installed
+    // hook is responsible for hopping back to the connection's loop.
+    void setCompletionHook(std::function<void()> hook)
+    {
+        onSent_ = std::move(hook);
     }
 
     bool hasDeferredBody() const noexcept
@@ -130,8 +137,10 @@ class ULTRANTOR_EXPORT HttpResponseWriter : NonCopyable
 
   private:
     void ensureStatusWritten(int defaultCode);
+    void notifySent();
 
     MsgBuffer &outBuf_;
+    std::function<void()> onSent_;
     bool keepAlive_{true};
     bool includeDate_{false};
     bool deferBody_{false};
@@ -151,6 +160,14 @@ class ULTRANTOR_EXPORT HttpServer : NonCopyable
   public:
     using HttpHandler =
         std::function<void(const HttpRequestView &, HttpResponseWriter &)>;
+
+    // Async variant: the handler owns the writer and may complete the
+    // response later (from any thread). Responses are flushed in request
+    // order per connection. The request view is only valid for the duration
+    // of the call: copy anything needed before returning.
+    using AsyncHttpHandler = std::function<void(
+        const HttpRequestView &,
+        std::shared_ptr<HttpResponseWriter>)>;
 
     using ConnectionCallback =
         std::function<void(const TcpConnectionPtr &conn)>;
@@ -195,6 +212,13 @@ class ULTRANTOR_EXPORT HttpServer : NonCopyable
         handler_ = std::move(handler);
     }
 
+    // When set, every parsed request goes to this handler instead of the
+    // synchronous routes/fallback handler.
+    void setAsyncHandler(AsyncHttpHandler handler)
+    {
+        asyncHandler_ = std::move(handler);
+    }
+
     // Lifecycle notifications (loop thread). The established callback
     // runs after the per-connection context is installed; the closed
     // callback runs before it is cleared.
@@ -221,6 +245,13 @@ class ULTRANTOR_EXPORT HttpServer : NonCopyable
     }
 
   private:
+    struct AsyncSlot
+    {
+        MsgBuffer buf;
+        bool done{false};
+        bool closeAfter{false};
+    };
+
     struct ConnContext
     {
         explicit ConnContext(HttpParserLimits limits)
@@ -231,10 +262,15 @@ class ULTRANTOR_EXPORT HttpServer : NonCopyable
         HttpRequestView req;
         RadixRouter::MatchResult routeMatch;
         MsgBuffer outBuf;
+        // Async responses waiting to be written, in request order.
+        std::deque<std::shared_ptr<AsyncSlot>> pending;
         // Partial-request deadline bookkeeping (setRequestTimeoutSeconds).
         ultrantor::TimerId timeoutTimer{ultrantor::InvalidTimerId};
         std::uint64_t timeoutGeneration{0};
     };
+
+    static void flushAsyncResponses(const TcpConnectionPtr &conn,
+                                    const std::shared_ptr<ConnContext> &ctx);
 
     static std::shared_ptr<ConnContext> acquireConnContext(
         const HttpParserLimits &limits);
@@ -245,6 +281,7 @@ class ULTRANTOR_EXPORT HttpServer : NonCopyable
 
     TcpServer tcpServer_;
     HttpHandler handler_;
+    AsyncHttpHandler asyncHandler_;
     RadixRouter router_;
     HttpParserLimits limits_;
     bool includeDate_{false};

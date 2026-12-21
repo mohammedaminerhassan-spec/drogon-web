@@ -3,6 +3,8 @@
 #include <charconv>
 #include <cstring>
 #include <ctime>
+#include <deque>
+#include <memory>
 #include <vector>
 
 namespace ultrantor
@@ -228,6 +230,18 @@ void HttpResponseWriter::ensureStatusWritten(int defaultCode)
     }
 }
 
+void HttpResponseWriter::notifySent()
+{
+    if (onSent_)
+    {
+        // Fires exactly once; clearing first makes a late second send() a
+        // no-op for the hook even if it (incorrectly) tries to notify again.
+        auto hook = std::move(onSent_);
+        onSent_ = nullptr;
+        hook();
+    }
+}
+
 void HttpResponseWriter::sendInterim(int statusCode, std::string_view reason)
 {
     if (sent_)
@@ -291,6 +305,7 @@ bool HttpResponseWriter::finishChunked()
     outBuf_.append("0\r\n\r\n", 5);
     chunkedFinished_ = true;
     sent_ = true;
+    notifySent();
     return true;
 }
 
@@ -342,6 +357,7 @@ void HttpResponseWriter::send(std::string_view body)
     if (headMethod_)
     {
         outBuf_.hasWritten(pos);
+        notifySent();
         return;
     }
     if (coalesceSmall)
@@ -368,6 +384,7 @@ void HttpResponseWriter::send(std::string_view body)
         if (!body.empty())
             outBuf_.append(body);
     }
+    notifySent();
 }
 
 void HttpResponseWriter::send(int statusCode,
@@ -429,6 +446,7 @@ void HttpResponseWriter::send(int statusCode,
             if (headMethod_)
             {
                 outBuf_.hasWritten(pos);
+                notifySent();
                 return;
             }
             if (coalesceSmall)
@@ -452,6 +470,7 @@ void HttpResponseWriter::send(int statusCode,
                 if (!body.empty())
                     outBuf_.append(body);
             }
+            notifySent();
             return;
         }
     }
@@ -498,6 +517,7 @@ void HttpResponseWriter::sendEmpty(int statusCode)
     {
         outBuf_.append("Connection: close\r\n\r\n", 21);
     }
+    notifySent();
 }
 
 HttpServer::HttpServer(EventLoop *loop,
@@ -588,6 +608,7 @@ std::shared_ptr<HttpServer::ConnContext> HttpServer::acquireConnContext(
         ctx->routeMatch.handler = nullptr;
         ctx->routeMatch.paramCount = 0;
         ctx->outBuf.retrieveAll();
+        ctx->pending.clear();
         ctx->timeoutTimer = ultrantor::InvalidTimerId;
         ctx->timeoutGeneration = 0;
         return ctx;
@@ -607,11 +628,36 @@ void HttpServer::releaseConnContext(std::shared_ptr<ConnContext> &&ctx)
     ctx->routeMatch.handler = nullptr;
     ctx->routeMatch.paramCount = 0;
     ctx->outBuf.retrieveAll();
+    ctx->pending.clear();
     if (ctx->outBuf.capacityBytes() > kOutBufShrinkBytes)
         ctx->outBuf.releaseAll();
     ctx->timeoutTimer = ultrantor::InvalidTimerId;
     ctx->timeoutGeneration = 0;
     pool.push_back(std::move(ctx));
+}
+
+void HttpServer::flushAsyncResponses(const TcpConnectionPtr &conn,
+                                     const std::shared_ptr<ConnContext> &ctx)
+{
+    // Loop thread only. Responses leave strictly in request order: a slot
+    // blocks everything behind it until its handler completes it.
+    while (!ctx->pending.empty())
+    {
+        auto slot = ctx->pending.front();
+        if (!slot->done)
+            break;
+        ctx->pending.pop_front();
+        if (slot->buf.readableBytes() > 0)
+        {
+            conn->send(slot->buf.peek(), slot->buf.readableBytes());
+        }
+        if (slot->closeAfter)
+        {
+            ctx->pending.clear();
+            conn->shutdown();
+            break;
+        }
+    }
 }
 
 void HttpServer::onConnection(const TcpConnectionPtr &conn)
@@ -669,6 +715,43 @@ void HttpServer::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf)
             closeAfterSend = true;
             buf->retrieveAll();
             break;
+        }
+
+        if (asyncHandler_)
+        {
+            // Async dispatch: the handler owns the writer and completes it
+            // later, possibly from another thread. deferBody stays off so
+            // the body is copied into the slot buffer while it is alive;
+            // the completion hook hops back to this loop to flush the
+            // slots in request order.
+            auto slot = std::make_shared<AsyncSlot>();
+            slot->closeAfter = !req.keepAlive;
+            ctx->pending.push_back(slot);
+            auto awriter = std::make_shared<HttpResponseWriter>(
+                slot->buf, req.keepAlive, includeDate_, false);
+            awriter->setHeadMethod(req.method == HttpMethod::kHead);
+            std::weak_ptr<TcpConnection> weakConn = conn;
+            awriter->setCompletionHook([weakConn, slot]() {
+                slot->done = true;
+                if (auto c = weakConn.lock())
+                {
+                    c->getLoop()->runInLoop([weakConn]() {
+                        if (auto conn2 = weakConn.lock())
+                        {
+                            if (auto ctx2 =
+                                    conn2->getContext<ConnContext>())
+                            {
+                                flushAsyncResponses(conn2, ctx2);
+                            }
+                        }
+                    });
+                }
+            });
+            asyncHandler_(req, awriter);
+            buf->retrieve(consumed);
+            if (!req.keepAlive)
+                break;
+            continue;
         }
 
         HttpResponseWriter writer(ctx->outBuf,
