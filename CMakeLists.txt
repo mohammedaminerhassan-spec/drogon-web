@@ -1584,7 +1584,6 @@ set(DROGON_SOURCES
     lib/src/HttpFileImpl.cc
     lib/src/HttpFileUploadRequest.cc
     lib/src/HttpRequestImpl.cc
-    lib/src/HttpRequestParser.cc
     lib/src/RequestStream.cc
     lib/src/HttpResponseImpl.cc
     lib/src/HttpResponseParser.cc
@@ -1637,7 +1636,6 @@ set(private_headers
     lib/src/HttpFileUploadRequest.h
     lib/src/HttpMessageBody.h
     lib/src/HttpRequestImpl.h
-    lib/src/HttpRequestParser.h
     lib/src/HttpResponseImpl.h
     lib/src/HttpResponseParser.h
     lib/src/HttpServer.h

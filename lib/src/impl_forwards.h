@@ -27,7 +27,6 @@ class HttpResponseImpl;
 using HttpResponseImplPtr = std::shared_ptr<HttpResponseImpl>;
 class WebSocketConnectionImpl;
 using WebSocketConnectionImplPtr = std::shared_ptr<WebSocketConnectionImpl>;
-class HttpRequestParser;
 class PluginsManager;
 class ListenerManager;
 class SharedLibManager;

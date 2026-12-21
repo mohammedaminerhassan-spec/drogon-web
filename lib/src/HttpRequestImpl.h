@@ -55,7 +55,6 @@ enum class ReqStreamStatus
 class HttpRequestImpl : public HttpRequest
 {
   public:
-    friend class HttpRequestParser;
     friend class ::HttpRequestImplCacheFileTestAccess;
 
     explicit HttpRequestImpl(ultrantor::EventLoop *loop)
