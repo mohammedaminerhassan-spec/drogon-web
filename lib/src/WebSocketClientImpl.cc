@@ -23,6 +23,10 @@ namespace
 // of the 101 response it produced.
 struct WsHandshakeState
 {
+    explicit WsHandshakeState(ultrantor::http::HttpParserLimits limits)
+        : parser(limits)
+    {
+    }
     ultrantor::http::HttpResponseParser parser;
     ultrantor::http::HttpResponseView view;
 };
@@ -101,14 +105,13 @@ void WebSocketClientImpl::createTcpClient()
                     [](const TcpConnectionPtr &, size_t) {}, 1024 * 1024);
                 // The handshake is parsed by ultrantor's HTTP/1.1 wire
                 // parser; WebSocketSession validates the 101 response.
-                auto handshake = std::make_shared<WsHandshakeState>();
                 ultrantor::http::HttpParserLimits limits;
                 limits.maxHeaderBytes = 64 * 1024;
                 const auto maxBody =
                     HttpAppFrameworkImpl::instance().getClientMaxBodySize();
                 if (maxBody > 0)
                     limits.maxBodyBytes = maxBody;
-                handshake->parser.setLimits(limits);
+                auto handshake = std::make_shared<WsHandshakeState>(limits);
                 connPtr->setContext(std::move(handshake));
                 LOG_TRACE << "Connection established!";
                 thisPtr->sendReq(connPtr);
