@@ -66,7 +66,7 @@ jobs:
           git clone --depth 1 --recurse-submodules --shallow-submodules \
             https://github.com/qicosmos/cinatra cinatra
 
-      - name: Build Drogon, Ultrantor and cinatra benchmark servers
+      - name: Build drogon-web and cinatra benchmark servers
         run: |
           cmake -S . -B build -G Ninja \
             -DCMAKE_C_COMPILER=clang \
@@ -81,7 +81,7 @@ jobs:
             -DDROGON_USE_MIMALLOC=ON \
             -DDROGON_BUILD_BENCHMARKS=ON \
             -DDROGON_CINATRA_DIR="$PWD/cinatra"
-          cmake --build build --target drogon_bench_server ultrantor_bench_server cinatra_bench_server -j"$(nproc)"
+          cmake --build build --target drogon_bench_server cinatra_bench_server -j"$(nproc)"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -95,7 +95,7 @@ jobs:
           CONNECTIONS: ${{ inputs.connections }}
           ENDPOINTS: ${{ inputs.endpoints }}
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
-          BENCH_NOTES: "drogon/ultrantor/cinatra built with clang -O3 -march=native -flto=thin (lld); drogon/ultrantor also link mimalloc and compile io_uring support (toggled via ULTRANTOR_USE_IO_URING=0/1)"
+          BENCH_NOTES: "drogon-web (drogon binding on ultrantor HTTP) and cinatra built with clang -O3 -march=native -flto=thin (lld); drogon-web links mimalloc"
         run: bash scripts/bench.sh
 
       - name: Upload results

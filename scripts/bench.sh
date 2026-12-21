@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Fair multi-framework HTTP benchmark (ultrantor, Drogon, Actix Web, ntex,
-# Proa, cinatra).
+# Fair multi-framework HTTP benchmark (drogon-web on ultrantor, Actix Web,
+# ntex, Proa, cinatra). drogon-web is the single C++ entry for this stack:
+# drogon provides the framework binding, ultrantor provides HTTP.
 # - Isolates wrk and server CPUs via taskset when >= 4 vCPUs are available so
 #   the client and server stop contending on the same cores.
 # - Runs an HTTP status sanity check before measuring each server/endpoint.
@@ -27,10 +28,7 @@ THREADS=${THREADS:-2}
 RESULTS=${RESULTS:-results}
 
 SERVERS=(
-    "ultrantor:${ULTRANTOR_BIN:-build/ultrantor_bench_server}:epoll"
-    "ultrantor-uring:${ULTRANTOR_BIN:-build/ultrantor_bench_server}:uring"
     "drogon:${DROGON_BIN:-build/drogon_bench_server}:epoll"
-    "drogon-uring:${DROGON_BIN:-build/drogon_bench_server}:uring"
     "actix:${ACTIX_BIN:-actix-server/target/release/actix-bench-server}:default"
     "ntex:${NTEX_BIN:-actix-server/target/release/ntex-bench-server}:default"
     "proa:${PROA_BIN:-actix-server/target/release/proa-bench-server}:default"

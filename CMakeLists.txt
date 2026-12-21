@@ -2570,36 +2570,6 @@ if(DROGON_BUILD_BENCHMARKS AND
 endif()
 
 if(DROGON_BUILD_BENCHMARKS AND
-   EXISTS ${PROJECT_SOURCE_DIR}/benchmarks/ultrantor_bench_server.cc)
-    add_executable(ultrantor_bench_server benchmarks/ultrantor_bench_server.cc)
-    target_link_libraries(ultrantor_bench_server PRIVATE ultrantor)
-    set_target_properties(ultrantor_bench_server PROPERTIES
-        CXX_STANDARD ${DROGON_CXX_STANDARD}
-        CXX_STANDARD_REQUIRED ON
-        CXX_EXTENSIONS OFF)
-    if(DROGON_PERF_NATIVE AND NOT MSVC)
-        target_compile_options(ultrantor_bench_server PRIVATE -march=native -O3)
-    endif()
-    if(DROGON_LTO)
-        if(CMAKE_CXX_COMPILER_ID MATCHES Clang)
-            target_compile_options(ultrantor_bench_server PRIVATE -flto=thin)
-            target_link_options(ultrantor_bench_server PRIVATE -flto=thin)
-        else()
-            set_property(TARGET ultrantor_bench_server PROPERTY
-                         INTERPROCEDURAL_OPTIMIZATION TRUE)
-        endif()
-    endif()
-    if(DROGON_USE_MIMALLOC)
-        find_library(ULTRANTOR_BENCH_MIMALLOC_LIB NAMES mimalloc)
-        if(ULTRANTOR_BENCH_MIMALLOC_LIB)
-            target_link_libraries(ultrantor_bench_server PRIVATE
-                                  ${ULTRANTOR_BENCH_MIMALLOC_LIB})
-        endif()
-        unset(ULTRANTOR_BENCH_MIMALLOC_LIB)
-    endif()
-endif()
-
-if(DROGON_BUILD_BENCHMARKS AND
    EXISTS ${PROJECT_SOURCE_DIR}/benchmarks/bench_server.cc)
     add_executable(drogon_bench_server benchmarks/bench_server.cc)
     target_link_libraries(drogon_bench_server PRIVATE ${PROJECT_NAME})

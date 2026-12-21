@@ -407,6 +407,18 @@ class DROGON_EXPORT HttpResponseImpl : public HttpResponse
         return contentTypeString_;
     }
 
+    // Used by the ultrantor binding to serialize through
+    // ultrantor::http::HttpResponseWriter instead of renderToBuffer().
+    std::string_view statusMessage() const
+    {
+        return statusMessage_;
+    }
+
+    bool passThrough() const
+    {
+        return passThrough_;
+    }
+
     void gunzip()
     {
         if (bodyPtr_)

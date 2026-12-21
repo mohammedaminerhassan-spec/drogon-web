@@ -1,12 +1,20 @@
 #pragma once
 
+// drogon::HttpServer is drogon's framework binding on top of
+// ultrantor::http::HttpServer. All HTTP/1.1 wire work (parsing, routing
+// table matching, response serialization, pipelining order) lives in
+// ultrantor; this class only translates between the wire views/writers and
+// drogon's request/response objects, then runs drogon's routing pipeline.
+
 #include <drogon/Transport.h>
+#include <ultrantor/http/HttpServer.h>
 #include <ultrantor/net/EventLoop.h>
-#include <ultrantor/net/TcpServer.h>
 #include <ultrantor/utils/NonCopyable.h>
 #include <chrono>
 #include <functional>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include "impl_forwards.h"
 
@@ -16,16 +24,15 @@ namespace drogon
 {
 struct ControllerBinderBase;
 class Http2Session;
-struct HttpConnectionContext
+
+// Per-connection drogon binding state, kept outside the wire connection
+// context (which ultrantor owns).
+struct HttpConnectionBindingState
 {
-    std::shared_ptr<HttpRequestParser> parser;
-    std::shared_ptr<Http2Session> http2Session;
-    bool http2Decided{false};
+    WebSocketConnectionImplPtr wsConn;
     bool acceptedPending{false};
-    std::chrono::steady_clock::time_point acceptedAt{};
-    ultrantor::TimerId probeTimerId{ultrantor::InvalidTimerId};
-    bool probeTimerArmed{false};
 };
+
 class HttpServer : ultrantor::NonCopyable
 {
   public:
@@ -80,12 +87,22 @@ class HttpServer : ultrantor::NonCopyable
   private:
     friend class HttpInternalForwardHelper;
 
-    static void onConnection(const ultrantor::TcpConnectionPtr &conn);
-    static void onMessage(const ultrantor::TcpConnectionPtr &,
-                          ultrantor::MsgBuffer *);
-    static void onRequests(const ultrantor::TcpConnectionPtr &,
-                           const std::vector<HttpRequestImplPtr> &,
-                           const std::shared_ptr<HttpRequestParser> &);
+    void onConnection(const ultrantor::TcpConnectionPtr &conn);
+    void onConnectionClosed(const ultrantor::TcpConnectionPtr &conn);
+    void onUpgrade(const ultrantor::TcpConnectionPtr &conn,
+                   ultrantor::MsgBuffer *buf);
+
+    // ultrantor entry point: translate one wire request and run drogon's
+    // routing pipeline for it.
+    void onUltrantorRequest(const ultrantor::http::HttpRequestView &view,
+                            std::shared_ptr<ultrantor::http::HttpResponseWriter> writer,
+                            const ultrantor::TcpConnectionPtr &conn);
+    void dispatchRequest(const HttpRequestImplPtr &req,
+                         const std::shared_ptr<ultrantor::http::HttpResponseWriter> &writer,
+                         const ultrantor::TcpConnectionPtr &conn);
+
+    std::shared_ptr<HttpConnectionBindingState> bindingState(
+        const ultrantor::TcpConnectionPtr &conn, bool create);
 
     struct HttpRequestParamPack
     {
@@ -131,29 +148,29 @@ class HttpServer : ultrantor::NonCopyable
                                        Pack &&pack);
     template <typename Pack>
     static void requestPreHandling(const HttpRequestImplPtr &req, Pack &&pack);
+    static bool tryDecompressRequestOffloop(
+        const std::shared_ptr<CallbackParamPack> &paramPack);
     static void handleResponse(
         const HttpResponsePtr &response,
         const std::shared_ptr<CallbackParamPack> &paramPack);
     static void finishResponseOnLoop(
         const std::shared_ptr<CallbackParamPack> &paramPack,
         HttpResponsePtr &&newResp);
-    static void sendPipeliningMismatchError(
-        const ultrantor::TcpConnectionPtr &);
-    static bool tryDecompressRequestOffloop(
-        const std::shared_ptr<CallbackParamPack> &paramPack);
-    static void sendResponse(const ultrantor::TcpConnectionPtr &,
-                             const HttpResponsePtr &,
-                             bool isHeadMethod);
-    static void sendResponses(
-        const ultrantor::TcpConnectionPtr &conn,
-        const std::vector<std::pair<HttpResponsePtr, bool>> &responses,
-        ultrantor::MsgBuffer &buffer);
+    static void sendResponseToWriter(
+        const std::shared_ptr<ultrantor::http::HttpResponseWriter> &writer,
+        const HttpResponsePtr &response,
+        bool isHeadMethod);
 
-    ultrantor::TcpServer server_;
+    ultrantor::http::HttpServer server_;
 
     std::function<void(int)> beforeListenSetSockOptCallback_;
     std::function<void(int)> afterAcceptSetSockOptCallback_;
     std::function<void(const ultrantor::TcpConnectionPtr &)> connectionCallback_;
+
+    std::mutex bindingStatesMutex_;
+    std::unordered_map<const ultrantor::TcpConnection *,
+                       std::shared_ptr<HttpConnectionBindingState>>
+        bindingStates_;
 };
 
 class HttpInternalForwardHelper

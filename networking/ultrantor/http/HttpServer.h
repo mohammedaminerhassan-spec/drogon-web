@@ -16,6 +16,8 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace ultrantor
 {
@@ -96,11 +98,83 @@ class ULTRANTOR_EXPORT HttpResponseWriter : NonCopyable
     }
 
     // Async servers: fired exactly once when the response becomes complete
-    // (send/finishChunked/sendEmpty). May run on any thread; the installed
-    // hook is responsible for hopping back to the connection's loop.
-    void setCompletionHook(std::function<void()> hook)
+    // (send/finishChunked/sendEmpty/finishRaw). May run on any thread; the
+    // installed hook is responsible for hopping back to the connection's
+    // loop. The argument reports whether markUpgraded() was called.
+    void setCompletionHook(std::function<void(bool upgraded)> hook)
     {
         onSent_ = std::move(hook);
+    }
+
+    // Protocol upgrade (e.g. WebSocket 101): after this response the
+    // connection leaves HTTP parsing and its remaining bytes go to the
+    // server's upgrade callback.
+    void markUpgraded() noexcept
+    {
+        upgraded_ = true;
+    }
+    bool upgraded() const noexcept
+    {
+        return upgraded_;
+    }
+
+    // Force connection close after this response even on keep-alive
+    // requests.
+    void setCloseAfterConnection(bool v) noexcept
+    {
+        closeAfter_ = v;
+    }
+    bool closeAfterConnection() const noexcept
+    {
+        return closeAfter_;
+    }
+
+    // Answered as HTTP/1.0 (status line) instead of HTTP/1.1.
+    void setHttp10(bool v) noexcept
+    {
+        http10_ = v;
+    }
+
+    // Raw append used by streaming adapters that frame themselves (e.g.
+    // drogon's ResponseStream). Bytes land directly after anything already
+    // serialized; complete with finishRaw().
+    bool appendRaw(std::string_view bytes)
+    {
+        if (sent_)
+            return false;
+        outBuf_.append(bytes);
+        return true;
+    }
+    bool finishRaw()
+    {
+        if (sent_)
+            return false;
+        sent_ = true;
+        notifySent();
+        return true;
+    }
+
+    // Send the already-serialized headers, then stream this file through
+    // the connection's sendFile path when the slot flushes.
+    void markSendFile(std::string path,
+                      std::size_t offset,
+                      std::size_t length)
+    {
+        sendfilePath_ = std::move(path);
+        sendfileRange_ = {offset, length};
+        hasSendfile_ = true;
+    }
+    bool hasSendFile() const noexcept
+    {
+        return hasSendfile_;
+    }
+    const std::string &sendFilePath() const noexcept
+    {
+        return sendfilePath_;
+    }
+    std::pair<std::size_t, std::size_t> sendFileRange() const noexcept
+    {
+        return sendfileRange_;
     }
 
     bool hasDeferredBody() const noexcept
@@ -140,7 +214,13 @@ class ULTRANTOR_EXPORT HttpResponseWriter : NonCopyable
     void notifySent();
 
     MsgBuffer &outBuf_;
-    std::function<void()> onSent_;
+    std::function<void(bool upgraded)> onSent_;
+    bool upgraded_{false};
+    bool closeAfter_{false};
+    bool http10_{false};
+    bool hasSendfile_{false};
+    std::string sendfilePath_;
+    std::pair<std::size_t, std::size_t> sendfileRange_{0, 0};
     bool keepAlive_{true};
     bool includeDate_{false};
     bool deferBody_{false};
@@ -167,10 +247,16 @@ class ULTRANTOR_EXPORT HttpServer : NonCopyable
     // of the call: copy anything needed before returning.
     using AsyncHttpHandler = std::function<void(
         const HttpRequestView &,
-        std::shared_ptr<HttpResponseWriter>)>;
+        std::shared_ptr<HttpResponseWriter>,
+        const TcpConnectionPtr &conn)>;
 
     using ConnectionCallback =
         std::function<void(const TcpConnectionPtr &conn)>;
+
+    // Receives the raw byte stream of a connection whose last response
+    // marked it upgraded (see HttpResponseWriter::markUpgraded).
+    using UpgradeCallback =
+        std::function<void(const TcpConnectionPtr &conn, MsgBuffer *buf)>;
 
     HttpServer(EventLoop *loop,
                const InetAddress &listenAddr,
@@ -219,6 +305,20 @@ class ULTRANTOR_EXPORT HttpServer : NonCopyable
         asyncHandler_ = std::move(handler);
     }
 
+    void setUpgradeCallback(UpgradeCallback callback)
+    {
+        upgradeCallback_ = std::move(callback);
+    }
+
+    // Forwarders to the underlying TcpServer (framework bindings manage
+    // their own loops/callbacks).
+    void setIoLoops(const std::vector<EventLoop *> &ioLoops);
+    void reloadSSL();
+    void setAcceptCallback(TcpServer::AcceptCallback callback);
+    void setTlsHandshakeTimeout(size_t timeoutSeconds);
+    void setBeforeListenSockOptCallback(TcpServer::SockOptCallback callback);
+    void setAfterAcceptSockOptCallback(TcpServer::SockOptCallback callback);
+
     // Lifecycle notifications (loop thread). The established callback
     // runs after the per-connection context is installed; the closed
     // callback runs before it is cleared.
@@ -250,6 +350,10 @@ class ULTRANTOR_EXPORT HttpServer : NonCopyable
         MsgBuffer buf;
         bool done{false};
         bool closeAfter{false};
+        bool upgraded{false};
+        bool hasSendfile{false};
+        std::string sendfilePath;
+        std::pair<std::size_t, std::size_t> sendfileRange{0, 0};
     };
 
     struct ConnContext
@@ -264,6 +368,9 @@ class ULTRANTOR_EXPORT HttpServer : NonCopyable
         MsgBuffer outBuf;
         // Async responses waiting to be written, in request order.
         std::deque<std::shared_ptr<AsyncSlot>> pending;
+        // Set once an upgraded response flushed: further bytes go to the
+        // upgrade callback instead of the HTTP parser.
+        bool upgraded{false};
         // Partial-request deadline bookkeeping (setRequestTimeoutSeconds).
         ultrantor::TimerId timeoutTimer{ultrantor::InvalidTimerId};
         std::uint64_t timeoutGeneration{0};
@@ -282,6 +389,7 @@ class ULTRANTOR_EXPORT HttpServer : NonCopyable
     TcpServer tcpServer_;
     HttpHandler handler_;
     AsyncHttpHandler asyncHandler_;
+    UpgradeCallback upgradeCallback_;
     RadixRouter router_;
     HttpParserLimits limits_;
     bool includeDate_{false};

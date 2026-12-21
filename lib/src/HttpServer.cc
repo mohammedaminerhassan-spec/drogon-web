@@ -24,8 +24,6 @@
 #include "HttpControllerBinder.h"
 #include "HttpUtils.h"
 #include "HttpRequestImpl.h"
-#include "HttpRequestParser.h"
-#include "http2/Http2Server.h"
 #include "HttpResponseImpl.h"
 #include "HttpControllersRouter.h"
 #include "StaticFileRouter.h"
@@ -56,16 +54,8 @@ static const std::shared_ptr<std::atomic<size_t>> &requestsInFlight()
     thread_local const auto count = std::make_shared<std::atomic<size_t>>(0);
     return count;
 }
-static constexpr size_t kDefaultPipeliningLimit = 100;
-static constexpr size_t kHttpHighWaterMarkBytes = 1024 * 1024;
 static constexpr size_t kLargeBodyForStreamingCompress = 64 * 1024;
 static constexpr size_t kOffloopCompressMinBytes = 16 * 1024;
-static size_t effectivePipeliningLimit()
-{
-    const size_t limit =
-        HttpAppFrameworkImpl::instance().pipeliningRequestsNumber();
-    return limit > 0 ? limit : kDefaultPipeliningLimit;
-}
 
 namespace drogon
 {
@@ -102,13 +92,8 @@ static inline bool isWebSocket(const HttpRequestImplPtr &req);
 static bool isValidWebSocketKey(std::string_view key);
 static inline HttpResponsePtr tryDecompressRequest(
     const HttpRequestImplPtr &req);
-static inline bool passSyncAdvices(
-    const HttpRequestImplPtr &req,
-    const std::shared_ptr<HttpRequestParser> &requestParser,
-    bool shouldBePipelined,
-    bool isHeadMethod,
-    uint64_t pipeliningSeq = 0,
-    bool hasPipeliningSeq = false);
+static inline HttpResponsePtr canonicalizeRequestPath(
+    const HttpRequestImplPtr &req);
 static inline HttpResponsePtr getCompressedResponse(
     const HttpRequestImplPtr &req,
     const HttpResponsePtr &response,
@@ -211,17 +196,17 @@ bool hasRejectedPeers()
 HttpServer::HttpServer(EventLoop *loop,
                        const InetAddress &listenAddr,
                        std::string name)
-#ifdef __linux__
-    : server_(loop, listenAddr, std::move(name))
-#else
-    : server_(loop, listenAddr, std::move(name), true, app().reusePort())
-#endif
+    : server_(loop, listenAddr, std::move(name), true, true)
 {
-    server_.setConnectionCallback(
+    server_.setConnectionEstablishedCallback(
         [this](const ultrantor::TcpConnectionPtr &conn) {
             onConnection(conn);
             if (connectionCallback_)
                 connectionCallback_(conn);
+        });
+    server_.setConnectionClosedCallback(
+        [this](const ultrantor::TcpConnectionPtr &conn) {
+            onConnectionClosed(conn);
         });
     server_.setAcceptCallback([](int fd, const ultrantor::InetAddress &peer) {
         if (!HttpConnectionLimit::instance().tryAddAcceptedConnection(
@@ -242,9 +227,18 @@ HttpServer::HttpServer(EventLoop *loop,
 #endif
     server_.setTlsHandshakeTimeout(
         HttpAppFrameworkImpl::instance().getIdleConnectionTimeout());
-    server_.setRecvMessageCallback(onMessage);
-    server_.kickoffIdleConnections(
+    server_.setIdleTimeout(
         HttpAppFrameworkImpl::instance().getIdleConnectionTimeout());
+    server_.setUpgradeCallback(
+        [this](const ultrantor::TcpConnectionPtr &conn, MsgBuffer *buf) {
+            onUpgrade(conn, buf);
+        });
+    server_.setAsyncHandler(
+        [this](const ultrantor::http::HttpRequestView &view,
+               std::shared_ptr<ultrantor::http::HttpResponseWriter> writer,
+               const ultrantor::TcpConnectionPtr &conn) {
+            onUltrantorRequest(view, std::move(writer), conn);
+        });
 }
 
 HttpServer::~HttpServer() = default;
@@ -253,12 +247,15 @@ void HttpServer::enableSSL(ultrantor::TLSPolicyPtr policy)
 {
     if (policy && HttpAppFrameworkImpl::instance().isHttp2Enabled())
     {
+        // The ultrantor binding serves HTTP/1.1 only; HTTP/2 needs the
+        // ultrantor h2 engine. Advertise http/1.1 so clients do not
+        // negotiate h2 into a 1.1 parser.
+        LOG_WARN << "HTTP/2 requested but the ultrantor HTTP binding is "
+                    "HTTP/1.1 only; advertising http/1.1";
         auto protocols = policy->getAlpnProtocols();
-        if (std::find(protocols.begin(), protocols.end(), "h2") ==
-            protocols.end())
-        {
-            protocols.insert(protocols.begin(), "h2");
-        }
+        protocols.erase(
+            std::remove(protocols.begin(), protocols.end(), "h2"),
+            protocols.end());
         if (std::find(protocols.begin(), protocols.end(), "http/1.1") ==
             protocols.end())
         {
@@ -279,8 +276,8 @@ void HttpServer::start()
     {
         server_.setAfterAcceptSockOptCallback(afterAcceptSetSockOptCallback_);
     }
-    LOG_TRACE << "HttpServer[" << server_.name() << "] starts listening on "
-              << server_.ipPort();
+    LOG_TRACE << "HttpServer starts listening on "
+              << server_.address().toIpPort();
     server_.start();
 }
 
@@ -317,568 +314,296 @@ void HttpServer::drainRequests(EventLoop *loop,
                    });
 }
 
-namespace
-{
-void disarmProbeTimer(const std::shared_ptr<HttpConnectionContext> &context,
-                      ultrantor::EventLoop *loop)
-{
-    if (context && context->probeTimerArmed)
-    {
-        if (loop)
-        {
-            loop->invalidateTimer(context->probeTimerId);
-        }
-        context->probeTimerArmed = false;
-        context->probeTimerId = ultrantor::InvalidTimerId;
-    }
-}
-
-void armProbeDeadline(const ultrantor::TcpConnectionPtr &conn,
-                      const std::shared_ptr<HttpConnectionContext> &context)
-{
-    if (!HttpAppFrameworkImpl::instance().isHttp2Enabled())
-    {
-        return;
-    }
-    const size_t timeout =
-        HttpAppFrameworkImpl::instance().getRequestDeadlineTimeout();
-    if (timeout == 0)
-    {
-        return;
-    }
-    context->probeTimerId = conn->getLoop()->runAfter(
-        static_cast<double>(timeout),
-        [weakConn = std::weak_ptr<ultrantor::TcpConnection>(conn)]() {
-            auto connPtr = weakConn.lock();
-            if (!connPtr)
-            {
-                return;
-            }
-            auto context = connPtr->getContext<HttpConnectionContext>();
-            if (!context || context->http2Decided ||
-                context->http2Session)
-            {
-                return;
-            }
-            LOG_WARN << "HTTP/2 preface deadline exceeded, closing "
-                        "undecided connection";
-            connPtr->forceClose();
-        });
-    context->probeTimerArmed = true;
-}
-}
 
 void HttpServer::onConnection(const TcpConnectionPtr &conn)
 {
-    if (conn->connected())
+    if (hasRejectedPeers() &&
+        isRejectedPeer(rejectedPeerKey(conn->localAddr(), conn->peerAddr())))
     {
-        if (hasRejectedPeers() &&
-            isRejectedPeer(rejectedPeerKey(conn->localAddr(),
-                                           conn->peerAddr())))
+        conn->forceClose();
+        return;
+    }
+    auto state = bindingState(conn, true);
+    state->acceptedPending = true;
+    bool transferredFromAccept = false;
+    if (!HttpConnectionLimit::instance().tryAddConnection(
+            conn, &transferredFromAccept))
+    {
+        LOG_ERROR << "too much connections!force close!";
+        conn->forceClose();
+        return;
+    }
+    if (transferredFromAccept)
+        state->acceptedPending = false;
+    if (!AopAdvice::instance().passNewConnectionAdvices(conn))
+    {
+        conn->forceClose();
+    }
+}
+
+void HttpServer::onConnectionClosed(const TcpConnectionPtr &conn)
+{
+    std::shared_ptr<HttpConnectionBindingState> state;
+    {
+        std::lock_guard<std::mutex> lock(bindingStatesMutex_);
+        auto it = bindingStates_.find(conn.get());
+        if (it != bindingStates_.end())
         {
-            conn->forceClose();
-            return;
-        }
-        auto context = std::make_shared<HttpConnectionContext>();
-        auto parser = std::make_shared<HttpRequestParser>(conn);
-        parser->reset();
-        context->parser = parser;
-        context->acceptedAt = std::chrono::steady_clock::now();
-        context->acceptedPending = true;
-        conn->setContext(context);
-        armProbeDeadline(conn, context);
-        bool transferredFromAccept = false;
-        if (!HttpConnectionLimit::instance().tryAddConnection(
-                conn, &transferredFromAccept))
-        {
-            LOG_ERROR << "too much connections!force close!";
-            conn->forceClose();
-            return;
-        }
-        if (transferredFromAccept)
-            context->acceptedPending = false;
-        conn->setHighWaterMarkCallback(
-            [weakConn = std::weak_ptr<TcpConnection>(conn)](
-                const TcpConnectionPtr &, size_t queuedBytes) {
-                auto connPtr = weakConn.lock();
-                if (!connPtr)
-                    return;
-                LOG_TRACE << "write queue above high-water mark ("
-                          << queuedBytes << " bytes), pause reading";
-                connPtr->pauseReading();
-            },
-            kHttpHighWaterMarkBytes);
-        if (!AopAdvice::instance().passNewConnectionAdvices(conn))
-        {
-            conn->forceClose();
+            state = std::move(it->second);
+            bindingStates_.erase(it);
         }
     }
-    else if (conn->disconnected())
+    if (state)
     {
-        LOG_TRACE << "conn disconnected!";
-        auto context = conn->getContext<HttpConnectionContext>();
-        disarmProbeTimer(context, conn->getLoop());
-        if (context && context->http2Session)
+        HttpConnectionLimit::instance().releaseConnection(conn);
+        if (state->acceptedPending)
         {
-            context->http2Session->onDisconnect();
-            HttpConnectionLimit::instance().releaseConnection(conn);
-            if (context->acceptedPending)
-            {
-                HttpConnectionLimit::instance().releaseAcceptedConnection(
-                    conn->peerAddr().toIp());
-                context->acceptedPending = false;
-            }
-            context->http2Session.reset();
-            conn->clearContext();
-            return;
+            HttpConnectionLimit::instance().releaseAcceptedConnection(
+                conn->peerAddr().toIp());
+            state->acceptedPending = false;
         }
-        auto requestParser = context ? context->parser : nullptr;
-        if (requestParser)
+        if (state->wsConn)
         {
-            HttpConnectionLimit::instance().releaseConnection(conn);
-            if (context->acceptedPending)
-            {
-                HttpConnectionLimit::instance().releaseAcceptedConnection(
-                    conn->peerAddr().toIp());
-                context->acceptedPending = false;
-            }
-            if (requestParser->webSocketConn())
-            {
-                requestParser->webSocketConn()->onClose();
-            }
-            else if (requestParser->requestImpl()->streamStatus() ==
-                     ReqStreamStatus::Open)
-            {
-                requestParser->requestImpl()->streamError(
-                    std::make_exception_ptr(
-                        StreamError(StreamErrorCode::kConnectionBroken,
-                                    "Connection closed")));
-                requestParser->setPendingStream(nullptr);
-            }
-            conn->clearContext();
+            state->wsConn->onClose();
         }
-        else
+    }
+    else
+    {
+        const bool consumed =
+            hasRejectedPeers() &&
+            consumeRejectedPeer(rejectedPeerKey(conn->localAddr(),
+                                               conn->peerAddr()));
+        if (!consumed)
         {
-            const bool consumed =
-                hasRejectedPeers() &&
-                consumeRejectedPeer(rejectedPeerKey(conn->localAddr(),
-                                                    conn->peerAddr()));
-            if (!consumed)
-            {
-                HttpConnectionLimit::instance().releaseAcceptedConnection(
-                    conn->peerAddr().toIp());
-            }
+            HttpConnectionLimit::instance().releaseAcceptedConnection(
+                conn->peerAddr().toIp());
         }
     }
 }
 
-void HttpServer::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf)
+void HttpServer::onUpgrade(const TcpConnectionPtr &conn, MsgBuffer *buf)
 {
-    if (!conn->hasContext())
-        return;
-    auto context = conn->getContext<HttpConnectionContext>();
-    if (!context)
-        return;
-    if (context->http2Session)
+    auto state = bindingState(conn, false);
+    if (state && state->wsConn)
     {
-        context->http2Session->onMessage(buf);
-        return;
+        state->wsConn->onNewMessage(conn, buf);
     }
-    auto requestParser = context->parser;
-    if (!requestParser)
-        return;
-    if (requestParser->webSocketConn())
+    else
     {
-        requestParser->webSocketConn()->onNewMessage(conn, buf);
-        return;
-    }
-
-    if (!context->http2Decided &&
-        HttpAppFrameworkImpl::instance().isHttp2Enabled())
-    {
-        const bool alpnHttp2 = conn->applicationProtocol() == "h2";
-        const auto probe =
-            alpnHttp2
-                ? Http2ProbeResult::kHttp2
-                : probeClientPreface(buf->peek(), buf->readableBytes());
-        if (probe == Http2ProbeResult::kNeedMoreData)
-        {
-            return;
-        }
-        if (probe == Http2ProbeResult::kHttp2)
-        {
-            auto http2Session = Http2Session::create(conn);
-            if (http2Session)
-            {
-                context->http2Session = http2Session;
-                context->http2Decided = true;
-                disarmProbeTimer(context, conn->getLoop());
-                http2Session->onMessage(buf);
-                return;
-            }
-            if (alpnHttp2)
-            {
-                LOG_ERROR << "ALPN negotiated h2 but HTTP/2 session "
-                             "creation failed, closing connection";
-                disarmProbeTimer(context, conn->getLoop());
-                buf->retrieveAll();
-                conn->shutdown();
-                return;
-            }
-            context->http2Decided = true;
-            disarmProbeTimer(context, conn->getLoop());
-        }
-        else
-        {
-            context->http2Decided = true;
-            disarmProbeTimer(context, conn->getLoop());
-        }
-    }
-
-    auto &requests = requestParser->getRequestBuffer();
-    bool pipeliningOverLimit = false;
-    while (buf->readableBytes() > 0)
-    {
-        if (requestParser->isStop())
-        {
-            buf->retrieveAll();
-            return;
-        }
-
-        if (requestParser->numberOfRequestsInPipelining() +
-                requests.size() >=
-            effectivePipeliningLimit())
-        {
-            pipeliningOverLimit = true;
-            buf->retrieveAll();
-            requestParser->stop();
-            break;
-        }
-
-        auto &req = requestParser->requestImpl();
-        if (!app().isRunning() && !req->isProcessingStarted())
-        {
-            buf->retrieveAll();
-            break;
-        }
-        int parseRes = requestParser->parseRequest(buf);
-        if (parseRes < 0)
-        {
-            if (req->isStreamMode() && req->isProcessingStarted())
-            {
-                req->streamError(std::make_exception_ptr(
-                    StreamError(StreamErrorCode::kBadRequest, "Bad request")));
-                requestParser->setPendingStream(nullptr);
-            }
-            else if (parseRes != -1)
-            {
-                auto code = static_cast<HttpStatusCode>(-parseRes);
-                conn->send(utils::formattedString(
-                    "HTTP/1.1 %d %s\r\nConnection: close\r\n\r\n",
-                    code,
-                    statusCodeToString(code).data()));
-            }
-            buf->retrieveAll();
-            requestParser->stop();
-            conn->shutdown();
-            return;
-        }
-        if (parseRes == 0)
-        {
-            break;
-        }
-        if (parseRes >= 2 || (parseRes == 1 && !req->isStreamMode()))
-        {
-            req->setPeerAddr(conn->peerAddr());
-            req->setLocalAddr(conn->localAddr());
-            req->setCreationDate(ultrantor::Date::date());
-            req->setSecure(conn->isSSLConnection());
-            req->setPeerCertificate(conn->peerCertificate());
-            req->setConnectionPtr(conn);
-            requests.push_back(req);
-        }
-        if (parseRes == 1 || parseRes == 2)
-        {
-            assert(requestParser->gotAll());
-            if (req->isStreamMode())
-            {
-                req->streamFinish();
-            }
-            requestParser->reset();
-        }
-    }
-    if (!requests.empty())
-    {
-        onRequests(conn, requests, requestParser);
-        requests.clear();
-    }
-    else if (pipeliningOverLimit)
-    {
-        conn->shutdown();
+        buf->retrieveAll();
     }
 }
-template <typename T>
-struct ThreadLocalPoolAllocator
+
+std::shared_ptr<HttpConnectionBindingState> HttpServer::bindingState(
+    const TcpConnectionPtr &conn, bool create)
 {
-    using value_type = T;
-    ThreadLocalPoolAllocator() = default;
-    template <typename U>
-    ThreadLocalPoolAllocator(const ThreadLocalPoolAllocator<U> &) noexcept
-    {
-    }
-    static constexpr std::size_t kMaxPooledObjectBytes = 4096;
-    static constexpr std::size_t kMaxPooledObjects = 8;
-    struct PoolSlots
-    {
-        void *slots[kMaxPooledObjects];
-        uint32_t count{0};
-    };
-    static PoolSlots &pool()
-    {
-        thread_local PoolSlots slots{};
-        return slots;
-    }
-    T *allocate(std::size_t n)
-    {
-        auto &p = pool();
-        if (p.count > 0)
-        {
-            void *mem = p.slots[--p.count];
-            return static_cast<T *>(mem);
-        }
-        return static_cast<T *>(::operator new(n * sizeof(T)));
-    }
-    void deallocate(T *ptr, std::size_t)
-    {
-        if constexpr (sizeof(T) <= kMaxPooledObjectBytes)
-        {
-            auto &p = pool();
-            if (p.count < kMaxPooledObjects)
-            {
-                p.slots[p.count++] = ptr;
-                return;
-            }
-        }
-        ::operator delete(ptr);
-    }
-    template <typename U>
-    struct rebind
-    {
-        using other = ThreadLocalPoolAllocator<U>;
-    };
-    template <typename U>
-    bool operator==(const ThreadLocalPoolAllocator<U> &) const noexcept
-    {
-        return true;
-    }
-    template <typename U>
-    bool operator!=(const ThreadLocalPoolAllocator<U> &) const noexcept
-    {
-        return false;
-    }
-};
+    std::lock_guard<std::mutex> lock(bindingStatesMutex_);
+    auto it = bindingStates_.find(conn.get());
+    if (it != bindingStates_.end())
+        return it->second;
+    if (!create)
+        return nullptr;
+    auto state = std::make_shared<HttpConnectionBindingState>();
+    bindingStates_.emplace(conn.get(), state);
+    return state;
+}
 
 struct CallbackParamPack
 {
-    CallbackParamPack(ultrantor::TcpConnectionPtr conn,
+    CallbackParamPack(TcpConnectionPtr conn,
                       HttpRequestImplPtr req,
-                      std::shared_ptr<bool> loopFlag,
-                      std::shared_ptr<HttpRequestParser> requestParser,
+                      std::shared_ptr<ultrantor::http::HttpResponseWriter> writer,
                       bool isHeadMethod)
         : conn_(std::move(conn)),
           req_(std::move(req)),
-          loopFlag_(std::move(loopFlag)),
-          requestParser_(std::move(requestParser)),
+          writer_(std::move(writer)),
           isHeadMethod_(isHeadMethod)
     {
     }
 
-    ultrantor::TcpConnectionPtr conn_;
+    TcpConnectionPtr conn_;
     HttpRequestImplPtr req_;
-    std::shared_ptr<bool> loopFlag_;
-    std::shared_ptr<HttpRequestParser> requestParser_;
+    std::shared_ptr<ultrantor::http::HttpResponseWriter> writer_;
     bool isHeadMethod_;
     PendingResponse response_;
-    bool respondedSync_{false};
-    uint64_t pipeliningSeq_{0};
-    bool hasPipeliningSeq_{false};
 };
 
-void HttpServer::onRequests(
-    const TcpConnectionPtr &conn,
-    const std::vector<HttpRequestImplPtr> &requests,
-    const std::shared_ptr<HttpRequestParser> &requestParser)
+void HttpServer::onUltrantorRequest(
+    const ultrantor::http::HttpRequestView &view,
+    std::shared_ptr<ultrantor::http::HttpResponseWriter> writer,
+    const TcpConnectionPtr &conn)
 {
-    assert(!requests.empty());
+    if (!conn->connected())
+        return;
+    auto req = std::make_shared<HttpRequestImpl>(conn->getLoop());
+    switch (view.method)
+    {
+        case ultrantor::http::HttpMethod::kGet:
+            req->setMethod(Get);
+            break;
+        case ultrantor::http::HttpMethod::kPost:
+            req->setMethod(Post);
+            break;
+        case ultrantor::http::HttpMethod::kPut:
+            req->setMethod(Put);
+            break;
+        case ultrantor::http::HttpMethod::kDelete:
+            req->setMethod(Delete);
+            break;
+        case ultrantor::http::HttpMethod::kHead:
+            req->setMethod(Head);
+            break;
+        case ultrantor::http::HttpMethod::kOptions:
+            req->setMethod(Options);
+            break;
+        case ultrantor::http::HttpMethod::kPatch:
+            req->setMethod(Patch);
+            break;
+        case ultrantor::http::HttpMethod::kConnect:
+            req->setMethod(Connect);
+            break;
+        case ultrantor::http::HttpMethod::kTrace:
+            req->setMethod(Trace);
+            break;
+        default:
+            req->setMethod(Invalid);
+            break;
+    }
+    req->setVersion(view.version == "HTTP/1.0" ? Version::kHttp10
+                : view.version == "HTTP/1.1" ? Version::kHttp11
+                                             : Version::kUnknown);
+    if (!view.path.empty())
+    {
+        req->setPath(std::string(view.path));
+    }
+    else if (view.rawTarget == "*")
+    {
+        req->setPath("*");
+    }
+    req->setQuery(std::string(view.query));
+    auto addHeader = [&req](std::string_view name, std::string_view value) {
+        std::string line;
+        line.reserve(name.size() + value.size() + 2);
+        line.append(name);
+        line.append(": ");
+        line.append(value);
+        req->addHeader(line);
+    };
+    for (std::size_t i = 0; i < view.inlineHeaderCount; ++i)
+    {
+        addHeader(view.inlineHeaders[i].name, view.inlineHeaders[i].value);
+    }
+    for (const auto &header : view.extraHeaders)
+    {
+        addHeader(header.name, header.value);
+    }
+    req->setBody(std::string(view.body));
+    req->setPeerAddr(conn->peerAddr());
+    req->setLocalAddr(conn->localAddr());
+    req->setCreationDate(ultrantor::Date::date());
+    req->setSecure(conn->isSSLConnection());
+    req->setPeerCertificate(conn->peerCertificate());
+    req->setConnectionPtr(conn);
+    dispatchRequest(req, writer, conn);
+}
+
+void HttpServer::dispatchRequest(
+    const HttpRequestImplPtr &req,
+    const std::shared_ptr<ultrantor::http::HttpResponseWriter> &writer,
+    const TcpConnectionPtr &conn)
+{
     if (!app().isRunning())
     {
+        writer->sendText("Service Unavailable", 503);
         return;
     }
-    if (requests.size() == 1 && requestParser->emptyPipelining() &&
-        isWebSocket(requests[0]))
+    req->startProcessing();
+    bool isHeadMethod = (req->method() == Head);
+    if (isHeadMethod)
     {
-        auto &req = requests[0];
-        req->startProcessing();
-        if (passSyncAdvices(req, requestParser, false, false))
-        {
-            auto wsConn = std::make_shared<WebSocketConnectionImpl>(conn);
-            wsConn->setPingMessage("", std::chrono::seconds{30});
-            auto pending = std::make_shared<PendingResponse>();
-            onWebsocketRequest(
-                req,
-                [conn, wsConn, requestParser, req, pending](
-                    const HttpResponsePtr &resp0) mutable {
-                    if (pending->started.exchange(true))
-                        return;
-                    auto request = std::move(pending->request);
-                    if (conn->connected())
-                    {
-                        HttpResponsePtr resp = resp0;
-                        if (!resp)
-                        {
-                            LOG_ERROR << "Null response for websocket "
-                                         "upgrade request; answering 500";
-                            resp = HttpResponse::newHttpResponse(
-                                k500InternalServerError, CT_NONE);
-                        }
-                        resp = HttpAppFrameworkImpl::instance()
-                                   .handleSessionForResponse(req, resp);
-                        AopAdvice::instance().passPreSendingAdvices(req, resp);
-                        applyConnectionDecision(req, resp);
-                        const bool switching =
-                            resp->statusCode() == k101SwitchingProtocols;
-                        if (switching)
-                        {
-                            requestParser->setWebsockConnection(wsConn);
-                        }
-                        auto httpString =
-                            ((HttpResponseImpl *)resp.get())->renderToBuffer();
-                        conn->send(httpString);
-                        if (!switching && resp->ifCloseConnection())
-                        {
-                            conn->shutdown();
-                        }
-                        COZ_PROGRESS
-                    }
-                },
-                std::move(wsConn));
+        req->setMethod(Get);
+    }
+
+    // Synchronous advices (canonicalization + AOP) may answer directly.
+    auto sendSyncAdviceResponse = [&]() -> bool {
+        auto resp = canonicalizeRequestPath(req);
+        if (!resp)
+            resp = AopAdvice::instance().passSyncAdvices(req);
+        if (!resp)
+            return false;
+        applyConnectionDecision(req, resp);
+        sendResponseToWriter(writer,
+                             getCompressedResponse(req, resp, isHeadMethod),
+                             isHeadMethod);
+        return true;
+    };
+
+    if (isWebSocket(req))
+    {
+        if (sendSyncAdviceResponse())
             return;
-        }
-        if (conn->connected() && !requestParser->getResponseBuffer().empty())
-        {
-            sendResponses(conn,
-                          requestParser->getResponseBuffer(),
-                          requestParser->getBuffer());
-            requestParser->getResponseBuffer().clear();
-        }
-        return;
-    }
-
-    if (HttpAppFrameworkImpl::instance().keepaliveRequestsNumber() > 0 &&
-        requestParser->numberOfRequestsParsed() >=
-            HttpAppFrameworkImpl::instance().keepaliveRequestsNumber())
-    {
-        requestParser->stop();
-        conn->shutdown();
-        return;
-    }
-    if (requestParser->numberOfRequestsInPipelining() + requests.size() >=
-        effectivePipeliningLimit())
-    {
-        requestParser->stop();
-        conn->shutdown();
-        return;
-    }
-    if (!conn->connected())
-    {
-        return;
-    }
-    auto loopFlagPtr = std::allocate_shared<bool>(
-        ThreadLocalPoolAllocator<bool>{}, true);
-
-    for (auto &req : requests)
-    {
-        if (!app().isRunning())
-        {
-            break;
-        }
-        req->startProcessing();
-        bool isHeadMethod = (req->method() == Head);
-        if (isHeadMethod)
-        {
-            req->setMethod(Get);
-        }
-        bool reqPipelined = false;
-        uint64_t pipeliningSeq = 0;
-        bool hasPipeliningSeq = false;
-        if (!requestParser->emptyPipelining())
-        {
-            pipeliningSeq =
-                requestParser->pushRequestToPipelining(req, isHeadMethod);
-            hasPipeliningSeq = true;
-            reqPipelined = true;
-        }
-        if (!passSyncAdvices(req,
-                             requestParser,
-                             reqPipelined,
-                             isHeadMethod,
-                             pipeliningSeq,
-                             hasPipeliningSeq))
-        {
-            continue;
-        }
-        auto paramPack = std::allocate_shared<CallbackParamPack>(
-            ThreadLocalPoolAllocator<CallbackParamPack>{},
-            conn,
+        auto wsConn = std::make_shared<WebSocketConnectionImpl>(conn);
+        wsConn->setPingMessage("", std::chrono::seconds{30});
+        auto pending = std::make_shared<PendingResponse>();
+        onWebsocketRequest(
             req,
-            loopFlagPtr,
-            requestParser,
-            isHeadMethod);
-        paramPack->pipeliningSeq_ = pipeliningSeq;
-        paramPack->hasPipeliningSeq_ = hasPipeliningSeq;
-        auto packKeepAlive = paramPack;
+            [conn, wsConn, req, writer, pending, this](
+                const HttpResponsePtr &resp0) mutable {
+                if (pending->started.exchange(true))
+                    return;
+                auto request = std::move(pending->request);
+                if (!conn->connected())
+                    return;
+                HttpResponsePtr resp = resp0;
+                if (!resp)
+                {
+                    LOG_ERROR << "Null response for websocket upgrade "
+                                 "request; answering 500";
+                    resp = HttpResponse::newHttpResponse(
+                        k500InternalServerError, CT_NONE);
+                }
+                resp = HttpAppFrameworkImpl::instance()
+                           .handleSessionForResponse(req, resp);
+                AopAdvice::instance().passPreSendingAdvices(req, resp);
+                applyConnectionDecision(req, resp);
+                const bool switching =
+                    resp->statusCode() == k101SwitchingProtocols;
+                if (switching)
+                {
+                    writer->markUpgraded();
+                    auto state = bindingState(conn, true);
+                    state->wsConn = wsConn;
+                }
+                sendResponseToWriter(writer, resp, false);
+            },
+            std::move(wsConn));
+        return;
+    }
 
-        if (req == requestParser->requestImpl() &&
-            req->streamStatus() == ReqStreamStatus::Open)
-        {
-            requestParser->setPendingStream(
-                std::make_shared<PendingHttpRequest>());
-        }
+    if (sendSyncAdviceResponse())
+        return;
 
-        if (tryDecompressRequestOffloop(paramPack))
+    auto paramPack = std::make_shared<CallbackParamPack>(conn,
+                                                         req,
+                                                         writer,
+                                                         isHeadMethod);
+    if (tryDecompressRequestOffloop(paramPack))
+    {
+    }
+    else
+    {
+        auto errResp = tryDecompressRequest(req);
+        if (errResp)
         {
+            handleResponse(errResp, paramPack);
         }
         else
         {
-            auto errResp = tryDecompressRequest(req);
-            if (errResp)
-            {
-                handleResponse(errResp, paramPack);
-            }
-            else
-            {
-                onHttpRequest(
-                    req,
-                    [paramPack = std::move(paramPack)](
-                        const HttpResponsePtr &response) {
-                        handleResponse(response, paramPack);
-                    });
-            }
+            onHttpRequest(req,
+                          [paramPack](const HttpResponsePtr &response) {
+                              handleResponse(response, paramPack);
+                          });
         }
-        if (!reqPipelined && !packKeepAlive->respondedSync_)
-        {
-            packKeepAlive->pipeliningSeq_ =
-                requestParser->pushRequestToPipelining(req, isHeadMethod);
-            packKeepAlive->hasPipeliningSeq_ = true;
-        }
-    }
-    *loopFlagPtr = false;
-    if (conn->connected() && !requestParser->getResponseBuffer().empty())
-    {
-        sendResponses(conn,
-                      requestParser->getResponseBuffer(),
-                      requestParser->getBuffer());
-        requestParser->getResponseBuffer().clear();
     }
 }
 
@@ -1334,43 +1059,11 @@ void HttpServer::finishResponseOnLoop(
     HttpResponsePtr &&newResp)
 {
     auto pending = std::move(paramPack->response_.request);
-    auto &conn = paramPack->conn_;
-    if (!conn->connected())
+    if (!paramPack->conn_->connected())
         return;
-    auto &requestParser = paramPack->requestParser_;
-    const auto pushResult =
-        paramPack->hasPipeliningSeq_
-            ? requestParser->pushResponseToPipeliningAt(
-                  paramPack->pipeliningSeq_,
-                  paramPack->req_,
-                  std::move(newResp))
-            : requestParser->pushResponseToPipelining(paramPack->req_,
-                                                      std::move(newResp));
-    if (pushResult != HttpRequestParser::PipeliningPushResult::kMismatch)
-    {
-        // kStored means the response completed out of order and is queued
-        // behind earlier requests; it will be sent in order once they are
-        // answered, so no error is warranted.
-        auto &responseBuffer = requestParser->getResponseBuffer();
-        requestParser->popReadyResponses(responseBuffer);
-        sendResponses(conn, responseBuffer, requestParser->getBuffer());
-        responseBuffer.clear();
-    }
-    else
-    {
-        sendPipeliningMismatchError(conn);
-    }
-}
-
-void HttpServer::sendPipeliningMismatchError(
-    const TcpConnectionPtr &conn)
-{
-    LOG_ERROR << "Response matched no pipelining slot; sending 500 and "
-              << "closing the connection";
-    auto resp = HttpResponse::newHttpResponse(k500InternalServerError,
-                                              CT_NONE);
-    resp->setCloseConnection(true);
-    sendResponse(conn, resp, false);
+    sendResponseToWriter(paramPack->writer_,
+                         newResp,
+                         paramPack->isHeadMethod_);
 }
 
 void HttpServer::handleResponse(
@@ -1379,8 +1072,6 @@ void HttpServer::handleResponse(
 {
     auto &conn = paramPack->conn_;
     auto &req = paramPack->req_;
-    auto &requestParser = paramPack->requestParser_;
-    auto &loopFlagPtr = paramPack->loopFlag_;
     const bool isHeadMethod = paramPack->isHeadMethod_;
 
     if (paramPack->response_.started.exchange(true, std::memory_order_acq_rel))
@@ -1400,17 +1091,15 @@ void HttpServer::handleResponse(
     if (!conn->connected())
     {
         auto pending = std::move(paramPack->response_.request);
-        paramPack->respondedSync_ = true;
         return;
     }
 
     auto resp =
         HttpAppFrameworkImpl::instance().handleSessionForResponse(req,
-                                                                  finalResponse);
+                                                                   finalResponse);
     applyConnectionDecision(req, resp);
     AopAdvice::instance().passPreSendingAdvices(req, resp);
 
-    HttpResponsePtr newResp = resp;
     auto *loop = conn->getLoop();
     if (loop->isInLoopThread() &&
         compressionOffloopApplicable(req, resp, isHeadMethod))
@@ -1430,43 +1119,10 @@ void HttpServer::handleResponse(
         if (submitted)
             return;
     }
-    else
-    {
-        newResp = getCompressedResponse(req, resp, isHeadMethod);
-    }
+    auto newResp = getCompressedResponse(req, resp, isHeadMethod);
     if (loop->isInLoopThread())
     {
-        auto pending = std::move(paramPack->response_.request);
-        if (requestParser->emptyPipelining())
-        {
-            assert(*loopFlagPtr);
-            paramPack->respondedSync_ = true;
-            requestParser->getResponseBuffer().emplace_back(std::move(newResp),
-                                                            isHeadMethod);
-            return;
-        }
-        const auto pushResult =
-            paramPack->hasPipeliningSeq_
-                ? requestParser->pushResponseToPipeliningAt(
-                      paramPack->pipeliningSeq_, req, std::move(newResp))
-                : requestParser->pushResponseToPipelining(req,
-                                                          std::move(newResp));
-        if (pushResult != HttpRequestParser::PipeliningPushResult::kMismatch)
-        {
-            // kStored: completed out of order, queued behind earlier requests
-            // and will be sent in order; not an error.
-            auto &responseBuffer = requestParser->getResponseBuffer();
-            requestParser->popReadyResponses(responseBuffer);
-            if (!*loopFlagPtr)
-            {
-                sendResponses(conn, responseBuffer, requestParser->getBuffer());
-                responseBuffer.clear();
-            }
-        }
-        else
-        {
-            sendPipeliningMismatchError(conn);
-        }
+        finishResponseOnLoop(paramPack, std::move(newResp));
     }
     else
     {
@@ -1559,231 +1215,156 @@ static std::size_t chunkingCallback(
     return nHeaderSize + nDataSize + 2;
 }
 
-static bool trySendResponseSlices(const TcpConnectionPtr &conn,
-                                  HttpResponseImpl *respImplPtr)
+void HttpServer::sendResponseToWriter(
+    const std::shared_ptr<ultrantor::http::HttpResponseWriter> &writer,
+    const HttpResponsePtr &response,
+    bool isHeadMethod)
 {
-    ultrantor::IoSlice slices[4];
-    const size_t sliceCount = respImplPtr->appendToIovecs(slices, 4);
-    if (sliceCount == 0)
-        return false;
-    conn->sendv(slices, sliceCount);
-    return true;
-}
-
-void HttpServer::sendResponse(const TcpConnectionPtr &conn,
-                              const HttpResponsePtr &response,
-                              bool isHeadMethod)
-{
-    conn->getLoop()->assertInLoopThread();
-    auto respImplPtr = static_cast<HttpResponseImpl *>(response.get());
-    if (!isHeadMethod)
+    (void)isHeadMethod;  // the writer already carries the HEAD flag.
+    auto *impl = static_cast<HttpResponseImpl *>(response.get());
+    writer->setCloseAfterConnection(response->ifCloseConnection());
+    if (impl->version() == Version::kHttp10)
     {
-        bool sentViaSendv = false;
-        if (!respImplPtr->asyncStreamCallback() &&
-            !respImplPtr->streamCallback() &&
-            respImplPtr->sendfileName().empty())
+        writer->setHttp10(true);
+    }
+    const bool passThrough = impl->passThrough();
+
+    auto writeStatusAndHeaders = [&](bool includeContentType) {
+        writer->writeStatus(static_cast<int>(response->statusCode()),
+                            impl->statusMessage());
+        if (!passThrough && includeContentType &&
+            !impl->contentTypeString().empty())
         {
-            sentViaSendv = trySendResponseSlices(conn, respImplPtr);
+            writer->addHeader("content-type", impl->contentTypeString());
         }
-        if (!sentViaSendv)
+        if (!passThrough &&
+            HttpAppFrameworkImpl::instance().sendServerHeader())
         {
-            auto httpString = respImplPtr->renderToBuffer();
-            conn->send(httpString);
+            writer->appendRaw(
+                HttpAppFrameworkImpl::instance().getServerHeaderString());
         }
-        if (!respImplPtr->contentLengthIsAllowed())
+        for (auto &kv : impl->headers())
         {
-            if (response->ifCloseConnection())
+            // The writer owns Content-Length/Connection framing (except in
+            // pass-through mode, where the response provides them itself).
+            if (!passThrough &&
+                (kv.first == "content-length" || kv.first == "connection" ||
+                 kv.first == "transfer-encoding"))
             {
-                conn->shutdown();
-                COZ_PROGRESS
+                continue;
             }
+            writer->addHeader(kv.first, kv.second);
+        }
+        for (auto &kv : impl->cookies())
+        {
+            writer->appendRaw(kv.second.cookieString());
+        }
+        if (!passThrough &&
+            HttpAppFrameworkImpl::instance().sendDateHeader())
+        {
+            writer->addHeader(
+                "date", utils::getHttpFullDateStr(ultrantor::Date::date()));
+        }
+    };
+
+    if (impl->asyncStreamCallback())
+    {
+        if (impl->version() == Version::kHttp10)
+        {
+            LOG_INFO << "Async stream not supported for HTTP/1.0";
+            writer->sendText("Async stream not supported for HTTP/1.0", 500);
             return;
         }
-        auto &asyncStreamCallback = respImplPtr->asyncStreamCallback();
-        if (asyncStreamCallback)
+        writeStatusAndHeaders(false);
+        writer->enableChunkedEncoding();
+
+        // ResponseStream frames chunks itself; the adapter just appends the
+        // framed bytes into the writer slot, thread-safely.
+        struct WriterStream final : public ultrantor::AsyncStream
         {
-            if (respImplPtr->version() != Version::kHttp10)
+            explicit WriterStream(
+                std::shared_ptr<ultrantor::http::HttpResponseWriter> writer)
+                : writer_(std::move(writer))
             {
-                asyncStreamCallback(
-                    std::make_unique<ResponseStream>(conn->sendAsyncStream(
-                        respImplPtr->asyncStreamKickoffDisabled())));
             }
-            else
+            bool send(const char *data, size_t len) override
             {
-                LOG_INFO << "Async stream not supported for HTTP/1.0";
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (closed_)
+                    return false;
+                return writer_->appendRaw({data, len});
             }
-        }
-        auto &streamCallback = respImplPtr->streamCallback();
-        const std::string &sendfileName = respImplPtr->sendfileName();
-        if (streamCallback || !sendfileName.empty())
+            void close() override
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (closed_)
+                    return;
+                closed_ = true;
+                writer_->finishRaw();
+            }
+            bool alive() const override
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                return !closed_;
+            }
+
+          private:
+            std::shared_ptr<ultrantor::http::HttpResponseWriter> writer_;
+            mutable std::mutex mutex_;
+            bool closed_{false};
+        };
+
+        auto callback = impl->asyncStreamCallback();
+        callback(std::make_unique<ResponseStream>(
+            std::make_unique<WriterStream>(writer)));
+        return;
+    }
+
+    if (impl->streamCallback())
+    {
+        writeStatusAndHeaders(false);
+        writer->enableChunkedEncoding();
+        // NOTE: the pull loop runs to completion on this (loop) thread;
+        // unbounded producers must use the async-stream API instead.
+        auto ctx = std::make_shared<ChunkingParams>(impl->streamCallback());
+        std::vector<char> buffer(64 * 1024);
+        while (true)
         {
-            if (streamCallback)
-            {
-                auto &headers = respImplPtr->headers();
-                auto bChunked =
-                    !respImplPtr->ifCloseConnection() &&
-                    (headers.find("transfer-encoding") != headers.end()) &&
-                    (headers.at("transfer-encoding") == "chunked");
-                if (bChunked)
-                {
-                    conn->sendStream(
-                        [ctx = std::make_shared<ChunkingParams>(
-                             streamCallback)](char *buffer, size_t len) {
-                            return chunkingCallback(ctx, buffer, len);
-                        });
-                }
-                else
-                    conn->sendStream(streamCallback);
-            }
-            else
-            {
-                const auto &range = respImplPtr->sendfileRange();
-                conn->sendFile(sendfileName.c_str(), range.first, range.second);
-            }
+            const auto n = chunkingCallback(ctx, buffer.data(), buffer.size());
+            if (n == 0)
+                break;
+            writer->appendRaw({buffer.data(), n});
         }
-        COZ_PROGRESS
+        writer->finishRaw();
+        return;
+    }
+
+    if (!impl->sendfileName().empty())
+    {
+        writeStatusAndHeaders(false);
+        const auto range = impl->sendfileRange();
+        if (!passThrough)
+        {
+            writer->addHeader("content-length",
+                              std::to_string(range.second));
+        }
+        writer->markSendFile(impl->sendfileName(),
+                             static_cast<std::size_t>(range.first),
+                             static_cast<std::size_t>(range.second));
+        writer->finishRaw();
+        return;
+    }
+
+    writeStatusAndHeaders(true);
+    if (passThrough)
+    {
+        writer->appendRaw(response->getBody());
+        writer->finishRaw();
     }
     else
     {
-        auto httpString = respImplPtr->renderHeaderForHeadMethod();
-        conn->send(std::move(*httpString));
-        COZ_PROGRESS
+        writer->send(std::string_view(response->getBody()));
     }
-
-    if (response->ifCloseConnection())
-    {
-        conn->shutdown();
-        COZ_PROGRESS
-    }
-}
-
-void HttpServer::sendResponses(
-    const TcpConnectionPtr &conn,
-    const std::vector<std::pair<HttpResponsePtr, bool>> &responses,
-    ultrantor::MsgBuffer &buffer)
-{
-    conn->getLoop()->assertInLoopThread();
-    if (responses.empty())
-        return;
-    if (responses.size() == 1)
-    {
-        auto respImplPtr =
-            static_cast<HttpResponseImpl *>(responses[0].first.get());
-        if (!responses[0].second &&
-            respImplPtr->contentLengthIsAllowed() &&
-            !respImplPtr->asyncStreamCallback() &&
-            !respImplPtr->streamCallback() &&
-            respImplPtr->sendfileName().empty())
-        {
-            if (trySendResponseSlices(conn, respImplPtr))
-            {
-                if (responses[0].first->ifCloseConnection())
-                    conn->shutdown();
-                return;
-            }
-            respImplPtr->renderToBuffer(buffer);
-            conn->send(buffer);
-            buffer.retrieveAll();
-            if (responses[0].first->ifCloseConnection())
-                conn->shutdown();
-            return;
-        }
-        sendResponse(conn, responses[0].first, responses[0].second);
-        return;
-    }
-    for (auto const &resp : responses)
-    {
-        auto respImplPtr = static_cast<HttpResponseImpl *>(resp.first.get());
-        if (!resp.second)
-        {
-            respImplPtr->renderToBuffer(buffer);
-            if (!respImplPtr->contentLengthIsAllowed())
-            {
-                if (respImplPtr->ifCloseConnection())
-                {
-                    if (buffer.readableBytes() > 0)
-                    {
-                        conn->send(buffer);
-                        buffer.retrieveAll();
-                        COZ_PROGRESS
-                    }
-                    conn->shutdown();
-                    return;
-                }
-                continue;
-            }
-            auto &asyncStreamCallback = respImplPtr->asyncStreamCallback();
-            if (asyncStreamCallback)
-            {
-                conn->send(buffer);
-                buffer.retrieveAll();
-                if (respImplPtr->version() != Version::kHttp10)
-                {
-                    asyncStreamCallback(
-                        std::make_unique<ResponseStream>(conn->sendAsyncStream(
-                            respImplPtr->asyncStreamKickoffDisabled())));
-                }
-                else
-                {
-                    LOG_INFO << "Async stream not supported for HTTP/1.0";
-                }
-            }
-            auto &streamCallback = respImplPtr->streamCallback();
-            const std::string &sendfileName = respImplPtr->sendfileName();
-            if (streamCallback || !sendfileName.empty())
-            {
-                conn->send(buffer);
-                buffer.retrieveAll();
-                if (streamCallback)
-                {
-                    auto &headers = respImplPtr->headers();
-                    auto bChunked =
-                        !respImplPtr->ifCloseConnection() &&
-                        (headers.find("transfer-encoding") != headers.end()) &&
-                        (headers.at("transfer-encoding") == "chunked");
-                    if (bChunked)
-                    {
-                        conn->sendStream(
-                            [ctx = std::make_shared<ChunkingParams>(
-                                 streamCallback)](char *buffer, size_t len) {
-                                return chunkingCallback(ctx, buffer, len);
-                            });
-                    }
-                    else
-                        conn->sendStream(streamCallback);
-                }
-                else
-                {
-                    const auto &range = respImplPtr->sendfileRange();
-                    conn->sendFile(sendfileName.c_str(),
-                                   range.first,
-                                   range.second);
-                }
-                COZ_PROGRESS
-            }
-        }
-        else
-        {
-            respImplPtr->renderHeaderForHeadMethod(buffer);
-        }
-        if (respImplPtr->ifCloseConnection())
-        {
-            if (buffer.readableBytes() > 0)
-            {
-                conn->send(buffer);
-                buffer.retrieveAll();
-                COZ_PROGRESS
-            }
-            conn->shutdown();
-            return;
-        }
-    }
-    if (conn->connected() && buffer.readableBytes() > 0)
-    {
-        conn->send(buffer);
-        COZ_PROGRESS
-    }
-    buffer.retrieveAll();
 }
 
 static bool isValidWebSocketKey(std::string_view key)
@@ -1920,43 +1501,7 @@ static inline HttpResponsePtr canonicalizeRequestPath(
     req->setPath(std::move(*canonical));
     return nullptr;
 }
-static inline bool passSyncAdvices(
-    const HttpRequestImplPtr &req,
-    const std::shared_ptr<HttpRequestParser> &requestParser,
-    bool shouldBePipelined,
-    bool isHeadMethod,
-    uint64_t pipeliningSeq,
-    bool hasPipeliningSeq)
-{
-    auto resp = canonicalizeRequestPath(req);
-    if (!resp)
-        resp = AopAdvice::instance().passSyncAdvices(req);
-    if (resp)
-    {
-        applyConnectionDecision(req, resp);
-        if (!shouldBePipelined)
-        {
-            requestParser->getResponseBuffer().emplace_back(
-                getCompressedResponse(req, resp, isHeadMethod), isHeadMethod);
-        }
-        else
-        {
-            auto syncResp = getCompressedResponse(req, resp, isHeadMethod);
-            if (hasPipeliningSeq)
-            {
-                requestParser->pushResponseToPipeliningAt(
-                    pipeliningSeq, req, std::move(syncResp));
-            }
-            else
-            {
-                requestParser->pushResponseToPipelining(req,
-                                                        std::move(syncResp));
-            }
-        }
-        return false;
-    }
-    return true;
-}
+
 static inline void applyConnectionDecision(const HttpRequestImplPtr &req,
                                            HttpResponsePtr &resp)
 {

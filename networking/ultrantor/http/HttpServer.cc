@@ -205,7 +205,7 @@ void HttpResponseWriter::writeStatus(int statusCode, std::string_view reason)
     if (statusWritten_)
         return;
     statusWritten_ = true;
-    if (reason.empty())
+    if (reason.empty() && !http10_)
     {
         const auto fast = fastStatusLine(statusCode);
         if (!fast.empty())
@@ -215,7 +215,7 @@ void HttpResponseWriter::writeStatus(int statusCode, std::string_view reason)
         }
         reason = "OK";
     }
-    outBuf_.append("HTTP/1.1 ", 9);
+    outBuf_.append(http10_ ? "HTTP/1.0 " : "HTTP/1.1 ", 9);
     appendUint(outBuf_, static_cast<std::size_t>(statusCode));
     outBuf_.append(" ", 1);
     appendHeaderSafe(outBuf_, reason);
@@ -238,7 +238,7 @@ void HttpResponseWriter::notifySent()
         // no-op for the hook even if it (incorrectly) tries to notify again.
         auto hook = std::move(onSent_);
         onSent_ = nullptr;
-        hook();
+        hook(upgraded_);
     }
 }
 
@@ -575,6 +575,38 @@ void HttpServer::enableSSL(TLSPolicyPtr policy)
     tcpServer_.enableSSL(std::move(policy));
 }
 
+void HttpServer::setIoLoops(const std::vector<EventLoop *> &ioLoops)
+{
+    tcpServer_.setIoLoops(ioLoops);
+}
+
+void HttpServer::reloadSSL()
+{
+    tcpServer_.reloadSSL();
+}
+
+void HttpServer::setAcceptCallback(TcpServer::AcceptCallback callback)
+{
+    tcpServer_.setAcceptCallback(std::move(callback));
+}
+
+void HttpServer::setTlsHandshakeTimeout(size_t timeoutSeconds)
+{
+    tcpServer_.setTlsHandshakeTimeout(timeoutSeconds);
+}
+
+void HttpServer::setBeforeListenSockOptCallback(
+    TcpServer::SockOptCallback callback)
+{
+    tcpServer_.setBeforeListenSockOptCallback(std::move(callback));
+}
+
+void HttpServer::setAfterAcceptSockOptCallback(
+    TcpServer::SockOptCallback callback)
+{
+    tcpServer_.setAfterAcceptSockOptCallback(std::move(callback));
+}
+
 void HttpServer::start()
 {
     tcpServer_.start();
@@ -609,6 +641,7 @@ std::shared_ptr<HttpServer::ConnContext> HttpServer::acquireConnContext(
         ctx->routeMatch.paramCount = 0;
         ctx->outBuf.retrieveAll();
         ctx->pending.clear();
+        ctx->upgraded = false;
         ctx->timeoutTimer = ultrantor::InvalidTimerId;
         ctx->timeoutGeneration = 0;
         return ctx;
@@ -650,6 +683,19 @@ void HttpServer::flushAsyncResponses(const TcpConnectionPtr &conn,
         if (slot->buf.readableBytes() > 0)
         {
             conn->send(slot->buf.peek(), slot->buf.readableBytes());
+        }
+        if (slot->hasSendfile)
+        {
+            conn->sendFile(slot->sendfilePath.c_str(),
+                           static_cast<long long>(slot->sendfileRange.first),
+                           static_cast<long long>(slot->sendfileRange.second));
+        }
+        if (slot->upgraded)
+        {
+            // The byte stream now belongs to the upgrade protocol.
+            ctx->upgraded = true;
+            ctx->pending.clear();
+            break;
         }
         if (slot->closeAfter)
         {
@@ -695,6 +741,12 @@ void HttpServer::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf)
     auto ctx = conn->getContext<ConnContext>();
     if (!ctx)
         return;
+    if (ctx->upgraded)
+    {
+        if (upgradeCallback_)
+            upgradeCallback_(conn, buf);
+        return;
+    }
 
     ctx->outBuf.retrieveAll();
     bool closeAfterSend = false;
@@ -731,8 +783,17 @@ void HttpServer::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf)
                 slot->buf, req.keepAlive, includeDate_, false);
             awriter->setHeadMethod(req.method == HttpMethod::kHead);
             std::weak_ptr<TcpConnection> weakConn = conn;
-            awriter->setCompletionHook([weakConn, slot]() {
+            awriter->setCompletionHook([weakConn, slot, awriter](bool up) {
                 slot->done = true;
+                slot->upgraded = up || awriter->upgraded();
+                if (awriter->closeAfterConnection())
+                    slot->closeAfter = true;
+                if (awriter->hasSendFile())
+                {
+                    slot->hasSendfile = true;
+                    slot->sendfilePath = awriter->sendFilePath();
+                    slot->sendfileRange = awriter->sendFileRange();
+                }
                 if (auto c = weakConn.lock())
                 {
                     c->getLoop()->runInLoop([weakConn]() {
@@ -747,9 +808,9 @@ void HttpServer::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf)
                     });
                 }
             });
-            asyncHandler_(req, awriter);
+            asyncHandler_(req, awriter, conn);
             buf->retrieve(consumed);
-            if (!req.keepAlive)
+            if (!req.keepAlive || req.upgrade)
                 break;
             continue;
         }
