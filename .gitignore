@@ -12,3 +12,6 @@ cmake-build-*/
 __pycache__/
 .agent-logs/
 .opencode/
+
+# local API keys
+.env

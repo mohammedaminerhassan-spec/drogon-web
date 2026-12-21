@@ -9,6 +9,9 @@ on:
       connections:
         description: "wrk concurrent connections"
         default: "100"
+      endpoints:
+        description: "Space-separated endpoints (e.g. /hello /ai)"
+        default: "/hello /json /echo?q=benchmark_parameter"
   # Bootstrap trigger: the REST dispatch API only accepts workflows that are
   # already on the default branch, so pushes that touch the benchmark inputs
   # start a run too.
@@ -83,6 +86,8 @@ jobs:
         env:
           DURATION: ${{ inputs.duration }}
           CONNECTIONS: ${{ inputs.connections }}
+          ENDPOINTS: ${{ inputs.endpoints }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
         run: bash scripts/bench.sh
 
       - name: Upload results

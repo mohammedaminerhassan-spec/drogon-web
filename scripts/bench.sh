@@ -5,6 +5,14 @@
 # load runs.
 set -euo pipefail
 
+# Local API keys (.env is git-ignored; CI passes them as secrets).
+if [[ -f .env ]]; then
+    set -a
+    # shellcheck disable=SC1091
+    . ./.env
+    set +a
+fi
+
 HOST=${HOST:-127.0.0.1}
 PORT=${PORT:-8080}
 DURATION=${DURATION:-20s}
@@ -21,7 +29,7 @@ SERVERS=(
     "cinatra:${CINATRA_BIN:-build/cinatra_bench_server}"
 )
 
-ENDPOINTS=("/hello" "/json" "/echo?q=benchmark_parameter")
+read -r -a ENDPOINTS <<< "${ENDPOINTS:-/hello /json /echo?q=benchmark_parameter}"
 
 mkdir -p "$RESULTS"
 
@@ -78,7 +86,7 @@ stop_server() {
     wait "$BENCH_SAMPLER" 2>/dev/null || true
 }
 
-declare -A RPS AVG P99 RSS CPU
+declare -A RPS AVG P99 RSS CPU ERRORS
 MEASURED=""
 
 idx=0
@@ -107,7 +115,8 @@ for ep in "${ENDPOINTS[@]}"; do
         P99[$key]=$(awk '$1 == "99%" {print $2}' "$RESULTS/$name-wrk-$idx.txt")
         RSS[$key]=$(awk -F, 'NR > 1 && $1 + 0 > m {m = $1 + 0} END {print m + 0}' "$RESULTS/$name-resources.csv")
         CPU[$key]=$(awk -F, 'NR > 1 {s += $2; n++} END {printf "%.0f", n ? s / n : 0}' "$RESULTS/$name-resources.csv")
-        echo "$name $ep: ${RPS[$key]} req/s, p99 ${P99[$key]}"
+        ERRORS[$key]=$(awk '/Non-2xx or 3xx responses:/ {print $NF}' "$RESULTS/$name-wrk-$idx.txt")
+        echo "$name $ep: ${RPS[$key]} req/s, p99 ${P99[$key]}, non-2xx ${ERRORS[$key]:-0}"
     done
 done
 
@@ -119,17 +128,17 @@ summary="$RESULTS/summary.md"
     echo
     echo "Load: \`wrk -t$THREADS -c$CONNECTIONS -d$DURATION\` (after ${WARMUP} warmup), keep-alive HTTP/1.1"
     echo
-    echo "| Endpoint | Server | Requests/sec | Latency avg | Latency p99 | Peak RSS | Avg CPU |"
-    echo "| --- | --- | ---: | ---: | ---: | ---: | ---: |"
+    echo "| Endpoint | Server | Requests/sec | Latency avg | Latency p99 | Peak RSS | Avg CPU | Non-2xx |"
+    echo "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"
     idx=0
     for ep in "${ENDPOINTS[@]}"; do
         idx=$((idx + 1))
         for name in $MEASURED; do
             key="$name-$idx"
             rss_mb=$(( ${RSS[$key]:-0} / 1024 ))
-            printf "| \`%s\` | %s | %s | %s | %s | %s MB | %s%% |\n" \
+            printf "| \`%s\` | %s | %s | %s | %s | %s MB | %s%% | %s |\n" \
                 "$ep" "$name" "${RPS[$key]:-n/a}" "${AVG[$key]:-n/a}" "${P99[$key]:-n/a}" \
-                "$rss_mb" "${CPU[$key]:-0}"
+                "$rss_mb" "${CPU[$key]:-0}" "${ERRORS[$key]:-0}"
         done
     done
 } | tee "$summary"

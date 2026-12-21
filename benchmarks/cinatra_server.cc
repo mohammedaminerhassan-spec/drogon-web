@@ -8,10 +8,14 @@
 #include <algorithm>
 #include <string>
 #include <thread>
+#include <unordered_map>
 
 #include <cinatra.hpp>
 
+#include "ai_common.h"
+
 using namespace cinatra;
+using async_simple::coro::Lazy;
 
 int main()
 {
@@ -38,6 +42,29 @@ int main()
         [](coro_http_request &req, coro_http_response &resp) {
             resp.set_status_and_content(
                 status_type::ok, std::string(req.get_query_value("q")));
+        });
+
+    server.set_http_handler<GET>(
+        "/ai",
+        [](coro_http_request &req, coro_http_response &resp) -> Lazy<void> {
+            coro_http_client client(req.get_conn()->get_executor());
+#ifdef CINATRA_ENABLE_SSL
+            client.init_ssl();
+#endif
+            std::unordered_map<std::string, std::string> headers{
+                {"Authorization", "Bearer " + ai_bench::config().apiKey}};
+            auto data = co_await client.async_post(ai_bench::url(),
+                                                   ai_bench::requestBody(),
+                                                   req_content_type::json,
+                                                   headers);
+            if (data.net_err)
+            {
+                resp.set_status_and_content(status_type::bad_gateway,
+                                            "ai upstream error");
+                co_return;
+            }
+            resp.set_status_and_content(
+                status_type::ok, ai_bench::extractContent(data.resp_body));
         });
 
     server.sync_start();

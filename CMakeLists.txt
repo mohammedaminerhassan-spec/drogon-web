@@ -2541,7 +2541,7 @@ if(DROGON_BUILD_BENCHMARKS AND
     add_executable(cinatra_bench_server benchmarks/cinatra_server.cc)
     target_compile_features(cinatra_bench_server PRIVATE cxx_std_20)
     target_compile_definitions(cinatra_bench_server PRIVATE
-        ASIO_STANDALONE ASYNC_SIMPLE_HAS_NOT_AIO)
+        ASIO_STANDALONE ASYNC_SIMPLE_HAS_NOT_AIO CINATRA_ENABLE_SSL)
     target_include_directories(cinatra_bench_server PRIVATE
         ${DROGON_CINATRA_DIR}/include
         ${DROGON_CINATRA_DIR}/include/cinatra
