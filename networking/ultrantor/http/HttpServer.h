@@ -316,8 +316,8 @@ class ULTRANTOR_EXPORT HttpServer : NonCopyable
     void reloadSSL();
     void setAcceptCallback(TcpServer::AcceptCallback callback);
     void setTlsHandshakeTimeout(size_t timeoutSeconds);
-    void setBeforeListenSockOptCallback(TcpServer::SockOptCallback callback);
-    void setAfterAcceptSockOptCallback(TcpServer::SockOptCallback callback);
+    void setBeforeListenSockOptCallback(SockOptCallback callback);
+    void setAfterAcceptSockOptCallback(SockOptCallback callback);
 
     // Lifecycle notifications (loop thread). The established callback
     // runs after the per-connection context is installed; the closed

@@ -596,13 +596,13 @@ void HttpServer::setTlsHandshakeTimeout(size_t timeoutSeconds)
 }
 
 void HttpServer::setBeforeListenSockOptCallback(
-    TcpServer::SockOptCallback callback)
+    SockOptCallback callback)
 {
     tcpServer_.setBeforeListenSockOptCallback(std::move(callback));
 }
 
 void HttpServer::setAfterAcceptSockOptCallback(
-    TcpServer::SockOptCallback callback)
+    SockOptCallback callback)
 {
     tcpServer_.setAfterAcceptSockOptCallback(std::move(callback));
 }
