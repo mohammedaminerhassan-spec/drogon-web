@@ -1586,7 +1586,6 @@ set(DROGON_SOURCES
     lib/src/HttpRequestImpl.cc
     lib/src/RequestStream.cc
     lib/src/HttpResponseImpl.cc
-    lib/src/HttpResponseParser.cc
     lib/src/HttpServer.cc
     lib/src/HttpUtils.cc
     lib/src/HttpViewData.cc
@@ -1637,7 +1636,6 @@ set(private_headers
     lib/src/HttpMessageBody.h
     lib/src/HttpRequestImpl.h
     lib/src/HttpResponseImpl.h
-    lib/src/HttpResponseParser.h
     lib/src/HttpServer.h
     lib/src/HttpUtils.h
     lib/src/impl_forwards.h
@@ -2240,10 +2238,6 @@ else ()
     message(STATUS "libnghttp2 not found, HTTP/2 server support disabled "
                    "(install libnghttp2-dev to enable)")
 endif ()
-set(DROGON_SOURCES ${DROGON_SOURCES} lib/src/http2/Http2Server.cc
-                                   lib/src/http2/Http2Client.cc)
-set(private_headers ${private_headers} lib/src/http2/Http2Server.h
-                                  lib/src/http2/Http2Client.h)
 find_package(PkgConfig QUIET)
 if (PkgConfig_FOUND)
     pkg_check_modules(GRPCPP IMPORTED_TARGET grpc++)

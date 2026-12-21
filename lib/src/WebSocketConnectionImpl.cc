@@ -1,22 +1,14 @@
 #include "WebSocketConnectionImpl.h"
+
 #include "HttpAppFrameworkImpl.h"
-#include <drogon/utils/Utilities.h>
 #include <drogon/JsonValue.h>
-#include <zlib.h>
+#include <drogon/utils/Utilities.h>
 #include <jsonic.h>
+#include <zlib.h>
 #include <cstring>
-#include <optional>
-#include <thread>
 #include <limits>
-#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
-     defined(_M_IX86)) && \
-    (defined(__GNUC__) || defined(__clang__) || defined(__AVX2__))
-#define DROGON_WS_AVX2_BODY 1
-#include <immintrin.h>
-#if defined(_MSC_VER) && !defined(__GNUC__) && !defined(__clang__)
-#include <intrin.h>
-#endif
-#endif
+#include <mutex>
+#include <string>
 
 using namespace drogon;
 
@@ -32,121 +24,127 @@ void trimScratch(std::string &scratch)
     if (scratch.capacity() > kScratchRetainBytes)
         std::string().swap(scratch);
 }
-inline uint32_t load32(const char *p)
+
+constexpr std::size_t kMaxWsMessageBytes = 16 * 1024 * 1024;
+}  // namespace
+
+WebSocketConnectionImpl::WebSocketConnectionImpl(
+    const ultrantor::TcpConnectionPtr &conn,
+    bool isServer)
+    : tcpConnectionPtr_(conn),
+      localAddr_(conn->localAddr()),
+      peerAddr_(conn->peerAddr()),
+      isServer_(isServer)
 {
-    uint32_t v;
-    std::memcpy(&v, p, sizeof(v));
-    return v;
-}
-inline void store32(char *p, uint32_t v)
-{
-    std::memcpy(p, &v, sizeof(v));
-}
-#if defined(DROGON_WS_AVX2_BODY)
-inline bool detectAvx2Support()
-{
-#if defined(_MSC_VER) && !defined(__GNUC__) && !defined(__clang__)
-    int regs[4] = {0, 0, 0, 0};
-    __cpuidex(regs, 1);
-    const unsigned int ecx = static_cast<unsigned int>(regs[2]);
-    const bool hasAvx = (ecx & (1u << 28)) != 0;
-    const bool hasOsxSave = (ecx & (1u << 27)) != 0;
-    if (!hasAvx || !hasOsxSave)
-        return false;
-    if ((_xgetbv(0) & 0x6u) != 0x6u)
-        return false;
-    __cpuidex(regs, 7);
-    return (static_cast<unsigned int>(regs[1]) & (1u << 5)) != 0;
-#else
-    return __builtin_cpu_supports("avx2") != 0;
-#endif
-}
-inline bool cpuHasAvx2()
-{
-    static const bool hasAvx2 = detectAvx2Support();
-    return hasAvx2;
-}
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((target("avx2")))
-#endif
-inline size_t applyMaskAvx2Blocks(char *out,
-                                  const char *in,
-                                  size_t len,
-                                  uint32_t maskWord)
-{
-    const __m256i mask = _mm256_set1_epi32(static_cast<int>(maskWord));
-    size_t i = 0;
-    for (; i + 32 <= len; i += 32)
-    {
-        const __m256i data = _mm256_loadu_si256(
-            reinterpret_cast<const __m256i *>(in + i));
-        const __m256i xored = _mm256_xor_si256(data, mask);
-        _mm256_storeu_si256(reinterpret_cast<__m256i *>(out + i), xored);
-    }
-    return i;
-}
-#endif
-inline void applyWebSocketMask(char *out,
-                               const char *in,
-                               size_t len,
-                               uint32_t maskWord,
-                               const unsigned char *maskBytes)
-{
-    size_t i = 0;
-#if defined(DROGON_WS_AVX2_BODY)
-    if (len >= 32 && cpuHasAvx2())
-    {
-        i = applyMaskAvx2Blocks(out, in, len, maskWord);
-    }
-#endif
-    for (; i + 4 <= len; i += 4)
-        store32(out + i, load32(in + i) ^ maskWord);
-    for (; i < len; ++i)
-        out[i] = static_cast<char>(in[i] ^ maskBytes[i % 4]);
-}
-inline bool isValidUtf8Text(const char *data, size_t len)
-{
-    if (len >= 64)
-        return jsonic::validate_utf8(data, len);
-    return utils::isValidUTF8(std::string_view(data, len));
-}
-inline bool isValidWebSocketCloseCode(uint16_t code)
-{
-    switch (code)
-    {
-        case 1000:
-        case 1001:
-        case 1002:
-        case 1003:
-        case 1007:
-        case 1008:
-        case 1009:
-        case 1010:
-        case 1011:
-        // IANA-registered codes a peer may legally send; 1004/1005/1006/
-        // 1015 remain rejected because RFC 6455 forbids them on the wire.
-        case 1012:
-        case 1013:
-        case 1014:
-            return true;
-        default:
-            return code >= 3000 && code <= 4999;
-    }
-}
 }
 
-WebSocketMessageParser::~WebSocketMessageParser()
+WebSocketConnectionImpl::~WebSocketConnectionImpl()
 {
+    if (deflateStreamReady_)
+    {
+        deflateEnd(&deflateStream_);
+        deflateStreamReady_ = false;
+    }
     if (inflateStreamReady_)
     {
         inflateEnd(&inflateStream_);
         inflateStreamReady_ = false;
     }
+    shutdown();
 }
 
-bool WebSocketMessageParser::decompressMessage(size_t maxOutput)
+void WebSocketConnectionImpl::createSession()
 {
-    if (message_.size() > (std::numeric_limits<uInt>::max)())
+    // Called after construction (shared_from_this is only valid then).
+    std::weak_ptr<WebSocketConnectionImpl> weak = shared_from_this();
+    session_ = isServer_ ? ultrantor::ws::WebSocketSession::makeServerSession(
+                               tcpConnectionPtr_,
+                               kMaxWsMessageBytes,
+                               kMaxWsMessageBytes,
+                               permessageDeflate_)
+                         : ultrantor::ws::WebSocketSession::makeClientSession(
+                               tcpConnectionPtr_,
+                               kMaxWsMessageBytes,
+                               kMaxWsMessageBytes,
+                               permessageDeflate_);
+
+    session_->setMessageCallback(
+        [weak](std::string &&message,
+               ultrantor::ws::Opcode type,
+               const ultrantor::ws::WebSocketSession::SessionPtr &) {
+            if (auto thisPtr = weak.lock())
+                thisPtr->onWsMessage(std::move(message), type);
+        });
+    session_->setControlCallback(
+        [weak](const ultrantor::ws::WebSocketSession::SessionPtr &,
+               ultrantor::ws::Opcode type,
+               const std::string &payload) {
+            if (auto thisPtr = weak.lock())
+                thisPtr->onWsControl(type, payload);
+        });
+    session_->setCloseCallback(
+        [weak](const ultrantor::ws::WebSocketSession::SessionPtr &,
+               std::uint16_t,
+               const std::string &) {
+            if (auto thisPtr = weak.lock())
+            {
+                thisPtr->closeReceived_ = true;
+                if (thisPtr->closeCallback_)
+                    thisPtr->closeCallback_(thisPtr);
+            }
+        });
+}
+
+void WebSocketConnectionImpl::onWsMessage(std::string &&message,
+                                          ultrantor::ws::Opcode type)
+{
+    WebSocketMessageType drogonType = WebSocketMessageType::Unknown;
+    if (type == ultrantor::ws::Opcode::kText)
+        drogonType = WebSocketMessageType::Text;
+    else if (type == ultrantor::ws::Opcode::kBinary)
+        drogonType = WebSocketMessageType::Binary;
+
+    if (permessageDeflate_ && session_ &&
+        session_->assembler().messageCompressed())
+    {
+        if (!decompressInbound(message))
+        {
+            LOG_ERROR << "WebSocket permessage-deflate decompression failed";
+            if (session_)
+                session_->forceClose();
+            return;
+        }
+    }
+    messageCallback_(std::move(message), shared_from_this(), drogonType);
+}
+
+void WebSocketConnectionImpl::onWsControl(ultrantor::ws::Opcode type,
+                                          const std::string &payload)
+{
+    WebSocketMessageType drogonType = WebSocketMessageType::Unknown;
+    switch (type)
+    {
+        case ultrantor::ws::Opcode::kPing:
+            drogonType = WebSocketMessageType::Ping;
+            break;
+        case ultrantor::ws::Opcode::kPong:
+            awaitingPongSince_.reset();
+            drogonType = WebSocketMessageType::Pong;
+            break;
+        case ultrantor::ws::Opcode::kClose:
+            closeReceived_ = true;
+            drogonType = WebSocketMessageType::Close;
+            break;
+        default:
+            return;
+    }
+    messageCallback_(std::string(payload), shared_from_this(), drogonType);
+}
+
+bool WebSocketConnectionImpl::decompressInbound(std::string &payload)
+{
+    std::lock_guard<std::mutex> lock(inflateMutex_);
+    if (payload.size() > (std::numeric_limits<uInt>::max)())
         return false;
     if (!inflateStreamReady_)
     {
@@ -158,8 +156,8 @@ bool WebSocketMessageParser::decompressMessage(size_t maxOutput)
     {
         return false;
     }
-    compressedScratch_.swap(message_);
-    message_.clear();
+    compressedScratch_.swap(payload);
+    payload.clear();
     static constexpr unsigned char kFlushTail[4] = {0x00, 0x00, 0xFF, 0xFF};
     auto &zs = inflateStream_;
     zs.next_in =
@@ -182,12 +180,12 @@ bool WebSocketMessageParser::decompressMessage(size_t maxOutput)
         const size_t produced = sizeof(chunk) - zs.avail_out;
         if (produced > 0)
         {
-            if (produced > maxOutput - message_.size())
+            if (payload.size() + produced > kMaxWsMessageBytes)
             {
                 ok = false;
                 break;
             }
-            message_.append(chunk, produced);
+            payload.append(chunk, produced);
         }
         if (ret == Z_STREAM_END)
         {
@@ -270,7 +268,8 @@ bool WebSocketConnectionImpl::compressMessage(const char *data,
     out.assign(deflateScratch_.data(), produced);
     static constexpr char kFlushTail[4] = {0x00, 0x00, static_cast<char>(0xFF),
                                            static_cast<char>(0xFF)};
-    if (produced < 4 || std::memcmp(out.data() + produced - 4, kFlushTail, 4) != 0)
+    if (produced < 4 ||
+        std::memcmp(out.data() + produced - 4, kFlushTail, 4) != 0)
     {
         out.clear();
         return false;
@@ -280,203 +279,66 @@ bool WebSocketConnectionImpl::compressMessage(const char *data,
     return true;
 }
 
-WebSocketConnectionImpl::WebSocketConnectionImpl(
-    const ultrantor::TcpConnectionPtr &conn,
-    bool isServer)
-    : tcpConnectionPtr_(conn),
-      localAddr_(conn->localAddr()),
-      peerAddr_(conn->peerAddr()),
-      isServer_(isServer)
-{
-}
-
-WebSocketConnectionImpl::~WebSocketConnectionImpl()
-{
-    if (deflateStreamReady_)
-    {
-        deflateEnd(&deflateStream_);
-        deflateStreamReady_ = false;
-    }
-    shutdown();
-}
-
 void WebSocketConnectionImpl::send(const char *msg,
                                    uint64_t len,
                                    const WebSocketMessageType type)
 {
-    unsigned char opcode;
-    if (type == WebSocketMessageType::Text)
-        opcode = 1;
-    else if (type == WebSocketMessageType::Binary)
-        opcode = 2;
-    else if (type == WebSocketMessageType::Close)
+    if (!session_)
     {
-        assert(len <= 125);
-        opcode = 8;
-    }
-    else if (type == WebSocketMessageType::Ping)
-    {
-        assert(len <= 125);
-        opcode = 9;
-    }
-    else if (type == WebSocketMessageType::Pong)
-    {
-        assert(len <= 125);
-        opcode = 10;
-    }
-    else
-    {
-        opcode = 0;
-        assert(0);
-    }
-    sendWsData(msg, len, opcode);
-}
-
-void WebSocketConnectionImpl::sendWsData(const char *msg,
-                                         uint64_t len,
-                                         unsigned char opcode)
-{
-    LOG_TRACE << "send " << len << " bytes";
-    std::string compressed;
-    const char *payload = msg;
-    uint64_t payloadLen = len;
-    bool rsv1 = false;
-    if (permessageDeflate_ && (opcode == 1 || opcode == 2) &&
-        len >= kMinCompressSize &&
-        len <= (std::numeric_limits<size_t>::max)())
-    {
-        if (compressMessage(msg, static_cast<size_t>(len), compressed) &&
-            compressed.size() < len)
-        {
-            payload = compressed.data();
-            payloadLen = compressed.size();
-            rsv1 = true;
-        }
-    }
-
-    const bool masked = !isServer_;
-    const size_t headerLen =
-        payloadLen <= 125 ? 2 : (payloadLen <= 65535 ? 4 : 10);
-    const size_t total =
-        headerLen + (masked ? 4 : 0) + static_cast<size_t>(payloadLen);
-
-    const auto nextMask = [this]() -> std::optional<uint32_t> {
-        std::lock_guard<std::mutex> lock(maskMutex_);
-        if (masks_.empty())
-        {
-            masks_.resize(16);
-            bool status =
-                utils::secureRandomBytes(masks_.data(),
-                                         masks_.size() * sizeof(uint32_t));
-            if (status == false)
-            {
-                LOG_ERROR << "Failed to generate random numbers for "
-                             "WebSocket mask";
-                masks_.clear();
-                return std::nullopt;
-            }
-        }
-        const uint32_t random = masks_.back();
-        masks_.pop_back();
-        return random;
-    };
-    char prefix[14];
-    size_t prefixLen = 0;
-    prefix[prefixLen++] =
-        static_cast<char>(0x80 | (rsv1 ? 0x40 : 0) | (opcode & 0x0f));
-    const unsigned char maskBit = masked ? 0x80 : 0;
-    if (payloadLen <= 125)
-    {
-        prefix[prefixLen++] = static_cast<char>(maskBit | payloadLen);
-    }
-    else if (payloadLen <= 65535)
-    {
-        prefix[prefixLen++] = static_cast<char>(maskBit | 126);
-        prefix[prefixLen++] = static_cast<char>((payloadLen >> 8) & 255);
-        prefix[prefixLen++] = static_cast<char>(payloadLen & 255);
-    }
-    else
-    {
-        prefix[prefixLen++] = static_cast<char>(maskBit | 127);
-        for (int shift = 56; shift >= 0; shift -= 8)
-            prefix[prefixLen++] =
-                static_cast<char>((payloadLen >> shift) & 255);
-    }
-    uint32_t maskWord = 0;
-    if (masked)
-    {
-        const auto maskOpt = nextMask();
-        if (!maskOpt)
-        {
-            LOG_ERROR << "WebSocket: closing connection, cannot generate "
-                         "masking key";
-            forceClose();
+        if (!tcpConnectionPtr_->connected())
             return;
-        }
-        maskWord = *maskOpt;
-        std::memcpy(prefix + prefixLen, &maskWord, sizeof(maskWord));
-        prefixLen += sizeof(maskWord);
+        createSession();
     }
-
-    if (!masked)
+    const std::string_view payload(msg, static_cast<size_t>(len));
+    switch (type)
     {
-        ultrantor::IoSlice slices[2];
-        slices[0] = ultrantor::IoSlice{prefix, prefixLen};
-        std::size_t sliceCount = 1;
-        if (payloadLen > 0)
+        case WebSocketMessageType::Text:
+        case WebSocketMessageType::Binary:
         {
-            slices[1] = ultrantor::IoSlice{payload,
-                                           static_cast<size_t>(payloadLen)};
-            sliceCount = 2;
+            const ultrantor::ws::Opcode opcode =
+                type == WebSocketMessageType::Text
+                    ? ultrantor::ws::Opcode::kText
+                    : ultrantor::ws::Opcode::kBinary;
+            if (permessageDeflate_ && len >= kMinCompressSize &&
+                len <= (std::numeric_limits<size_t>::max)())
+            {
+                std::string compressed;
+                if (compressMessage(msg, static_cast<size_t>(len), compressed) &&
+                    compressed.size() < len)
+                {
+                    session_->sendCompressed(opcode, compressed);
+                    return;
+                }
+            }
+            if (opcode == ultrantor::ws::Opcode::kText)
+                session_->sendText(payload);
+            else
+                session_->sendBinary(payload);
+            break;
         }
-        tcpConnectionPtr_->sendv(slices, sliceCount);
-        return;
-    }
-    if (total <= 512)
-    {
-        char stackBuf[512];
-        std::memcpy(stackBuf, prefix, prefixLen);
-        applyWebSocketMask(stackBuf + prefixLen,
-                           payload,
-                           static_cast<size_t>(payloadLen),
-                           maskWord,
-                           reinterpret_cast<const unsigned char *>(
-                               prefix + prefixLen - 4));
-        tcpConnectionPtr_->send(stackBuf, total);
-        return;
-    }
-    if (!tcpConnectionPtr_->isSSLConnection())
-    {
-        std::lock_guard<std::recursive_mutex> lock(maskedScratchMutex_);
-        if (maskedScratch_.capacity() < static_cast<size_t>(payloadLen))
+        case WebSocketMessageType::Close:
         {
-            maskedScratch_.reserve(static_cast<size_t>(payloadLen));
-            maskedScratch_.resize(maskedScratch_.capacity());
+            std::uint16_t code = 1000;
+            std::string reason;
+            if (len >= 2)
+            {
+                code = static_cast<std::uint16_t>(
+                    (static_cast<std::uint8_t>(msg[0]) << 8) |
+                    static_cast<std::uint8_t>(msg[1]));
+                reason.assign(msg + 2, static_cast<size_t>(len) - 2);
+            }
+            session_->sendClose(code, reason);
+            break;
         }
-        applyWebSocketMask(maskedScratch_.data(),
-                           payload,
-                           static_cast<size_t>(payloadLen),
-                           maskWord,
-                           reinterpret_cast<const unsigned char *>(
-                               prefix + prefixLen - 4));
-        ultrantor::IoSlice slices[2] = {
-            ultrantor::IoSlice{prefix, prefixLen},
-            ultrantor::IoSlice{maskedScratch_.data(),
-                               static_cast<size_t>(payloadLen)}};
-        tcpConnectionPtr_->sendv(slices, 2);
-        trimScratch(maskedScratch_);
-        return;
+        case WebSocketMessageType::Ping:
+            session_->sendPing(payload);
+            break;
+        case WebSocketMessageType::Pong:
+            session_->sendPong(payload);
+            break;
+        default:
+            break;
     }
-    std::string frame;
-    frame.resize(total);
-    std::memcpy(frame.data(), prefix, prefixLen);
-    applyWebSocketMask(frame.data() + prefixLen,
-                       payload,
-                       static_cast<size_t>(payloadLen),
-                       maskWord,
-                       reinterpret_cast<const unsigned char *>(
-                           prefix + prefixLen - 4));
-    tcpConnectionPtr_->send(std::move(frame));
 }
 
 void WebSocketConnectionImpl::send(const std::string_view msg,
@@ -523,35 +385,34 @@ bool WebSocketConnectionImpl::disconnected() const
     return tcpConnectionPtr_->disconnected();
 }
 
-void WebSocketConnectionImpl::WebSocketConnectionImpl::shutdown(
-    const CloseCode code,
-    const std::string &reason)
+void WebSocketConnectionImpl::shutdown(const CloseCode code,
+                                       const std::string &reason)
 {
     // pingTimerId_ is loop-thread state; off-loop callers (including the
     // destructor when the last reference drops elsewhere) must not touch it.
-    // The ping timer only holds a weak reference and onClose() disarms it on
-    // the loop thread when the connection actually closes.
     auto *loop = tcpConnectionPtr_->getLoop();
-    if (loop->isInLoopThread() &&
-        pingTimerId_ != ultrantor::InvalidTimerId)
+    if (loop->isInLoopThread() && pingTimerId_ != ultrantor::InvalidTimerId)
     {
         loop->invalidateTimer(pingTimerId_);
     }
     if (!tcpConnectionPtr_->connected())
         return;
-    std::string message;
-    message.resize(reason.length() + 2);
-    auto c = htons(static_cast<unsigned short>(code));
-    memcpy(&message[0], &c, 2);
-    if (!reason.empty())
-        memcpy(&message[2], reason.data(), reason.length());
-    send(message, WebSocketMessageType::Close);
-    tcpConnectionPtr_->shutdown();
+    if (session_)
+    {
+        session_->sendClose(static_cast<std::uint16_t>(code), reason);
+    }
+    else
+    {
+        tcpConnectionPtr_->shutdown();
+    }
 }
 
-void WebSocketConnectionImpl::WebSocketConnectionImpl::forceClose()
+void WebSocketConnectionImpl::forceClose()
 {
-    tcpConnectionPtr_->forceClose();
+    if (session_)
+        session_->forceClose();
+    else
+        tcpConnectionPtr_->forceClose();
 }
 
 void WebSocketConnectionImpl::setPingMessage(
@@ -586,364 +447,19 @@ void WebSocketConnectionImpl::disablePing()
     }
 }
 
-bool WebSocketMessageParser::parse(ultrantor::MsgBuffer *buffer, bool isServer)
-{
-    gotAll_ = false;
-    while (buffer->readableBytes() >= 2)
-    {
-        const char *hdr = buffer->peek();
-        const unsigned char firstByte =
-            static_cast<unsigned char>(hdr[0]);
-        const bool rsv1 = (firstByte & 0x40) != 0;
-        if ((firstByte & 0x30) != 0)
-        {
-            LOG_ERROR << "Bad frame: RSV2/RSV3 set without an extension";
-            return false;
-        }
-        if (rsv1 && !permessageDeflate_)
-        {
-            LOG_ERROR << "Bad frame: RSV1 set but permessage-deflate "
-                         "not negotiated";
-            return false;
-        }
-        unsigned char opcode = firstByte & 0x0f;
-        bool isControlFrame = false;
-        WebSocketMessageType frameType = WebSocketMessageType::Unknown;
-        switch (opcode)
-        {
-            case 0:
-                LOG_TRACE << "continuation frame";
-                break;
-            case 1:
-                frameType = WebSocketMessageType::Text;
-                break;
-            case 2:
-                frameType = WebSocketMessageType::Binary;
-                break;
-            case 8:
-                frameType = WebSocketMessageType::Close;
-                isControlFrame = true;
-                break;
-            case 9:
-                frameType = WebSocketMessageType::Ping;
-                isControlFrame = true;
-                break;
-            case 10:
-                frameType = WebSocketMessageType::Pong;
-                isControlFrame = true;
-                break;
-            default:
-                LOG_ERROR << "Unknown frame type";
-                return false;
-                break;
-        }
-        if (rsv1)
-        {
-            if (isControlFrame || (opcode != 1 && opcode != 2))
-            {
-                LOG_ERROR << "Bad frame: RSV1 on non-first data frame";
-                return false;
-            }
-            compressedMessage_ = true;
-        }
-        else if (opcode == 1 || opcode == 2)
-        {
-            compressedMessage_ = false;
-        }
-        if (!isControlFrame && ((opcode == 0) != fragmented_))
-        {
-            LOG_ERROR << "Bad frame: invalid continuation sequence";
-            return false;
-        }
-
-        bool isFin = ((firstByte & 0x80) != 0);
-        if (!isFin && isControlFrame)
-        {
-            LOG_ERROR << "Bad frame: all control frames MUST NOT be fragmented";
-            return false;
-        }
-        auto secondByte = hdr[1];
-        size_t length = secondByte & 127;
-        int isMasked = (secondByte & 0x80);
-        if (isMasked != 0)
-        {
-            LOG_TRACE << "data encoded!";
-        }
-        else
-        {
-            LOG_TRACE << "plain data";
-            if (isServer)
-            {
-                LOG_ERROR << "Bad frame: client frames MUST be masked";
-                buffer->retrieveAll();
-                return false;
-            }
-        }
-        size_t indexFirstMask = 2;
-
-        if (length == 126)
-        {
-            indexFirstMask = 4;
-        }
-        else if (length == 127)
-        {
-            indexFirstMask = 10;
-        }
-        if (indexFirstMask > 2)
-        {
-            if (buffer->readableBytes() < indexFirstMask)
-            {
-                return true;
-            }
-            if (isControlFrame)
-            {
-                LOG_ERROR << "Bad frame: all control frames MUST have a "
-                             "payload length "
-                             "of 125 bytes or less";
-                return false;
-            }
-            if (indexFirstMask == 4)
-            {
-                length = (unsigned char)hdr[2];
-                length = (length << 8) + (unsigned char)hdr[3];
-            }
-            else if (indexFirstMask == 10)
-            {
-                length = 0;
-                for (int i = 2; i <= 9; ++i)
-                {
-                    if (length > ((std::numeric_limits<size_t>::max)() >> 8))
-                    {
-                        LOG_ERROR
-                            << "Payload length too large to handle safely";
-                        return false;
-                    }
-                    length = (length << 8) + (unsigned char)hdr[i];
-                }
-            }
-            else
-            {
-                LOG_ERROR << "Websock parsing failed!";
-                return false;
-            }
-        }
-        if (!isControlFrame)
-        {
-            auto maxSize = HttpAppFrameworkImpl::instance()
-                               .getClientMaxWebSocketMessageSize();
-            if (length > maxSize || message_.length() > maxSize - length)
-            {
-                LOG_ERROR << "The size of the WebSocket message is too large!";
-                buffer->retrieveAll();
-                return false;
-            }
-        }
-        if (frameType == WebSocketMessageType::Close && length == 1)
-        {
-            LOG_ERROR << "Bad frame: Close payload has only one byte";
-            return false;
-        }
-        size_t headerLen = indexFirstMask + (isMasked != 0 ? 4 : 0);
-        if (buffer->readableBytes() < headerLen ||
-            length > buffer->readableBytes() - headerLen)
-        {
-            return true;
-        }
-
-        std::string &payload = isControlFrame ? completedMessage_ : message_;
-        if (isControlFrame)
-        {
-            payload.clear();
-        }
-        auto rawData = buffer->peek() + headerLen;
-        const auto oldLen = payload.length();
-        const size_t needed = oldLen + length;
-        if (payload.capacity() < needed)
-        {
-            const size_t cap = payload.capacity();
-            const size_t grown = cap + cap / 2;
-            payload.reserve(grown > needed ? grown : needed);
-        }
-        if (isMasked != 0)
-        {
-            auto masks = buffer->peek() + indexFirstMask;
-            const uint32_t maskWord = load32(masks);
-            if (oldLen == 0)
-            {
-#if defined(__cpp_lib_string_resize_and_overwrite) && \
-    __cpp_lib_string_resize_and_overwrite >= 202110L
-                payload.resize_and_overwrite(
-                    length,
-                    [rawData, length, maskWord, masks](
-                        char *p, std::size_t) noexcept {
-                        applyWebSocketMask(
-                            p,
-                            rawData,
-                            length,
-                            maskWord,
-                            reinterpret_cast<const unsigned char *>(masks));
-                        return length;
-                    });
-#else
-                payload.resize(length);
-                applyWebSocketMask(
-                    payload.data(),
-                    rawData,
-                    length,
-                    maskWord,
-                    reinterpret_cast<const unsigned char *>(masks));
-#endif
-            }
-            else
-            {
-                payload.append(rawData, length);
-                applyWebSocketMask(payload.data() + oldLen,
-                                   payload.data() + oldLen,
-                                   length,
-                                   maskWord,
-                                   reinterpret_cast<const unsigned char *>(
-                                       masks));
-            }
-        }
-        else
-        {
-            payload.append(rawData, length);
-        }
-        buffer->retrieve(headerLen + length);
-
-        if (isControlFrame)
-        {
-            if (frameType == WebSocketMessageType::Close &&
-                payload.size() >= 2)
-            {
-                const uint16_t closeCode = static_cast<uint16_t>(
-                    ((static_cast<unsigned char>(payload[0])) << 8) |
-                    static_cast<unsigned char>(payload[1]));
-                if (!isValidWebSocketCloseCode(closeCode))
-                {
-                    LOG_ERROR << "Bad frame: invalid WebSocket close code "
-                              << closeCode;
-                    return false;
-                }
-            }
-            if (frameType == WebSocketMessageType::Close &&
-                payload.size() > 2 &&
-                !isValidUtf8Text(payload.data() + 2, payload.size() - 2))
-            {
-                LOG_ERROR << "Bad frame: invalid UTF-8 in Close reason";
-                return false;
-            }
-            completedType_ = frameType;
-            gotAll_ = true;
-            return true;
-        }
-        if (opcode != 0)
-        {
-            type_ = frameType;
-        }
-        fragmented_ = !isFin;
-        if (isFin)
-        {
-            if (compressedMessage_)
-            {
-                compressedMessage_ = false;
-                const auto maxOutput = HttpAppFrameworkImpl::instance()
-                                           .getClientMaxWebSocketMessageSize();
-                if (!decompressMessage(maxOutput))
-                {
-                    LOG_ERROR << "Bad frame: permessage-deflate "
-                                 "decompression failed or exceeded size cap";
-                    return false;
-                }
-            }
-            if (type_ == WebSocketMessageType::Text &&
-                !isValidUtf8Text(message_.data(), message_.size()))
-            {
-                LOG_ERROR << "Bad frame: invalid UTF-8 in text message";
-                return false;
-            }
-            completedMessage_.swap(message_);
-            completedType_ = type_;
-            gotAll_ = true;
-            return true;
-        }
-    }
-    return true;
-}
-
 void WebSocketConnectionImpl::onNewMessage(
     const ultrantor::TcpConnectionPtr &connPtr,
     ultrantor::MsgBuffer *buffer)
 {
-    auto self = shared_from_this();
+    (void)connPtr;
     if (closeReceived_)
     {
         buffer->retrieveAll();
         return;
     }
-    while (buffer->readableBytes() > 0)
-    {
-        auto success = parser_.parse(buffer, isServer_);
-        if (success)
-        {
-            std::string message;
-            WebSocketMessageType type;
-            if (parser_.gotAll(message, type))
-            {
-                if (type == WebSocketMessageType::Ping)
-                {
-                    const auto now = std::chrono::steady_clock::now();
-                    if (now - pingWindowStart_ >= kPingWindow)
-                    {
-                        pingWindowStart_ = now;
-                        pingCountInWindow_ = 0;
-                    }
-                    if (++pingCountInWindow_ > kMaxPingsPerWindow)
-                    {
-                        LOG_ERROR << "WebSocket ping rate limit exceeded; "
-                                     "closing connection";
-                        buffer->retrieveAll();
-                        forceClose();
-                        return;
-                    }
-                    send(message, WebSocketMessageType::Pong);
-                }
-                else if (type == WebSocketMessageType::Pong)
-                {
-                    awaitingPongSince_.reset();
-                }
-                else if (type == WebSocketMessageType::Close)
-                {
-                    closeReceived_ = true;
-                    if (connPtr->connected())
-                    {
-                        send(message, WebSocketMessageType::Close);
-                    }
-                    connPtr->shutdown();
-                }
-                else if (type == WebSocketMessageType::Unknown)
-                {
-                    return;
-                }
-                messageCallback_(std::move(message), self, type);
-                if (type == WebSocketMessageType::Close)
-                {
-                    buffer->retrieveAll();
-                    return;
-                }
-            }
-            else
-            {
-                return;
-            }
-        }
-        else
-        {
-            connPtr->shutdown();
-            return;
-        }
-    }
-    return;
+    if (!session_)
+        createSession();
+    session_->onNewMessage(buffer);
 }
 
 void WebSocketConnectionImpl::disablePingInLoop()

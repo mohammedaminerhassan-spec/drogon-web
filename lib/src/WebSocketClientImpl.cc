@@ -1,7 +1,7 @@
 #include "WebSocketClientImpl.h"
 #include "HttpResponseImpl.h"
 #include "HttpRequestImpl.h"
-#include "HttpResponseParser.h"
+#include <ultrantor/http/HttpParser.h>
 #include "HttpUtils.h"
 #include "WebSocketConnectionImpl.h"
 #include "HttpAppFrameworkImpl.h"
@@ -16,6 +16,17 @@
 
 using namespace drogon;
 using namespace ultrantor;
+
+namespace
+{
+// WS client handshake state: ultrantor's HTTP/1.1 wire parser plus the view
+// of the 101 response it produced.
+struct WsHandshakeState
+{
+    ultrantor::http::HttpResponseParser parser;
+    ultrantor::http::HttpResponseView view;
+};
+}  // namespace
 
 WebSocketClientImpl::~WebSocketClientImpl()
 {
@@ -88,12 +99,17 @@ void WebSocketClientImpl::createTcpClient()
             {
                 connPtr->setHighWaterMarkCallback(
                     [](const TcpConnectionPtr &, size_t) {}, 1024 * 1024);
-                auto parser = std::make_shared<HttpResponseParser>(connPtr);
-                parser->setForHeadMethod();
-                parser->setMaxHeaderSize(64 * 1024);
-                parser->setMaxBodySize(
-                    HttpAppFrameworkImpl::instance().getClientMaxBodySize());
-                connPtr->setContext(std::move(parser));
+                // The handshake is parsed by ultrantor's HTTP/1.1 wire
+                // parser; WebSocketSession validates the 101 response.
+                auto handshake = std::make_shared<WsHandshakeState>();
+                ultrantor::http::HttpParserLimits limits;
+                limits.maxHeaderBytes = 64 * 1024;
+                const auto maxBody =
+                    HttpAppFrameworkImpl::instance().getClientMaxBodySize();
+                if (maxBody > 0)
+                    limits.maxBodyBytes = maxBody;
+                handshake->parser.setLimits(limits);
+                connPtr->setContext(std::move(handshake));
                 LOG_TRACE << "Connection established!";
                 thisPtr->sendReq(connPtr);
             }
@@ -259,8 +275,54 @@ void WebSocketClientImpl::onRecvMessage(
         onRecvWsMessage(connPtr, msgBuffer);
         return;
     }
-    auto responseParser = connPtr->getContext<HttpResponseParser>();
-    if (!responseParser->parseResponse(msgBuffer))
+    auto handshake = connPtr->getContext<WsHandshakeState>();
+    if (!handshake)
+    {
+        requestCallback_(ReqResult::BadResponse, nullptr, shared_from_this());
+        connPtr->shutdown();
+        websockConnPtr_.reset();
+        tcpClientPtr_.reset();
+        return;
+    }
+    std::size_t consumed = 0;
+    const auto parseStatus =
+        handshake->parser.parse(*msgBuffer, handshake->view, consumed);
+    if (parseStatus == ultrantor::http::ParseStatus::kError)
+    {
+        requestCallback_(ReqResult::BadResponse, nullptr, shared_from_this());
+        connPtr->shutdown();
+        websockConnPtr_.reset();
+        tcpClientPtr_.reset();
+        return;
+    }
+    if (parseStatus != ultrantor::http::ParseStatus::kComplete)
+        return;
+
+    auto &view = handshake->view;
+    auto resp = std::make_shared<HttpResponseImpl>(
+        static_cast<HttpStatusCode>(view.statusCode), CT_NONE);
+    if (view.version == "HTTP/1.0")
+        resp->setVersion(Version::kHttp10);
+    resp->setBody(std::string(view.body));
+    for (std::size_t i = 0; i < view.inlineHeaderCount; ++i)
+    {
+        resp->addHeader(std::string(view.inlineHeaders[i].name),
+                        std::string(view.inlineHeaders[i].value));
+    }
+    for (const auto &header : view.extraHeaders)
+    {
+        resp->addHeader(std::string(header.name), std::string(header.value));
+    }
+    msgBuffer->retrieve(consumed);
+    handshake->parser.reset();
+    handshake->view.reset();
+
+    const auto acceptStr = resp->getHeaderBy("sec-websocket-accept");
+    if (resp->statusCode() != k101SwitchingProtocols ||
+        !drogon::utils::ci_equals(resp->getHeaderBy("upgrade"), "websocket") ||
+        !containsHttpToken(resp->getHeaderBy("connection"), "upgrade") ||
+        !ultrantor::ws::WebSocketSession::validateServerHandshake(acceptStr,
+                                                                   wsKey_))
     {
         requestCallback_(ReqResult::BadResponse, nullptr, shared_from_this());
         connPtr->shutdown();
@@ -269,70 +331,7 @@ void WebSocketClientImpl::onRecvMessage(
         return;
     }
 
-    if (responseParser->gotAll())
     {
-        auto resp = responseParser->responseImpl();
-        responseParser->reset();
-        auto acceptStr = resp->getHeaderBy("sec-websocket-accept");
-
-        if (resp->statusCode() != k101SwitchingProtocols ||
-            !drogon::utils::ci_equals(resp->getHeaderBy("upgrade"),
-                                      "websocket") ||
-            !containsHttpToken(resp->getHeaderBy("connection"), "upgrade") ||
-            acceptStr != wsAccept_)
-        {
-            requestCallback_(ReqResult::BadResponse,
-                             nullptr,
-                             shared_from_this());
-            connPtr->shutdown();
-            websockConnPtr_.reset();
-            tcpClientPtr_.reset();
-            return;
-        }
-
-        auto &type = resp->getHeaderBy("content-type");
-        if (type.find("application/json") != std::string::npos)
-        {
-            resp->parseJson();
-        }
-        auto &coding = resp->getHeaderBy("content-encoding");
-        const auto decodeCap =
-            HttpAppFrameworkImpl::instance().getClientMaxBodySize();
-        bool decodedOk = true;
-        if (drogon::utils::ci_equals(coding, "gzip"))
-        {
-            decodedOk =
-                decodeCap > 0 ? resp->gunzipLimited(decodeCap)
-                              : (resp->gunzip(), true);
-        }
-#ifdef USE_BROTLI
-        else if (drogon::utils::ci_equals(coding, "br"))
-        {
-            decodedOk = decodeCap > 0
-                            ? resp->brDecompressLimited(decodeCap)
-                            : (resp->brDecompress(), true);
-        }
-#endif
-#ifdef USE_ZSTD
-        else if (drogon::utils::ci_equals(coding, "zstd"))
-        {
-            decodedOk = decodeCap > 0
-                            ? resp->zstdDecompressLimited(decodeCap)
-                            : (resp->zstdDecompress(), true);
-        }
-#endif
-        if (!decodedOk)
-        {
-            LOG_ERROR << "WebSocket handshake response decompression "
-                         "failed or exceeded size cap";
-            requestCallback_(ReqResult::BadResponse,
-                             nullptr,
-                             shared_from_this());
-            connPtr->shutdown();
-            websockConnPtr_.reset();
-            tcpClientPtr_.reset();
-            return;
-        }
         upgraded_ = true;
         reconnectAttempt_.store(0, std::memory_order_relaxed);
         websockConnPtr_ =
@@ -359,10 +358,6 @@ void WebSocketClientImpl::onRecvMessage(
         {
             onRecvWsMessage(connPtr, msgBuffer);
         }
-    }
-    else
-    {
-        return;
     }
 }
 

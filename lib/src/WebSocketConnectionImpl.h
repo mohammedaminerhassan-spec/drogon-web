@@ -1,58 +1,28 @@
 #pragma once
 
+// WebSocket binding: the RFC 6455 wire engine is ultrantor::ws
+// (WebSocketCodec + WebSocketSession). This class only maps drogon's
+// callbacks, keeps the ping schedule and owns permessage-deflate (zlib),
+// which the engine deliberately leaves to the binding.
+
 #include "impl_forwards.h"
-#include <drogon/WebSocketConnection.h>
 #include <drogon/JsonValue.h>
+#include <drogon/WebSocketConnection.h>
+#include <ultrantor/net/TcpConnection.h>
+#include <ultrantor/utils/NonCopyable.h>
+#include <ultrantor/websocket/WebSocketSession.h>
 #include <zlib.h>
 #include <chrono>
 #include <cstddef>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string_view>
-#include <ultrantor/utils/NonCopyable.h>
-#include <ultrantor/net/TcpConnection.h>
 
 namespace drogon
 {
 class WebSocketConnectionImpl;
 using WebSocketConnectionImplPtr = std::shared_ptr<WebSocketConnectionImpl>;
-
-class WebSocketMessageParser
-{
-  public:
-    WebSocketMessageParser() = default;
-    ~WebSocketMessageParser();
-    bool parse(ultrantor::MsgBuffer *buffer, bool isServer = true);
-    void setPermessageDeflateEnabled(bool enabled)
-    {
-        permessageDeflate_ = enabled;
-    }
-
-    bool gotAll(std::string &message, WebSocketMessageType &type)
-    {
-        assert(message.empty());
-        if (!gotAll_)
-            return false;
-        message.swap(completedMessage_);
-        type = completedType_;
-        return true;
-    }
-
-  private:
-    bool decompressMessage(size_t maxOutput);
-
-    std::string message_;
-    std::string compressedScratch_;
-    z_stream inflateStream_{};
-    bool inflateStreamReady_{false};
-    WebSocketMessageType type_{WebSocketMessageType::Unknown};
-    bool fragmented_{false};
-    std::string completedMessage_;
-    WebSocketMessageType completedType_{WebSocketMessageType::Unknown};
-    bool gotAll_{false};
-    bool permessageDeflate_{false};
-    bool compressedMessage_{false};
-};
 
 class WebSocketConnectionImpl final
     : public WebSocketConnection,
@@ -100,7 +70,12 @@ class WebSocketConnectionImpl final
     void setPermessageDeflateEnabled(bool enabled)
     {
         permessageDeflate_ = enabled;
-        parser_.setPermessageDeflateEnabled(enabled);
+        if (session_)
+        {
+            // The engine decides RSV1 acceptance at construction; recreate
+            // the session before any traffic has been exchanged.
+            createSession();
+        }
     }
 
     void setCloseCallback(
@@ -116,32 +91,37 @@ class WebSocketConnectionImpl final
     {
         if (pingTimerId_ != ultrantor::InvalidTimerId)
             tcpConnectionPtr_->getLoop()->invalidateTimer(pingTimerId_);
-        closeCallback_(shared_from_this());
+        if (session_)
+        {
+            session_->onTransportClosed();
+        }
     }
 
   private:
+    void createSession();
+    void onWsMessage(std::string &&message, ultrantor::ws::Opcode type);
+    void onWsControl(ultrantor::ws::Opcode type, const std::string &payload);
+    bool decompressInbound(std::string &payload);
+
     ultrantor::TcpConnectionPtr tcpConnectionPtr_;
     ultrantor::InetAddress localAddr_;
     ultrantor::InetAddress peerAddr_;
     bool isServer_{true};
     bool closeReceived_{false};
-    WebSocketMessageParser parser_;
+    ultrantor::ws::WebSocketSession::SessionPtr session_;
     ultrantor::TimerId pingTimerId_{ultrantor::InvalidTimerId};
-    static constexpr size_t kMaxPingsPerWindow = 10;
-    static constexpr std::chrono::seconds kPingWindow{1};
-    size_t pingCountInWindow_{0};
-    std::chrono::steady_clock::time_point pingWindowStart_{};
     std::optional<std::chrono::steady_clock::time_point> awaitingPongSince_;
-    std::mutex maskMutex_;
-    std::vector<uint32_t> masks_;
     static constexpr size_t kMinCompressSize = 64;
     bool permessageDeflate_{false};
     std::mutex deflateMutex_;
     std::string deflateScratch_;
     z_stream deflateStream_{};
     bool deflateStreamReady_{false};
-    std::recursive_mutex maskedScratchMutex_;
-    std::string maskedScratch_;
+    // Inbound permessage-deflate (RSV1 payloads from the engine).
+    std::mutex inflateMutex_;
+    std::string compressedScratch_;
+    z_stream inflateStream_{};
+    bool inflateStreamReady_{false};
 
     std::function<void(std::string &&,
                        const WebSocketConnectionImplPtr &,
@@ -152,7 +132,6 @@ class WebSocketConnectionImpl final
     std::function<void(const WebSocketConnectionImplPtr &)> closeCallback_ =
         [](const WebSocketConnectionImplPtr &) {};
     bool compressMessage(const char *data, size_t len, std::string &out);
-    void sendWsData(const char *msg, uint64_t len, unsigned char opcode);
     void disablePingInLoop();
     void setPingMessageInLoop(std::string &&message,
                               const std::chrono::duration<double> &interval);

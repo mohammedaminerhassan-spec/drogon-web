@@ -23,7 +23,6 @@ struct CallbackParamPack;
 namespace drogon
 {
 struct ControllerBinderBase;
-class Http2Session;
 
 // Per-connection drogon binding state, kept outside the wire connection
 // context (which ultrantor owns).

@@ -26,7 +26,6 @@ namespace drogon
 {
 class DROGON_EXPORT HttpResponseImpl : public HttpResponse
 {
-    friend class HttpResponseParser;
 
   public:
     HttpResponseImpl() : creationDate_(ultrantor::Date::now())
