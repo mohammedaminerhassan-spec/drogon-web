@@ -1,0 +1,161 @@
+name: TechEmpower Benchmarks (drogon-ultrantor)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'ultrantor/**'
+      - 'lib/**'
+      - 'orm_lib/**'
+      - 'benchmarks/**'
+      - 'CMakeLists.txt'
+      - '.github/workflows/techempower-bench.yml'
+
+jobs:
+  techempower:
+    name: TechEmpower Suite (wrk + ultrantor)
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.event.head_commit.message, '[techempower]') ||
+      startsWith(github.event.head_commit.message, '[full-benchmark]')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build & benchmark dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build clang lld libc++-dev libc++abi-dev \
+            libsqlite3-dev libssl-dev zlib1g-dev libc-ares-dev uuid-dev \
+            libargon2-dev libnghttp2-dev libbrotli-dev libzstd-dev \
+            libprotobuf-dev libgrpc++-dev \
+            wrk curl
+
+      - name: Configure and Build tfb_server + drogon_bench (Clang + LLVM lld + ThinLTO)
+        run: |
+          set -o pipefail
+          configure_build() {
+            local extra_cxx="$1"
+            rm -rf build
+            cmake -S . -B build -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_C_COMPILER=clang \
+              -DCMAKE_CXX_COMPILER=clang++ \
+              -DCMAKE_CXX_STANDARD=20 \
+              -DCMAKE_CXX_FLAGS="${extra_cxx}" \
+              -DCMAKE_CXX_FLAGS_RELEASE="-O3 -march=native -flto=thin -DNDEBUG" \
+              -DCMAKE_EXE_LINKER_FLAGS_RELEASE="-fuse-ld=lld -flto=thin" \
+              -DCMAKE_SHARED_LINKER_FLAGS_RELEASE="-fuse-ld=lld -flto=thin" \
+              -DBUILD_SHARED_LIBS=OFF \
+              -DBUILD_POSTGRESQL=OFF \
+              -DBUILD_MYSQL=OFF \
+              -DBUILD_REDIS=OFF \
+              -DDROGON_BUILD_GRPC=OFF \
+              -DDROGON_BUILD_BENCHMARKS=ON \
+              -DDROGON_BUILD_EXAMPLES=OFF \
+              -DBUILD_CTL=OFF 2>&1 | tee configure.log
+          }
+
+          if configure_build "-stdlib=libc++" && \
+             cmake --build build --parallel --target tfb_server drogon_bench 2>&1 | tee build.log; then
+            echo "Built with Clang + LLVM libc++ + lld + ThinLTO"
+          else
+            echo "libc++ build failed; retrying with Clang + lld + ThinLTO"
+            configure_build ""
+            cmake --build build --parallel --target tfb_server drogon_bench 2>&1 | tee build.log
+          fi
+
+      - name: Run TechEmpower 7-test suite (tfb_server + wrk)
+        run: |
+          set -euo pipefail
+          CORES=$(nproc)
+          ./build/benchmarks/tfb_server --port=8080 --threads="${CORES}" > tfb_server.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill "${SERVER_PID}" 2>/dev/null || true' EXIT
+
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8080/plaintext >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.25
+          done
+
+          run_wrk() {
+            local name="$1"
+            local path="$2"
+            local conns="$3"
+            local extra="${4:-}"
+            echo "=== ${name} (${path}) ==="
+            local out
+            if [ -n "${extra}" ]; then
+              out=$(wrk -t"${CORES}" -c"${conns}" -d10s -s "${extra}" "http://127.0.0.1:8080${path}" -- 16)
+            else
+              out=$(wrk -t"${CORES}" -c"${conns}" -d10s --latency "http://127.0.0.1:8080${path}")
+            fi
+            echo "${out}"
+            local rps lat_avg xfer
+            rps=$(echo "${out}" | awk '/Requests\/sec:/ {print $2}')
+            lat_avg=$(echo "${out}" | awk '/Latency[[:space:]]/ {print $2; exit}')
+            xfer=$(echo "${out}" | awk '/Transfer\/sec:/ {print $2}')
+            echo "| ${name} | \`${path}\` | ${rps:-n/a} | ${lat_avg:-n/a} | ${xfer:-n/a} |" >> tfb_summary.md
+          }
+
+          {
+            echo "## TechEmpower Suite — \`drogon-ultrantor\` (${CORES} vCPUs, loopback)"
+            echo ""
+            echo "| Test | Endpoint | Req/sec | Avg Latency | Transfer/sec |"
+            echo "|---|---|---|---|---|"
+          } > tfb_summary.md
+
+          run_wrk "1. Plaintext (pipelined x16)" "/plaintext" 256 "benchmarks/techempower/pipeline.lua"
+          run_wrk "2. JSON Serialization" "/json" 256
+          run_wrk "3. Single Query (DB)" "/db" 128
+          run_wrk "4. Multiple Queries (20)" "/queries?queries=20" 128
+          run_wrk "5. Fortunes" "/fortunes" 128
+          run_wrk "6. Data Updates (20)" "/updates?queries=20" 64
+          run_wrk "7. Cached Worlds (20)" "/cached-worlds?count=20" 256
+
+          if [ -r "/proc/${SERVER_PID}/status" ]; then
+            RSS=$(awk '/VmRSS:/ {print $2 " " $3}' "/proc/${SERVER_PID}/status")
+            HWM=$(awk '/VmHWM:/ {print $2 " " $3}' "/proc/${SERVER_PID}/status")
+            echo "" >> tfb_summary.md
+            echo "**Server Memory:** VmRSS=${RSS}, VmHWM=${HWM}" >> tfb_summary.md
+          fi
+
+          cat tfb_summary.md >> "${GITHUB_STEP_SUMMARY}"
+          kill "${SERVER_PID}"
+          wait "${SERVER_PID}" 2>/dev/null || true
+
+      - name: Run ultrantor_server vs ultrantor_client loopback check
+        run: |
+          set -euo pipefail
+          CORES=$(nproc)
+          ./build/benchmarks/drogon_bench ultrantor_server --port=18081 --threads="${CORES}" > u_server.log 2>&1 &
+          UPID=$!
+          trap 'kill "${UPID}" 2>/dev/null || true' EXIT
+          sleep 1
+          ./build/benchmarks/drogon_bench ultrantor_client \
+            --host=127.0.0.1 --port=18081 --path=/json \
+            --requests=200000 --concurrency=200 --loops="${CORES}"
+
+      - name: Show logs on failure
+        if: failure()
+        run: |
+          echo "===== tfb_server.log ====="
+          cat tfb_server.log 2>/dev/null || echo "(no server log)"
+          echo "===== u_server.log ====="
+          cat u_server.log 2>/dev/null || echo "(no ultrantor server log)"
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: techempower-build-logs
+          path: |
+            configure.log
+            build.log
+            tfb_server.log
+            u_server.log
