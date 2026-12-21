@@ -1,0 +1,14 @@
+build/
+bench/build/
+cmake-build-*/
+*.o
+*.a
+*.so
+*.dll
+*.exe
+.vs/
+.vscode/
+.idea/
+__pycache__/
+.agent-logs/
+.opencode/
