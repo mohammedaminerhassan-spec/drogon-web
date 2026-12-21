@@ -30,8 +30,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  drogon-vs-actix:
-    name: Drogon vs Actix Web
+  frameworks:
+    name: Drogon vs Actix vs ntex vs Proa vs cinatra
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -56,17 +56,26 @@ jobs:
             sudo cp /tmp/wrk/wrk /usr/local/bin/
           }
 
-      - name: Build Drogon benchmark server
+      - name: Fetch cinatra
+        run: |
+          git clone --depth 1 --recurse-submodules --shallow-submodules \
+            https://github.com/qicosmos/cinatra cinatra
+
+      - name: Build Drogon and cinatra benchmark servers
         run: |
           cmake -S . -B build -G Ninja \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_CTL=OFF \
-            -DDROGON_BUILD_BENCHMARKS=ON
-          cmake --build build --target drogon_bench_server -j"$(nproc)"
+            -DDROGON_BUILD_BENCHMARKS=ON \
+            -DDROGON_CINATRA_DIR="$PWD/cinatra"
+          cmake --build build --target drogon_bench_server cinatra_bench_server -j"$(nproc)"
 
-      - name: Build Actix benchmark server
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Rust benchmark servers (Actix, ntex, Proa)
         run: cargo build --release --manifest-path actix-server/Cargo.toml
 
       - name: Run benchmark

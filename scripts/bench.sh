@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Fair Drogon vs Actix Web benchmark.
-# Both servers are measured on the same machine, one at a time, against the
-# same wrk load and the same endpoints. RAM/CPU are sampled from /proc while
-# the load runs.
+# Fair multi-framework HTTP benchmark (Drogon, Actix Web, ntex, Proa, cinatra).
+# Every server is measured on the same machine, one at a time, against the same
+# wrk load and the same endpoints. RAM/CPU are sampled from /proc while the
+# load runs.
 set -euo pipefail
 
 HOST=${HOST:-127.0.0.1}
@@ -11,9 +11,15 @@ DURATION=${DURATION:-20s}
 WARMUP=${WARMUP:-5s}
 CONNECTIONS=${CONNECTIONS:-100}
 THREADS=${THREADS:-2}
-DROGON_BIN=${DROGON_BIN:-build/drogon_bench_server}
-ACTIX_BIN=${ACTIX_BIN:-actix-server/target/release/actix-bench-server}
 RESULTS=${RESULTS:-results}
+
+SERVERS=(
+    "drogon:${DROGON_BIN:-build/drogon_bench_server}"
+    "actix:${ACTIX_BIN:-actix-server/target/release/actix-bench-server}"
+    "ntex:${NTEX_BIN:-actix-server/target/release/ntex-bench-server}"
+    "proa:${PROA_BIN:-actix-server/target/release/proa-bench-server}"
+    "cinatra:${CINATRA_BIN:-build/cinatra_bench_server}"
+)
 
 ENDPOINTS=("/hello" "/json" "/echo?q=benchmark_parameter")
 
@@ -73,14 +79,22 @@ stop_server() {
 }
 
 declare -A RPS AVG P99 RSS CPU
+MEASURED=""
 
 idx=0
 for ep in "${ENDPOINTS[@]}"; do
     idx=$((idx + 1))
-    for pair in "drogon:$DROGON_BIN" "actix:$ACTIX_BIN"; do
+    for pair in "${SERVERS[@]}"; do
         name=${pair%%:*}
         bin=${pair#*:}
+        if [[ ! -x "$bin" ]]; then
+            echo "skip $name ($bin not built)" >&2
+            continue
+        fi
         key="$name-$idx"
+        if [[ "$idx" -eq 1 ]]; then
+            MEASURED="$MEASURED $name"
+        fi
 
         start_server "$name" "$bin"
         wrk -t"$THREADS" -c"$CONNECTIONS" -d"$WARMUP" "http://$HOST:$PORT$ep" >/dev/null 2>&1 || true
@@ -98,7 +112,7 @@ done
 
 summary="$RESULTS/summary.md"
 {
-    echo "## Drogon vs Actix Web"
+    echo "## HTTP framework benchmark"
     echo
     echo "Machine: \`$(uname -srm)\`, $(nproc) vCPU"
     echo
@@ -109,7 +123,7 @@ summary="$RESULTS/summary.md"
     idx=0
     for ep in "${ENDPOINTS[@]}"; do
         idx=$((idx + 1))
-        for name in drogon actix; do
+        for name in $MEASURED; do
             key="$name-$idx"
             rss_mb=$(( ${RSS[$key]:-0} / 1024 ))
             printf "| \`%s\` | %s | %s | %s | %s | %s MB | %s%% |\n" \

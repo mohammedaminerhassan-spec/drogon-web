@@ -2534,6 +2534,30 @@ foreach(_phase_ub_test_source IN LISTS _phase_ub_test_sources)
 endforeach()
 
 if(DROGON_BUILD_BENCHMARKS AND
+   DROGON_CINATRA_DIR AND
+   EXISTS ${DROGON_CINATRA_DIR}/include/cinatra.hpp)
+    # Optional cinatra comparison server; point DROGON_CINATRA_DIR at a
+    # cinatra checkout (with its iguana submodule).
+    add_executable(cinatra_bench_server benchmarks/cinatra_server.cc)
+    target_compile_features(cinatra_bench_server PRIVATE cxx_std_20)
+    target_compile_definitions(cinatra_bench_server PRIVATE
+        ASIO_STANDALONE ASYNC_SIMPLE_HAS_NOT_AIO)
+    target_include_directories(cinatra_bench_server PRIVATE
+        ${DROGON_CINATRA_DIR}/include
+        ${DROGON_CINATRA_DIR}/include/cinatra
+        ${DROGON_CINATRA_DIR}/iguana)
+    find_package(Threads REQUIRED)
+    find_package(OpenSSL REQUIRED)
+    find_package(ZLIB REQUIRED)
+    target_link_libraries(cinatra_bench_server PRIVATE
+        Threads::Threads OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        # cinatra's own workaround for GCC's coroutine SLP codegen.
+        target_compile_options(cinatra_bench_server PRIVATE -fno-tree-slp-vectorize)
+    endif()
+endif()
+
+if(DROGON_BUILD_BENCHMARKS AND
    EXISTS ${PROJECT_SOURCE_DIR}/benchmarks/bench_server.cc)
     add_executable(drogon_bench_server benchmarks/bench_server.cc)
     target_link_libraries(drogon_bench_server PRIVATE ${PROJECT_NAME})
