@@ -644,6 +644,7 @@ std::shared_ptr<HttpServer::ConnContext> HttpServer::acquireConnContext(
         ctx->routeMatch.paramCount = 0;
         ctx->outBuf.retrieveAll();
         ctx->pending.clear();
+        ctx->slotPool.clear();
         ctx->upgraded = false;
         ctx->http2Session.reset();
         ctx->http2Decided = false;
@@ -667,6 +668,7 @@ void HttpServer::releaseConnContext(std::shared_ptr<ConnContext> &&ctx)
     ctx->routeMatch.paramCount = 0;
     ctx->outBuf.retrieveAll();
     ctx->pending.clear();
+    ctx->slotPool.clear();
     ctx->http2Session.reset();
     ctx->http2Decided = false;
     ctx->upgraded = false;
@@ -682,6 +684,17 @@ void HttpServer::flushAsyncResponses(const TcpConnectionPtr &conn,
 {
     // Loop thread only. Responses leave strictly in request order: a slot
     // blocks everything behind it until its handler completes it.
+    auto recycleSlot = [&ctx](const std::shared_ptr<AsyncSlot> &slot) {
+        slot->buf.retrieveAll();
+        slot->done = false;
+        slot->closeAfter = false;
+        slot->upgraded = false;
+        slot->hasSendfile = false;
+        slot->sendfilePath.clear();
+        slot->sendfileRange = {0, 0};
+        if (ctx->slotPool.size() < 64)
+            ctx->slotPool.push_back(slot);
+    };
     while (!ctx->pending.empty())
     {
         auto slot = ctx->pending.front();
@@ -703,14 +716,17 @@ void HttpServer::flushAsyncResponses(const TcpConnectionPtr &conn,
             // The byte stream now belongs to the upgrade protocol.
             ctx->upgraded = true;
             ctx->pending.clear();
+            recycleSlot(slot);
             break;
         }
         if (slot->closeAfter)
         {
             ctx->pending.clear();
+            recycleSlot(slot);
             conn->shutdown();
             break;
         }
+        recycleSlot(slot);
     }
 }
 
@@ -833,7 +849,16 @@ void HttpServer::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf)
             // the body is copied into the slot buffer while it is alive;
             // the completion hook hops back to this loop to flush the
             // slots in request order.
-            auto slot = std::make_shared<AsyncSlot>();
+            std::shared_ptr<AsyncSlot> slot;
+            if (!ctx->slotPool.empty())
+            {
+                slot = std::move(ctx->slotPool.back());
+                ctx->slotPool.pop_back();
+            }
+            else
+            {
+                slot = std::make_shared<AsyncSlot>();
+            }
             slot->closeAfter = !req.keepAlive;
             ctx->pending.push_back(slot);
             auto awriter = std::make_shared<HttpResponseWriter>(

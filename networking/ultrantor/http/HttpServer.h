@@ -368,6 +368,8 @@ class ULTRANTOR_EXPORT HttpServer : NonCopyable
         MsgBuffer outBuf;
         // Async responses waiting to be written, in request order.
         std::deque<std::shared_ptr<AsyncSlot>> pending;
+        // Recycled slots (buffers keep their capacity across requests).
+        std::vector<std::shared_ptr<AsyncSlot>> slotPool;
         // Set once an upgraded response flushed: further bytes go to the
         // upgrade callback instead of the HTTP parser.
         bool upgraded{false};

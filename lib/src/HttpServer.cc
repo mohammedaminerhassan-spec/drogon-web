@@ -479,21 +479,38 @@ void HttpServer::onUltrantorRequest(
         req->setPath("*");
     }
     req->setQuery(std::string(view.query));
-    auto addHeader = [&req](std::string_view name, std::string_view value) {
-        std::string line;
-        line.reserve(name.size() + value.size() + 2);
-        line.append(name);
-        line.append(": ");
-        line.append(value);
-        req->addHeader(line);
+    auto feedHeader = [&req](std::string_view name, std::string_view value) {
+        // Headers with parsing side effects in HttpRequestImpl (keep-alive,
+        // content length/type, cookies, expect, host validation) go through
+        // the combined-line path; everything else is stored as a view in
+        // the request arena without allocating a line or re-parsing it.
+        if (ultrantor::http::iequalsAscii(name, "connection") ||
+            ultrantor::http::iequalsAscii(name, "content-length") ||
+            ultrantor::http::iequalsAscii(name, "content-type") ||
+            ultrantor::http::iequalsAscii(name, "transfer-encoding") ||
+            ultrantor::http::iequalsAscii(name, "expect") ||
+            ultrantor::http::iequalsAscii(name, "cookie") ||
+            ultrantor::http::iequalsAscii(name, "host"))
+        {
+            std::string line;
+            line.reserve(name.size() + value.size() + 2);
+            line.append(name);
+            line.append(": ");
+            line.append(value);
+            req->addHeader(line);
+        }
+        else
+        {
+            req->addHeaderView(name, value);
+        }
     };
     for (std::size_t i = 0; i < view.inlineHeaderCount; ++i)
     {
-        addHeader(view.inlineHeaders[i].name, view.inlineHeaders[i].value);
+        feedHeader(view.inlineHeaders[i].name, view.inlineHeaders[i].value);
     }
     for (const auto &header : view.extraHeaders)
     {
-        addHeader(header.name, header.value);
+        feedHeader(header.name, header.value);
     }
     req->setBody(std::string(view.body));
     req->setPeerAddr(conn->peerAddr());
