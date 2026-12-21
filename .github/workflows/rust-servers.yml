@@ -1,0 +1,34 @@
+name: rust-servers
+
+# Rust-only build of the benchmark servers (Actix, ntex, Proa) so Rust
+# changes can be validated without recompiling the C++ framework.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/rust-servers.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-servers-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Rust benchmark servers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout actix-server
+        uses: actions/checkout@v4
+        with:
+          repository: mohammedaminerhassan-spec/actix-server
+          ref: 0356d6c
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build (Actix, ntex, Proa)
+        run: cargo build --release
