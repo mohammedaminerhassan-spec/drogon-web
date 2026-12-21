@@ -25,7 +25,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: mohammedaminerhassan-spec/actix-server
-          ref: 0356d6c
+          ref: 0356d6c3a4bc903ffbe0cba2b013002e8ce1eabc
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
