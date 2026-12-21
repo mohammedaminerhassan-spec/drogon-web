@@ -107,6 +107,7 @@ for ep in "${ENDPOINTS[@]}"; do
         P99[$key]=$(awk '$1 == "99%" {print $2}' "$RESULTS/$name-wrk-$idx.txt")
         RSS[$key]=$(awk -F, 'NR > 1 && $1 + 0 > m {m = $1 + 0} END {print m + 0}' "$RESULTS/$name-resources.csv")
         CPU[$key]=$(awk -F, 'NR > 1 {s += $2; n++} END {printf "%.0f", n ? s / n : 0}' "$RESULTS/$name-resources.csv")
+        echo "$name $ep: ${RPS[$key]} req/s, p99 ${P99[$key]}"
     done
 done
 
