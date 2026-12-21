@@ -72,8 +72,11 @@ class ULTRANTOR_EXPORT Http3Server : public NonCopyable
 
     const InetAddress &address() const;
 
-  private:
+    // Defined in Http3Server.cc; declared here (still incomplete for
+    // consumers) so the connection structs in the .cc can name it.
     struct Impl;
+
+  private:
     std::shared_ptr<Impl> impl_;
 };
 
