@@ -54,6 +54,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential clang lld cmake ninja-build zlib1g-dev libssl-dev \
             libargon2-dev uuid-dev libprotobuf-dev libhiredis-dev libnghttp2-dev \
+            libngtcp2-dev libnghttp3-dev libgnutls28-dev \
             liburing-dev libmimalloc-dev
           sudo apt-get install -y wrk || {
             git clone --depth 1 https://github.com/wg/wrk /tmp/wrk
@@ -78,6 +79,7 @@ jobs:
             -DDROGON_PERF_NATIVE=ON \
             -DDROGON_LTO=ON \
             -DDROGON_USE_IO_URING=ON \
+            -DDROGON_USE_HTTP3=ON \
             -DDROGON_USE_MIMALLOC=ON \
             -DDROGON_BUILD_BENCHMARKS=ON \
             -DDROGON_CINATRA_DIR="$PWD/cinatra"

@@ -472,24 +472,10 @@ if(DROGON_USE_HTTP3)
         if(DROGON_NGTCP2_LIBRARY AND DROGON_NGTCP2_INCLUDE_DIR AND
            DROGON_NGHTTP3_LIBRARY AND DROGON_NGHTTP3_INCLUDE_DIR AND
            DROGON_NGTCP2_CRYPTO_GNUTLS_LIBRARY AND DROGON_GNUTLS_LIBRARY AND
-           DROGON_GNUTLS_INCLUDE_DIR AND
-           EXISTS ${PROJECT_SOURCE_DIR}/lib/src/http3/Http3Server.cc)
+           DROGON_GNUTLS_INCLUDE_DIR)
+            # The HTTP/3 engine lives in ultrantor (block below); drogon
+            # only needs the USE_HTTP3 feature macro.
             target_compile_definitions(${PROJECT_NAME} PUBLIC USE_HTTP3)
-            target_include_directories(${PROJECT_NAME} PRIVATE
-                ${DROGON_NGTCP2_INCLUDE_DIR}
-                ${DROGON_NGHTTP3_INCLUDE_DIR}
-                ${DROGON_GNUTLS_INCLUDE_DIR})
-            target_link_libraries(${PROJECT_NAME} PRIVATE
-                ${DROGON_NGTCP2_LIBRARY}
-                ${DROGON_NGHTTP3_LIBRARY}
-                ${DROGON_NGTCP2_CRYPTO_GNUTLS_LIBRARY}
-                ${DROGON_GNUTLS_LIBRARY})
-            target_sources(${PROJECT_NAME} PRIVATE
-                ${PROJECT_SOURCE_DIR}/lib/src/http3/Http3Server.cc
-                ${PROJECT_SOURCE_DIR}/lib/src/http3/Http3Client.cc)
-            install(FILES ${PROJECT_SOURCE_DIR}/lib/src/http3/Http3Server.h
-                            ${PROJECT_SOURCE_DIR}/lib/src/http3/Http3Client.h
-                    DESTINATION ${INSTALL_INCLUDE_DIR}/drogon/http3 OPTIONAL)
             message(STATUS "HTTP/3 enabled (ngtcp2 + nghttp3 + ngtcp2_crypto_gnutls found)")
         else()
             message(WARNING "DROGON_USE_HTTP3 requested but ngtcp2/nghttp3/ngtcp2_crypto_gnutls were not found; disabling HTTP/3")
@@ -497,19 +483,11 @@ if(DROGON_USE_HTTP3)
         endif()
     endif()
 endif()
-# === Ultrantor wire-engine consolidation: HTTP/2 + HTTP/3 (AG4 handoff) ===
-# End state: ultrantor is the sole networking engine (transport + HTTP/1.1 +
-# WebSocket + HTTP/2 + HTTP/3 wire protocols); drogon keeps only the
-# framework/API bindings. Until AG4 lands the engine sources under
-# ultrantor/ultrantor/http2|http3/, the blocks below stay inert and drogon
-# keeps building its bindings from lib/src/http2|http3 (see the
-# NGHTTP2_FOUND / DROGON_USE_HTTP3 blocks). When AG4's files appear, the
-# engines compile into the ultrantor target automatically (file(GLOB) picks
-# up whatever file split AG4 chooses); AG3/AG4 must then remove the drogon
-# bindings from DROGON_SOURCES and re-point them at the ultrantor engines —
-# until then both sides would define the same engine symbols.
-# TODO(AG4): verify header names below once the engine headers land; the
-# EXISTS globs self-adjust, but the install lists are derived from the globs.
+# === Ultrantor wire-engine consolidation: HTTP/2 + HTTP/3 ===
+# ultrantor is the sole networking engine (transport + HTTP/1.1 + WebSocket
+# + HTTP/2 + HTTP/3 wire protocols); drogon keeps only the framework/API
+# bindings. The engines live under ultrantor/http2 and ultrantor/http3 and
+# compile into the ultrantor target when their dependencies are found.
 if(DROGON_USE_HTTP3 AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux"
    AND EXISTS ${ULTRANTOR_DIR}/ultrantor/http3)
     message(WARNING "Ultrantor HTTP/3 engine requires Linux; skipping it (DROGON_USE_HTTP3 engine discovery above already disabled HTTP/3 when deps are missing)")
