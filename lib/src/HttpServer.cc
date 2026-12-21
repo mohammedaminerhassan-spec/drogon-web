@@ -426,6 +426,42 @@ struct CallbackParamPack
     PendingResponse response_;
 };
 
+namespace
+{
+// Per-loop-thread pool of binding request objects. Recycling is done from
+// the shared_ptr deleter, which runs when the last reference drops; the
+// object is reset() first and only reused on its original loop thread.
+std::vector<HttpRequestImpl *> &requestPool()
+{
+    thread_local std::vector<HttpRequestImpl *> pool;
+    return pool;
+}
+
+void recycleRequest(HttpRequestImpl *req)
+{
+    req->reset();
+    auto &pool = requestPool();
+    if (pool.size() < 32)
+        pool.push_back(req);
+    else
+        delete req;
+}
+
+HttpRequestImplPtr acquirePooledRequest(ultrantor::EventLoop *loop)
+{
+    auto &pool = requestPool();
+    while (!pool.empty())
+    {
+        HttpRequestImpl *raw = pool.back();
+        pool.pop_back();
+        if (raw->getLoop() == loop)
+            return HttpRequestImplPtr(raw, &recycleRequest);
+        delete raw;  // pooled on the wrong loop thread: drop it
+    }
+    return HttpRequestImplPtr(new HttpRequestImpl(loop), &recycleRequest);
+}
+}  // namespace
+
 void HttpServer::onUltrantorRequest(
     const ultrantor::http::HttpRequestView &view,
     std::shared_ptr<ultrantor::http::HttpResponseWriter> writer,
@@ -433,7 +469,7 @@ void HttpServer::onUltrantorRequest(
 {
     if (!conn->connected())
         return;
-    auto req = std::make_shared<HttpRequestImpl>(conn->getLoop());
+    auto req = acquirePooledRequest(conn->getLoop());
     switch (view.method)
     {
         case ultrantor::http::HttpMethod::kGet:

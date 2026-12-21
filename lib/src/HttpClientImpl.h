@@ -8,9 +8,12 @@
 #include <drogon/Cookie.h>
 #include <drogon/HttpClient.h>
 #include <ultrantor/http/HttpClient.h>
+#include <ultrantor/http2/Http2Client.h>
+#include <ultrantor/http3/Http3Client.h>
 #include <ultrantor/net/EventLoop.h>
 #include <ultrantor/net/InetAddress.h>
 #include <ultrantor/net/Resolver.h>
+#include <ultrantor/net/TcpClient.h>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -107,12 +110,12 @@ class HttpClientImpl final : public HttpClient,
     void setHttp2Enabled(bool enabled = true) override;
     bool isHttp2Enabled() const override
     {
-        return false;
+        return http2Enabled_;
     }
     void setHttp3Enabled(bool enabled = true) override;
     bool http3Enabled() const override
     {
-        return false;
+        return http3Enabled_;
     }
     void setFollowRedirects(bool enabled = false, size_t maxHops = 5) override;
     bool followRedirectsEnabled() const override
@@ -145,7 +148,12 @@ class HttpClientImpl final : public HttpClient,
     };
 
     void sendRequestInLoop(PendingRequest pending);
-    void ensureClient();
+    bool ensureResolved();
+    void ensureHttp1Client();
+    void ensureH2Client();
+    void onH2Disconnected();
+    void ensureH3Client();
+    ultrantor::http::HttpClientRequest buildUreq(const PendingRequest &pending);
     void onResponse(PendingRequest pending,
                     ultrantor::http::ClientError err,
                     const ultrantor::http::HttpResponseView *resp);
@@ -163,6 +171,14 @@ class HttpClientImpl final : public HttpClient,
     std::shared_ptr<ultrantor::Resolver> resolver_;
     std::deque<PendingRequest> waitingForResolve_;
     bool resolving_{false};
+    bool http2Enabled_{false};
+    bool http3Enabled_{false};
+    bool h2Unavailable_{false};
+    bool h2Connecting_{false};
+    std::shared_ptr<ultrantor::TcpClient> h2TcpClient_;
+    std::shared_ptr<ultrantor::http2::Http2ClientSession> h2Session_;
+    std::deque<PendingRequest> waitingForH2_;
+    std::shared_ptr<ultrantor::http3::Http3Client> h3Client_;
 
     std::atomic<size_t> bytesSent_{0};
     std::atomic<size_t> bytesReceived_{0};

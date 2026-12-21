@@ -162,42 +162,44 @@ void HttpClientImpl::sendRequest(const HttpRequestPtr &req,
     });
 }
 
-void HttpClientImpl::ensureClient()
+bool HttpClientImpl::ensureResolved()
 {
-    if (client_)
-        return;
-    if (!addrKnown_)
-    {
-        if (resolving_)
-            return;
-        resolving_ = true;
-        if (!resolver_)
-            resolver_ = ultrantor::Resolver::newResolver(loop_);
-        resolver_->resolve(
-            host_,
-            [this, self = shared_from_this()](
-                const std::vector<ultrantor::InetAddress> &addrs) {
-                resolving_ = false;
-                if (!addrs.empty())
-                {
-                    serverAddr_ = addrs.front();
-                    addrKnown_ = true;
-                }
-                auto waiting = std::move(waitingForResolve_);
-                waitingForResolve_.clear();
-                for (auto &pending : waiting)
-                {
-                    if (addrKnown_)
-                        sendRequestInLoop(std::move(pending));
-                    else
-                        onResponse(std::move(pending),
-                                   ultrantor::http::ClientError::kConnectionFailed,
-                                   nullptr);
-                }
-            });
-        return;
-    }
+    if (addrKnown_)
+        return true;
+    if (resolving_)
+        return false;
+    resolving_ = true;
+    if (!resolver_)
+        resolver_ = ultrantor::Resolver::newResolver(loop_);
+    resolver_->resolve(
+        host_,
+        [this, self = shared_from_this()](
+            const std::vector<ultrantor::InetAddress> &addrs) {
+            resolving_ = false;
+            if (!addrs.empty())
+            {
+                serverAddr_ = addrs.front();
+                addrKnown_ = true;
+            }
+            auto waiting = std::move(waitingForResolve_);
+            waitingForResolve_.clear();
+            for (auto &pending : waiting)
+            {
+                if (addrKnown_)
+                    sendRequestInLoop(std::move(pending));
+                else
+                    onResponse(std::move(pending),
+                               ultrantor::http::ClientError::kConnectionFailed,
+                               nullptr);
+            }
+        });
+    return false;
+}
 
+void HttpClientImpl::ensureHttp1Client()
+{
+    if (client_ || !addrKnown_)
+        return;
     ultrantor::TLSPolicyPtr policy;
     if (useSSL_)
     {
@@ -220,25 +222,109 @@ void HttpClientImpl::ensureClient()
     }
 }
 
-void HttpClientImpl::sendRequestInLoop(PendingRequest pending)
+void HttpClientImpl::ensureH2Client()
 {
-    if (!client_)
+    if (h2Session_ || h2TcpClient_ || h2Unavailable_)
+        return;
+    h2Connecting_ = true;
+    auto tcpClient = std::make_shared<ultrantor::TcpClient>(
+        loop_, serverAddr_, "drogonHttpClient");
+    if (useSSL_)
     {
-        ensureClient();
-        if (!client_)
-        {
-            waitingForResolve_.push_back(std::move(pending));
-            return;
-        }
+        auto policy = ultrantor::TLSPolicy::defaultClientPolicy(host_);
+        policy->setValidate(validateCert_);
+        policy->setAlpnProtocols({"h2", "http/1.1"});
+        if (!sslConfCmds_.empty())
+            policy->setConfCmds(sslConfCmds_);
+        if (!certPath_.empty())
+            policy->setCertPath(certPath_).setKeyPath(keyPath_);
+        tcpClient->enableSSL(std::move(policy));
     }
-    if (!pending.req)
+    std::weak_ptr<HttpClientImpl> weakSelf = shared_from_this();
+    tcpClient->setConnectionCallback(
+        [weakSelf](const ultrantor::TcpConnectionPtr &conn) {
+            auto self = weakSelf.lock();
+            if (!self)
+                return;
+            if (!conn->connected())
+            {
+                self->onH2Disconnected();
+                return;
+            }
+            const bool negotiatedH2 =
+                !self->useSSL_ || conn->applicationProtocol() == "h2";
+            if (negotiatedH2)
+            {
+                self->h2Session_ = ultrantor::http2::Http2ClientSession::create(
+                    conn, {}, self->useSSL_);
+                if (!self->h2Session_)
+                    self->h2Unavailable_ = true;
+            }
+            else
+            {
+                self->h2Unavailable_ = true;
+            }
+            self->h2Connecting_ = false;
+            auto waiting = std::move(self->waitingForH2_);
+            self->waitingForH2_.clear();
+            for (auto &pending : waiting)
+                self->sendRequestInLoop(std::move(pending));
+        });
+    tcpClient->setConnectionErrorCallback([weakSelf]() {
+        if (auto self = weakSelf.lock())
+            self->onH2Disconnected();
+    });
+    tcpClient->setMessageCallback(
+        [weakSelf](const ultrantor::TcpConnectionPtr &,
+                   ultrantor::MsgBuffer *msg) {
+            auto self = weakSelf.lock();
+            if (self && self->h2Session_)
+                self->h2Session_->onMessage(msg);
+        });
+    h2TcpClient_ = std::move(tcpClient);
+    h2TcpClient_->connect();
+}
+
+void HttpClientImpl::onH2Disconnected()
+{
+    h2Connecting_ = false;
+    h2TcpClient_.reset();
+    if (h2Session_)
+    {
+        auto session = std::move(h2Session_);
+        h2Session_.reset();
+        session->onDisconnect();
+    }
+    auto waiting = std::move(waitingForH2_);
+    waitingForH2_.clear();
+    for (auto &pending : waiting)
     {
         onResponse(std::move(pending),
-                   ultrantor::http::ClientError::kParseError,
+                   ultrantor::http::ClientError::kDisconnected,
                    nullptr);
-        return;
     }
+}
 
+void HttpClientImpl::ensureH3Client()
+{
+    if (h3Client_)
+        return;
+#ifdef USE_HTTP3
+    h3Client_ = ultrantor::http3::Http3Client::create(loop_,
+                                                      serverAddr_,
+                                                      useSSL_);
+    if (h3Client_)
+    {
+        if (!certPath_.empty())
+            h3Client_->setTlsCredentials(certPath_, keyPath_);
+        h3Client_->connect();
+    }
+#endif
+}
+
+ultrantor::http::HttpClientRequest HttpClientImpl::buildUreq(
+    const PendingRequest &pending)
+{
     ultrantor::http::HttpClientRequest ureq;
     ureq.method = pending.req->methodString();
     std::string path(pending.req->path());
@@ -275,11 +361,86 @@ void HttpClientImpl::sendRequestInLoop(PendingRequest pending)
     ureq.body = std::string(pending.req->body());
     ureq.keepAlive = true;
     ureq.timeoutSeconds = pending.timeout > 0 ? pending.timeout : 60.0;
+    return ureq;
+}
 
-    bytesSent_.fetch_add(ureq.method.size() + ureq.path.size() +
-                             ureq.body.size(),
-                         std::memory_order_relaxed);
+void HttpClientImpl::sendRequestInLoop(PendingRequest pending)
+{
+    if (!pending.req)
+    {
+        onResponse(std::move(pending),
+                   ultrantor::http::ClientError::kParseError,
+                   nullptr);
+        return;
+    }
+    if (!ensureResolved())
+    {
+        waitingForResolve_.push_back(std::move(pending));
+        return;
+    }
 
+    if (http3Enabled_)
+    {
+        ensureH3Client();
+        if (h3Client_)
+        {
+            auto ureq = buildUreq(pending);
+            bytesSent_.fetch_add(ureq.method.size() + ureq.path.size() +
+                                     ureq.body.size(),
+                                 std::memory_order_relaxed);
+            h3Client_->sendRequest(
+                std::move(ureq),
+                [self = shared_from_this(),
+                 pending = std::move(pending)](
+                    ultrantor::http3::ClientError err,
+                    const ultrantor::http::HttpResponseView *resp) mutable {
+                    self->onResponse(
+                        std::move(pending),
+                        static_cast<ultrantor::http::ClientError>(
+                            static_cast<std::uint8_t>(err)),
+                        resp);
+                });
+            return;
+        }
+        // HTTP/3 engine unavailable: fall through to HTTP/1.1.
+    }
+
+    if (http2Enabled_ && !h2Unavailable_)
+    {
+        if (h2Session_)
+        {
+            auto ureq = buildUreq(pending);
+            bytesSent_.fetch_add(ureq.method.size() + ureq.path.size() +
+                                     ureq.body.size(),
+                                 std::memory_order_relaxed);
+            h2Session_->sendRequest(
+                std::move(ureq),
+                [self = shared_from_this(),
+                 pending = std::move(pending)](
+                    ultrantor::http2::ClientError err,
+                    const ultrantor::http::HttpResponseView *resp) mutable {
+                    self->onResponse(
+                        std::move(pending),
+                        static_cast<ultrantor::http::ClientError>(
+                            static_cast<std::uint8_t>(err)),
+                        resp);
+                });
+            return;
+        }
+        ensureH2Client();
+        if (h2Connecting_ || h2TcpClient_)
+        {
+            waitingForH2_.push_back(std::move(pending));
+            return;
+        }
+        // Connection setup failed synchronously: fall through to HTTP/1.1.
+    }
+
+    ensureHttp1Client();
+    auto ureq = buildUreq(pending);
+    bytesSent_.fetch_add(
+        ureq.method.size() + ureq.path.size() + ureq.body.size(),
+        std::memory_order_relaxed);
     client_->sendRequest(
         std::move(ureq),
         [self = shared_from_this(),
@@ -289,6 +450,7 @@ void HttpClientImpl::sendRequestInLoop(PendingRequest pending)
             self->onResponse(std::move(pending), err, resp);
         });
 }
+
 
 void HttpClientImpl::onResponse(PendingRequest pending,
                                 ultrantor::http::ClientError err,
@@ -543,20 +705,14 @@ void HttpClientImpl::setMaxResponseBodySize(size_t maxBytes)
 
 void HttpClientImpl::setHttp2Enabled(bool enabled)
 {
+    http2Enabled_ = enabled;
     if (enabled)
-    {
-        LOG_WARN << "HTTP/2 requested but the ultrantor HTTP client is "
-                    "HTTP/1.1 only";
-    }
+        h2Unavailable_ = false;
 }
 
 void HttpClientImpl::setHttp3Enabled(bool enabled)
 {
-    if (enabled)
-    {
-        LOG_WARN << "HTTP/3 requested but the ultrantor HTTP client is "
-                    "HTTP/1.1 only";
-    }
+    http3Enabled_ = enabled;
 }
 
 void HttpClientImpl::setFollowRedirects(bool enabled, size_t maxHops)
