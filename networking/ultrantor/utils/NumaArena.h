@@ -159,7 +159,9 @@ class NumaArena final : public std::pmr::memory_resource
         const std::size_t requested = bytes == 0 ? 1 : bytes;
         for (;;)
         {
-            const std::size_t offset = offset_.load(std::memory_order_relaxed);
+            // Non-const: compare_exchange_weak updates it with the winning
+            // value on contention.
+            std::size_t offset = offset_.load(std::memory_order_relaxed);
             if (offset > capacity_)
             {
                 throw std::bad_alloc();
