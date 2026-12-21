@@ -247,15 +247,13 @@ void HttpServer::enableSSL(ultrantor::TLSPolicyPtr policy)
 {
     if (policy && HttpAppFrameworkImpl::instance().isHttp2Enabled())
     {
-        // The ultrantor binding serves HTTP/1.1 only; HTTP/2 needs the
-        // ultrantor h2 engine. Advertise http/1.1 so clients do not
-        // negotiate h2 into a 1.1 parser.
-        LOG_WARN << "HTTP/2 requested but the ultrantor HTTP binding is "
-                    "HTTP/1.1 only; advertising http/1.1";
+        // HTTP/2 is served by ultrantor's http2 engine (preface sniffing
+        // in cleartext, ALPN "h2" over TLS). Preference order: h2 first.
         auto protocols = policy->getAlpnProtocols();
         protocols.erase(
             std::remove(protocols.begin(), protocols.end(), "h2"),
             protocols.end());
+        protocols.insert(protocols.begin(), "h2");
         if (std::find(protocols.begin(), protocols.end(), "http/1.1") ==
             protocols.end())
         {

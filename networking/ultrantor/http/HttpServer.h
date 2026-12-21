@@ -371,6 +371,11 @@ class ULTRANTOR_EXPORT HttpServer : NonCopyable
         // Set once an upgraded response flushed: further bytes go to the
         // upgrade callback instead of the HTTP parser.
         bool upgraded{false};
+        // HTTP/2 session for this connection (http2::Http2ServerSession
+        // held type-erased to avoid a header cycle); null until the client
+        // preface (or ALPN "h2") commits the connection to HTTP/2.
+        std::shared_ptr<void> http2Session;
+        bool http2Decided{false};
         // Partial-request deadline bookkeeping (setRequestTimeoutSeconds).
         ultrantor::TimerId timeoutTimer{ultrantor::InvalidTimerId};
         std::uint64_t timeoutGeneration{0};

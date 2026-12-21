@@ -1,5 +1,8 @@
 #include <ultrantor/http/HttpServer.h>
 #include <ultrantor/http/PicoScan.h>
+#ifdef USE_HTTP2
+#include <ultrantor/http2/Http2Server.h>
+#endif
 #include <charconv>
 #include <cstring>
 #include <ctime>
@@ -642,6 +645,8 @@ std::shared_ptr<HttpServer::ConnContext> HttpServer::acquireConnContext(
         ctx->outBuf.retrieveAll();
         ctx->pending.clear();
         ctx->upgraded = false;
+        ctx->http2Session.reset();
+        ctx->http2Decided = false;
         ctx->timeoutTimer = ultrantor::InvalidTimerId;
         ctx->timeoutGeneration = 0;
         return ctx;
@@ -662,6 +667,9 @@ void HttpServer::releaseConnContext(std::shared_ptr<ConnContext> &&ctx)
     ctx->routeMatch.paramCount = 0;
     ctx->outBuf.retrieveAll();
     ctx->pending.clear();
+    ctx->http2Session.reset();
+    ctx->http2Decided = false;
+    ctx->upgraded = false;
     if (ctx->outBuf.capacityBytes() > kOutBufShrinkBytes)
         ctx->outBuf.releaseAll();
     ctx->timeoutTimer = ultrantor::InvalidTimerId;
@@ -723,6 +731,15 @@ void HttpServer::onConnection(const TcpConnectionPtr &conn)
     else
     {
         auto ctx = conn->getContext<ConnContext>();
+#ifdef USE_HTTP2
+        if (ctx && ctx->http2Session)
+        {
+            std::static_pointer_cast<http2::Http2ServerSession>(
+                ctx->http2Session)
+                ->onDisconnect();
+            ctx->http2Session.reset();
+        }
+#endif
         if (ctx && ctx->timeoutTimer != ultrantor::InvalidTimerId)
         {
             ++ctx->timeoutGeneration;
@@ -747,6 +764,46 @@ void HttpServer::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf)
             upgradeCallback_(conn, buf);
         return;
     }
+
+#ifdef USE_HTTP2
+    if (ctx->http2Session)
+    {
+        std::static_pointer_cast<http2::Http2ServerSession>(ctx->http2Session)
+            ->onMessage(buf);
+        return;
+    }
+    if (asyncHandler_ && !ctx->http2Decided && buf->readableBytes() > 0)
+    {
+        const char *data = buf->peek();
+        const std::size_t len = buf->readableBytes();
+        bool isH2 = conn->applicationProtocol() == "h2";
+        if (!isH2)
+        {
+            if (http2::Http2ServerSession::looksLikeHttp2Preface(data, len))
+            {
+                if (len < 24)
+                    return;  // partial preface: wait for the rest
+                isH2 = true;
+            }
+            else
+            {
+                ctx->http2Decided = true;
+            }
+        }
+        if (isH2)
+        {
+            ctx->http2Decided = true;
+            if (auto session = http2::Http2ServerSession::create(
+                    conn, asyncHandler_, limits_))
+            {
+                ctx->http2Session = session;
+                session->onMessage(buf);
+                return;
+            }
+            // No nghttp2 session: fall through to the HTTP/1.1 parser.
+        }
+    }
+#endif
 
     ctx->outBuf.retrieveAll();
     bool closeAfterSend = false;

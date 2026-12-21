@@ -27,6 +27,7 @@
 #include <ultrantor/net/Certificate.h>
 #include <ultrantor/net/TLSPolicy.h>
 #include <ultrantor/net/callbacks.h>
+#include <ultrantor/http2/Http2Server.h>
 #include <ultrantor/http/HttpClient.h>
 #include <ultrantor/http/HttpParser.h>
 #include <ultrantor/http/HttpServer.h>
