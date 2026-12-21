@@ -1,5 +1,7 @@
 #include <ultrantor/http/HttpClient.h>
+#include <ultrantor/http/PicoScan.h>
 #include <charconv>
+#include <cstring>
 
 namespace ultrantor
 {
@@ -7,25 +9,25 @@ namespace http
 {
 namespace
 {
-// Strips CR/LF/NUL from outbound header fields. Untrusted data reaching
-// method/path/host/header values would otherwise allow request splitting
-// on the wire.
+// Strips CR/LF/NUL from outbound header fields in a single SWAR pass.
+// Untrusted data reaching method/path/host/header values would otherwise
+// allow request splitting on the wire.
 void appendSanitized(MsgBuffer &out, std::string_view sv)
 {
-    if (sv.find_first_of("\r\n") == std::string_view::npos &&
-        sv.find('\0') == std::string_view::npos)
+    if (!scan::hasCrLfOrNul(sv.data(), sv.size()))
     {
         out.append(sv);
         return;
     }
-    std::string cleaned;
-    cleaned.reserve(sv.size());
+    out.ensureWritableBytes(sv.size());
+    char *dst = out.beginWrite();
+    std::size_t written = 0;
     for (const char c : sv)
     {
         if (c != '\r' && c != '\n' && c != '\0')
-            cleaned.push_back(c);
+            dst[written++] = c;
     }
-    out.append(cleaned);
+    out.hasWritten(written);
 }
 } // namespace
 
@@ -162,7 +164,7 @@ void HttpClient::sendRequestViewInLoop(std::string_view method,
             method, path, host, headers, headerCount, body, keepAlive, sendBuf_);
         conn_->send(sendBuf_.peek(), sendBuf_.readableBytes());
         sendBuf_.retrieveAll();
-        if (sendBuf_.capacityBytes() > 64 * 1024)
+        if (sendBuf_.capacityBytes() > 16 * 1024)
             sendBuf_.releaseAll();
         item.sent = true;
         pending_.push_back(std::move(item));
@@ -229,7 +231,7 @@ void HttpClient::sendRequestInLoop(HttpClientRequest req,
         serializeRequest(req, sendBuf_);
         conn_->send(sendBuf_.peek(), sendBuf_.readableBytes());
         sendBuf_.retrieveAll();
-        if (sendBuf_.capacityBytes() > 64 * 1024)
+        if (sendBuf_.capacityBytes() > 16 * 1024)
             sendBuf_.releaseAll();
         item.sent = true;
         pending_.push_back(std::move(item));
@@ -294,26 +296,30 @@ void HttpClient::serializeRequestView(std::string_view method,
                                       bool keepAlive,
                                       MsgBuffer &out) const
 {
+    const std::string_view effPath =
+        path.empty() ? std::string_view("/") : path;
+    const std::string_view effHost =
+        host.empty() ? std::string_view(defaultHost_) : host;
+    bool userSuppliedHost = false;
+    std::size_t est = method.size() + effPath.size() + effHost.size() +
+                      body.size() + 128;
+    for (std::size_t i = 0; i < headerCount; ++i)
+    {
+        est += headers[i].name.size() + headers[i].value.size() + 4;
+        if (!userSuppliedHost && iequalsAscii(headers[i].name, "Host"))
+            userSuppliedHost = true;
+    }
+    out.ensureWritableBytes(est);
     appendSanitized(out, method);
     out.append(" ", 1);
-    appendSanitized(out, path.empty() ? std::string_view("/") : path);
+    appendSanitized(out, effPath);
     out.append(" HTTP/1.1\r\n", 11);
     // Emit the generated Host header only when the caller did not supply
     // one; duplicate Host fields are a routing differential (RFC 9112).
-    bool userSuppliedHost = false;
-    for (std::size_t i = 0; i < headerCount; ++i)
-    {
-        if (iequalsAscii(headers[i].name, "Host"))
-        {
-            userSuppliedHost = true;
-            break;
-        }
-    }
     if (!userSuppliedHost)
     {
         out.append("Host: ", 6);
-        appendSanitized(out, host.empty() ? std::string_view(defaultHost_)
-                                          : host);
+        appendSanitized(out, effHost);
         out.append("\r\n", 2);
     }
 
@@ -328,11 +334,14 @@ void HttpClient::serializeRequestView(std::string_view method,
     if (!body.empty() || method == "POST" || method == "PUT" ||
         method == "PATCH")
     {
-        out.append("Content-Length: ", 16);
-        char tmp[32];
-        auto res = std::to_chars(tmp, tmp + sizeof(tmp), body.size());
-        out.append(tmp, static_cast<std::size_t>(res.ptr - tmp));
-        out.append("\r\n", 2);
+        out.ensureWritableBytes(40);
+        char *dst = out.beginWrite();
+        std::memcpy(dst, "Content-Length: ", 16);
+        auto res = std::to_chars(dst + 16, dst + 38, body.size());
+        std::size_t n = static_cast<std::size_t>(res.ptr - dst);
+        dst[n++] = '\r';
+        dst[n++] = '\n';
+        out.hasWritten(n);
     }
 
     if (keepAlive)
@@ -347,26 +356,29 @@ void HttpClient::serializeRequestView(std::string_view method,
 void HttpClient::serializeRequest(const HttpClientRequest &req,
                                   MsgBuffer &out) const
 {
-    appendSanitized(out, req.method);
-    out.append(" ", 1);
-    appendSanitized(out,
-                    req.path.empty() ? std::string_view("/")
-                                     : std::string_view(req.path));
-    out.append(" HTTP/1.1\r\n", 11);
+    const std::string_view effPath =
+        req.path.empty() ? std::string_view("/") : std::string_view(req.path);
+    const std::string_view effHost =
+        req.host.empty() ? std::string_view(defaultHost_)
+                         : std::string_view(req.host);
     bool userSuppliedHost = false;
+    std::size_t est = req.method.size() + effPath.size() + effHost.size() +
+                      req.body.size() + 128;
     for (const auto &h : req.headers)
     {
-        if (iequalsAscii(h.first, "Host"))
-        {
+        est += h.first.size() + h.second.size() + 4;
+        if (!userSuppliedHost && iequalsAscii(h.first, "Host"))
             userSuppliedHost = true;
-            break;
-        }
     }
+    out.ensureWritableBytes(est);
+    appendSanitized(out, req.method);
+    out.append(" ", 1);
+    appendSanitized(out, effPath);
+    out.append(" HTTP/1.1\r\n", 11);
     if (!userSuppliedHost)
     {
         out.append("Host: ", 6);
-        appendSanitized(out, req.host.empty() ? std::string_view(defaultHost_)
-                                              : std::string_view(req.host));
+        appendSanitized(out, effHost);
         out.append("\r\n", 2);
     }
 
@@ -381,11 +393,14 @@ void HttpClient::serializeRequest(const HttpClientRequest &req,
     if (!req.body.empty() || req.method == "POST" || req.method == "PUT" ||
         req.method == "PATCH")
     {
-        out.append("Content-Length: ", 16);
-        char tmp[32];
-        auto res = std::to_chars(tmp, tmp + sizeof(tmp), req.body.size());
-        out.append(tmp, static_cast<std::size_t>(res.ptr - tmp));
-        out.append("\r\n", 2);
+        out.ensureWritableBytes(40);
+        char *dst = out.beginWrite();
+        std::memcpy(dst, "Content-Length: ", 16);
+        auto res = std::to_chars(dst + 16, dst + 38, req.body.size());
+        std::size_t n = static_cast<std::size_t>(res.ptr - dst);
+        dst[n++] = '\r';
+        dst[n++] = '\n';
+        out.hasWritten(n);
     }
 
     if (req.keepAlive)
@@ -418,7 +433,7 @@ void HttpClient::dispatchNextInLoop()
         {
             conn_->send(sendBuf_.peek(), sendBuf_.readableBytes());
             sendBuf_.retrieveAll();
-            if (sendBuf_.capacityBytes() > 64 * 1024)
+            if (sendBuf_.capacityBytes() > 16 * 1024)
                 sendBuf_.releaseAll();
         }
         return;

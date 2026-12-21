@@ -384,6 +384,11 @@ class ULTRANTOR_EXPORT HttpRequestParser
                static_cast<bool>(bodyCallback_);
     }
 
+    void setLimits(HttpParserLimits limits) noexcept
+    {
+        limits_ = limits;
+    }
+
     void reset() noexcept
     {
         chunkState_.reset();
@@ -392,6 +397,7 @@ class ULTRANTOR_EXPORT HttpRequestParser
         else
             chunkDecoded_.clear();
         lastHeadersParsed_ = false;
+        lastErrorKind_ = ParseErrorKind::kNone;
         headersDelivered_ = false;
         bodyDelivered_ = 0;
         bodyFinalDelivered_ = false;

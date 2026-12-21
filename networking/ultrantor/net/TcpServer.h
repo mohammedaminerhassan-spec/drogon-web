@@ -174,7 +174,7 @@ class ULTRANTOR_EXPORT TcpServer : NonCopyable
                            EventLoop *ioLoop,
                            int fd,
                            const InetAddress &peer);
-    void startReusePortAcceptorsInLoop();
+    bool startReusePortAcceptorsInLoop();
     void stopReusePortAcceptorsInLoop();
     void stopShardConnections();
     void connectionClosed(const TcpConnectionPtr &connectionPtr);

@@ -224,7 +224,7 @@ class ULTRANTOR_EXPORT HttpServer : NonCopyable
     struct ConnContext
     {
         explicit ConnContext(HttpParserLimits limits)
-            : parser(limits), outBuf(16384)
+            : parser(limits), outBuf(4096)
         {
         }
         HttpRequestParser parser;
@@ -235,6 +235,10 @@ class ULTRANTOR_EXPORT HttpServer : NonCopyable
         ultrantor::TimerId timeoutTimer{ultrantor::InvalidTimerId};
         std::uint64_t timeoutGeneration{0};
     };
+
+    static std::shared_ptr<ConnContext> acquireConnContext(
+        const HttpParserLimits &limits);
+    static void releaseConnContext(std::shared_ptr<ConnContext> &&ctx);
 
     void onConnection(const TcpConnectionPtr &conn);
     void onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf);

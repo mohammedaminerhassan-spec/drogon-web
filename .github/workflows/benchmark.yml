@@ -52,8 +52,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential clang cmake ninja-build zlib1g-dev libssl-dev \
-            libargon2-dev uuid-dev libprotobuf-dev libhiredis-dev
+            build-essential clang lld cmake ninja-build zlib1g-dev libssl-dev \
+            libargon2-dev uuid-dev libprotobuf-dev libhiredis-dev \
+            liburing-dev libmimalloc-dev
           sudo apt-get install -y wrk || {
             git clone --depth 1 https://github.com/wg/wrk /tmp/wrk
             make -C /tmp/wrk -j"$(nproc)"
@@ -65,16 +66,22 @@ jobs:
           git clone --depth 1 --recurse-submodules --shallow-submodules \
             https://github.com/qicosmos/cinatra cinatra
 
-      - name: Build Drogon and cinatra benchmark servers
+      - name: Build Drogon, Ultrantor and cinatra benchmark servers
         run: |
           cmake -S . -B build -G Ninja \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_EXE_LINKER_FLAGS_RELEASE="-fuse-ld=lld" \
+            -DCMAKE_SHARED_LINKER_FLAGS_RELEASE="-fuse-ld=lld" \
             -DBUILD_CTL=OFF \
+            -DDROGON_PERF_NATIVE=ON \
+            -DDROGON_LTO=ON \
+            -DDROGON_USE_IO_URING=ON \
+            -DDROGON_USE_MIMALLOC=ON \
             -DDROGON_BUILD_BENCHMARKS=ON \
             -DDROGON_CINATRA_DIR="$PWD/cinatra"
-          cmake --build build --target drogon_bench_server cinatra_bench_server -j"$(nproc)"
+          cmake --build build --target drogon_bench_server ultrantor_bench_server cinatra_bench_server -j"$(nproc)"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -88,6 +95,7 @@ jobs:
           CONNECTIONS: ${{ inputs.connections }}
           ENDPOINTS: ${{ inputs.endpoints }}
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          BENCH_NOTES: "drogon/ultrantor/cinatra built with clang -O3 -march=native -flto=thin (lld); drogon/ultrantor also link mimalloc and compile io_uring support (toggled via ULTRANTOR_USE_IO_URING=0/1)"
         run: bash scripts/bench.sh
 
       - name: Upload results

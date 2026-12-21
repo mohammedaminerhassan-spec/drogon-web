@@ -1,4 +1,5 @@
 #include <ultrantor/http/HttpParser.h>
+#include <ultrantor/http/PicoScan.h>
 #include <algorithm>
 #include <charconv>
 #include <cstring>
@@ -45,53 +46,9 @@ inline bool isValidHeaderName(std::string_view name) noexcept
     return true;
 }
 
-inline bool hasZeroByte64(std::uint64_t v) noexcept
-{
-    constexpr std::uint64_t kOnes = 0x0101010101010101ULL;
-    constexpr std::uint64_t kHigh = 0x8080808080808080ULL;
-    return ((v - kOnes) & ~v & kHigh) != 0;
-}
-
 inline bool isValidHeaderValue(std::string_view val) noexcept
 {
-    const char *p = val.data();
-    const std::size_t n = val.size();
-    std::size_t i = 0;
-    constexpr std::uint64_t kCrMask = 0x0D0D0D0D0D0D0D0DULL;
-    constexpr std::uint64_t kLfMask = 0x0A0A0A0A0A0A0A0AULL;
-    constexpr std::uint64_t kDelMask = 0x7F7F7F7F7F7F7F7FULL;
-    // Byte-wise AND mask: a byte is < 0x20 iff its masked byte is zero.
-    constexpr std::uint64_t kLowMask = 0xE0E0E0E0E0E0E0E0ULL;
-    while (i + 8 <= n)
-    {
-        std::uint64_t w = 0;
-        std::memcpy(&w, p + i, 8);
-        if (hasZeroByte64(w) || hasZeroByte64(w ^ kCrMask) ||
-            hasZeroByte64(w ^ kLfMask))
-            return false;
-        // Canonical header-value rule (drogon parity): control bytes
-        // other than TAB, and DEL, are forbidden. The SWAR tests flag
-        // candidate words; the scalar pass gives the exact verdict
-        // (tab is the one sub-0x20 byte that is allowed).
-        if (hasZeroByte64(w & kLowMask) || hasZeroByte64(w ^ kDelMask))
-        {
-            for (std::size_t j = i; j < i + 8; ++j)
-            {
-                const unsigned char c = static_cast<unsigned char>(p[j]);
-                if ((c < 0x20 && c != '\t') || c == 0x7F)
-                    return false;
-            }
-        }
-        i += 8;
-    }
-    for (; i < n; ++i)
-    {
-        const unsigned char c = static_cast<unsigned char>(p[i]);
-        if (c == '\0' || c == '\r' || c == '\n' || c == 0x7F ||
-            (c < 0x20 && c != '\t'))
-            return false;
-    }
-    return true;
+    return scan::isValidHeaderValue(val.data(), val.size());
 }
 
 inline std::string_view trimOws(std::string_view sv) noexcept
@@ -183,34 +140,42 @@ inline bool parseHexSize(std::string_view sv, std::size_t &out) noexcept
 
 inline HttpMethod matchMethod(std::string_view m) noexcept
 {
+    const char *p = m.data();
     switch (m.size())
     {
         case 3:
-            if (m == "GET")
+            if (p[0] == 'G' && p[1] == 'E' && p[2] == 'T')
                 return HttpMethod::kGet;
-            if (m == "PUT")
+            if (p[0] == 'P' && p[1] == 'U' && p[2] == 'T')
                 return HttpMethod::kPut;
             break;
         case 4:
-            if (m == "POST")
+        {
+            std::uint32_t w = 0;
+            std::memcpy(&w, p, 4);
+            std::uint32_t kPost = 0, kHead = 0;
+            std::memcpy(&kPost, "POST", 4);
+            std::memcpy(&kHead, "HEAD", 4);
+            if (w == kPost)
                 return HttpMethod::kPost;
-            if (m == "HEAD")
+            if (w == kHead)
                 return HttpMethod::kHead;
             break;
+        }
         case 5:
-            if (m == "PATCH")
+            if (std::memcmp(p, "PATCH", 5) == 0)
                 return HttpMethod::kPatch;
-            if (m == "TRACE")
+            if (std::memcmp(p, "TRACE", 5) == 0)
                 return HttpMethod::kTrace;
             break;
         case 6:
-            if (m == "DELETE")
+            if (std::memcmp(p, "DELETE", 6) == 0)
                 return HttpMethod::kDelete;
             break;
         case 7:
-            if (m == "OPTIONS")
+            if (std::memcmp(p, "OPTIONS", 7) == 0)
                 return HttpMethod::kOptions;
-            if (m == "CONNECT")
+            if (std::memcmp(p, "CONNECT", 7) == 0)
                 return HttpMethod::kConnect;
             break;
         default:
@@ -227,22 +192,26 @@ bool parseHeadersBlock(std::string_view headerBlock,
 {
     if (kindOut != nullptr)
         *kindOut = ParseErrorKind::kBadRequest;
+    const char *const base = headerBlock.data();
+    const std::size_t total = headerBlock.size();
     std::size_t pos = 0;
     bool hostSeen = false;
     bool connCloseSeen = false;
-    while (pos < headerBlock.size())
+    while (pos < total)
     {
-        const std::size_t eol = headerBlock.find("\r\n", pos);
-        if (eol == std::string_view::npos)
+        const char *eolPtr = scan::findCRLF(base + pos, total - pos);
+        if (eolPtr == nullptr)
             return false;
-        const std::string_view line = headerBlock.substr(pos, eol - pos);
-        pos = eol + 2;
-        if (line.empty())
+        const std::size_t lineLen = static_cast<std::size_t>(eolPtr - (base + pos));
+        const std::string_view line(base + pos, lineLen);
+        pos += lineLen + 2;
+        if (lineLen == 0)
             continue;
-        const std::size_t colon = line.find(':');
-        if (colon == std::string_view::npos || colon == 0)
+        const char *colonPtr = scan::findByte(line.data(), lineLen, ':');
+        if (colonPtr == nullptr || colonPtr == line.data())
             return false;
-        const std::string_view name = line.substr(0, colon);
+        const std::size_t colon = static_cast<std::size_t>(colonPtr - line.data());
+        const std::string_view name(line.data(), colon);
         if (!isValidHeaderName(name))
             return false;
         const std::string_view value = trimOws(line.substr(colon + 1));
@@ -256,10 +225,13 @@ bool parseHeadersBlock(std::string_view headerBlock,
             return false;
         }
 
+        const unsigned char firstLower =
+            static_cast<unsigned char>(name[0] | 0x20u);
         switch (name.size())
         {
             case 14:
-                if (iequalsAscii(name, "Content-Length"))
+                if (firstLower == 'c' &&
+                    iequalsAscii(name, "Content-Length"))
                 {
                     std::size_t cl = 0;
                     if (!parseUint64Decimal(value, cl))
@@ -271,7 +243,7 @@ bool parseHeadersBlock(std::string_view headerBlock,
                 }
                 break;
             case 4:
-                if (iequalsAscii(name, "Host"))
+                if (firstLower == 'h' && iequalsAscii(name, "Host"))
                 {
                     // RFC 9112 6.3: a request with more than one Host field
                     // must be rejected; accepting duplicates would create a
@@ -282,7 +254,8 @@ bool parseHeadersBlock(std::string_view headerBlock,
                 }
                 break;
             case 17:
-                if (iequalsAscii(name, "Transfer-Encoding"))
+                if (firstLower == 't' &&
+                    iequalsAscii(name, "Transfer-Encoding"))
                 {
                     // Comma-separated list of transfer codings. 'chunked'
                     // must be the final coding (RFC 9112 6.3); a substring
@@ -313,7 +286,7 @@ bool parseHeadersBlock(std::string_view headerBlock,
                 }
                 break;
             case 10:
-                if (iequalsAscii(name, "Connection"))
+                if (firstLower == 'c' && iequalsAscii(name, "Connection"))
                 {
                     // Comma-separated list of connection options; any
                     // 'close' token (in any Connection header) ends
@@ -544,20 +517,7 @@ std::string_view lookupHeader(const HeaderContainer &c,
 
 bool iequalsAscii(std::string_view a, std::string_view b) noexcept
 {
-    if (a.size() != b.size())
-        return false;
-    for (std::size_t i = 0; i < a.size(); ++i)
-    {
-        unsigned char ca = static_cast<unsigned char>(a[i]);
-        unsigned char cb = static_cast<unsigned char>(b[i]);
-        if (ca >= 'A' && ca <= 'Z')
-            ca = static_cast<unsigned char>(ca + 32);
-        if (cb >= 'A' && cb <= 'Z')
-            cb = static_cast<unsigned char>(cb + 32);
-        if (ca != cb)
-            return false;
-    }
-    return true;
+    return scan::iequalsAsciiFast(a, b);
 }
 
 std::string_view HttpRequestView::findHeader(
@@ -644,27 +604,32 @@ ParseStatus HttpRequestParser::parse(const MsgBuffer &buf,
     if (data.empty())
         return ParseStatus::kIncomplete;
 
-    const std::size_t lineEnd = data.find("\r\n");
-    if (lineEnd == std::string_view::npos)
+    const char *const lineEndPtr = scan::findCRLF(data.data(), data.size());
+    if (lineEndPtr == nullptr)
     {
         if (data.size() > limits_.maxStartLineBytes)
             return fail(ParseErrorKind::kUriTooLong);
         return ParseStatus::kIncomplete;
     }
+    const std::size_t lineEnd =
+        static_cast<std::size_t>(lineEndPtr - data.data());
     if (lineEnd > limits_.maxStartLineBytes)
         return fail(ParseErrorKind::kUriTooLong);
 
     const std::string_view startLine = data.substr(0, lineEnd);
-    if (startLine.find('\n') != std::string_view::npos ||
-        startLine.find('\0') != std::string_view::npos)
+    if (scan::hasLfOrNul(startLine.data(), startLine.size()))
         return fail(ParseErrorKind::kBadRequest);
 
-    const std::size_t sp1 = startLine.find(' ');
-    if (sp1 == std::string_view::npos || sp1 == 0)
+    const char *const sp1Ptr =
+        scan::findByte(startLine.data(), startLine.size(), ' ');
+    if (sp1Ptr == nullptr || sp1Ptr == startLine.data())
         return fail(ParseErrorKind::kBadRequest);
-    const std::size_t sp2 = startLine.find(' ', sp1 + 1);
-    if (sp2 == std::string_view::npos || sp2 == sp1 + 1)
+    const std::size_t sp1 = static_cast<std::size_t>(sp1Ptr - startLine.data());
+    const char *const sp2Ptr = scan::findByte(
+        startLine.data() + sp1 + 1, startLine.size() - (sp1 + 1), ' ');
+    if (sp2Ptr == nullptr || sp2Ptr == startLine.data() + sp1 + 1)
         return fail(ParseErrorKind::kBadRequest);
+    const std::size_t sp2 = static_cast<std::size_t>(sp2Ptr - startLine.data());
 
     out.methodStr = startLine.substr(0, sp1);
     out.method = matchMethod(out.methodStr);
@@ -681,14 +646,11 @@ ParseStatus HttpRequestParser::parse(const MsgBuffer &buf,
     }
 
     out.rawTarget = startLine.substr(sp1 + 1, sp2 - (sp1 + 1));
-    // Request-target bytes must be visible ASCII / obs-text (drogon
-    // parity): reject control bytes and DEL.
-    for (unsigned char c : out.rawTarget)
-    {
-        if (c < 0x20 || c == 0x7F)
-            return fail(ParseErrorKind::kBadRequest);
-    }
-    const std::size_t qPos = out.rawTarget.find('?');
+    // Single-pass request-target validation (no CTL/DEL) + '?' locator.
+    std::size_t qPos = std::string_view::npos;
+    if (!scan::validateRequestTargetAndFindQuery(
+            out.rawTarget.data(), out.rawTarget.size(), qPos))
+        return fail(ParseErrorKind::kBadRequest);
     if (qPos == std::string_view::npos)
     {
         out.path = out.rawTarget;
@@ -725,14 +687,16 @@ ParseStatus HttpRequestParser::parse(const MsgBuffer &buf,
     {
         const std::size_t searchLen =
             (std::min)(data.size() - headersStart, limits_.maxHeaderBytes + 4);
-        const std::size_t relEnd =
-            data.substr(headersStart, searchLen).find("\r\n\r\n");
-        if (relEnd == std::string_view::npos)
+        const char *const endPtr =
+            scan::findHeaderEnd(data.data() + headersStart, searchLen);
+        if (endPtr == nullptr)
         {
             if (data.size() - headersStart > limits_.maxHeaderBytes)
                 return fail(ParseErrorKind::kHeaderTooLarge);
             return ParseStatus::kIncomplete;
         }
+        const std::size_t relEnd =
+            static_cast<std::size_t>(endPtr - (data.data() + headersStart));
         if (relEnd > limits_.maxHeaderBytes)
             return fail(ParseErrorKind::kHeaderTooLarge);
         headerEnd = headersStart + relEnd + 2;
@@ -956,21 +920,22 @@ ParseStatus HttpResponseParser::parse(const MsgBuffer &buf,
     if (data.empty())
         return ParseStatus::kIncomplete;
 
-    const std::size_t lineEnd = data.find("\r\n");
-    if (lineEnd == std::string_view::npos)
+    const char *const lineEndPtr = scan::findCRLF(data.data(), data.size());
+    if (lineEndPtr == nullptr)
     {
         if (data.size() > limits_.maxStartLineBytes)
             return fail(ParseErrorKind::kHeaderTooLarge);
         return ParseStatus::kIncomplete;
     }
+    const std::size_t lineEnd =
+        static_cast<std::size_t>(lineEndPtr - data.data());
     if (lineEnd > limits_.maxStartLineBytes)
         return fail(ParseErrorKind::kHeaderTooLarge);
 
     const std::string_view statusLine = data.substr(0, lineEnd);
     // Parity with the request parser: no bare LF/NUL inside the status
     // line, and both version digits must be numeric.
-    if (statusLine.find('\n') != std::string_view::npos ||
-        statusLine.find('\0') != std::string_view::npos)
+    if (scan::hasLfOrNul(statusLine.data(), statusLine.size()))
         return fail(ParseErrorKind::kBadRequest);
     if (statusLine.size() < 12 || statusLine.substr(0, 5) != "HTTP/" ||
         statusLine[5] < '0' || statusLine[5] > '9' ||
@@ -1009,14 +974,16 @@ ParseStatus HttpResponseParser::parse(const MsgBuffer &buf,
     {
         const std::size_t searchLen =
             (std::min)(data.size() - headersStart, limits_.maxHeaderBytes + 4);
-        const std::size_t relEnd =
-            data.substr(headersStart, searchLen).find("\r\n\r\n");
-        if (relEnd == std::string_view::npos)
+        const char *const endPtr =
+            scan::findHeaderEnd(data.data() + headersStart, searchLen);
+        if (endPtr == nullptr)
         {
             if (data.size() - headersStart > limits_.maxHeaderBytes)
                 return fail(ParseErrorKind::kHeaderTooLarge);
             return ParseStatus::kIncomplete;
         }
+        const std::size_t relEnd =
+            static_cast<std::size_t>(endPtr - (data.data() + headersStart));
         if (relEnd > limits_.maxHeaderBytes)
             return fail(ParseErrorKind::kHeaderTooLarge);
         headerEnd = headersStart + relEnd + 2;

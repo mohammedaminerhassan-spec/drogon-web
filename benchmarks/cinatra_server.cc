@@ -6,6 +6,7 @@
 // cinatra itself is fetched in CI; configure with
 //   -DDROGON_CINATRA_DIR=<cinatra checkout>
 #include <algorithm>
+#include <cstdlib>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -19,9 +20,17 @@ using async_simple::coro::Lazy;
 
 int main()
 {
-    const size_t threads =
-        std::max(1u, std::thread::hardware_concurrency());
-    coro_http_server server(threads, 8080);
+    size_t threads = std::max(1u, std::thread::hardware_concurrency());
+    if (const char *env = std::getenv("BENCH_THREADS"))
+    {
+        const long val = std::strtol(env, nullptr, 10);
+        if (val > 0)
+            threads = static_cast<size_t>(val);
+    }
+    // Bind explicitly to 127.0.0.1 to match drogon/ultrantor. Keep Cinatra's
+    // internal cpu_affinity=false because io_context_pool hardcodes CPU_SET(i)
+    // starting at core 0, which would collide with taskset pinning (e.g. 2,3).
+    coro_http_server server(threads, 8080, "127.0.0.1", false);
 
     server.set_http_handler<GET>(
         "/hello",

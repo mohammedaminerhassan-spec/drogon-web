@@ -1,7 +1,9 @@
 #include <ultrantor/http/HttpServer.h>
+#include <ultrantor/http/PicoScan.h>
 #include <charconv>
 #include <cstring>
 #include <ctime>
+#include <vector>
 
 namespace ultrantor
 {
@@ -83,6 +85,18 @@ std::string_view cachedHttpDateHeader() noexcept
         char buf[40]{};
         std::size_t len{0};
     };
+    static constexpr const char kDays[7][4] = {
+        "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    static constexpr const char kMonths[12][4] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    static constexpr char kDigits[201] =
+        "0001020304050607080910111213141516171819"
+        "2021222324252627282930313233343536373839"
+        "4041424344454647484950515253545556575859"
+        "6061626364656667686970717273747576777879"
+        "8081828384858687888990919293949596979899";
+
     thread_local Cache cache;
     const std::time_t now = std::time(nullptr);
     if (now != cache.lastSec || cache.len == 0)
@@ -94,9 +108,40 @@ std::string_view cachedHttpDateHeader() noexcept
 #else
         gmtime_r(&now, &tmUtc);
 #endif
-        const std::size_t n = std::strftime(
-            cache.buf, sizeof(cache.buf), "Date: %a, %d %b %Y %H:%M:%S GMT\r\n", &tmUtc);
-        cache.len = n;
+        const int wday =
+            (tmUtc.tm_wday >= 0 && tmUtc.tm_wday < 7) ? tmUtc.tm_wday : 0;
+        const int mon =
+            (tmUtc.tm_mon >= 0 && tmUtc.tm_mon < 12) ? tmUtc.tm_mon : 0;
+        const int mday =
+            (tmUtc.tm_mday >= 1 && tmUtc.tm_mday <= 31) ? tmUtc.tm_mday : 1;
+        const int year = tmUtc.tm_year + 1900;
+        const int hour =
+            (tmUtc.tm_hour >= 0 && tmUtc.tm_hour <= 23) ? tmUtc.tm_hour : 0;
+        const int min =
+            (tmUtc.tm_min >= 0 && tmUtc.tm_min <= 59) ? tmUtc.tm_min : 0;
+        const int sec =
+            (tmUtc.tm_sec >= 0 && tmUtc.tm_sec <= 60) ? tmUtc.tm_sec : 0;
+
+        char *b = cache.buf;
+        std::memcpy(b, "Date: ", 6);
+        std::memcpy(b + 6, kDays[wday], 3);
+        b[9] = ',';
+        b[10] = ' ';
+        std::memcpy(b + 11, kDigits + mday * 2, 2);
+        b[13] = ' ';
+        std::memcpy(b + 14, kMonths[mon], 3);
+        b[17] = ' ';
+        const int yClamped = (year >= 0 && year <= 9999) ? year : 1970;
+        std::memcpy(b + 18, kDigits + (yClamped / 100) * 2, 2);
+        std::memcpy(b + 20, kDigits + (yClamped % 100) * 2, 2);
+        b[22] = ' ';
+        std::memcpy(b + 23, kDigits + hour * 2, 2);
+        b[25] = ':';
+        std::memcpy(b + 26, kDigits + min * 2, 2);
+        b[28] = ':';
+        std::memcpy(b + 29, kDigits + (sec < 60 ? sec : 59) * 2, 2);
+        std::memcpy(b + 31, " GMT\r\n", 6);
+        cache.len = 37;
     }
     return std::string_view(cache.buf, cache.len);
 }
@@ -113,23 +158,26 @@ inline void appendUint(MsgBuffer &buf, std::size_t val)
 // connection instead of letting it grow to the 16 MiB hard cap.
 constexpr std::size_t kWriteHighWaterMarkBytes = 256 * 1024;
 
-// Bodies below this size take the deferred sendv path in HttpResponseWriter
-// (header buffer + payload slices, at most one copy). Larger bodies keep
-// the contiguous-buffer path: measurements showed the two-slice writev
-// regressing bulk transfer (~30% on 64 KiB-1 MiB responses) while helping
-// small responses.
+// Bodies in (kMinDeferredBodyBytes, kMaxDeferredBodyBytes) take the deferred
+// sendv path (header buffer + payload slice, at most one copy). Tiny bodies
+// (<= 1024 B, e.g. /hello, /json, small REST responses) are coalesced right
+// into outBuf_ so single responses skip writev iovec setup and pipelined
+// requests flush together in one send(). Larger bodies (>= 32 KiB) keep the
+// contiguous path.
+constexpr std::size_t kMinDeferredBodyBytes = 1024;
 constexpr std::size_t kMaxDeferredBodyBytes = 32 * 1024;
+constexpr std::size_t kOutBufShrinkBytes = 16 * 1024;
+constexpr std::size_t kMaxPooledConnContexts = 256;
 
 // True if sv contains CR, LF or NUL - characters that would allow
 // response splitting if they reached an outbound header field.
 inline bool hasHeaderCtl(std::string_view sv) noexcept
 {
-    return sv.find_first_of("\r\n") != std::string_view::npos ||
-           sv.find('\0') != std::string_view::npos;
+    return scan::hasCrLfOrNul(sv.data(), sv.size());
 }
 
-// Appends sv to buf, stripping CR/LF/NUL only when needed (the common
-// clean path stays allocation-free).
+// Appends sv to buf, stripping CR/LF/NUL directly into buf only when needed
+// (the common clean path stays zero-alloc).
 void appendHeaderSafe(MsgBuffer &buf, std::string_view sv)
 {
     if (!hasHeaderCtl(sv))
@@ -137,14 +185,15 @@ void appendHeaderSafe(MsgBuffer &buf, std::string_view sv)
         buf.append(sv);
         return;
     }
-    std::string cleaned;
-    cleaned.reserve(sv.size());
+    buf.ensureWritableBytes(sv.size());
+    char *dst = buf.beginWrite();
+    std::size_t written = 0;
     for (const char c : sv)
     {
         if (c != '\r' && c != '\n' && c != '\0')
-            cleaned.push_back(c);
+            dst[written++] = c;
     }
-    buf.append(cleaned);
+    buf.hasWritten(written);
 }
 
 }
@@ -269,36 +318,55 @@ void HttpResponseWriter::send(std::string_view body)
     }
     sent_ = true;
     ensureStatusWritten(200);
-    char tail[96];
-    std::memcpy(tail, "Content-Length: ", 16);
-    auto res = std::to_chars(tail + 16, tail + 40, body.size());
-    std::size_t pos = static_cast<std::size_t>(res.ptr - tail);
+    const bool coalesceSmall =
+        !headMethod_ && body.size() <= kMinDeferredBodyBytes;
+    const std::size_t reserveBytes =
+        72 + (coalesceSmall ? body.size() : 0);
+    outBuf_.ensureWritableBytes(reserveBytes);
+    char *dst = outBuf_.beginWrite();
+    std::memcpy(dst, "Content-Length: ", 16);
+    auto res = std::to_chars(dst + 16, dst + 40, body.size());
+    std::size_t pos = static_cast<std::size_t>(res.ptr - dst);
     if (keepAlive_)
     {
-        std::memcpy(tail + pos, "\r\nConnection: keep-alive\r\n\r\n", 28);
+        std::memcpy(dst + pos, "\r\nConnection: keep-alive\r\n\r\n", 28);
         pos += 28;
     }
     else
     {
-        std::memcpy(tail + pos, "\r\nConnection: close\r\n\r\n", 23);
+        std::memcpy(dst + pos, "\r\nConnection: close\r\n\r\n", 23);
         pos += 23;
     }
-    outBuf_.append(tail, pos);
     // HEAD: Content-Length above already carries the would-be body size;
     // no body bytes follow (and nothing is deferred for sendv).
     if (headMethod_)
-        return;
-    if (deferBody_ && body.size() < kMaxDeferredBodyBytes)
     {
+        outBuf_.hasWritten(pos);
+        return;
+    }
+    if (coalesceSmall)
+    {
+        if (!body.empty())
+        {
+            std::memcpy(dst + pos, body.data(), body.size());
+            pos += body.size();
+        }
+        outBuf_.hasWritten(pos);
+    }
+    else if (deferBody_ && body.size() < kMaxDeferredBodyBytes)
+    {
+        outBuf_.hasWritten(pos);
         // The caller (HttpServer::onMessage) sends the payload via sendv
         // next to the header buffer, so it is copied at most once instead
         // of once into outBuf_ and again into the write queue.
         bodyView_ = body;
         hasBodyView_ = true;
     }
-    else if (!body.empty())
+    else
     {
-        outBuf_.append(body);
+        outBuf_.hasWritten(pos);
+        if (!body.empty())
+            outBuf_.append(body);
     }
 }
 
@@ -316,55 +384,73 @@ void HttpResponseWriter::send(int statusCode,
         {
             sent_ = true;
             statusWritten_ = true;
-            char hdr[320];
+            const bool coalesceSmall =
+                !headMethod_ && body.size() <= kMinDeferredBodyBytes;
+            const std::size_t reserveBytes =
+                320 + (coalesceSmall ? body.size() : 0);
+            outBuf_.ensureWritableBytes(reserveBytes);
+            char *dst = outBuf_.beginWrite();
             std::size_t pos = 0;
-            std::memcpy(hdr, fast.data(), fast.size());
+            std::memcpy(dst, fast.data(), fast.size());
             pos += fast.size();
             if (!contentType.empty())
             {
-                std::memcpy(hdr + pos, "Content-Type: ", 14);
+                std::memcpy(dst + pos, "Content-Type: ", 14);
                 pos += 14;
-                std::memcpy(hdr + pos, contentType.data(), contentType.size());
+                std::memcpy(dst + pos, contentType.data(), contentType.size());
                 pos += contentType.size();
-                hdr[pos++] = '\r';
-                hdr[pos++] = '\n';
+                dst[pos++] = '\r';
+                dst[pos++] = '\n';
             }
             if (includeDate_)
             {
                 const auto dt = cachedHttpDateHeader();
-                if (!dt.empty() && pos + dt.size() + 64 < sizeof(hdr))
+                if (!dt.empty() && pos + dt.size() + 64 < 320)
                 {
-                    std::memcpy(hdr + pos, dt.data(), dt.size());
+                    std::memcpy(dst + pos, dt.data(), dt.size());
                     pos += dt.size();
                 }
             }
-            std::memcpy(hdr + pos, "Content-Length: ", 16);
+            std::memcpy(dst + pos, "Content-Length: ", 16);
             pos += 16;
-            auto res = std::to_chars(hdr + pos, hdr + pos + 24, body.size());
-            pos = static_cast<std::size_t>(res.ptr - hdr);
+            auto res = std::to_chars(dst + pos, dst + pos + 24, body.size());
+            pos = static_cast<std::size_t>(res.ptr - dst);
             if (keepAlive_)
             {
                 std::memcpy(
-                    hdr + pos, "\r\nConnection: keep-alive\r\n\r\n", 28);
+                    dst + pos, "\r\nConnection: keep-alive\r\n\r\n", 28);
                 pos += 28;
             }
             else
             {
-                std::memcpy(hdr + pos, "\r\nConnection: close\r\n\r\n", 23);
+                std::memcpy(dst + pos, "\r\nConnection: close\r\n\r\n", 23);
                 pos += 23;
             }
-            outBuf_.append(hdr, pos);
-            if (!headMethod_)
+            if (headMethod_)
             {
-                if (deferBody_ && body.size() < kMaxDeferredBodyBytes)
+                outBuf_.hasWritten(pos);
+                return;
+            }
+            if (coalesceSmall)
+            {
+                if (!body.empty())
                 {
-                    bodyView_ = body;
-                    hasBodyView_ = true;
+                    std::memcpy(dst + pos, body.data(), body.size());
+                    pos += body.size();
                 }
-                else if (!body.empty())
-                {
+                outBuf_.hasWritten(pos);
+            }
+            else if (deferBody_ && body.size() < kMaxDeferredBodyBytes)
+            {
+                outBuf_.hasWritten(pos);
+                bodyView_ = body;
+                hasBodyView_ = true;
+            }
+            else
+            {
+                outBuf_.hasWritten(pos);
+                if (!body.empty())
                     outBuf_.append(body);
-                }
             }
             return;
         }
@@ -479,12 +565,61 @@ void HttpServer::stop()
     tcpServer_.stop();
 }
 
+namespace
+{
+std::vector<std::shared_ptr<void>> &connContextPoolStorage()
+{
+    thread_local std::vector<std::shared_ptr<void>> pool;
+    return pool;
+}
+} // namespace
+
+std::shared_ptr<HttpServer::ConnContext> HttpServer::acquireConnContext(
+    const HttpParserLimits &limits)
+{
+    auto &pool = connContextPoolStorage();
+    if (!pool.empty())
+    {
+        auto ctx = std::static_pointer_cast<ConnContext>(std::move(pool.back()));
+        pool.pop_back();
+        ctx->parser.setLimits(limits);
+        ctx->parser.reset();
+        ctx->req.reset();
+        ctx->routeMatch.handler = nullptr;
+        ctx->routeMatch.paramCount = 0;
+        ctx->outBuf.retrieveAll();
+        ctx->timeoutTimer = ultrantor::InvalidTimerId;
+        ctx->timeoutGeneration = 0;
+        return ctx;
+    }
+    return std::make_shared<ConnContext>(limits);
+}
+
+void HttpServer::releaseConnContext(std::shared_ptr<ConnContext> &&ctx)
+{
+    if (!ctx || ctx.use_count() != 1)
+        return;
+    auto &pool = connContextPoolStorage();
+    if (pool.size() >= kMaxPooledConnContexts)
+        return;
+    ctx->parser.reset();
+    ctx->req.reset();
+    ctx->routeMatch.handler = nullptr;
+    ctx->routeMatch.paramCount = 0;
+    ctx->outBuf.retrieveAll();
+    if (ctx->outBuf.capacityBytes() > kOutBufShrinkBytes)
+        ctx->outBuf.releaseAll();
+    ctx->timeoutTimer = ultrantor::InvalidTimerId;
+    ctx->timeoutGeneration = 0;
+    pool.push_back(std::move(ctx));
+}
+
 void HttpServer::onConnection(const TcpConnectionPtr &conn)
 {
     if (conn->connected())
     {
         conn->setTcpNoDelay(true);
-        conn->setContext(std::make_shared<ConnContext>(limits_));
+        conn->setContext(acquireConnContext(limits_));
         conn->setHighWaterMarkCallback(
             [](const TcpConnectionPtr &c, std::size_t) { c->pauseReading(); },
             kWriteHighWaterMarkBytes);
@@ -495,8 +630,8 @@ void HttpServer::onConnection(const TcpConnectionPtr &conn)
     }
     else
     {
-        if (auto ctx = conn->getContext<ConnContext>();
-            ctx && ctx->timeoutTimer != ultrantor::InvalidTimerId)
+        auto ctx = conn->getContext<ConnContext>();
+        if (ctx && ctx->timeoutTimer != ultrantor::InvalidTimerId)
         {
             ++ctx->timeoutGeneration;
             conn->getLoop()->invalidateTimer(ctx->timeoutTimer);
@@ -505,6 +640,7 @@ void HttpServer::onConnection(const TcpConnectionPtr &conn)
         if (closedCallback_)
             closedCallback_(conn);
         conn->clearContext();
+        releaseConnContext(std::move(ctx));
     }
 }
 
@@ -592,7 +728,7 @@ void HttpServer::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf)
                                            writer.deferredBody().size()};
             conn->sendv(slices, sliceCount);
             ctx->outBuf.retrieveAll();
-            if (ctx->outBuf.capacityBytes() > 64 * 1024)
+            if (ctx->outBuf.capacityBytes() > kOutBufShrinkBytes)
             {
                 ctx->outBuf.releaseAll();
             }
@@ -610,7 +746,7 @@ void HttpServer::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf)
     {
         conn->send(ctx->outBuf.peek(), ctx->outBuf.readableBytes());
         ctx->outBuf.retrieveAll();
-        if (ctx->outBuf.capacityBytes() > 64 * 1024)
+        if (ctx->outBuf.capacityBytes() > kOutBufShrinkBytes)
         {
             ctx->outBuf.releaseAll();
         }

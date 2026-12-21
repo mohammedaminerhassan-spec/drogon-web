@@ -5,6 +5,7 @@
 //   GET /echo?q=...   -> echoes the q query parameter
 #include <drogon/drogon.h>
 
+#include <cstdlib>
 #include <memory>
 
 #include "ai_common.h"
@@ -18,6 +19,7 @@ int main()
         [](const HttpRequestPtr &,
            std::function<void(const HttpResponsePtr &)> &&callback) {
             auto resp = HttpResponse::newHttpResponse();
+            resp->setContentTypeCode(CT_TEXT_PLAIN);
             resp->setBody("Hello, World!");
             callback(resp);
         });
@@ -37,6 +39,7 @@ int main()
         [](const HttpRequestPtr &req,
            std::function<void(const HttpResponsePtr &)> &&callback) {
             auto resp = HttpResponse::newHttpResponse();
+            resp->setContentTypeCode(CT_TEXT_PLAIN);
             resp->setBody(req->getParameter("q"));
             callback(resp);
         });
@@ -82,7 +85,15 @@ int main()
         });
 
     // 0 == one event-loop thread per CPU core (same policy as Actix
-    // HttpServer::workers(0)).
-    app().addListener("127.0.0.1", 8080).setThreadNum(0).run();
+    // HttpServer::workers(0)). Honor BENCH_THREADS when pinned via taskset.
+    size_t threads = 0;
+    if (const char *env = std::getenv("BENCH_THREADS"))
+    {
+        const long val = std::strtol(env, nullptr, 10);
+        if (val > 0)
+            threads = static_cast<size_t>(val);
+    }
+    app().enableReusePort(true);
+    app().addListener("127.0.0.1", 8080).setThreadNum(threads).run();
     return 0;
 }

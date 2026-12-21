@@ -280,21 +280,27 @@ void TcpServer::start()
             }
         }
         LOG_TRACE << "map size=" << timingWheelMap_.size();
-        acceptorPtr_->listen();
-        startReusePortAcceptorsInLoop();
+        // When dedicated per-loop SO_REUSEPORT acceptors are active, skip
+        // listening on the base main-thread acceptor so 100% of incoming
+        // connections go directly to their owning worker loop with zero
+        // cross-thread handoff and no extra acceptor competing for CPU.
+        if (!startReusePortAcceptorsInLoop())
+        {
+            acceptorPtr_->listen();
+        }
     });
 }
-void TcpServer::startReusePortAcceptorsInLoop()
+bool TcpServer::startReusePortAcceptorsInLoop()
 {
     loop_->assertInLoopThread();
     if (!reusePortAcceptorsEnabled_ || numIoLoops_ <= 1)
-        return;
+        return false;
 #if defined(__linux__) && defined(SO_REUSEPORT)
     if (!reUsePortSaved_)
     {
         LOG_WARN << "TcpServer: per-loop reuseport acceptors need the "
                     "constructor reusePort argument; skipping";
-        return;
+        return false;
     }
     ioAcceptors_.clear();
     ioAcceptors_.reserve(ioLoops_.size());
@@ -315,9 +321,11 @@ void TcpServer::startReusePortAcceptorsInLoop()
         ioAcceptors_.push_back(std::move(acceptor));
         ioLoop->runInLoop([raw]() { raw->listen(); });
     }
+    return true;
 #else
     LOG_WARN << "TcpServer: per-loop reuseport acceptors unsupported "
                 "on this platform; using base acceptor only";
+    return false;
 #endif
 }
 

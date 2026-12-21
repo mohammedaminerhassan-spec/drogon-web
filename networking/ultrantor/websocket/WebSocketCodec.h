@@ -56,6 +56,17 @@ struct WebSocketFrame
     TemporaryBuffer payload;
 };
 
+// Zero-copy view produced by parseFrameInPlace(). payload points directly
+// into the caller's MsgBuffer after in-place unmasking; retrieve(consumedBytes)
+// must be called only after consuming payload.
+struct WebSocketFrameView
+{
+    bool fin{true};
+    Opcode opcode{Opcode::kInvalid};
+    bool rsv1{false};
+    std::string_view payload;
+};
+
 // Outcome of feeding one frame to WebSocketMessageAssembler.
 enum class MessageEvent : std::uint8_t
 {
@@ -85,6 +96,16 @@ class ULTRANTOR_EXPORT WebSocketCodec
 
     FrameParseStatus parseFrame(TemporaryBuffer &input,
                                 WebSocketFrame &outFrame);
+
+    // Zero-copy in-place frame decode (inspired by Cinatra's span-based WS
+    // decode, backed by ultrantor's AVX2/SSE2 unmasking and RFC 6455 checks).
+    // On kComplete, outFrame.payload aliases `buf` (already unmasked in place)
+    // and `consumedBytes` holds the full wire frame size for buf.retrieve().
+    // Do NOT retain outFrame.payload across retrieve()/further reads. On
+    // kError nothing is consumed and callers must close the connection.
+    FrameParseStatus parseFrameInPlace(MsgBuffer &buf,
+                                       WebSocketFrameView &outFrame,
+                                       std::size_t &consumedBytes);
 
     static void encodeFrame(MsgBuffer &outBuf,
                             Opcode opcode,

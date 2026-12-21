@@ -1,4 +1,5 @@
 #include <ultrantor/websocket/WebSocketCodec.h>
+#include <ultrantor/http/PicoScan.h>
 #include <ultrantor/utils/Utilities.h>
 #include <cstring>
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
@@ -243,6 +244,103 @@ FrameParseStatus WebSocketCodec::parseFrame(MsgBuffer &buf,
     if (op == 0x8 && !validateClosePayload(outFrame.payload.view()))
         return FrameParseStatus::kError;
     buf.retrieve(totalFrameLen);
+    return FrameParseStatus::kComplete;
+}
+
+FrameParseStatus WebSocketCodec::parseFrameInPlace(
+    MsgBuffer &buf,
+    WebSocketFrameView &outFrame,
+    std::size_t &consumedBytes)
+{
+    consumedBytes = 0;
+    const std::size_t avail = buf.readableBytes();
+    if (avail < 2)
+        return FrameParseStatus::kIncomplete;
+
+    const auto *p = reinterpret_cast<const std::uint8_t *>(buf.peek());
+    const bool fin = (p[0] & 0x80) != 0;
+    const std::uint8_t rsv = (p[0] & 0x70);
+    const std::uint8_t op = (p[0] & 0x0F);
+    const bool masked = (p[1] & 0x80) != 0;
+    const std::uint8_t len7 = (p[1] & 0x7F);
+
+    const bool rsv1 = (rsv & 0x40) != 0;
+    if ((rsv & 0x30) != 0 || !isKnownOpcode(op))
+        return FrameParseStatus::kError;
+    if (rsv1 && (!allowRsv1_ || op == 0x0 || op >= 0x8))
+        return FrameParseStatus::kError;
+    if ((requireMask_ && !masked) || (!requireMask_ && masked))
+        return FrameParseStatus::kError;
+
+    std::size_t headerLen = 2;
+    std::uint64_t payloadLen = len7;
+    if (len7 == 126)
+    {
+        if (avail < 4)
+            return FrameParseStatus::kIncomplete;
+        payloadLen = (static_cast<std::uint64_t>(p[2]) << 8) |
+                     static_cast<std::uint64_t>(p[3]);
+        if (payloadLen <= 125)
+            return FrameParseStatus::kError;
+        headerLen = 4;
+    }
+    else if (len7 == 127)
+    {
+        if (avail < 10)
+            return FrameParseStatus::kIncomplete;
+        payloadLen = 0;
+        for (int i = 0; i < 8; ++i)
+        {
+            payloadLen = (payloadLen << 8) | p[2 + i];
+        }
+        if ((payloadLen & (1ULL << 63)) != 0 || payloadLen <= 0xFFFF)
+            return FrameParseStatus::kError;
+        headerLen = 10;
+    }
+
+    if (payloadLen > maxPayloadBytes_)
+        return FrameParseStatus::kError;
+    if (op >= 0x8 && (!fin || payloadLen > 125))
+        return FrameParseStatus::kError;
+
+    std::uint32_t maskKey = 0;
+    if (masked)
+    {
+        if (avail < headerLen + 4)
+            return FrameParseStatus::kIncomplete;
+        maskKey = (static_cast<std::uint32_t>(p[headerLen]) << 24) |
+                  (static_cast<std::uint32_t>(p[headerLen + 1]) << 16) |
+                  (static_cast<std::uint32_t>(p[headerLen + 2]) << 8) |
+                  static_cast<std::uint32_t>(p[headerLen + 3]);
+        headerLen += 4;
+    }
+
+    const std::size_t totalFrameLen =
+        headerLen + static_cast<std::size_t>(payloadLen);
+    if (avail < totalFrameLen)
+        return FrameParseStatus::kIncomplete;
+
+    char *payloadPtr = const_cast<char *>(buf.peek()) + headerLen;
+    if (payloadLen > 0 && masked && maskKey != 0)
+    {
+        applyMask(payloadPtr,
+                  static_cast<std::size_t>(payloadLen),
+                  maskKey);
+    }
+
+    const std::string_view payloadView =
+        payloadLen > 0
+            ? std::string_view(payloadPtr,
+                               static_cast<std::size_t>(payloadLen))
+            : std::string_view{};
+    if (op == 0x8 && !validateClosePayload(payloadView))
+        return FrameParseStatus::kError;
+
+    outFrame.fin = fin;
+    outFrame.opcode = static_cast<Opcode>(op);
+    outFrame.rsv1 = rsv1;
+    outFrame.payload = payloadView;
+    consumedBytes = totalFrameLen;
     return FrameParseStatus::kComplete;
 }
 
@@ -531,12 +629,18 @@ bool WebSocketCodec::parseClosePayload(std::string_view payload,
 bool WebSocketCodec::isValidUtf8(std::string_view text) noexcept
 {
     std::size_t i = 0;
+    if (http::scan::scanAscii(text.data(), text.size(), i))
+        return true;
     while (i < text.size())
     {
         const auto c = static_cast<unsigned char>(text[i]);
         if (c < 0x80)
         {
-            ++i;
+            std::size_t nextNonAscii = 0;
+            if (http::scan::scanAscii(
+                    text.data() + i, text.size() - i, nextNonAscii))
+                return true;
+            i += nextNonAscii;
             continue;
         }
         std::uint32_t cp = 0;
