@@ -35,6 +35,9 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 #ifndef _WIN32
 #include <sys/wait.h>
 #include <unistd.h>
@@ -335,6 +338,20 @@ HttpAppFramework &HttpAppFrameworkImpl::setThreadNum(size_t threadNum)
 {
     if (threadNum == 0)
     {
+#if defined(__linux__)
+        // Respect CPU affinity (taskset/cgroups): hardware_concurrency
+        // ignores it and would oversubscribe pinned cores.
+        cpu_set_t cpus;
+        if (sched_getaffinity(0, sizeof(cpus), &cpus) == 0)
+        {
+            const int count = CPU_COUNT(&cpus);
+            if (count > 0)
+            {
+                threadNum_ = static_cast<size_t>(count);
+                return *this;
+            }
+        }
+#endif
         threadNum_ = std::thread::hardware_concurrency();
         return *this;
     }

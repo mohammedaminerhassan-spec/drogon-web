@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
 #include <sys/stat.h>
 #ifndef _WIN32
 #include <unistd.h>
@@ -36,6 +37,54 @@ using namespace std::placeholders;
 namespace drogon
 {
 static const size_t httpFullDateStringLength = 29;
+
+namespace
+{
+// Per-thread pool of response objects, recycled from the shared_ptr
+// deleter when the last reference drops. Reset is assignment from a
+// default-constructed response, which clears every field (headers,
+// cookies, body, stream callbacks, sendfile state, render caches).
+std::vector<HttpResponseImpl *> &responsePool()
+{
+    thread_local std::vector<HttpResponseImpl *> pool;
+    return pool;
+}
+
+void recycleResponse(HttpResponseImpl *resp)
+{
+    *resp = HttpResponseImpl();
+    auto &pool = responsePool();
+    if (pool.size() < 32)
+        pool.push_back(resp);
+    else
+        delete resp;
+}
+
+std::shared_ptr<HttpResponseImpl> acquireResponse()
+{
+    auto &pool = responsePool();
+    HttpResponseImpl *raw = nullptr;
+    if (!pool.empty())
+    {
+        raw = pool.back();
+        pool.pop_back();
+    }
+    else
+    {
+        raw = new HttpResponseImpl();
+    }
+    return std::shared_ptr<HttpResponseImpl>(raw, &recycleResponse);
+}
+
+std::shared_ptr<HttpResponseImpl> acquireResponse(HttpStatusCode code,
+                                                  ContentType type)
+{
+    auto res = acquireResponse();
+    res->setStatusCode(code);
+    res->setContentTypeCode(type);
+    return res;
+}
+}  // namespace
 
 static inline HttpResponsePtr genHttpResponse(const std::string &viewName,
                                               const HttpViewData &data,
@@ -82,7 +131,7 @@ bool HttpResponseImpl::allowCompression() const
 
 HttpResponsePtr HttpResponse::newHttpResponse()
 {
-    auto res = std::make_shared<HttpResponseImpl>(k200OK, CT_TEXT_HTML);
+    auto res = acquireResponse(k200OK, CT_TEXT_HTML);
     AopAdvice::instance().passResponseCreationAdvices(res);
     return res;
 }
@@ -90,14 +139,14 @@ HttpResponsePtr HttpResponse::newHttpResponse()
 HttpResponsePtr HttpResponse::newHttpResponse(HttpStatusCode code,
                                               ContentType type)
 {
-    auto res = std::make_shared<HttpResponseImpl>(code, type);
+    auto res = acquireResponse(code, type);
     AopAdvice::instance().passResponseCreationAdvices(res);
     return res;
 }
 
 HttpResponsePtr HttpResponse::newHttpJsonResponse(const JsonValue &data)
 {
-    auto res = std::make_shared<HttpResponseImpl>(k200OK, CT_APPLICATION_JSON);
+    auto res = acquireResponse(k200OK, CT_APPLICATION_JSON);
     res->setJsonObject(data);
     AopAdvice::instance().passResponseCreationAdvices(res);
     return res;
@@ -105,7 +154,7 @@ HttpResponsePtr HttpResponse::newHttpJsonResponse(const JsonValue &data)
 
 HttpResponsePtr HttpResponse::newHttpJsonResponse(JsonValue &&data)
 {
-    auto res = std::make_shared<HttpResponseImpl>(k200OK, CT_APPLICATION_JSON);
+    auto res = acquireResponse(k200OK, CT_APPLICATION_JSON);
     res->setJsonObject(std::move(data));
     AopAdvice::instance().passResponseCreationAdvices(res);
     return res;
@@ -208,7 +257,7 @@ HttpResponsePtr HttpResponse::newRedirectionResponse(
     const std::string &location,
     HttpStatusCode status)
 {
-    auto res = std::make_shared<HttpResponseImpl>();
+    auto res = acquireResponse();
     res->setStatusCode(status);
     res->redirect(location);
     AopAdvice::instance().passResponseCreationAdvices(res);
@@ -229,7 +278,7 @@ HttpResponsePtr HttpResponse::newFileResponse(
     ContentType type,
     const std::string &typeString)
 {
-    auto resp = std::make_shared<HttpResponseImpl>();
+    auto resp = acquireResponse();
     resp->setBody(
         std::string(reinterpret_cast<const char *>(pBuffer), bufferLength));
     resp->setStatusCode(k200OK);
@@ -296,7 +345,7 @@ HttpResponsePtr HttpResponse::newFileResponse(
         auto resp = HttpResponse::newNotFoundResponse(req);
         return resp;
     }
-    auto resp = std::make_shared<HttpResponseImpl>();
+    auto resp = acquireResponse();
     std::streambuf *pbuf = infile.rdbuf();
     size_t filesize =
         static_cast<size_t>(pbuf->pubseekoff(0, std::ifstream::end));
@@ -415,7 +464,7 @@ HttpResponsePtr HttpResponse::newFileResponse(
         offset + length > filesize)
     {
         close(fd);
-        auto resp = std::make_shared<HttpResponseImpl>();
+        auto resp = acquireResponse();
         resp->setStatusCode(k416RequestedRangeNotSatisfiable);
         if (setContentRange)
         {
@@ -429,7 +478,7 @@ HttpResponsePtr HttpResponse::newFileResponse(
     {
         length = filesize - offset;
     }
-    auto resp = std::make_shared<HttpResponseImpl>();
+    auto resp = acquireResponse();
     if (HttpAppFrameworkImpl::instance().useSendfile() &&
         length > 200 * 1024)
     {
@@ -637,7 +686,7 @@ HttpResponsePtr HttpResponse::newStreamResponse(
         auto resp = HttpResponse::newNotFoundResponse();
         return resp;
     }
-    auto resp = std::make_shared<HttpResponseImpl>();
+    auto resp = acquireResponse();
     resp->setStreamCallback(callback);
     resp->setStatusCode(k200OK);
     if (type == CT_NONE)
@@ -690,7 +739,7 @@ HttpResponsePtr HttpResponse::newAsyncStreamResponse(
         auto resp = HttpResponse::newNotFoundResponse();
         return resp;
     }
-    auto resp = std::make_shared<HttpResponseImpl>();
+    auto resp = acquireResponse();
     resp->setAsyncStreamCallback(callback, disableKickoffTimeout);
     resp->setStatusCode(k200OK);
     AopAdvice::instance().passResponseCreationAdvices(resp);
