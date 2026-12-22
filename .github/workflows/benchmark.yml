@@ -80,7 +80,6 @@ jobs:
             -DDROGON_LTO=ON \
             -DDROGON_USE_IO_URING=ON \
             -DDROGON_USE_HTTP3=ON \
-
             -DDROGON_BUILD_BENCHMARKS=ON \
             -DDROGON_CINATRA_DIR="$PWD/cinatra"
           cmake --build build --target drogon_bench_server cinatra_bench_server -j"$(nproc)"
