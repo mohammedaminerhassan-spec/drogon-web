@@ -80,7 +80,7 @@ jobs:
             -DDROGON_LTO=ON \
             -DDROGON_USE_IO_URING=ON \
             -DDROGON_USE_HTTP3=ON \
-            -DDROGON_USE_MIMALLOC=ON \
+
             -DDROGON_BUILD_BENCHMARKS=ON \
             -DDROGON_CINATRA_DIR="$PWD/cinatra"
           cmake --build build --target drogon_bench_server cinatra_bench_server -j"$(nproc)"
@@ -97,7 +97,7 @@ jobs:
           CONNECTIONS: ${{ inputs.connections }}
           ENDPOINTS: ${{ inputs.endpoints }}
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
-          BENCH_NOTES: "drogon-web (drogon binding on ultrantor HTTP) and cinatra built with clang -O3 -march=native -flto=thin (lld); drogon-web links mimalloc"
+          BENCH_NOTES: "drogon-web (drogon binding on ultrantor HTTP) and cinatra built with clang -O3 -march=native -flto=thin (lld)"
         run: bash scripts/bench.sh
 
       - name: Upload results
